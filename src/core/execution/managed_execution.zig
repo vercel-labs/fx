@@ -2408,6 +2408,10 @@ fn entryCommandContext(
     };
     command_ctx.timeout_ms = input.timeout_ms;
     const approved = admittedFingerprint(input.authority);
+    command_ctx.monitor_kind = approved.monitor_kind;
+    if (approved.monitor_every) |every| {
+        command_ctx.monitor_every = try owned.dupe(u8, every);
+    }
     if (approved.placement == .local) return command_ctx;
     command_ctx.placement = approved.placement;
     if (approved.placement_profile) |name| {

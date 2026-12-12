@@ -512,6 +512,7 @@ const App = struct {
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slashRegistry();
+        if (!self.monitor_enabled) registry = registry.withoutMonitorInMenu();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }

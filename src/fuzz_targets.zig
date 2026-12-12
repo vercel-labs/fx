@@ -73,6 +73,7 @@ test {
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
     _ = @import("core/monitor/saved.zig");
+    _ = @import("core/monitor/schedule.zig");
     _ = @import("core/output/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/output/turn_clock.zig");

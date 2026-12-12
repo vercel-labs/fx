@@ -50,6 +50,14 @@ pub const default_profile_name = "default";
 /// The longest profile name fx accepts. The error texts that name the rule use it too.
 pub const max_profile_name_len: usize = 40;
 
+/// Whether a captured command runs once, as a background streaming monitor, or
+/// on a recurring monitor schedule (`vercel-labs/fx/92`).
+pub const MonitorKind = enum {
+    none,
+    stream,
+    scheduled,
+};
+
 pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
     return std.mem.startsWith(u8, value, permission_identity_prefix) or
         std.mem.startsWith(u8, value, tty_permission_identity_prefix) or

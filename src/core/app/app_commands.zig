@@ -11,7 +11,9 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -439,6 +441,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
                 .handle_sandbox = commandHandleSandbox,
+                .handle_monitor = commandHandleMonitor,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
@@ -1167,6 +1170,59 @@ pub fn Handlers(comptime App: type) type {
                 .tone = .neutral,
                 .body = msg,
             }, true);
+        }
+
+        fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            if (!enabled) {
+                try app.writeDomainNotice(.{
+                    .topic = "monitor",
+                    .tone = .neutral,
+                    .body = "Monitors are off. Turn them on with `fx config set experimental.monitor true`.",
+                }, true);
+                return;
+            }
+            const shown = agents.screenAgentOf(app);
+            if (comptime !@hasField(@TypeOf(shown.*), "monitors")) {
+                try app.writeDomainNotice(.{
+                    .topic = "monitor",
+                    .tone = .neutral,
+                    .body = "Monitors are only available in terminal UI instances.",
+                }, true);
+                return;
+            }
+            switch (monitor.schedule.parseSlashCommand(rest)) {
+                .list => {
+                    const text = try shown.monitors.listText(app.alloc);
+                    defer app.alloc.free(text);
+                    const trimmed = std.mem.trimEnd(u8, text, "\n");
+                    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+                    while (lines.next()) |line| {
+                        if (line.len == 0) continue;
+                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = line }, true);
+                    }
+                },
+                .stop => |id| {
+                    const stopped = app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
+                    if (stopped) {
+                        const msg = try app.alloc.print("Monitor {s} stopped.", .{id});
+                        defer app.alloc.free(msg);
+                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = msg }, true);
+                    } else {
+                        const msg = try app.alloc.print("No running monitor with id {s}.", .{id});
+                        defer app.alloc.free(msg);
+                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .warning, .body = msg }, true);
+                    }
+                },
+                .invalid => {
+                    try app.writeDomainNotice(.{
+                        .topic = "monitor",
+                        .tone = .warning,
+                        .body = "Usage: /monitor [list|stop <id>]",
+                    }, true);
+                },
+            }
         }
 
         fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
