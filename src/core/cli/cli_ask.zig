@@ -47,6 +47,7 @@ const session_title_generation = @import("../session/session_title_generation.zi
 const config_runtime = @import("../config/config_runtime.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const cli_config = @import("cli_config.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -172,6 +173,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // The session's cancel marker writes the turn's durable cancel
         // mark; this handler only wakes it, one write(2) (D108).
         session_adapter.wakeCancelMarker();
+        // A wait of the presentation for a terminal that does not read ends
+        // too, so the cancel ends fx ask at once (R2.5).
+        ask_presentation.stopWaitingForTerminal();
     }
 
     /// The close's last step: the terminal gets back what the presentation
@@ -532,6 +536,9 @@ const AskOptions = struct {
     /// `--config key=value` values in order; a later one for a key wins. They
     /// borrow from the arguments.
     settings_overrides: std.ArrayList(config_runtime.SettingOverride) = .empty,
+    /// The older `tool_placement` words, such as `toolbox`, that a
+    /// `--config` value used, for one warning.
+    older_config_words: config_runtime.tool_placement.OlderWords = .{},
 
     fn deinit(self: *AskOptions, alloc: Allocator) void {
         self.settings_overrides.deinit(alloc);
@@ -706,6 +713,8 @@ const RunOptions = struct {
     model_override: ?[]const u8 = null,
     /// `--config key=value` values, applied as the top settings layer.
     settings_overrides: []const config_runtime.SettingOverride = &.{},
+    /// The older `tool_placement` words the `--config` values used.
+    older_config_words: config_runtime.tool_placement.OlderWords = .{},
     effort_override: ?types.ReasoningEffort = null,
     fast_override: ?bool = null,
     ultrafast_override: ?bool = null,
@@ -1903,6 +1912,7 @@ fn runWithParsedOptions(
         .provider_order_override = options.agent.provider_order,
         .provider_strict_override = options.agent.provider_strict,
         .settings_overrides = options.settings_overrides.items,
+        .older_config_words = options.older_config_words,
         .refused_image = &refused_image,
         .deps = deps,
     }) catch |err| {
@@ -2277,6 +2287,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try emitHeadlessYoloWarning(alloc, options);
     }
 
+    if (options.older_config_words.count() > 0) {
+        var warning: std.Io.Writer.Allocating = .init(alloc);
+        defer warning.deinit();
+        try warning.writer.writeAll("fx ask: --config: ");
+        try config_runtime.tool_placement.writeCommandLineWarning(&warning.writer, options.older_config_words, command_specs.old_spelling_removal);
+        try warning.writer.writeByte('\n');
+        try options.deps.write_stderr(options.deps.stderr_ctx, warning.written());
+    }
     for (startup.config_diagnostics) |diagnostic| {
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
@@ -5498,6 +5516,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
                     return error.InvalidAskArgs;
                 };
                 try opts.settings_overrides.append(alloc, override);
+                opts.older_config_words.merge(cli_config.olderWordOf(override.key, value[std.mem.findScalar(u8, value, '=').? + 1 ..]));
             },
         }
     }
