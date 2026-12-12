@@ -120,7 +120,8 @@ pub const Host = struct {
         return h;
     }
 
-    /// Stops every server and frees the host. A retired host counts as gone only once it is freed, so a caller that
+    /// Stops every server and frees the host. A retired host's servers count as gone once they stop, so other hosts
+    /// start theirs while its store cleanups still run; the host counts as gone only once it is freed, so a caller that
     /// waits for the retired hosts (`waitRetired`) never sees one whose memory is still allocated.
     pub fn destroy(h: *Host) void {
         const gpa = h.gpa;
@@ -133,7 +134,7 @@ pub const Host = struct {
             d.release.waitUncancelable(d.io);
         }
         gpa.destroy(h);
-        if (was_retired) runtime_mod.retireEnded();
+        if (was_retired) runtime_mod.retiredHostFreed();
         if (hold) |d| d.done.set(d.io);
     }
 

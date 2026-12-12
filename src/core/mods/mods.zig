@@ -988,14 +988,27 @@ fn acquireRealModLock(
     var lock_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, locks_dir_name);
     defer lock_dir.close();
 
-    const lock = io_mod.acquireTimedAdvisoryLockWithOps(&lock_dir, name, deadline_ms, .{}) catch |err| switch (err) {
+    // A cancel of the task that waits ends the wait at its next try, not at its deadline.
+    var canceled: std.atomic.Value(bool) = .init(false);
+    const ops: io_mod.LockOps = .{ .ctx = &canceled, .sleep_ms = sleepUntilCanceled };
+    const lock = io_mod.acquireTimedAdvisoryLockCancellableWithOps(&lock_dir, name, deadline_ms, &canceled, ops) catch |err| switch (err) {
         error.LockBusy => return .busy,
+        error.Cancelled => return error.Canceled,
         else => return err,
     };
     return .{ .acquired = .{
         .file = lock.file,
         .release_fn = releaseRealModLock,
     } };
+}
+
+/// The store lock wait's sleep between tries. A cancel of the waiting task ends the sleep, and `context`, the wait's
+/// `std.atomic.Value(bool)`, keeps it, so the wait stops at its next try: std.Io reports a cancel only once.
+fn sleepUntilCanceled(context: ?*anyopaque, millis: u64) void {
+    const canceled: *std.atomic.Value(bool) = @ptrCast(@alignCast(context.?));
+    io_mod.getIo().sleep(.fromMilliseconds(@intCast(millis)), .awake) catch |err| switch (err) {
+        error.Canceled => canceled.store(true, .release),
+    };
 }
 
 fn releaseRealModLock(self: *store.Lock, _: std.Io) void {

@@ -544,6 +544,14 @@ pub const State = struct {
         self.draft.skill_window_start = 0;
     }
 
+    /// The draft's text was replaced or cleared, so no list keeps a
+    /// highlight the person moved on the text before.
+    pub fn forgetMovedHighlights(self: *State) void {
+        self.clearModelPickerFlow();
+        self.resetProviderHighlights();
+        self.forgetSkillHighlight();
+    }
+
     /// Every `/model` and `/effort ` column highlights the value in use again.
     pub fn clearModelPickerFlow(self: *State) void {
         self.draft.model_highlight.clearRetainingCapacity();
