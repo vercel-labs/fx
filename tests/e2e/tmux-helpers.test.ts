@@ -755,8 +755,11 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   const switches = new Set<string>();
   for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
     if (!file.endsWith(".zig")) continue;
-    const text = readFileSync(join(src, file), "utf8");
-    for (const match of text.matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
+    const bytes = readFileSync(join(src, file));
+    // Most files name no switch: a search of the raw bytes skips them before
+    // any decoding, which is most of the scan's time.
+    if (bytes.indexOf("FX_TEST_") < 0) continue;
+    for (const match of bytes.toString("utf8").matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
       if (!UNIT_ONLY_TEST_ENV_KEYS.has(match[1]!)) switches.add(match[1]!);
     }
   }
@@ -766,7 +769,9 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
   expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
-});
+  // It reads every file under src/, which once passed Bun's 5 s default on a
+  // loaded runner (FXC-4097).
+}, 30_000);
 
 /// The phases of the `workspace_capture` items that the profile's sessions
 /// saved, from whole log lines only, so it can read a log fx still writes.
