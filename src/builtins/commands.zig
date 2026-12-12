@@ -789,7 +789,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--tool-placement <spec>",
-        .description = "Move a built-in tool: tool=toolbox or tool=direct; repeatable",
+        .description = "Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable",
     },
     .{
         .usage = "--provider <name>",
@@ -1430,4 +1430,14 @@ test "packed command registries match source tables entry by entry" {
             try std.testing.expectEqual(src.kind, (slash_registry.lookup(alias) orelse return error.TestExpectedEqual).kind);
         }
     }
+}
+
+test "--tool-placement help says always and on_demand, not the older words" {
+    for (top_level_flags_src) |flag| {
+        if (!std.mem.eql(u8, flag.usage, "--tool-placement <spec>")) continue;
+        try std.testing.expectEqualStrings("Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable", flag.description);
+        try std.testing.expect(std.mem.find(u8, flag.description, "toolbox") == null);
+        return;
+    }
+    return error.TestExpectedEqual;
 }

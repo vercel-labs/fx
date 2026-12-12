@@ -314,6 +314,7 @@ fn configWarningFix(alloc: Allocator, diagnostic: config_runtime.ConfigDiagnosti
         } else fmt_rt.allocPrint(alloc, "fix or remove {s}, then " ++ Area.again(.config), .{file}),
         .private_state_permissions_tightened => fmt_rt.allocPrint(alloc, "check {s} if you did not write it yourself", .{file}),
         .reserved_provider_id => fmt_rt.allocPrint(alloc, "rename or remove the reserved connection in {s}", .{file}),
+        .older_tool_placement_words => fmt_rt.allocPrint(alloc, "change toolbox to on_demand and direct to always in {s}, or run fx config set tool_placement.<tool> <word>", .{file}),
         else => fmt_rt.allocPrint(alloc, "fix or remove {s}, then " ++ Area.again(.config), .{file}),
     };
 }
@@ -1648,6 +1649,27 @@ test "an ignored proxy note names the variable in doctor, not a settings file" {
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expectEqualStrings(&note, checks.items[0].detail);
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
+}
+
+test "older tool_placement words warn in doctor with the new words, and the file stays in use" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var entries = "web_search is toolbox, now called on_demand".*;
+    const diagnostic: config_runtime.ConfigDiagnostic = .{ .layer = .user, .cause = .older_tool_placement_words, .setting_key = &entries };
+    try appendConfigDiagnosticChecks(&checks, alloc, &.{diagnostic});
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqual(CheckName.config, checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expectEqualStrings(
+        "~/.fx/settings.json: tool_placement uses older words: web_search is toolbox, now called on_demand. They work the same, and keep working",
+        checks.items[0].detail,
+    );
+    try std.testing.expectEqualStrings(
+        "change toolbox to on_demand and direct to always in ~/.fx/settings.json, or run fx config set tool_placement.<tool> <word>",
+        checks.items[0].fix.?,
+    );
+    try std.testing.expect(!configLayerRejected(&.{diagnostic}, .user));
 }
 
 test "an ignored gateway base URL names the variable in doctor, not a settings file" {
