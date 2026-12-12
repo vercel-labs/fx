@@ -155,14 +155,14 @@ fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) ![]cons
 }
 
 fn nextWrapped(rest: *[]const u8, cols: usize) []const u8 {
-    const text = rest.*[display_width.zeroWidthRowsLen(rest.*, cols, true)..];
+    const text = rest.*[display_width.zeroWidthRowsLenAtLineStart(rest.*, cols)..];
     var line = display_width.wrapCutIgnoringAnsi(text, cols);
     if (line.len == 0) line = text[0..display_width.displayUnitAt(text, 0).byte_len];
     if (line.len < text.len and text[line.len] != ' ') {
         line = text[0..escapeStartBefore(text, line.len)];
     }
-    rest.* = text[line.len..];
-    if (rest.len > 0 and rest.*[0] == ' ') rest.* = rest.*[1..];
+    const after = std.mem.trimStart(u8, text[line.len..], " ");
+    rest.* = after[display_width.zeroWidthRowsLenAfterBreak(after, cols)..];
     return std.mem.trimEnd(u8, line, " ");
 }
 
