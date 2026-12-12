@@ -215,12 +215,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A target that fails only warns, and the other targets still run.
       - name: Delete entries no job read for 12 hours
         run: |
           for target in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
             python3 -m scripts.delete_stale_caches \
               --prefix "binary-size-base-v1-$target-zig-" \
-              --keep-suffix="-$HEAD_SHA"
+              --keep-suffix="-$HEAD_SHA" ||
+              echo "::warning::pruning the $target entries failed; they stay"
           done
 
   # The macOS binaries come from the Linux build above: a Linux cross build

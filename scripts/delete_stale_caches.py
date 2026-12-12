@@ -14,7 +14,8 @@ Usage: python3 -m scripts.delete_stale_caches --prefix <prefix> --keep-suffix=<s
 Every entry on refs/heads/main whose key starts with <prefix> and was last read
 more than MAX_AGE ago is deleted, except one whose key ends with <suffix>, such
 as the commit that was just saved. A failed list or delete call deletes nothing
-more and prints a warning that names what stays, and the script still exits 0:
+more and prints a warning that names what stays, as does a listed item that is
+not a cache entry, and the script still exits 0 for any error but a bad argument:
 the cache only makes later runs faster, so pruning it never fails a check.
 Needs gh with GH_TOKEN, which needs the actions: write permission, and
 GITHUB_REPOSITORY.
@@ -59,15 +60,43 @@ def parse_time(text: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(stamp).replace(tzinfo=datetime.timezone.utc)
 
 
-def parse_entries(lines: str) -> list[Entry]:
-    """The entries in `lines`, one API cache object as JSON per line."""
-    entries = []
+def parse_entry(line: str) -> Entry | str:
+    """The cache entry in `line`, one API cache object as JSON, or why the
+    line is not one: an object with an integer id and a string key, ref, and
+    last_accessed_at that is a time."""
+    try:
+        item = json.loads(line)
+    except ValueError:
+        return "it is not JSON"
+    if not isinstance(item, dict):
+        return "it is not an object"
+    id = item.get("id")
+    if not isinstance(id, int) or isinstance(id, bool):
+        return "its id is not an integer"
+    for field in ("key", "ref", "last_accessed_at"):
+        if not isinstance(item.get(field), str):
+            return f"its {field} is not a string"
+    try:
+        accessed = parse_time(item["last_accessed_at"])
+    except ValueError:
+        return "its last_accessed_at is not a time"
+    return Entry(id, item["key"], item["ref"], accessed)
+
+
+def parse_entries(lines: str) -> tuple[list[Entry], list[tuple[str, str]]]:
+    """The entries in `lines`, one per line, and each other line with why it
+    is not an entry."""
+    entries: list[Entry] = []
+    skipped: list[tuple[str, str]] = []
     for line in lines.splitlines():
         if not line.strip():
             continue
-        item = json.loads(line)
-        entries.append(Entry(int(item["id"]), item["key"], item["ref"], parse_time(item["last_accessed_at"])))
-    return entries
+        parsed = parse_entry(line)
+        if isinstance(parsed, Entry):
+            entries.append(parsed)
+        else:
+            skipped.append((line, parsed))
+    return entries, skipped
 
 
 def stale_entries(entries: list[Entry], prefix: str, keep_suffix: str, now: datetime.datetime) -> list[Entry]:
@@ -103,6 +132,8 @@ def gh(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def main(argv: list[str]) -> int:
+    """Parses `argv` and prunes. A bad argument returns 2; every other error
+    only warns and returns 0, so pruning never fails the run."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--keep-suffix", required=True)
@@ -111,26 +142,34 @@ def main(argv: list[str]) -> int:
     if problem:
         print(f"::error::{display(problem)}", file=sys.stderr)
         return 2
+    try:
+        prune(options.prefix, options.keep_suffix)
+    except Exception as error:  # noqa: BLE001 - pruning must never fail the run
+        print(f"::warning::pruning {display(options.prefix)} stopped, so the entries not yet deleted stay: {display(repr(error))}")
+    return 0
+
+
+def prune(prefix: str, keep_suffix: str) -> None:
+    """Deletes main's entries under `prefix` that no job read for MAX_AGE, but
+    one whose key ends with `keep_suffix`, and logs each one."""
     repo = os.environ["GITHUB_REPOSITORY"]
 
     listed = gh(
         "api",
         "--paginate",
-        f"repos/{repo}/actions/caches?key={options.prefix}&ref={MAIN}&per_page=100",
+        f"repos/{repo}/actions/caches?key={prefix}&ref={MAIN}&per_page=100",
         "--jq",
         ".actions_caches[]",
     )
     if listed.returncode != 0:
-        print(f"::warning::could not list the cache entries under {display(options.prefix)}, so every one stays: {display(listed.stderr.strip())}")
-        return 0
-    try:
-        entries = parse_entries(listed.stdout)
-    except (ValueError, KeyError) as error:
-        print(f"::warning::could not read the cache entries under {display(options.prefix)}, so every one stays: {display(str(error))}")
-        return 0
+        print(f"::warning::could not list the cache entries under {display(prefix)}, so every one stays: {display(listed.stderr.strip())}")
+        return
+    entries, skipped = parse_entries(listed.stdout)
+    for line, why in skipped:
+        print(f"::warning::skipped a listed item under {display(prefix)}, because {why}, so it stays: {display(line[:200])}")
 
     now = datetime.datetime.now(datetime.timezone.utc)
-    stale = stale_entries(entries, options.prefix, options.keep_suffix, now)
+    stale = stale_entries(entries, prefix, keep_suffix, now)
     deleted = failed = 0
     for entry in stale:
         hours = (now - entry.last_accessed).total_seconds() / 3600
@@ -141,8 +180,7 @@ def main(argv: list[str]) -> int:
             continue
         print(f"deleted {display(entry.key)}, last read {hours:.1f} h ago")
         deleted += 1
-    print(f"{display(options.prefix)}: {len(entries)} entries, {deleted} deleted, {failed} not deleted, {len(entries) - deleted} kept")
-    return 0
+    print(f"{display(prefix)}: {len(entries)} entries, {deleted} deleted, {failed} not deleted, {len(entries) - deleted} kept, {len(skipped)} items skipped")
 
 
 if __name__ == "__main__":

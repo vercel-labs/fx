@@ -66,6 +66,11 @@ class RuleTests(unittest.TestCase):
             entry(4, "zig-v1-Linux-X64-0.17.1-ci-build-ReleaseSafe-" + "4" * 64, old),
             entry(5, "binary-size-base-v2-x86_64-linux-zig-0.17.1-" + "5" * 40, old),
             entry(6, key("x86_64-linux", "6" * 40), old, ref="refs/pull/1/merge"),
+            # The prefix after other text, which a substring match would take.
+            entry(7, "x-" + key("x86_64-linux", "7" * 40), old),
+            # The prefix without its last "-", which a match on the prefix
+            # with its trailing "-" cut off would take.
+            entry(8, f"binary-size-base-v1-x86_64-linux-zig0.17.1-{'8' * 40}", old),
         ]
         self.assertEqual([], stale.stale_entries(others, PREFIX, KEEP, NOW))
 
@@ -86,6 +91,30 @@ class RuleTests(unittest.TestCase):
             datetime.datetime(2026, 12, 12, 8, 8, 21, tzinfo=datetime.timezone.utc),
             stale.parse_time("2026-12-12T08:08:21Z"),
         )
+
+    def test_a_listed_item_that_is_not_a_cache_entry_is_skipped_with_its_reason(self) -> None:
+        good = {"id": 7, "key": key("x86_64-linux", "7" * 40), "ref": "refs/heads/main", "last_accessed_at": "2026-12-12T08:00:00Z"}
+        self.assertEqual(stale.Entry(7, good["key"], "refs/heads/main", NOW), stale.parse_entry(json.dumps(good)))
+        cases = {
+            "not json": "it is not JSON",
+            "5": "it is not an object",
+            "null": "it is not an object",
+            "[]": "it is not an object",
+            json.dumps([1, good]): "it is not an object",
+            json.dumps({**good, "last_accessed_at": None}): "its last_accessed_at is not a string",
+            json.dumps({**good, "last_accessed_at": 5}): "its last_accessed_at is not a string",
+            json.dumps({**good, "last_accessed_at": "yesterday"}): "its last_accessed_at is not a time",
+            json.dumps({**good, "id": "7"}): "its id is not an integer",
+            json.dumps({**good, "id": True}): "its id is not an integer",
+            json.dumps({k: v for k, v in good.items() if k != "key"}): "its key is not a string",
+            json.dumps({**good, "ref": None}): "its ref is not a string",
+        }
+        for line, why in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(why, stale.parse_entry(line))
+        entries, skipped = stale.parse_entries(f"5\n\n{json.dumps(good)}\nnull\n")
+        self.assertEqual([stale.parse_entry(json.dumps(good))], entries)
+        self.assertEqual([("5", "it is not an object"), ("null", "it is not an object")], skipped)
 
     def test_a_prefix_or_suffix_that_could_match_too_much_is_refused(self) -> None:
         self.assertIsNone(stale.argument_problem(PREFIX, KEEP))
@@ -160,7 +189,7 @@ class ScriptTests(unittest.TestCase):
         )
         self.assertEqual(["1", "4"], self.deleted())
         self.assertIn(f"deleted {key('x86_64-linux', '1' * 40)}, last read 13.0 h ago", result.stdout)
-        self.assertIn(f"{PREFIX}: 4 entries, 2 deleted, 0 not deleted, 2 kept", result.stdout)
+        self.assertIn(f"{PREFIX}: 4 entries, 2 deleted, 0 not deleted, 2 kept, 0 items skipped", result.stdout)
 
     def test_it_reads_every_page(self) -> None:
         lines = [api_line(id, key("x86_64-linux", f"{id:040x}"), hours(20)) for id in range(1, 151)]
@@ -175,11 +204,37 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual([], self.deleted())
         self.assertIn(f"::warning::could not list the cache entries under {PREFIX}, so every one stays: HTTP 504", result.stdout)
 
-    def test_an_unreadable_list_deletes_nothing_and_passes(self) -> None:
-        result = self.run_script(["not json\n"])
+    def test_items_that_are_not_cache_entries_are_skipped_and_the_rest_pruned(self) -> None:
+        good = json.loads(api_line(9, key("x86_64-linux", "9" * 40), hours(20)))
+        bad = [
+            "not json",
+            "5",
+            "null",
+            "[]",
+            json.dumps([1, good]),
+            json.dumps({**good, "id": 10, "last_accessed_at": None}),
+            json.dumps({**good, "id": 11, "last_accessed_at": 5}),
+        ]
+        result = self.run_script([*(line + "\n" for line in bad), json.dumps(good) + "\n"])
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertEqual([], self.deleted())
-        self.assertIn(f"::warning::could not read the cache entries under {PREFIX}, so every one stays", result.stdout)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+        self.assertEqual(["9"], self.deleted())
+        for line in bad:
+            with self.subTest(line=line):
+                self.assertIn(f"::warning::skipped a listed item under {PREFIX}, because ", result.stdout)
+                self.assertIn(f", so it stays: {line[:200]}\n", result.stdout)
+        self.assertIn(f"{PREFIX}: 1 entries, 1 deleted, 0 not deleted, 0 kept, 7 items skipped", result.stdout)
+
+    def test_any_other_error_only_warns_and_passes(self) -> None:
+        env_less = {key: value for key, value in os.environ.items() if key != "GITHUB_REPOSITORY"}
+        result = subprocess.run(
+            [sys.executable, "-m", "scripts.delete_stale_caches", "--prefix", PREFIX, f"--keep-suffix={KEEP}"],
+            cwd=REPO_ROOT, env={**env_less, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_DIR": str(self.tmp)},
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"::warning::pruning {PREFIX} stopped, so the entries not yet deleted stay: KeyError('GITHUB_REPOSITORY')", result.stdout)
+        self.assertEqual([], self.calls())
 
     def test_a_failed_delete_names_what_stays_and_goes_on(self) -> None:
         (self.tmp / "fail-delete").write_text("1\n")
@@ -191,7 +246,7 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertEqual(["1", "2"], self.deleted())
         self.assertIn(f"::warning::could not delete {key('x86_64-linux', '1' * 40)}, last read 20.0 h ago, so it stays: HTTP 500", result.stdout)
-        self.assertIn(f"{PREFIX}: 2 entries, 1 deleted, 1 not deleted, 1 kept", result.stdout)
+        self.assertIn(f"{PREFIX}: 2 entries, 1 deleted, 1 not deleted, 1 kept, 0 items skipped", result.stdout)
 
     def test_a_missing_gh_deletes_nothing_and_passes(self) -> None:
         empty = self.tmp / "empty"
@@ -244,6 +299,49 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('--prefix "binary-size-base-v1-$target-zig-"', self.job)
         self.assertIn('--keep-suffix="-$HEAD_SHA"', self.job)
         self.assertTrue(has_line(self.job, "HEAD_SHA: ${{ github.sha }}", indent="      "))
+
+    def test_a_failed_target_does_not_stop_the_others(self) -> None:
+        # The step's own script, run as GitHub runs it (bash -e, pipefail),
+        # with a python3 that fails for the first target and a fake gh that
+        # lists one stale entry of each target.
+        start = self.job.index("        run: |\n", self.job.index("- name: Delete entries no job read for 12 hours")) + len("        run: |\n")
+        lines = []
+        for line in self.job[start:].splitlines():
+            if not line.startswith("          ") and line.strip():
+                break
+            lines.append(line[10:])
+        script = "\n".join(lines).strip() + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            fake = folder / "bin"
+            fake.mkdir()
+            (fake / "gh").write_text(FAKE_GH)
+            (fake / "python3").write_text(
+                "#!/bin/sh\n"
+                'case "$*" in *binary-size-base-v1-x86_64-linux-zig-*) echo "planted failure" >&2; exit 3 ;; esac\n'
+                'exec "$REAL_PYTHON" "$@"\n'
+            )
+            for tool in ("gh", "python3"):
+                (fake / tool).chmod(0o755)
+            (folder / "entries").write_text("".join(api_line(id, key(target, f"{id:040x}"), hours(20)) for id, target in enumerate(TARGETS, 1)))
+            (folder / "step.sh").write_text(script)
+            env = {
+                **os.environ,
+                "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}",
+                "FAKE_GH_DIR": str(folder),
+                "REAL_PYTHON": sys.executable,
+                "GITHUB_REPOSITORY": "vercel-labs/fx",
+                "HEAD_SHA": HEAD,
+            }
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120,
+            )
+            calls = (folder / "calls").read_text().splitlines()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("::warning::pruning the x86_64-linux entries failed; they stay", result.stdout)
+        deleted = [call.rsplit("/", 1)[1] for call in calls if call.startswith("api -X DELETE ")]
+        self.assertEqual(["2", "3", "4"], deleted)
 
     def test_no_size_check_waits_for_it(self) -> None:
         for name, body in self.jobs.items():
