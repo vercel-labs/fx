@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -274,19 +275,24 @@ pub fn Runtime(comptime App: type) type {
         /// fork's notice, for a `/fork` that leaves its source's turn waiting
         /// for a sign-in (`forkBeforeSelectedPrompt` in
         /// `app_session_runtime.zig`).
-        pub fn launchFork(app: *App, fork_id: []const u8, source_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
-            return launchWith(app, profile_name, .{ .session_id = fork_id, .fork_of = source_id }, .startup);
+        /// It runs as `source` runs, as an in-place fork would: in its
+        /// permission mode and its run's choices and turn settings, never the
+        /// launch's.
+        pub fn launchFork(app: *App, source: *agents.Agent, fork_id: []const u8, source_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
+            return launchWith(app, profile_name, .{ .session_id = fork_id, .fork = .{ .source_id = source_id, .source = source } }, .startup);
         }
 
-        /// The saved session an instance opens: one it resumes, or a fork of
-        /// session `fork_of`.
-        const Opening = struct { session_id: []const u8, fork_of: ?[]const u8 = null };
+        /// The saved session an instance opens: one it resumes, or a fork.
+        const Opening = struct { session_id: []const u8, fork: ?Fork = null };
+
+        /// A fork of session `source_id`, which agent `source` holds.
+        const Fork = struct { source_id: []const u8, source: *agents.Agent };
 
         /// The saved session a resumed instance loads, and the instance it loads into.
         const ResumeInContext = struct { opening: Opening, child: *ChildAgent };
 
         fn resumeInContext(resumed: ResumeInContext, app: *App, agent: *agents.Agent) anyerror!void {
-            if (resumed.opening.fork_of) |source_id| return SessionRuntime.resumeForkById(app, agent, resumed.opening.session_id, source_id);
+            if (resumed.opening.fork) |fork| return SessionRuntime.resumeForkById(app, agent, resumed.opening.session_id, fork.source_id);
             try SessionRuntime.resumeSessionById(app, agent, resumed.opening.session_id);
         }
 
@@ -317,8 +323,14 @@ pub fn Runtime(comptime App: type) type {
                 seed.provider_process_override,
             );
             try SessionRuntime.adoptLaunchChoices(app, agent, seed.launch_choices);
+            const fork_source: ?*agents.Agent = if (opening) |value| if (value.fork) |fork| fork.source else null else null;
+            if (fork_source) |source| try SessionRuntime.carryForkRunChoices(app, source, agent);
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            agent.worker.adoptTurnSettings(std.heap.c_allocator, try seed.turn_settings.clone(std.heap.c_allocator));
+            const turn_settings = if (fork_source) |source|
+                try source.worker.turnSettingsCopy(std.heap.c_allocator)
+            else
+                try seed.turn_settings.clone(std.heap.c_allocator);
+            agent.worker.adoptTurnSettings(std.heap.c_allocator, turn_settings);
             // Its screen starts in its worker's fast mode, so a change made on
             // it reaches the worker.
             child.screen.fast_mode = agent.worker.fastMode();
@@ -337,6 +349,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.syncQueuedPromptLaunchEffort(launch_effort, own);
             } else agent.worker.syncQueuedPromptEffort(agent.effort);
             agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode, starter);
+            if (fork_source) |source| app_permission_runtime.Runtime(App).carryForkMode(app, source, agent);
             try SessionRuntime.initializePersistence(app, agent, opening != null);
             if (opening) |value| {
                 try AgentsRuntime.visit(app, child, ResumeInContext{ .opening = value, .child = child }, resumeInContext);
@@ -360,7 +373,7 @@ pub fn Runtime(comptime App: type) type {
                 child.id,
                 name orelse "default",
                 app.instances.launched,
-                if (opening == null) "false" else if (opening.?.fork_of != null) "fork" else "true",
+                if (opening == null) "false" else if (opening.?.fork != null) "fork" else "true",
             });
             return child;
         }

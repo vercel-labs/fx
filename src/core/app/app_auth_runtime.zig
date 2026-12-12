@@ -3419,11 +3419,14 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The sign-in is the profile's, so every request that waits for one
-        /// continues with it: `agent`'s on screen, and each hidden agent's,
-        /// such as the turn a `/fork` left waiting in its own session
-        /// (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`). Each
-        /// agent is asked once.
+        /// The sign-in is the profile's, so every request that waits for it
+        /// continues with it: `agent`'s on screen, and each hidden agent's
+        /// on the same provider, such as the turn a `/fork` left waiting in
+        /// its own session (`forkBeforeSelectedPrompt` in
+        /// `app_session_runtime.zig`). The sign-in applied the credential of
+        /// `agent`'s provider, switching it first when the sign-in was for
+        /// another, so a hidden agent on another provider waits for its own
+        /// sign-in still. Each agent is asked once.
         fn continueRequestsWaitingForSignIn(app: *App, agent: *AppAgent) void {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state") or
                 !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue"))
@@ -3431,11 +3434,17 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             continueIfWaitsForSignIn(app, agent);
-            if (comptime !@hasField(App, "child_agents")) return;
-            if (agent != &app.main_agent) continueIfWaitsForSignIn(app, &app.main_agent);
+            if (comptime !@hasField(App, "child_agents") or !provider_runtime.supported(App)) return;
+            const signed_in = provider_runtime.providerOf(app, agent);
+            if (agent != &app.main_agent) continueIfWaitsForSameSignIn(app, &app.main_agent, signed_in);
             for (app.child_agents.items) |child| {
-                if (&child.agent != agent) continueIfWaitsForSignIn(app, &child.agent);
+                if (&child.agent != agent) continueIfWaitsForSameSignIn(app, &child.agent, signed_in);
             }
+        }
+
+        fn continueIfWaitsForSameSignIn(app: *App, agent: *AppAgent, signed_in: model_provider.ProviderId) void {
+            if (!provider_runtime.providerOf(app, agent).eql(signed_in)) return;
+            continueIfWaitsForSignIn(app, agent);
         }
 
         fn continueIfWaitsForSignIn(app: *App, agent: *AppAgent) void {
@@ -3889,23 +3898,47 @@ test "wait card: a provider switch for a subagent leaves the agent on screen's p
 }
 
 /// A first instance and hosted agents, any of which may wait for a sign-in.
-/// It records each agent whose wait was read.
+/// The first instance runs on the app's provider, each hosted agent on its
+/// own. It records each agent whose wait was read.
 const SignInWaitersApp = struct {
     const ChildAgent = @import("app_agents_runtime.zig").ChildAgent;
 
     alloc: std.mem.Allocator = std.testing.allocator,
     main_agent: agents.Agent = .{},
     child_agents: std.ArrayList(*ChildAgent) = .empty,
+    screen_owner: ?*agents.Agent = null,
+    provider_selection: provider_runtime.Runtime,
     shell: struct {
         pub fn worker_status_state(_: *@This()) void {}
     } = .{},
     waiting: std.ArrayList(*const agents.Agent) = .empty,
     read: std.ArrayList(*const agents.Agent) = .empty,
 
+    fn init(alloc: std.mem.Allocator) !SignInWaitersApp {
+        var app: SignInWaitersApp = .{ .alloc = alloc, .provider_selection = provider_runtime.Runtime.init(alloc) };
+        try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+        return app;
+    }
+
     fn deinit(self: *SignInWaitersApp) void {
+        for (self.child_agents.items) |child| {
+            if (child.agent.session_persistence.session_preferences) |*preferences| preferences.deinit(self.alloc);
+        }
         self.child_agents.deinit(self.alloc);
         self.waiting.deinit(self.alloc);
         self.read.deinit(self.alloc);
+        self.provider_selection.deinit();
+    }
+
+    /// Hosts `child`, which runs on `provider`.
+    fn host(self: *SignInWaitersApp, child: *ChildAgent, provider: model_provider.ProviderId) !void {
+        child.agent.session_persistence.session_preferences = .{
+            .provider = provider,
+            .model = try self.alloc.dupe(u8, "model"),
+            .effort = .auto,
+            .fast_mode = false,
+        };
+        try self.child_agents.append(self.alloc, child);
     }
 
     pub fn agentWaitsForSignIn(self: *SignInWaitersApp, agent: *agents.Agent) bool {
@@ -3916,40 +3949,53 @@ const SignInWaitersApp = struct {
     fn readCount(self: *const SignInWaitersApp, agent: *const agents.Agent) usize {
         return std.mem.count(*const agents.Agent, self.read.items, &.{agent});
     }
+
+    fn continued(agent: *const agents.Agent) bool {
+        return agent.worker.recovery_continue_requested.load(.seq_cst);
+    }
 };
 
-test "a completed sign-in continues the request of every agent that waits for one, each once" {
+test "a completed sign-in continues the request of every agent that waits for it, each once, and no other provider's" {
     const alloc = std.testing.allocator;
-    var app: SignInWaitersApp = .{ .alloc = alloc };
+    var app = try SignInWaitersApp.init(alloc);
     defer app.deinit();
     var fork_id = "fork".*;
-    var second_id = "second".*;
+    var same_id = "same".*;
+    var other_id = "other".*;
     var idle_id = "idle".*;
     var fork: SignInWaitersApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
-    var second: SignInWaitersApp.ChildAgent = .{ .id = &second_id, .agent = .{ .role = .instance } };
-    var idle: SignInWaitersApp.ChildAgent = .{ .id = &idle_id };
-    try app.child_agents.appendSlice(alloc, &.{ &fork, &second, &idle });
+    var same: SignInWaitersApp.ChildAgent = .{ .id = &same_id, .agent = .{ .role = .instance } };
+    var other: SignInWaitersApp.ChildAgent = .{ .id = &other_id, .agent = .{ .role = .instance } };
+    var idle: SignInWaitersApp.ChildAgent = .{ .id = &idle_id, .agent = .{ .role = .instance } };
+    try app.host(&fork, .gateway);
+    try app.host(&same, .gateway);
+    try app.host(&other, .codex);
+    try app.host(&idle, .gateway);
+    app.screen_owner = &fork.agent;
     // `/fork` put the fork on screen and left the first instance's turn
-    // waiting for the sign-in in its own session; another instance waits for
-    // the same sign-in.
-    try app.waiting.appendSlice(alloc, &.{ &app.main_agent, &second.agent });
+    // waiting for the Gateway sign-in in its own session. Another instance
+    // waits for the same sign-in, and one waits for its Codex sign-in.
+    try app.waiting.appendSlice(alloc, &.{ &app.main_agent, &same.agent, &other.agent });
 
     try Runtime(SignInWaitersApp).resumePromptAfterAuth(&app, &fork.agent);
 
-    try std.testing.expect(app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
-    try std.testing.expect(second.agent.worker.recovery_continue_requested.load(.seq_cst));
-    try std.testing.expect(!fork.agent.worker.recovery_continue_requested.load(.seq_cst));
-    try std.testing.expect(!idle.agent.worker.recovery_continue_requested.load(.seq_cst));
-    for ([_]*const agents.Agent{ &app.main_agent, &fork.agent, &second.agent, &idle.agent }) |agent| {
+    try std.testing.expect(SignInWaitersApp.continued(&app.main_agent));
+    try std.testing.expect(SignInWaitersApp.continued(&same.agent));
+    try std.testing.expect(!SignInWaitersApp.continued(&other.agent));
+    try std.testing.expect(!SignInWaitersApp.continued(&fork.agent));
+    try std.testing.expect(!SignInWaitersApp.continued(&idle.agent));
+    for ([_]*const agents.Agent{ &app.main_agent, &fork.agent, &same.agent, &idle.agent }) |agent| {
         try std.testing.expectEqual(@as(usize, 1), app.readCount(agent));
     }
 
     // With the first instance on screen and waiting, it is still asked once.
+    app.screen_owner = null;
     app.main_agent.worker.recovery_continue_requested.store(false, .seq_cst);
     app.read.clearRetainingCapacity();
     try Runtime(SignInWaitersApp).resumePromptAfterAuth(&app, &app.main_agent);
-    try std.testing.expect(app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
+    try std.testing.expect(SignInWaitersApp.continued(&app.main_agent));
     try std.testing.expectEqual(@as(usize, 1), app.readCount(&app.main_agent));
+    try std.testing.expect(!SignInWaitersApp.continued(&other.agent));
 }
 
 const TestModelCache = struct {

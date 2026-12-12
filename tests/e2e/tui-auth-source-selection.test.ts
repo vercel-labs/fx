@@ -5519,7 +5519,10 @@ function forkSourceId(pane: string): string {
  * picker opens under `/fork`'s question. Any later request of that turn
  * gets FORK_SIGN_IN_RETRIED_DONE.
  */
-async function openForkQuestionOverSignInWait(prefix: string): Promise<string> {
+async function openForkQuestionOverSignInWait(
+  prefix: string,
+  options: { env?: Record<string, string>; permissionMode?: "ask" } = {},
+): Promise<string> {
   home = mkdtempSync(join(tmpdir(), prefix));
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
@@ -5539,6 +5542,23 @@ async function openForkQuestionOverSignInWait(prefix: string): Promise<string> {
   let reportRequests = 0;
   gateway = startDynamicFakeGateway(async (body) => {
     if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    if (body.includes("FORK_TOOL_PROMPT")) {
+      if (body.includes('"fork_tool_1"')) {
+        return fakeGatewaySse([
+          { type: "text-delta", id: "fork_tool_done", delta: "FORK_TOOL_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "fork_tool_1",
+          toolName: "shell",
+          input: { request: { action: "run", command: "touch fork-must-not-exist" } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
     if (body.includes("FORK_SIGN_IN_CHILD_DONE")) {
       reportRequests += 1;
       if (reportRequests === 1) return Response.json({ error: { message: "token expired" } }, { status: 401 });
@@ -5591,6 +5611,7 @@ async function openForkQuestionOverSignInWait(prefix: string): Promise<string> {
   session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
     AI_GATEWAY_API_KEY: undefined,
     FX_TRACE_SCOPES: "input,auth,host,recovery",
+    ...options.env,
   });
   await session.waitForComposer(TIMEOUT);
   await session.sendText("FORK_SIGN_IN_MAIN_TASK");
@@ -5598,6 +5619,10 @@ async function openForkQuestionOverSignInWait(prefix: string): Promise<string> {
   await session.sendText("FORK_SIGN_IN_SECOND");
   await session.waitForText("FORK_SIGN_IN_SECOND_DONE", TIMEOUT);
   await session.waitForComposer(TIMEOUT);
+  if (options.permissionMode) {
+    await session.sendText(`/permissions ${options.permissionMode}`);
+    await session.waitForText(`${options.permissionMode} · gpt-5`, TIMEOUT);
+  }
   await session.sendText("/fork");
   await session.waitForText("enter fork", TIMEOUT);
   await session.sendKeys("Enter");
@@ -5649,6 +5674,120 @@ tmuxTest(
     expect(forkText).not.toContain("FORK_SIGN_IN_CHILD_DONE");
     expect(forkText).not.toContain("FORK_SIGN_IN_RETRIED_DONE");
     expect(gateway!.requests.filter((request) => request.headers.get("x-session-id") === forkIds[0])).toHaveLength(0);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The fork's instance runs in the mode its source runs in, as an in-place
+// fork does, never the launch's: a launch in auto or full access whose
+// source the person set to ask forks into ask.
+for (const launch of [
+  { name: "auto", env: {} as Record<string, string>, footer: "auto · gpt-5" },
+  { name: "full access", env: { FX_PERMISSION_MODE: "full-access" }, footer: "full access · gpt-5" },
+]) {
+  tmuxTest(
+    `a fork that /fork opens beside a turn waiting for a sign-in keeps its source's ask mode when the launch runs in ${launch.name}`,
+    async () => {
+      await openForkQuestionOverSignInWait("fx-tui-fork-over-sign-in-mode-", { env: launch.env, permissionMode: "ask" });
+      await session.sendKeys("n");
+      await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("Using Vercel team Vercel Labs", TIMEOUT);
+      await waitUntil(() => completionRequestsWith("FORK_SIGN_IN_CHILD_DONE").length >= 2, "the waiting turn's second request");
+
+      const forkPane = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("ask · gpt-5"), TIMEOUT);
+      expect(forkPane).not.toContain(launch.footer);
+      // The fork's composer holds its restored prompt; a tool call in the fork
+      // asks first.
+      await session.sendKeys("C-u");
+      await session.sendText("FORK_TOOL_PROMPT");
+      const approval = await session.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(approval).toContain("touch fork-must-not-exist");
+      expect(completionRequestsWith("FORK_TOOL_DONE")).toHaveLength(0);
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+}
+
+// The sign-in is the profile's: two instances whose requests wait for the
+// same sign-in both go on once it completes, each in its own session.
+tmuxTest(
+  "a completed sign-in continues two instances that wait for it, each once in its own session",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-two-sign-in-waits-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const seen = new Map<string, number>();
+    const arrivals: Record<string, () => void> = {};
+    const arrived = Object.fromEntries(
+      ["TWO_WAIT_FIRST", "TWO_WAIT_SECOND"].map((marker) => [marker, new Promise<void>((resolve) => (arrivals[marker] = resolve))]),
+    );
+    let releaseBoth!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      for (const marker of ["TWO_WAIT_FIRST", "TWO_WAIT_SECOND"]) {
+        if (!body.includes(marker)) continue;
+        const count = (seen.get(marker) ?? 0) + 1;
+        seen.set(marker, count);
+        if (count === 1) {
+          arrivals[marker]!();
+          await released;
+          return Response.json({ error: { message: "token expired" } }, { status: 401 });
+        }
+        return fakeGatewaySse([
+          { type: "text-delta", id: marker, delta: `${marker}_DONE` },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "other", delta: "OTHER_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,host,recovery",
+    });
+    await session.waitForComposer(TIMEOUT);
+    // Each instance's request is refused once both are in flight, the first
+    // instance's while the second is on screen, so both wait for the same
+    // sign-in.
+    await session.sendText("TWO_WAIT_FIRST");
+    await arrived.TWO_WAIT_FIRST;
+    await session.sendText("/launch");
+    await session.waitForText("fx 2/2", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TWO_WAIT_SECOND");
+    await arrived.TWO_WAIT_SECOND;
+    releaseBoth();
+    await session.waitForText("Vercel team · Search:", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("TWO_WAIT_SECOND_DONE", TIMEOUT);
+    await waitUntil(() => completionRequestsWith("TWO_WAIT_FIRST").length >= 2, "the first instance's second request");
+    const first = completionRequestsWith("TWO_WAIT_FIRST");
+    const second = completionRequestsWith("TWO_WAIT_SECOND");
+    expect(first).toHaveLength(2);
+    expect(first[1]!.headers.get("x-session-id")).toBe(first[0]!.headers.get("x-session-id"));
+    expect(second).toHaveLength(2);
+    const secondSession = second.at(-1)!.headers.get("x-session-id");
+    expect(secondSession).not.toBe(first[1]!.headers.get("x-session-id"));
+    expect(second.every((request) => request.headers.get("x-session-id") === secondSession)).toBe(true);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },

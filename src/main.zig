@@ -4675,8 +4675,7 @@ const App = struct {
     /// `source_id` opens in another instance, in `from`'s profile, and shows
     /// with the sign-in still open (`SessionAppRuntime.forkBeforeSelectedPrompt`).
     pub fn openForkInInstance(self: *App, from: *agents.Agent, fork_id: []const u8, source_id: []const u8) !void {
-        const profile_name: ?[]const u8 = if (from == &self.main_agent) null else from.profile.profile.name;
-        const child = try InstancesAppRuntime.launchFork(self, fork_id, source_id, profile_name);
+        const child = try InstancesAppRuntime.launchFork(self, from, fork_id, source_id, from.profile.profile.name);
         try AgentsAppRuntime.showKeepingSignIn(self, child);
     }
 
@@ -16826,6 +16825,94 @@ test "wait card: a hidden first instance's sign-in wait is read from its own slo
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
     _ = app.main_screen.transcript.notebook.worker_status.clear();
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+/// Saves a session, as a fork, whose newest turn a closed window stopped
+/// mid-request when `stopped`. Returns its id; the caller frees it.
+fn saveTestForkSession(alloc: Allocator, home: []const u8, stopped: bool) ![]u8 {
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    var store = try test_session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var model = "test-model".*;
+    const fork = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer fork.close();
+    try fork.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("forked turn") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    if (stopped) try fork.appendProgress(.{ .text = @constCast("waiting turn") }, .{}, .{});
+    return alloc.dupe(u8, fork.id());
+}
+
+test "a fork that opens in another instance runs as its source does, never as the launch does, and resends nothing" {
+    const alloc = std.testing.allocator;
+    const Permission = app_permission_runtime.Runtime(App);
+    for ([_]PermissionMode{ .auto, .yolo }) |launch_mode| {
+        for ([_]bool{ false, true }) |stopped| {
+            errdefer std.debug.print("launch_mode={t} stopped={}\n", .{ launch_mode, stopped });
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+            defer alloc.free(home);
+            var env = std.process.Environ.Map.init(alloc);
+            defer env.deinit();
+            try env.put("HOME", home);
+            io_mod.setEnvironMap(&env);
+            defer io_mod.resetEnvironForTest();
+            const fork_id = try saveTestForkSession(alloc, home, stopped);
+            defer alloc.free(fork_id);
+
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.deinit();
+            app.workspace_root = try alloc.dupe(u8, home);
+            // The launch's mode, as `--permission-mode` or the settings set
+            // it, and its fast modes and effort, as `FX_FAST`, `FX_ULTRAFAST`,
+            // and `--effort` set them.
+            const seed = &app.instances.seed;
+            seed.captured = true;
+            seed.permission_mode = launch_mode;
+            seed.fast_process_override = true;
+            seed.ultrafast_process_override = true;
+            seed.effort_process_override = types.ReasoningEffort.literal("high");
+            // On the source the person chose `ask` with `/permissions ask`,
+            // and turned fast and ultrafast mode off and chose an effort, which
+            // drops the launch's values for the run.
+            Permission.setMode(&app, &app.main_agent, .ask);
+            const source = &app.main_agent.session_persistence;
+            source.process_fast_override = true;
+            source.process_ultrafast_override = true;
+            source.process_effort_override = types.ReasoningEffort.literal("high");
+            source.personChose(alloc, .fast_mode);
+            source.personChose(alloc, .ultrafast_mode);
+            source.personChose(alloc, .effort);
+            source.chose_pair = true;
+
+            try app.openForkInInstance(&app.main_agent, fork_id, "source-session");
+
+            const fork = app.agent_on_screen orelse return error.TestExpectedForkOnScreen;
+            try std.testing.expectEqual(agents.Role.instance, fork.agent.role);
+            try std.testing.expectEqual(PermissionMode.ask, Permission.modeOf(&app, &fork.agent));
+            try std.testing.expect(fork.agent.permission_mode_chosen);
+            try std.testing.expect(fork.agent.session_persistence.chose_pair);
+            // The fork's saved preferences hold neither fast mode, and its
+            // effort, as an in-place fork's would.
+            try std.testing.expect(!fork.agent.worker.fastMode());
+            try std.testing.expect(!fork.agent.worker.ultrafastMode());
+            try std.testing.expectEqual(types.ReasoningEffort.auto, fork.agent.effort);
+            // A fork continues nothing on its own: a request its log left
+            // open is not sent again there.
+            try std.testing.expect(fork.agent.session_persistence.pending_request_resume == null);
+            try std.testing.expectEqual(@as(usize, 0), fork.agent.worker.queuedPromptCount());
+            // The source keeps its own mode.
+            try std.testing.expectEqual(PermissionMode.ask, Permission.modeOf(&app, &app.main_agent));
+        }
+    }
 }
 
 test "credits: /credits asks the provider of the instance on show, not the first instance's" {
