@@ -3464,7 +3464,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     try std.testing.expect(std.mem.find(u8, active, "⏺") == null);
     try std.testing.expect(std.mem.find(u8, active, "▸") == null);
     try std.testing.expect(std.mem.find(u8, active, "Running") != null);
-    try std.testing.expect(std.mem.find(u8, active, "\x1b[38;5;252mzig\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, active, shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, active, " build") != null);
 
     const completed = try app.describeToolActionCompleted(app.agent(), arena, run_call);
@@ -3473,12 +3473,12 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     try std.testing.expect(std.mem.find(u8, completed, "⏺") == null);
     try std.testing.expect(std.mem.find(u8, completed, "▸") == null);
     try std.testing.expect(std.mem.find(u8, completed, "Ran") != null);
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;252mzig\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, completed, " build") != null);
 
     const denied = try app.describeToolActionDenied(app.agent(), arena, run_call, "Denied");
     try std.testing.expect(std.mem.find(u8, denied, "Denied") != null);
-    try std.testing.expect(std.mem.find(u8, denied, "\x1b[38;5;252mzig\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, denied, shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, denied, " build") != null);
 
     const malformed_registered: ToolCall = .{
@@ -3488,12 +3488,12 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     };
     const malformed_completed = try app.describeToolActionCompleted(app.agent(), arena, malformed_registered);
     try std.testing.expectEqualStrings(
-        "● Completed\x1b[0m \x1b[38;5;245mtool call\x1b[0m",
+        "● Completed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "tool call\x1b[0m",
         malformed_completed,
     );
     const malformed_denied = try app.describeToolActionDenied(app.agent(), arena, malformed_registered, "Denied");
     try std.testing.expectEqualStrings(
-        "● Denied\x1b[0m \x1b[38;5;245mtool call\x1b[0m",
+        "● Denied\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "tool call\x1b[0m",
         malformed_denied,
     );
 
@@ -3517,13 +3517,13 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     // whatever its alias spells, and in every state.
     const mcp_call: ToolCall = .{ .id = "mcp", .name = "mcp_lookup", .arguments_json = "{}" };
     app.mcp_tool_name = .{ .server = "fixture", .tool = "lookup" };
-    try std.testing.expectEqualStrings("● Using\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp_call));
-    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp_call));
+    try std.testing.expectEqualStrings("● Using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp_call));
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp_call));
     const ended = [_]struct { label: []const u8, line: []const u8 }{
-        .{ .label = "Failed", .line = "● Couldn't use\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m" },
-        .{ .label = "Cancelled", .line = "● Cancelled using\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m" },
-        .{ .label = "Denied", .line = "● Didn't use\x1b[0m \x1b[38;5;245mFixture to lookup · denied\x1b[0m" },
-        .{ .label = "Safety caution", .line = "● Didn't use\x1b[0m \x1b[38;5;245mFixture to lookup · safety caution\x1b[0m" },
+        .{ .label = "Failed", .line = "● Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m" },
+        .{ .label = "Cancelled", .line = "● Cancelled using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m" },
+        .{ .label = "Denied", .line = "● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup · denied\x1b[0m" },
+        .{ .label = "Safety caution", .line = "● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup · safety caution\x1b[0m" },
     };
     for (ended) |case| try std.testing.expectEqualStrings(case.line, try app.describeToolActionDenied(app.agent(), arena, mcp_call, case.label));
 
@@ -3531,11 +3531,11 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     // and a name that is no alias stays as it is.
     app.mcp_tool_name = null;
     const guessed: ToolCall = .{ .id = "guessed", .name = "mcp_fixture_echo", .arguments_json = "{}" };
-    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, guessed));
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, guessed));
     const unsure: ToolCall = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" };
-    try std.testing.expectEqualStrings("● Didn't use\x1b[0m \x1b[38;5;245man MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
+    try std.testing.expectEqualStrings("● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "an MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
     const mcp_action = try app.describeToolActionCompleted(app.agent(), arena, mcp_call);
-    try std.testing.expectEqualStrings("● Completed\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m", mcp_action);
+    try std.testing.expectEqualStrings("● Completed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "mcp_lookup\x1b[0m", mcp_action);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
@@ -3608,15 +3608,15 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
     // An MCP tool's run reads as a direct call of it already, and a name fx
     // doesn't hold keeps toolbox's own row, which names it.
     const mcp: ToolCall = .{ .id = "mcp", .name = "toolbox", .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}" };
-    try std.testing.expectEqualStrings("● Using\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
-    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
-    try std.testing.expectEqualStrings("● Couldn't use\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
+    try std.testing.expectEqualStrings("● Using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
+    try std.testing.expectEqualStrings("● Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
     // An open of an MCP tool names it the same way.
     const open: ToolCall = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\"}" };
-    try std.testing.expectEqualStrings("● Opened\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
+    try std.testing.expectEqualStrings("● Opened\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
     const unknown: ToolCall = .{ .id = "unknown", .name = "toolbox", .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}" };
-    try std.testing.expectEqualStrings("● Running\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
-    try std.testing.expectEqualStrings("● Failed\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));
+    try std.testing.expectEqualStrings("● Running\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
+    try std.testing.expectEqualStrings("● Failed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));
 }
 
 test "app agent runtime bounds a large multiline run command activity" {
@@ -3635,7 +3635,11 @@ test "app agent runtime bounds a large multiline run command activity" {
         .arguments_json = arguments_json,
     });
 
-    try std.testing.expect(label.len <= 180);
+    // The command keeps its 120-byte bound; the rest is the label and the
+    // escapes that color the command's first word over the tool text.
+    const theme = shared_theme.fx_dark;
+    const decoration = "● Running\x1b[0m ".len + 2 * theme.tool_stdout_style.len + theme.syntax.function_style.len + "\x1b[39m\x1b[0m".len;
+    try std.testing.expect(label.len <= decoration + 120);
     try std.testing.expect(std.mem.findScalar(u8, label, '\n') == null);
     try std.testing.expect(std.mem.find(u8, label, "...") != null);
 }
@@ -3704,10 +3708,10 @@ test "subagent labels show named request and reply" {
     };
 
     const active = try app.describeToolAction(app.agent(), arena, subagent_call);
-    try std.testing.expectEqualStrings("● reviewer working\x1b[0m \x1b[38;5;245m· Check replay\x1b[0m", active);
+    try std.testing.expectEqualStrings("● reviewer working\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "· Check replay\x1b[0m", active);
 
     const completed = try app.describeToolActionCompleted(app.agent(), arena, subagent_call);
-    try std.testing.expectEqualStrings("● sent to reviewer\x1b[0m \x1b[38;5;245m· Check replay\x1b[0m", completed);
+    try std.testing.expectEqualStrings("● sent to reviewer\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "· Check replay\x1b[0m", completed);
 }
 
 test "app agent runtime refreshes enabled project context through registry" {
@@ -4939,23 +4943,23 @@ test "app agent runtime highlights shell command rows over the tool text base" {
     // The label and untokenized command text keep the muted tool-text base,
     // while the command verb and quoted string pick up syntax palette colors
     // and return to the base after their closes.
-    try std.testing.expect(std.mem.startsWith(u8, completed, "● Ran\x1b[0m \x1b[38;5;245m"));
+    try std.testing.expect(std.mem.startsWith(u8, completed, "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style));
     try std.testing.expect(std.mem.find(
         u8,
         completed,
-        "\x1b[38;5;252mprintf\x1b[39m\x1b[38;5;245m",
+        shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m" ++ shared_theme.fx_dark.tool_stdout_style,
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
         completed,
-        "\x1b[38;5;250m'hello world'\x1b[39m\x1b[38;5;245m",
+        shared_theme.fx_dark.syntax.string_style ++ "'hello world'\x1b[39m" ++ shared_theme.fx_dark.tool_stdout_style,
     ) != null);
     try std.testing.expect(std.mem.endsWith(u8, completed, "\x1b[0m"));
     // The pipe and the command after it take the keyword color, the flag the
     // number color; plain bytes are intact beneath the styling.
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;252m|\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;252mwc\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;250m-c\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.operator_style ++ "|\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.function_style ++ "wc\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.number_style ++ "-c\x1b[39m") != null);
 }
 
 test "app agent runtime formats shell run labels for remote, isolated, local, and unplaced calls" {
@@ -5031,7 +5035,7 @@ test "a fetch's status names its URL without a password or a credential's value 
             };
             for (lines, labels) |line, label| {
                 errdefer std.debug.print("{s} {s} =>\n{f}\n", .{ call.name, case.url, text_utils.terminalSafe(line) });
-                try std.testing.expectEqualStrings(try arena.print("● {s}\x1b[0m \x1b[38;5;245m{s}\x1b[0m", .{ label, case.shown }), line);
+                try std.testing.expectEqualStrings(try arena.print("● {s}\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "{s}\x1b[0m", .{ label, case.shown }), line);
             }
         }
     }
