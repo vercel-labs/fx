@@ -2622,7 +2622,9 @@ pub fn Runtime(comptime App: type) type {
             /// A session exists but its teams could not be listed. The reason
             /// has already been reported.
             unavailable,
-            /// Credential preparation failed; no source may be activated.
+            /// Credential preparation failed, and the reason has already
+            /// been reported, so no sign-in begins. The picker still switches
+            /// to an ambient OIDC token that is not the credential in use.
             blocked,
         };
 
