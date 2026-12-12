@@ -257,6 +257,33 @@ describe("a subagent's fx mcp call", () => {
     expect(run.fixtureCalls).toEqual([]);
   }, 60_000);
 
+  const childOpen = { id: "child_open", name: "toolbox", args: { open: hashedEcho } };
+
+  test("a subagent's open of a hashed tool whose server list is not loaded yet reads the tool's names first: an ask by its permission name asks, not refuses", async () => {
+    // No search runs first, so the child's view has no list for linear_dev until the open reads it.
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { mcp_select_tool: { "*": "deny", mcp_linear_dev_echo: "ask" } },
+      extraServers: ["linear", "linear_dev"], childServers: ["linear", "linear_dev"], only: [], label: "live-open-unloaded-ask",
+      env: { FX_TRACE_SCOPES: "subagent,permission", FX_TRACE_STDERR: "1" }, stopWhen: "event=approval_wait_registered", extra: [childOpen],
+    });
+    expect(run.stderr).not.toContain("event=live_authority_rejected");
+    expect(run.stopped).toBe(true);
+    expect(run.stderr).toMatch(/event=permission_requested [^\n]*call_id=child_open/);
+    expect(run.fixtureCalls).toEqual([]);
+  }, 60_000);
+
+  test("a subagent's open of a hashed tool whose server list is not loaded yet is denied by a deny of its permission name", async () => {
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { mcp_select_tool: { mcp_linear_dev_echo: "deny" } },
+      extraServers: ["linear", "linear_dev"], childServers: ["linear", "linear_dev"], only: [], label: "live-open-unloaded-deny",
+      env: { FX_TRACE_SCOPES: "subagent,permission", FX_TRACE_STDERR: "1" }, extra: [childOpen],
+    });
+    ok(run);
+    // The live check or the child's own admission denies it; either way the open gives no definition.
+    expect(run.stderr).toMatch(/event=live_authority_rejected [^\n]*call_id=child_open[^\n]*outcome=denied|event=permission_decision [^\n]*call_id=child_open[^\n]*decision=policy_denied/);
+    expect(run.texts.child_open).not.toContain("inputSchema");
+  }, 240_000);
+
   test("a subagent's own toolbox run of a hashed tool runs by an allow of its alias beside a deny of every MCP tool", async () => {
     const run = await runPaths({
       bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { "mcp_*": "deny", [hashedEcho]: "allow" },

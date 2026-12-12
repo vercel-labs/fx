@@ -3752,17 +3752,21 @@ fn resolveLiveToolAuthority(
     target_override: ?[]const u8,
 ) !LiveToolAuthorityResolution {
     const provider = deps.live_tool_authority orelse unreachable;
-    const target = target_override orelse
-        deps.permission_target_for_call(
-            deps.ctx,
-            arena,
-            call,
-            advertised_dynamic_tool_names,
-        ) catch |err| {
+    // An open of an MCP tool reads the tool's names first, as the main
+    // agent's admission does, so the live check finds the tool even when its
+    // server's list was not loaded yet; the open's target stays its alias.
+    const reads_names = target_override == null or opensMcpTool(call);
+    const resolved_target: ?[]const u8 = if (reads_names) deps.permission_target_for_call(
+        deps.ctx,
+        arena,
+        call,
+        advertised_dynamic_tool_names,
+    ) catch |err| {
         const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
-    };
+    } else null;
+    const target = target_override orelse resolved_target.?;
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
@@ -3775,6 +3779,11 @@ fn resolveLiveToolAuthority(
         target,
         target_kind,
     ) };
+}
+
+fn opensMcpTool(call: ToolCall) bool {
+    const lookup = call.toolbox_lookup orelse return false;
+    return std.mem.eql(u8, lookup.permission, "mcp_select_tool") and types.isMcpToolName(lookup.target);
 }
 
 fn liveAuthorityRejectsExecution(
