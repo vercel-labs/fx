@@ -2252,8 +2252,8 @@ pub fn Runtime(comptime App: type) type {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
-                // The transcript this frame committed holds every notice written before it.
-                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted();
+                // The transcript this frame committed, the screen agent's, holds every notice written to it before.
+                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;

@@ -1605,6 +1605,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   for (const [timing, name] of [
     ["burst", "a second /close right after the first ends fx and still shows the first close's notice, once"],
     ["shown", "a second /close after the first close's notice shows ends fx without showing that notice again"],
+    ["switched", "/close then /launch in one burst leaves the first close's notice owed, and /quit shows it once"],
   ] as const) {
     test(
       name,
@@ -1635,8 +1636,17 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           if (timing === "shown") {
             await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
           }
-          session.sendLiteralImmediate("/close");
-          session.sendKeysImmediate(["Enter"]);
+          if (timing === "switched") {
+            // A new instance takes the screen before a frame paints main's transcript, which holds the notice.
+            session.sendLiteralImmediate("/launch");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+            await session.waitForComposer(15_000);
+            await session.sendText("/quit");
+          } else {
+            session.sendLiteralImmediate("/close");
+            session.sendKeysImmediate(["Enter"]);
+          }
           expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
           expect(session.paneStatus().status).toBe(0);
           const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
