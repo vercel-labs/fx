@@ -729,6 +729,13 @@ test "an unfinished escape writes the C1 controls it holds as text" {
         // end of the escape, and before the ASCII after them (FXC-4066).
         .{ .raw = "\x1b]\xe2\x82", .record = "\\x1b]\\xe2\\x82" },
         .{ .raw = "\x1b[\xc2?25\x01", .record = "\\x1b[\\xc2?25\\x01" },
+        // A cut letter that fills the escape's last byte is written before
+        // the "..." for the bytes it had no room for, so it never joins the
+        // text after them (#5742's deep review).
+        .{
+            .raw = "\x1b[" ++ @import("../shared/text_utils.zig").repeat("0", 61) ++ "\xc2\x9d\x01\x9d\n",
+            .record = "\\x1b[" ++ @import("../shared/text_utils.zig").repeat("0", 61) ++ "\\xc2...\\x9d",
+        },
     };
     for (cases) |case| {
         var output = try normalizeForTest(alloc, &.{case.raw});
