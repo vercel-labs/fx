@@ -18101,6 +18101,114 @@ test "a fork of a fork keeps one fork mark, and a fork before the first prompt i
     try testing.expectError(error.InvalidForkPoint, s.fork(testing.allocator, .{ .before_turn = 0, .workspace = "/w", .host = .app }));
 }
 
+/// Applies `event` to `rules` and saves the result to `s`, as
+/// `/permissions remember` and `/permissions revoke` do.
+fn savePermissionEvent(s: *Session, rules: *session_permission_state.State, event: session_permission_state.ConfirmedRuleEvent) !void {
+    var result = try session_permission_state.apply(testing.allocator, rules.*, event);
+    var next = result.takeApplied() orelse return error.TestExpectedAppliedState;
+    errdefer next.deinit(testing.allocator);
+    try s.setPermissions(next);
+    rules.deinit(testing.allocator);
+    rules.* = next;
+}
+
+fn rememberCommand(command: []const u8, decision: session_permission_state.Decision) !session_permission_state.ConfirmedRuleEvent {
+    return .{ .set = .{
+        .key = try session_permission_state.RuleKey.init(.command, command),
+        .display_identity = command,
+        .decision = decision,
+        .expected_generation = null,
+    } };
+}
+
+fn revokeRule(rules: session_permission_state.State, display_identity: []const u8) !session_permission_state.ConfirmedRuleEvent {
+    for (rules.rules.items) |rule| {
+        if (std.mem.eql(u8, rule.display_identity, display_identity)) return .{ .revoke = .{ .id = rule.id, .expected_generation = rule.generation } };
+    }
+    return error.TestExpectedRule;
+}
+
+/// Each rule of `expected` is in `got` with its id, exact key, and decision.
+fn expectSameRules(expected: session_permission_state.State, got: session_permission_state.State) !void {
+    try testing.expectEqual(expected.next_generation, got.next_generation);
+    try testing.expectEqual(expected.rules.items.len, got.rules.items.len);
+    for (expected.rules.items, got.rules.items) |want, have| {
+        try testing.expectEqual(want.id, have.id);
+        try testing.expectEqual(want.decision, have.decision);
+        try testing.expectEqual(want.generation, have.generation);
+        try testing.expect(session_permission_state.RuleKey.eql(want.key, have.key));
+        try testing.expectEqualStrings(want.display_identity, have.display_identity);
+    }
+}
+
+test "a fork takes every saved permission rule its source has when it forks, and a revoke in either leaves the other's (D116)" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var source_rules: session_permission_state.State = .{};
+    defer source_rules.deinit(alloc);
+    try commitPrompt(s, "first");
+    try savePermissionEvent(s, &source_rules, try rememberCommand("git status", .allow));
+    try savePermissionEvent(s, &source_rules, try rememberCommand("npm publish", .allow));
+    try commitPrompt(s, "second");
+    // After the fork point: a deny, and the revoke of an allow saved before it.
+    try savePermissionEvent(s, &source_rules, try rememberCommand("touch denied", .deny));
+    try savePermissionEvent(s, &source_rules, try revokeRule(source_rules, "npm publish"));
+    const points = try s.forkPoints(alloc);
+    defer Session.freeForkPoints(alloc, points);
+
+    const copy = try s.fork(alloc, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var fork_rules: session_permission_state.State = blk: {
+        var restored = try copy.restore(alloc);
+        defer restored.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), restored.history.len);
+        try expectSameRules(source_rules, restored.permission_state.?);
+        break :blk try session_permission_state.dupe(alloc, restored.permission_state.?);
+    };
+    defer fork_rules.deinit(alloc);
+
+    // Each session's later rules and revokes stay in it.
+    try savePermissionEvent(copy, &fork_rules, try revokeRule(fork_rules, "touch denied"));
+    try savePermissionEvent(s, &source_rules, try rememberCommand("rm -rf build", .deny));
+    var source_now = try s.restore(alloc);
+    defer source_now.deinit(alloc);
+    try expectSameRules(source_rules, source_now.permission_state.?);
+    try testing.expectEqual(@as(usize, 3), source_rules.rules.items.len);
+    var fork_now = try copy.restore(alloc);
+    defer fork_now.deinit(alloc);
+    try expectSameRules(fork_rules, fork_now.permission_state.?);
+    try testing.expectEqual(@as(usize, 1), fork_rules.rules.items.len);
+    try testing.expectEqualStrings("git status", fork_rules.rules.items[0].display_identity);
+}
+
+test "fx session fork takes the rules its source saved after its last turn (D116)" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var source_rules: session_permission_state.State = .{};
+    defer source_rules.deinit(alloc);
+    try commitPrompt(s, "first");
+    try savePermissionEvent(s, &source_rules, try rememberCommand("git status", .allow));
+    try savePermissionEvent(s, &source_rules, try rememberCommand("touch denied", .deny));
+
+    var forked = try forkSession(&t.store, alloc, s.id());
+    defer forked.deinit(alloc);
+    const copy = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .app);
+    defer copy.close();
+    var restored = try copy.restore(alloc);
+    defer restored.deinit(alloc);
+    try expectSameRules(source_rules, restored.permission_state.?);
+}
+
 test "a session whose first turn never ended takes its first prompt as title at its next turn end (D52)" {
     var t: TestHome = undefined;
     try t.init();
