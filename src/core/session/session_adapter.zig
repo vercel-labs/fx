@@ -23351,6 +23351,69 @@ test "the listing's pages, read from part of the index, are the whole listing in
     };
 }
 
+test "the listing's pages go on by their cursor text through v1 roots at either end of i64, the far past last, each once" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const workspace = "/workspace";
+    for ([_][]const u8{ "v2-new", "v2-old" }, [_]u64{ 5000, 1000 }) |id, at| {
+        const s = try t.store.manager.openImport(.{ .id = id, .workspace = workspace, .host = .ask, .created_ms = at });
+        defer s.release();
+        _ = try s.appendAt(&.{ .turn_started, .turn_committed }, at);
+        try s.publishImport();
+    }
+    // v1's roots that can't be read have no workspace, and a far-past or
+    // far-future folder time lists them at an end of i64.
+    const Root = struct { id: []const u8, at: i64, workspace: ?[]const u8 };
+    const roots = [_]Root{
+        .{ .id = "v1-future", .at = std.math.maxInt(i64), .workspace = null },
+        .{ .id = "v1-normal", .at = 3000, .workspace = workspace },
+        .{ .id = "v1-tie", .at = 1000, .workspace = workspace },
+        .{ .id = "v1-before", .at = -1, .workspace = workspace },
+        .{ .id = "v1-past-b", .at = std.math.minInt(i64), .workspace = null },
+        .{ .id = "v1-past-a", .at = std.math.minInt(i64), .workspace = workspace },
+    };
+    var v1_roots: V1Roots = .{ .catalog = .{} };
+    defer v1_roots.deinit(alloc);
+    for (roots) |root| {
+        try v1_roots.catalog.summaries.ensureUnusedCapacity(alloc, 1);
+        const id = try alloc.dupe(u8, root.id);
+        errdefer alloc.free(id);
+        v1_roots.catalog.summaries.appendAssumeCapacity(.{
+            .id = id,
+            .workspace_root = if (root.workspace) |value| try alloc.dupe(u8, value) else null,
+            .created_at_ms = root.at,
+            .updated_at_ms = root.at,
+            .conversation_language = types.ConversationLanguage.default(),
+            .history_len = 0,
+        });
+    }
+    session_summary_codec.sortSummariesNewestFirst(v1_roots.catalog.summaries.items);
+
+    const every = [_][]const u8{ "v1-future", "v2-new", "v1-normal", "v2-old", "v1-tie", "v1-before", "v1-past-b", "v1-past-a" };
+    const in_workspace = [_][]const u8{ "v2-new", "v1-normal", "v2-old", "v1-tie", "v1-before", "v1-past-a" };
+    for ([_]?[]const u8{ null, workspace }, [_][]const []const u8{ &every, &in_workspace }) |filter, want| for ([_]usize{ 1, 2, 3 }) |limit| {
+        var seen: usize = 0;
+        var cursor_buf: [session_store.list_cursor_max_bytes]u8 = undefined;
+        var continuation: ?session_store.ResumableSessionContinuation = null;
+        while (true) {
+            var page = try listPageWithV1Roots(&t.store, alloc, &v1_roots, filter, continuation, limit);
+            defer page.deinit(alloc);
+            for (page.summaries.items) |summary| {
+                try testing.expect(seen < want.len);
+                try testing.expectEqualStrings(want[seen], summary.id);
+                seen += 1;
+            }
+            if (!page.has_more) break;
+            const last = page.summaries.items[page.summaries.items.len - 1];
+            const cursor = try session_store.formatListCursor(&cursor_buf, .{ .updated_at_ms = last.updated_at_ms, .id = last.id });
+            continuation = try session_store.parseListCursor(cursor);
+        }
+        try testing.expectEqual(want.len, seen);
+    };
+}
+
 /// A legacy upgrade's pending authority fence for `id`, as v1 wrote it.
 fn legacyFence(a: Allocator, id: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ "{\"schema_version\":1,\"session_id\":\"", id, "\",\"operation_id\":\"11111111111111111111111111111111\",\"kind\":\"legacy_to_v3\",\"authority_id\":\"22222222222222222222222222222222\",\"prior\":{\"storage_format\":\"legacy_snapshot_v1\",\"primary_bytes\":1,\"primary_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"proposed\":{\"storage_format\":\"event_log_v1\",\"log_generation\":\"33333333333333333333333333333333\",\"through_seq\":1,\"through_event_id\":\"44444444444444444444444444444444\",\"through_event_log_bytes\":1}}" });
