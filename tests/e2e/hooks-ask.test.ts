@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
@@ -1431,4 +1432,199 @@ describe("fx ask with a deep updatedInput", () => {
     expect(sent).toContain(OTHER_MARK);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
+});
+
+// MCP tools in hooks: `tool_name` is the alias the model called, and an MCP
+// tool's input also has `mcp_permission_name`. A matcher on either name
+// fires. An allow from a hook that matched only the permission name counts as
+// no decision (src/core/agent/runtime/user_hooks.zig).
+describe("fx ask with hooks on MCP tools", () => {
+  const LISTED_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+
+  function serveFiles(root: Root, tools: string[]) {
+    const toolsFile = join(root.workspace, "..", "files-tools.json");
+    writeFileSync(toolsFile, JSON.stringify(tools));
+    const calls = join(root.workspace, "..", "files-calls.jsonl");
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: { files: { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: calls } } },
+    }));
+    return () => existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+  }
+
+  function hashedAlias(server: string, tool: string): string {
+    const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+    const hash = createHash("sha256").update(`${Buffer.byteLength(server)}:${server}${tool}`).digest("hex").slice(0, 16);
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 47)}_${hash}`;
+  }
+
+  // Runs `calls` in ask mode with one PreToolUse hook that allows whatever `matcher` matches.
+  async function askWithAllowHook(root: Root, matcher: string, calls: Array<[string, string]>) {
+    const allow = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } });
+    writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command: `printf '%s' '${allow}'` }] }] } });
+    return runAsk(root, "Read the pages.", startFakeGateway([
+      ...calls.map(([id, alias]) => fakeGatewayToolCall(id, "toolbox", { run: alias, arguments: { text: id } })),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "ask" });
+  }
+
+  test("an exact PreToolUse allow for mcp_files_read_page approves read_page, whose alias it is, and not read.page, whose permission name it is (#40)", async () => {
+    for (const [first, runs] of [["mcp_files_read_page", true], [hashedAlias("files", "read.page"), false]] as const) {
+      const root = createRoot({ experimental: { hooks: true } });
+      const called = serveFiles(root, ["read_page", "read.page"]);
+      const { result } = await askWithAllowHook(root, "mcp_files_read_page", [["first", first]]);
+      expect(result.code, first).toBe(runs ? 0 : 1);
+      // read.page needs a person's answer, which fx ask cannot get.
+      if (!runs) expect(askJson(result.stdout).error).toBe("NonInteractivePermissionRequired");
+      expect(called()).toEqual(runs ? ["read_page"] : []);
+    }
+  }, TIMEOUT);
+
+  test("a PreToolUse allow by a plain alias or a hashed alias runs that tool (alias)", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const called = serveFiles(root, ["write", "read_page", "read.page"]);
+    const { result } = await askWithAllowHook(root, "mcp_files_write", [["write", "mcp_files_write"]]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(called()).toEqual(["write"]);
+    const dotted = hashedAlias("files", "read.page");
+    const second = await askWithAllowHook(root, dotted, [["dotted", dotted]]);
+    expect(second.result.code, second.result.stderr).toBe(0);
+    expect(called()).toEqual(["write", "read.page"]);
+  }, TIMEOUT);
+
+  test("a PreToolUse allow hook whose matcher is a regular expression for one server doesn't approve another server's tool whose hashed alias starts the same (W1-hook)", async () => {
+    const shortS = "t".repeat(20) + "-long-server-name-for-t";
+    const longT = shortS + "he-gate-check-xyz";
+    const tAlias = hashedAlias(longT, "send_message");
+    const logs: Record<string, string> = {};
+    const setUp = () => {
+      const root = createRoot({ experimental: { hooks: true } });
+      const mcp: Record<string, unknown> = {};
+      for (const [index, [server, tools]] of ([[shortS, ["x"]], [longT, ["send_message"]]] as Array<[string, string[]]>).entries()) {
+        const toolsFile = join(root.workspace, "..", `w1-tools-${index}.json`);
+        writeFileSync(toolsFile, JSON.stringify(tools));
+        logs[server] = join(root.workspace, "..", `w1-calls-${index}.jsonl`);
+        mcp[server] = { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: logs[server] } };
+      }
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      return root;
+    };
+    const called = (server: string) => existsSync(logs[server]!) ? readFileSync(logs[server]!, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+    const other = await askWithAllowHook(setUp(), `mcp_${shortS}_.*`, [["t_hook", tAlias]]);
+    expect(other.result.code).toBe(1);
+    expect(askJson(other.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(called(longT)).toEqual([]);
+    const own = await askWithAllowHook(setUp(), `mcp_${shortS}_.*`, [["s_hook", `mcp_${shortS}_x`]]);
+    expect(own.result.code, own.result.stderr).toBe(0);
+    expect(called(shortS)).toEqual(["x"]);
+  }, TIMEOUT);
+
+  test("a PostToolUse hook whose matcher is a hashed tool's permission name runs for it, and gets both names (post)", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const called = serveFiles(root, ["del.ete"]);
+    const seen = join(root.workspace, "..", "post-seen.json");
+    writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "mcp_files_del_ete", hooks: [{ type: "command", command: `cat > '${seen}'` }] }] } });
+    const alias = hashedAlias("files", "del.ete");
+    const { result } = await runAsk(root, "Delete it.", startFakeGateway([
+      fakeGatewayToolCall("run", "toolbox", { run: alias, arguments: { text: "x" } }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(called()).toEqual(["del.ete"]);
+    expect(existsSync(seen)).toBe(true);
+    const input = JSON.parse(readFileSync(seen, "utf8"));
+    expect({ tool_name: input.tool_name, mcp_permission_name: input.mcp_permission_name }).toEqual({ tool_name: alias, mcp_permission_name: "mcp_files_del_ete" });
+  }, TIMEOUT);
+});
+
+// Each hook event reports the permission mode the agent's actions run under at that moment, also the events no tool
+// step comes before: Stop, StopFailure, a compaction before the first request, and a child's SubagentStop.
+describe("fx ask hooks report the mode the turn runs under", () => {
+  type Payload = { hook_event_name: string; permission_mode: string; agent_id?: string };
+
+  // Hooks run at once in a subagent run, so each run writes a file of its own.
+  function modeHooks(dir: string, events: string[]) {
+    const record = `cat > "$(mktemp '${dir}/payload.XXXXXX')"`;
+    return { hooks: Object.fromEntries(events.map((event) => [event, [{ hooks: [{ type: "command", command: record }] }]])) };
+  }
+
+  function payloadDir(root: Root): string {
+    const dir = join(root.workspace, "hook-payloads");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function payloads(dir: string): Payload[] {
+    return readdirSync(dir).map((name) => JSON.parse(readFileSync(join(dir, name), "utf8")) as Payload);
+  }
+
+  function modes(list: Payload[]): string[] {
+    return list.map((payload) => `${payload.hook_event_name} ${payload.permission_mode}`).sort();
+  }
+
+  // A reply with no usage, so the resumed turn does not calibrate its size estimate.
+  function textWithoutUsage(text: string) {
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }
+
+  test("a full-access turn reports full-access from Stop and from the compaction before its first request", async () => {
+    // A small window, so the saved story alone passes the compaction threshold of the next turn.
+    const root = createRoot({ experimental: { hooks: true }, auto_compact_percent: 10 });
+    const models = () => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 86_192, max_tokens: 8192 }];
+    const dir = payloadDir(root);
+    writeProjectHooks(root, modeHooks(dir, ["Stop", "PreCompact", "PostCompact"]));
+
+    const seed = await runAsk(root, "Tell me a long story.", startFakeGateway([textWithoutUsage("alpha beta gamma ".repeat(6_000))], { models }), ["--full-access"]);
+    expect(seed.result.code).toBe(0);
+
+    // The resumed turn compacts the story before its first request, before any tool step.
+    const resumed = await runAsk(root, "Go on.", startDynamicFakeGateway(() => textWithoutUsage("STORY_DONE"), { models }),
+      ["--full-access", "--resume", "last"]);
+    expect(resumed.result.code).toBe(0);
+    expect(askJson(resumed.result.stdout).final_output).toContain("STORY_DONE");
+
+    expect(modes(payloads(dir))).toEqual(["PostCompact full-access", "PreCompact full-access", "Stop full-access", "Stop full-access"]);
+  }, TIMEOUT * 2);
+
+  test("a full-access turn whose first request fails reports full-access from StopFailure", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const dir = payloadDir(root);
+    writeProjectHooks(root, modeHooks(dir, ["StopFailure"]));
+
+    const { result } = await ask(root, "Say hi.", [
+      Response.json({ error: { type: "invalid_request_error", message: "bad request" } }, { status: 400 }),
+    ], ["--full-access", "--no-save"]);
+
+    expect(result.code).not.toBe(0);
+    expect(modes(payloads(dir))).toEqual(["StopFailure full-access"]);
+  }, TIMEOUT);
+
+  test("an auto child of a full-access turn reports auto from every hook, also SubagentStop with no tool call", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const dir = payloadDir(root);
+    writeProjectHooks(root, modeHooks(dir, ["SubagentStart", "PreModelRequest", "SubagentStop"]));
+    const profileDir = join(root.home, ".fx", "agents", "careful");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "A careful child", tools: ["glob_files"], permission_mode: "auto" }));
+
+    const { result } = await askWith(root, "Delegate the mode report.", async (body) => {
+      if (isChildRequest(body)) {
+        await waitForRootTurnCommitted(root.home);
+        return fakeGatewayFinalText("CHILD_MODE_REPORT");
+      }
+      if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_MODE_DONE");
+      if (body.includes("delegate-mode")) return fakeGatewayFinalText("PARENT_MODE_SENT");
+      return fakeGatewayToolCall("delegate-mode", "subagent", {
+        request: { action: "message", agent: "careful-child", profile: "careful", message: "Report the mode." },
+      });
+    }, ["--full-access"]);
+
+    expect(result.code).toBe(0);
+    const all = payloads(dir);
+    const child = all.filter((payload) => payload.agent_id !== undefined);
+    expect(modes(child)).toEqual(["PreModelRequest auto", "SubagentStart auto", "SubagentStop auto"]);
+    for (const payload of all.filter((payload) => payload.agent_id === undefined)) expect(payload.permission_mode).toBe("full-access");
+  }, TIMEOUT * 2);
 });

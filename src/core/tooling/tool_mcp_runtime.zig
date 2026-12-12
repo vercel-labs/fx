@@ -10,6 +10,8 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const access_policy = @import("../mcp/access_policy.zig");
 const toolbox = @import("toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
+const mcp_tool_names = @import("../mcp/tool_names.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -17,6 +19,26 @@ pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
+/// What the catalog knows of the MCP tool an alias names, for its permission
+/// checks (`types.McpPermission`).
+pub const PermissionLookup = union(enum) {
+    found: types.McpPermission,
+    /// No list has the tool, even after fx read again each list that could
+    /// have it and whose server answers; the words the model reads about why,
+    /// such as a server that is down, when fx knows them.
+    missing: ?[]const u8,
+    /// The host has no catalog to ask.
+    no_catalog,
+};
+
+/// A permission lookup fails only for memory, or when the turn is
+/// cancelled while it reads a server's list.
+pub const LookupError = Allocator.Error || error{Cancelled};
+/// `PermissionLookup` for alias `name`, under `rules` and `access`, which
+/// decide what a missing tool's words may say. A list it reads stops when
+/// the cancel flag is set, and the lookup returns `error.Cancelled`. Lives
+/// in the allocator.
+pub const PermissionFn = *const fn (*anyopaque, Allocator, []const u8, types.PermissionRuleSet, Access, ?*std.atomic.Value(bool)) LookupError!PermissionLookup;
 /// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
 /// What a search of MCP says when there is no MCP to search.
@@ -359,9 +381,13 @@ pub const RuntimeCapabilities = struct {
     context: ?*anyopaque = null,
     has_tool: ?HasToolFn = null,
     tool_name: ?ToolNameFn = null,
+    permission: ?PermissionFn = null,
     validate_tool: ?ValidateToolFn = null,
     call_tool: ?CallToolFn = null,
     access: Access = .unrestricted,
+    /// The turn's cancel flag, which stops a permission lookup that reads a
+    /// server's list.
+    cancel: ?*std.atomic.Value(bool) = null,
 };
 
 /// The server and tool's own name of the MCP tool `call` runs or a toolbox
@@ -374,6 +400,26 @@ pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.
     const context = runtime.context orelse return null;
     const tool_name = runtime.tool_name orelse return null;
     return tool_name(context, arena, alias);
+}
+
+/// What `runtime`'s catalog knows of MCP tool `alias` (`PermissionLookup`).
+pub fn lookupPermission(runtime: RuntimeCapabilities, arena: Allocator, alias: []const u8, rules: types.PermissionRuleSet) LookupError!PermissionLookup {
+    const context = runtime.context orelse return .no_catalog;
+    const permission = runtime.permission orelse return .no_catalog;
+    return permission(context, arena, alias, rules, runtime.access, runtime.cancel);
+}
+
+/// The names of MCP tool `alias` when its catalog does not know it: the
+/// permission name from `named` when the host named the tool, else the
+/// alias, and never unique, so only a rule by the alias allows it. Lives in
+/// `arena`.
+pub fn fallbackPermission(arena: Allocator, alias: []const u8, named: ?types.McpToolName) Allocator.Error!types.McpPermission {
+    const tool = named orelse return .{ .name = alias, .alias = alias };
+    return .{
+        .name = try mcp_tool_names.permissionNameOf(arena, tool.server, tool.tool),
+        .alias = alias,
+        .identity = try fmt_rt.allocPrint(arena, "{d}:{s}{s}", .{ tool.server.len, tool.server, tool.tool }),
+    };
 }
 
 /// `call`, named by `callToolName`, for the lines that show it.

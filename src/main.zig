@@ -15,6 +15,7 @@ comptime {
     if (!build_options.libfx) {
         _ = &pgso_inflate.__pgso_inflate_once;
         _ = &pgso_inflate.__pgso_inflate_once_ro;
+        _ = &pgso_inflate.__pgso_patch_ptrs;
     }
 }
 
@@ -1236,6 +1237,13 @@ const App = struct {
     /// app_render_runtime.zig.
     pub fn applyThemeSetting(self: *App, value: ?[]const u8) !bool {
         return RenderAppRuntime.applyThemeSetting(self, value);
+    }
+
+    /// Whether a frame drawn outside the render loop, as the `/new`
+    /// scrollback handoff's, keeps the terminal's background; see
+    /// `keepsTerminalBackground` in app_render_runtime.zig.
+    pub fn keepsTerminalBackground(self: *App) bool {
+        return RenderAppRuntime.keepsTerminalBackground(self);
     }
 
     pub fn notificationPreferences(self: *const App) app_notification_runtime.Preferences {
@@ -3129,7 +3137,7 @@ const App = struct {
                 "interactive_refresh",
                 self.skills.diagnostics,
             );
-            self.skills.menuTextChanged(self.input_runtime.edit_state.input.items);
+            InputAppRuntime.skillCatalogChanged(self);
         }
         return completion;
     }
@@ -3243,6 +3251,10 @@ const App = struct {
 
     pub fn permissionTargetForCallWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
         return self.permissionTargetForCall(agent, arena, call, advertised_dynamic_tool_names);
+    }
+
+    pub fn mcpPermissionForCallWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
+        return AgentAppRuntime.mcpPermissionForCall(self, agent, arena, call, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn preparePermissionStateAction(
@@ -4565,6 +4577,9 @@ const App = struct {
         HerdrAppRuntime.reconcile(self);
         SessionAppRuntime.reportProgramResume(self);
         SessionAppRuntime.noticeRexRule(self);
+        // Last: a picker that ended with no key, such as one whose agent
+        // closed (`settleModelChoiceTarget`), gave its draft back above.
+        self.syncSkillListToGivenBackDraft();
     }
 
     /// Gives a subagent's question lent to main's prompt back to it, before
@@ -4683,10 +4698,10 @@ const App = struct {
         app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
     }
 
-    /// Closes the menus that hold the composer of `agent`, which leaves the
-    /// screen, but the agent list (`app_commands.closeComposerMenusForSwitch`).
-    pub fn closeComposerMenusForSwitch(self: *App, agent: *agents.Agent) void {
-        app_commands.Handlers(App).closeComposerMenusForSwitch(self, agent);
+    /// Closes the footer menus and panels of `agent`, which leaves the
+    /// screen, but the agent list (`app_commands.closeFooterMenusForSwitch`).
+    pub fn closeFooterMenusForSwitch(self: *App, agent: *agents.Agent) void {
+        app_commands.Handlers(App).closeFooterMenusForSwitch(self, agent);
     }
 
     /// An agent switch closes the sign-in picker and the `/provider` key
@@ -4698,6 +4713,11 @@ const App = struct {
     /// The `$` skill list follows the draft that came into the composer.
     pub fn syncSkillListToDraft(self: *App) void {
         InputAppRuntime.syncSkillListToDraft(self);
+    }
+
+    /// The `$` skill list follows a draft a menu gave back.
+    pub fn syncSkillListToGivenBackDraft(self: *App) void {
+        InputAppRuntime.syncSkillListToGivenBackDraft(self);
     }
 
     /// The auth picker takes the footer and Enter on the instance on screen,
@@ -5998,6 +6018,99 @@ test "a switch held by a paste or the probe reads the terminal's background befo
     }
 }
 
+test "the /new scrollback handoff keeps the terminal's background while a switch's read waits to ask" {
+    // From #5441's deep review: a settings change switched the theme during
+    // a paste of /new, and the /new ran before the read's query went out.
+    // The scrollback handoff's frame gave the terminal holly's background,
+    // so the read found fx's color, asked nothing, and a light terminal kept
+    // holly-dark (`tests/tla/theme/ThemeReads.tla` FrameBg).
+    const test_pty = @import("core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    // The handoff runs only in a terminal of the frame's size.
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(12, 80);
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    // Every control write goes where the frames go, in order.
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    try app.shell.writeTranscript(alloc, &app.metrics, "old session retained\n", true);
+    try flushFrameForTest(&app);
+
+    // The settings change comes during the paste, so the switch's read waits.
+    app.input_runtime.paste.begin(.composer, 1024);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+    try app.collectThemeFacts();
+    try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
+    try flushFrameForTest(&app);
+    app.input_runtime.paste.resetWithTrace(.session_reset);
+    // The paste ends, and the loop writes the read's fence.
+    try app.collectThemeFacts();
+    try std.testing.expect(monitor.query_state == .awaiting_response_fence);
+
+    // The pasted /new runs before the fence answers, and its handoff writes
+    // a frame that keeps the background the terminal has.
+    var buffer: [64 * 1024]u8 = undefined;
+    const before_new = try written_file.readPositionalAll(io, &buffer, 0);
+    try app.newSession(app.screenAgent());
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(try written_file.readPositionalAll(io, &buffer, 0) > before_new);
+    try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+    // The fence answers, and the query goes out before any frame gives the
+    // terminal holly's color.
+    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try flushFrameForTest(&app);
+    const written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+    const query_at = std.mem.find(u8, written, ui_terminal.theme_background_query_with_fence) orelse return error.TestExpectedBackgroundQuery;
+    try std.testing.expect((std.mem.find(u8, written, "\x1b]11;#") orelse written.len) > query_at);
+
+    // A light terminal answers, and holly's light background follows.
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ "\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try flushFrameForTest(&app);
+    try std.testing.expectEqual(@as(?u24, 0xf4f0e0), app.shell.shadow_vt.?.default_background);
+}
+
 test "poll timeout stays active 8 ms while session picker loads" {
     var app = App{ .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
@@ -6106,6 +6219,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
+        .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
 }
@@ -6144,6 +6258,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
+        .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
 }
@@ -6182,6 +6297,7 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
+        .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
 }
@@ -9405,6 +9521,7 @@ fn catalogWiredContext(tui: tool_runtime.Context, mcp: ?*mcp_host.Host) tool_run
     ctx.mcp_ctx = null;
     ctx.mcp_has_tool = null;
     ctx.mcp_tool_name = null;
+    ctx.mcp_permission = null;
     ctx.mcp_access_changed = null;
     ctx.mcp_validate_tool = null;
     ctx.mcp_call_tool = null;
@@ -10755,6 +10872,398 @@ test "a $ skill list Esc or a recall hid stays hidden after the agent list gives
     }
 }
 
+/// Three skills that a `$sk` list shows in this order.
+const sk_skills = [_]skill_runtime.Skill{
+    .{ .name = "sk-alpha", .description = "first", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_shared },
+    .{ .name = "sk-beta", .description = "second", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_shared },
+    .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_shared },
+};
+
+/// The skill the `$` list on screen highlights, or "" when none shows.
+fn shownSkillHighlight(app: *App) []const u8 {
+    const text = app.input_runtime.edit_state.input.items;
+    if (!app.skills.menu.active or !app.skills.menuVisible(text)) return "";
+    const skill = app.skills.selectedMenuSkill(text) orelse return "";
+    return skill.name;
+}
+
+/// Fails, naming `label` and `fact`, unless `got` is `want`.
+fn expectTextNamed(label: []const u8, fact: []const u8, want: []const u8, got: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const want_line = try alloc.print("{s}: {s} \"{s}\"", .{ label, fact, want });
+    defer alloc.free(want_line);
+    const got_line = try alloc.print("{s}: {s} \"{s}\"", .{ label, fact, got });
+    defer alloc.free(got_line);
+    try std.testing.expectEqualStrings(want_line, got_line);
+}
+
+/// How main leaves the screen and comes back: the wait card's open, which a
+/// `/launch` makes too (`show`); the agent list's Enter; the agent list's
+/// preview, which shows each agent it highlights and keeps the one it closes
+/// on; or a switch no key starts once the agent on screen ends: the parent's
+/// close of the subagent (`closeBranch`), a session switch
+/// (`stopSubagentsForSwitch`), or the instance's close (`closeTree`).
+const SkillListSwitch = enum { show, agent_list, agent_list_preview, subagent_closed, session_switch, instance_closed };
+
+/// Main's `$` list moves its highlight to sk-gamma, `path` shows another
+/// agent, whose own `$` list starts on sk-alpha, and brings main back: main's
+/// list shows sk-gamma again, and Enter takes it.
+fn expectSkillHighlightStaysWithDraft(path: SkillListSwitch) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    app.skills.items = @constCast(&sk_skills);
+    defer app.skills.items = &.{};
+    const other = if (path == .instance_closed) try addTestInstanceAgent(&app, "second") else try addTestChildAgent(&app, "child-1");
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const runtime = App.AgentsAppRuntime;
+    const label = @tagName(path);
+
+    try sendTerminalBytes(&app, "use $sk");
+    try expectTextNamed(label, "main's list first", "sk-alpha", shownSkillHighlight(&app));
+    try sendTerminalBytes(&app, "\x1b[B\x1b[B");
+    try expectTextNamed(label, "main's list moved", "sk-gamma", shownSkillHighlight(&app));
+
+    switch (path) {
+        .agent_list, .agent_list_preview => {
+            try app.openAgentsMenu();
+            try std.testing.expect(try runtime.moveMenu(&app, 1, 10));
+            if (path == .agent_list) {
+                try std.testing.expect(try runtime.submitMenu(&app));
+            } else {
+                try std.testing.expect(runtime.closeMenu(&app));
+            }
+        },
+        else => try runtime.show(&app, other),
+    }
+    try std.testing.expect(app.agent_on_screen == other);
+    // The other agent's own `$` list starts on its first row.
+    try sendTerminalBytes(&app, "$sk");
+    const other_shown = shownSkillHighlight(&app);
+
+    switch (path) {
+        .show => try runtime.show(&app, null),
+        .agent_list, .agent_list_preview => {
+            try app.openAgentsMenu();
+            try std.testing.expect(try runtime.moveMenu(&app, -1, 10));
+            if (path == .agent_list) {
+                try std.testing.expect(try runtime.submitMenu(&app));
+            } else {
+                try std.testing.expect(runtime.closeMenu(&app));
+            }
+        },
+        .subagent_closed => {
+            try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, other.id));
+            parent_host.closed_waiting.store(true, .release);
+            app.main_agent.session_persistence.subagent_host = &parent_host;
+            try std.testing.expect(try runtime.dropClosedSubagents(&app));
+        },
+        .session_switch => _ = try runtime.stopSubagentsForSwitch(&app, &app.main_agent),
+        .instance_closed => try runtime.closeInstance(&app, other),
+    }
+    try std.testing.expect(app.agent_on_screen == null);
+    try expectTextNamed(label, "the other agent's list", "sk-alpha", other_shown);
+    try expectTextNamed(label, "main's draft", "use $sk", app.input_runtime.edit_state.input.items);
+    try expectTextNamed(label, "main's list back", "sk-gamma", shownSkillHighlight(&app));
+    try sendTerminalBytes(&app, "\r");
+    const took = std.mem.find(u8, app.input_runtime.edit_state.input.items, "$sk-gamma") != null;
+    try expectTextNamed(label, "Enter took", "use $sk-gamma", if (took) "use $sk-gamma" else app.input_runtime.edit_state.input.items);
+}
+
+test "a $ list's highlighted skill stays with its own agent's draft through every kind of switch" {
+    const alloc = std.testing.allocator;
+    // Every path runs, and the check names each one that lost the highlight.
+    var failed: std.ArrayList(u8) = .empty;
+    defer failed.deinit(alloc);
+    for (std.enums.values(SkillListSwitch)) |path| {
+        expectSkillHighlightStaysWithDraft(path) catch |err| {
+            if (err != error.TestExpectedEqual) return err;
+            try failed.print(alloc, "{t} ", .{path});
+        };
+    }
+    try std.testing.expectEqualStrings("", failed.items);
+}
+
+test "a $ list keeps its skill, not its row, when the catalog changes, and a new $ word starts on its first row" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    const child = try addTestChildAgent(&app, "child-1");
+    // A catalog with one more skill, listed first.
+    const grown = [_]skill_runtime.Skill{
+        .{ .name = "sk-aaa", .description = "new", .path = "/tmp/sk-aaa/SKILL.md", .source = .workspace_shared },
+        sk_skills[0],
+        sk_skills[1],
+        sk_skills[2],
+    };
+    app.skills.items = @constCast(&sk_skills);
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed("moved", "highlight", "sk-gamma", shownSkillHighlight(&app));
+
+    // The catalog grows while the list shows.
+    app.skills.items = @constCast(&grown);
+    App.InputAppRuntime.skillCatalogChanged(&app);
+    try expectTextNamed("catalog grew on screen", "highlight", "sk-gamma", shownSkillHighlight(&app));
+
+    // The catalog shrinks while the draft is off screen.
+    try App.AgentsAppRuntime.show(&app, child);
+    app.skills.items = @constCast(&sk_skills);
+    App.InputAppRuntime.skillCatalogChanged(&app);
+    try App.AgentsAppRuntime.show(&app, null);
+    try expectTextNamed("catalog shrank off screen", "highlight", "sk-gamma", shownSkillHighlight(&app));
+
+    // Another `$` word is a new query: its list starts on its first row, and
+    // that row is what comes back with the draft.
+    try sendTerminalBytes(&app, " then $sk");
+    try expectTextNamed("new $ word", "highlight", "sk-alpha", shownSkillHighlight(&app));
+    try App.AgentsAppRuntime.show(&app, child);
+    try App.AgentsAppRuntime.show(&app, null);
+    try expectTextNamed("new $ word back", "highlight", "sk-alpha", shownSkillHighlight(&app));
+}
+
+/// When a catalog refresh that drops the skill main's `$` list highlights
+/// lands: while main is on screen, right after main came back from a
+/// subagent's screen, or while main is off screen.
+const SkillDropped = enum { on_screen, after_return, while_hidden };
+
+/// Main's `$` list highlights sk-gamma, and a refresh drops sk-gamma at
+/// `when`: the list highlights its first row, sk-alpha, never the skill that
+/// took sk-gamma's row, and keeps sk-alpha through the next switch.
+fn expectDroppedSkillHighlightsFirstRow(when: SkillDropped) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const child = try addTestChildAgent(&app, "child-1");
+    const label = @tagName(when);
+    const without_gamma = [_]skill_runtime.Skill{ sk_skills[0], sk_skills[1] };
+    app.skills.items = @constCast(&sk_skills);
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed(label, "moved", "sk-gamma", shownSkillHighlight(&app));
+
+    switch (when) {
+        .on_screen => {
+            app.skills.items = @constCast(&without_gamma);
+            App.InputAppRuntime.skillCatalogChanged(&app);
+        },
+        .after_return => {
+            try App.AgentsAppRuntime.show(&app, child);
+            try App.AgentsAppRuntime.show(&app, null);
+            try expectTextNamed(label, "back before the refresh", "sk-gamma", shownSkillHighlight(&app));
+            app.skills.items = @constCast(&without_gamma);
+            App.InputAppRuntime.skillCatalogChanged(&app);
+        },
+        .while_hidden => {
+            try App.AgentsAppRuntime.show(&app, child);
+            app.skills.items = @constCast(&without_gamma);
+            App.InputAppRuntime.skillCatalogChanged(&app);
+            try App.AgentsAppRuntime.show(&app, null);
+        },
+    }
+    try expectTextNamed(label, "after the refresh", "sk-alpha", shownSkillHighlight(&app));
+    // The draft keeps the first row, not the skill that took sk-gamma's row.
+    try App.AgentsAppRuntime.show(&app, child);
+    try App.AgentsAppRuntime.show(&app, null);
+    try expectTextNamed(label, "after the next switch", "sk-alpha", shownSkillHighlight(&app));
+}
+
+test "a $ list whose highlighted skill leaves the catalog highlights its first row, on screen and after a switch" {
+    const alloc = std.testing.allocator;
+    // Every row runs, and the check names each one that kept another skill.
+    var failed: std.ArrayList(u8) = .empty;
+    defer failed.deinit(alloc);
+    for (std.enums.values(SkillDropped)) |when| {
+        expectDroppedSkillHighlightsFirstRow(when) catch |err| {
+            if (err != error.TestExpectedEqual) return err;
+            try failed.print(alloc, "{t} ", .{when});
+        };
+    }
+    try std.testing.expectEqualStrings("", failed.items);
+}
+
+test "a $ list's source tab moves the highlight its draft keeps" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const child = try addTestChildAgent(&app, "child-1");
+    // fx's own skill comes first in the list of every source.
+    const two_sources = [_]skill_runtime.Skill{
+        sk_skills[0],
+        sk_skills[1],
+        .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .global_fx },
+    };
+    app.skills.items = @constCast(&two_sources);
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed("moved", "highlight", "sk-beta", shownSkillHighlight(&app));
+    // Tab lists only fx's own skills.
+    try sendTerminalBytes(&app, "\t");
+    try expectTextNamed("tab", "highlight", "sk-gamma", shownSkillHighlight(&app));
+    try App.AgentsAppRuntime.show(&app, child);
+    try App.AgentsAppRuntime.show(&app, null);
+    try expectTextNamed("back", "highlight", "sk-gamma", shownSkillHighlight(&app));
+}
+
+/// How a `$` list leaves the draft: Esc hides it, Enter takes its row, or a
+/// prompt fx puts back replaces the text while the list shows.
+const SkillListGone = enum { escape, enter, text_replaced };
+
+/// Main's `$` list highlights sk-gamma, and `gone` takes the list away. Then
+/// a prompt with a `$` word at the same place fills the composer, as a
+/// failed, forked, or launch prompt does: its list starts on its first row.
+fn expectGoneSkillListKeepsNothing(gone: SkillListGone) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    const label = @tagName(gone);
+    const input = &app.input_runtime;
+    app.skills.items = @constCast(&sk_skills);
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed(label, "moved", "sk-gamma", shownSkillHighlight(&app));
+    switch (gone) {
+        .escape => try sendTerminalBytes(&app, "\x1b[27u"),
+        .enter => try sendTerminalBytes(&app, "\r"),
+        .text_replaced => {},
+    }
+    if (gone != .text_replaced) try expectFactNamed(label, "no list shows, so the draft keeps nothing", input.picker.skillHighlight() == null);
+    try input.textReplacementState().replace(alloc, "use $sk");
+    try expectFactNamed(label, "the new text keeps nothing", input.picker.skillHighlight() == null);
+    app.syncSkillListToDraft();
+    try expectTextNamed(label, "the new text's list", "sk-alpha", shownSkillHighlight(&app));
+}
+
+test "a $ list that Esc, Enter, or a new text took away leaves its draft no highlight" {
+    const alloc = std.testing.allocator;
+    // Every way runs, and the check names each one that kept the highlight.
+    var failed: std.ArrayList(u8) = .empty;
+    defer failed.deinit(alloc);
+    for (std.enums.values(SkillListGone)) |gone| {
+        expectGoneSkillListKeepsNothing(gone) catch |err| {
+            if (err != error.TestExpectedEqual) return err;
+            try failed.print(alloc, "{t} ", .{gone});
+        };
+    }
+    try std.testing.expectEqualStrings("", failed.items);
+}
+
+test "a $ word opened while another $ list shows starts its list on its first row" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    app.skills.items = @constCast(&sk_skills);
+    try sendTerminalBytes(&app, "$sk\x1b[B\x1b[B");
+    try expectTextNamed("moved", "highlight", "sk-gamma", shownSkillHighlight(&app));
+    // A `$` right after the name starts another `$` word, with no query yet.
+    try sendTerminalBytes(&app, "$");
+    try expectTextNamed("new $ word", "highlight", "sk-alpha", shownSkillHighlight(&app));
+    const kept = if (app.input_runtime.picker.skillHighlight()) |highlight| highlight.path else "";
+    try expectTextNamed("new $ word", "kept", "/tmp/sk-alpha/SKILL.md", kept);
+}
+
+test "a /copy list whose agent got a new reply while another agent was on screen says its targets changed" {
+    const alloc = std.testing.allocator;
+    const rt = input_completion_runtime.CompletionRuntime(App);
+    const user: types.UserTurn = .{ .text = @constCast("task") };
+    for ([_]bool{ false, true }) |new_reply| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.main_agent.session.agent.history.deinit(alloc);
+        const child = try addTestChildAgent(&app, "child-1");
+        const history = &app.main_agent.session.agent.history;
+        try history.append(alloc, .{ .assistant = .{
+            .user = user,
+            .assistant = @constCast("first\n```\nconst a = 1;\n```"),
+            .execution = .{ .turn_summary = .{ .completed_at_ms = 100 } },
+        } });
+
+        // Main's `/copy` list binds to main's replies as it shows, and the
+        // person moves its highlight.
+        try sendTerminalBytes(&app, "/copy ");
+        const first_rows = (try rt.copyPickerCompletions(&app, &app.main_agent)).len;
+        try std.testing.expect(first_rows > 1);
+        try sendTerminalBytes(&app, "\x1b[B");
+        try std.testing.expect(app.input_runtime.picker.draft.copy_completion_moved);
+        const moved_index = app.input_runtime.picker.draft.copy_completion_index;
+
+        // A reply of main's lands while the subagent is on screen.
+        try App.AgentsAppRuntime.show(&app, child);
+        if (new_reply) try history.append(alloc, .{ .assistant = .{
+            .user = user,
+            .assistant = @constCast("second\n```\nconst b = 2;\n```"),
+            .execution = .{ .turn_summary = .{ .completed_at_ms = 200 } },
+        } });
+        try App.AgentsAppRuntime.show(&app, null);
+
+        try std.testing.expectEqualStrings("/copy ", app.input_runtime.edit_state.input.items);
+        const stale = rt.copyPickerStale(&app, &app.main_agent);
+        const rows = (try rt.copyPickerCompletions(&app, &app.main_agent)).len;
+        if (new_reply) {
+            // The list offers no rows, and the footer says "copy targets
+            // changed or unavailable; edit to refresh" for the stale binding
+            // (`app_render_runtime` `model_completions_failed`).
+            try std.testing.expect(stale);
+            try std.testing.expect(app.input_runtime.picker.draft.copy_snapshot_stale);
+            try std.testing.expectEqual(@as(usize, 0), rows);
+        } else {
+            // The same replies: the same rows, and the row the person moved to.
+            try std.testing.expect(!stale);
+            try std.testing.expectEqual(first_rows, rows);
+            try std.testing.expectEqual(moved_index, app.input_runtime.picker.draft.copy_completion_index);
+        }
+    }
+}
+
 test "the tick visits only the child agents with work waiting" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -12009,8 +12518,8 @@ test "an idle agent's waiting row counts a subagent until its finished turn is a
 }
 
 /// The screen's rows as the shell last drew them, one line each. The activity
-/// row's bullet blinks with the clock, so it reads as `*`, and the thinking
-/// row's clock is left out.
+/// row's bullet blinks with the clock, so it reads as `*`, and the turn row's
+/// clock is left out.
 fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
     const grid = app.shell.shadow_vt.?;
     var out: std.ArrayList(u8) = .empty;
@@ -12022,9 +12531,11 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
         try grid.rowTextTrimmed(@intCast(row), &row_text);
         if (std.mem.startsWith(u8, row_text.items, "  waiting on ")) row_text.items[0] = '*';
         if (std.mem.startsWith(u8, row_text.items, "• waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
-        if (std.mem.startsWith(u8, row_text.items, "  Thinking")) row_text.items[0] = '*';
-        if (std.mem.startsWith(u8, row_text.items, "• Thinking")) try row_text.replaceRange(alloc, 0, "•".len, "*");
-        if (std.mem.startsWith(u8, row_text.items, "* Thinking")) row_text.shrinkRetainingCapacity("* Thinking".len);
+        for ([_][]const u8{ "Working", "Thinking" }) |word| {
+            if (std.mem.startsWith(u8, row_text.items, "  ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.items[0] = '*';
+            if (std.mem.startsWith(u8, row_text.items, "• ") and std.mem.startsWith(u8, row_text.items["• ".len..], word)) try row_text.replaceRange(alloc, 0, "•".len, "*");
+            if (std.mem.startsWith(u8, row_text.items, "* ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.shrinkRetainingCapacity("* ".len + word.len);
+        }
         try out.appendSlice(alloc, row_text.items);
         try out.append(alloc, '\n');
     }
@@ -12121,7 +12632,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const started = try screenRowsForTest(alloc, &app);
     defer alloc.free(started);
     try std.testing.expectEqualStrings(
-        text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Thinking\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
+        text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Working\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
         started,
     );
 }
@@ -17240,6 +17751,122 @@ test "an agent switch no key starts closes help, /effort, and /usage, and each d
     }
 }
 
+/// The footer panels a typed command opens (`render_input.activeCompactCommandMenu`).
+const FooterPanel = enum { status, permissions, statusline, workspace };
+
+fn footerPanelCommand(panel: FooterPanel) []const u8 {
+    return switch (panel) {
+        .status => "/status",
+        .permissions => "/permissions",
+        .statusline => "/statusline",
+        .workspace => "/workspace",
+    };
+}
+
+fn anyFooterPanelOpen(app: *const App) bool {
+    const input = &app.input_runtime;
+    return input.info_panel.active or input.statusline_menu.active or input.workspace_menu.active;
+}
+
+/// Opens `panel` over the draft of an agent on screen, as a shortcut bound to
+/// its command does, then takes that agent off the screen by `path`, which no
+/// key starts. The panel showed that agent's screen, so it closes with it, and
+/// each agent keeps its own draft.
+fn expectNoKeySwitchClosesFooterPanel(path: NoKeySwitch, panel: FooterPanel) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const leaving = if (path == .instance_closed) try addTestInstanceAgent(&app, "second") else try addTestChildAgent(&app, "child-1");
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const input = &app.input_runtime;
+
+    try input.textReplacementState().replace(alloc, "main draft");
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try input.textReplacementState().replace(alloc, "child draft");
+    try app.handleCommand(footerPanelCommand(panel));
+    try std.testing.expect(anyFooterPanelOpen(&app));
+    try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+
+    switch (path) {
+        .show => try App.AgentsAppRuntime.show(&app, null),
+        .subagent_closed => {
+            try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, leaving.id));
+            parent_host.closed_waiting.store(true, .release);
+            app.main_agent.session_persistence.subagent_host = &parent_host;
+            try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+        },
+        .session_switch => _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent),
+        .instance_closed => try App.AgentsAppRuntime.closeInstance(&app, leaving),
+    }
+
+    try std.testing.expect(app.agent_on_screen == null);
+    try std.testing.expect(!anyFooterPanelOpen(&app));
+    try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
+    if (path != .show) return;
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+    try std.testing.expect(!anyFooterPanelOpen(&app));
+}
+
+test "an agent switch no key starts closes /status, /permissions, /statusline, and /workspace, and each draft stays with its own agent" {
+    for (std.enums.values(NoKeySwitch)) |path| {
+        for (std.enums.values(FooterPanel)) |panel| try expectNoKeySwitchClosesFooterPanel(path, panel);
+    }
+}
+
+test "Ctrl+X over a footer panel closes it as before, and the agent list's switch keeps each draft" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(FooterPanel)) |panel| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        // Main comes back before the children are freed, even after a failed
+        // check; a failed show here only follows a check that already failed.
+        defer App.AgentsAppRuntime.show(&app, null) catch {};
+        const child = try addTestChildAgent(&app, "child-1");
+        const input = &app.input_runtime;
+        try App.AgentsAppRuntime.show(&app, child);
+        try input.textReplacementState().replace(alloc, "child draft");
+        try App.AgentsAppRuntime.show(&app, null);
+        try input.textReplacementState().replace(alloc, "main draft");
+        try app.handleCommand(footerPanelCommand(panel));
+        try std.testing.expect(anyFooterPanelOpen(&app));
+
+        // Ctrl+X opens the list in place of the panel (`closeFooterMenus`).
+        try sendTerminalBytes(&app, "\x18");
+        try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expect(!anyFooterPanelOpen(&app));
+        // Down highlights the subagent, which the list shows while it stays open.
+        try sendTerminalBytes(&app, "\x1b[B");
+        try std.testing.expect(app.agent_on_screen == child);
+        try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        // Enter keeps it on screen and closes the list.
+        try sendTerminalBytes(&app, "\r");
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expect(app.agent_on_screen == child);
+        try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+        try App.AgentsAppRuntime.show(&app, null);
+        try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
+        try std.testing.expect(!anyFooterPanelOpen(&app));
+    }
+}
+
 test "a typed query menu's query never becomes the draft when another surface replaces it" {
     const alloc = std.testing.allocator;
     // `dollar_skills` and `pasted_skills` are mention lists: their query is
@@ -18312,6 +18939,635 @@ test "an agent switch closes main's /login sign-in, so the subagent's keys reach
     try expectAgentSwitchClosesAuthField(.sign_in);
 }
 
+/// A masked key field open on main, as `/provider vercel api-key`, `/provider
+/// google api-key`, or a worker's Gemini key prompt over "keep my draft"
+/// leaves it.
+const OpenKeyField = enum {
+    vercel_key,
+    google_key,
+    google_worker_prompt,
+
+    /// The text main's composer holds once the field closes.
+    fn draftAfter(field: OpenKeyField) []const u8 {
+        return if (field == .google_worker_prompt) "keep my draft" else "";
+    }
+
+    fn line(field: OpenKeyField) []const u8 {
+        return if (field == .vercel_key) "/provider vercel api-key " else "/provider google api-key ";
+    }
+};
+
+/// Opens `field` on main with a key typed in it. A worker prompt is the
+/// subagent `worker`'s.
+fn openTestKeyField(app: *App, field: OpenKeyField, worker: *app_agents_runtime.ChildAgent) !void {
+    const alloc = app.alloc;
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    switch (field) {
+        .vercel_key, .google_key => {
+            try app.input_runtime.textReplacementState().replace(alloc, field.line());
+            app.input_runtime.picker.key_field_open = true;
+            if (field == .vercel_key) app.auth.openApiKeyPickerInline(alloc) else app.auth.openGoogleApiKeyPickerInline(alloc);
+        },
+        .google_worker_prompt => {
+            const handlers = app_callbacks.Bindings(App).workerEventHandlers(&worker.agent);
+            try handlers.open_google_api_key_picker(handlers.ctx);
+        },
+    }
+    try sendTerminalBytes(app, "sk-test");
+    try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+}
+
+/// Enter on the field: the entry ends and the key goes to a save worker.
+/// `running` stands for that worker, which writes the profile's key store,
+/// so no test starts it. The line stays to say the key saves.
+fn startTestKeySave(app: *App, line: []const u8) !void {
+    app.auth.cancelInlineApiKeyEntry(app.alloc);
+    app.auth.api_key_save.running = true;
+    try App.AuthAppRuntime.collectApiKeySaveFacts(app, &app.main_agent);
+    try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+}
+
+test "Ctrl+U that removes a /provider key line while the key saves closes the field, and the save's end keeps the /provider or /login command typed after it" {
+    const alloc = std.testing.allocator;
+    for ([_]OpenKeyField{ .vercel_key, .google_key }) |field| {
+        for ([_][]const u8{ "/provider vercel", "/login vercel" }) |typed| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.auth.closePicker(alloc);
+            const worker = try addTestChildAgent(&app, "worker-id");
+            try openTestKeyField(&app, field, worker);
+            try startTestKeySave(&app, field.line());
+
+            try sendTerminalBytes(&app, "\x15");
+            try sendTerminalBytes(&app, typed);
+            try std.testing.expect(!app.input_runtime.picker.key_field_open);
+            try std.testing.expectEqualStrings(typed, app.input_runtime.edit_state.input.items);
+
+            app.auth.api_key_save.running = false;
+            try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+            try std.testing.expectEqualStrings(typed, app.input_runtime.edit_state.input.items);
+            try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+            try std.testing.expectEqualStrings(typed, app.input_runtime.edit_state.input.items);
+        }
+    }
+}
+
+test "Ctrl+C or Ctrl+D on a key field closes it with its line at once, so keys read with it land in the draft" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        for ([_][]const u8{ "\x03XYZ", "\x04XYZ" }) |bytes| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.auth.closePicker(alloc);
+            const worker = try addTestChildAgent(&app, "worker-id");
+            try openTestKeyField(&app, field, worker);
+
+            // One terminal read: no tick runs between the key and the text.
+            try sendTerminalBytes(&app, bytes);
+
+            const want = try std.mem.concat(alloc, u8, &.{ field.draftAfter(), "XYZ" });
+            defer alloc.free(want);
+            try std.testing.expectEqualStrings(want, app.input_runtime.edit_state.input.items);
+            try std.testing.expect(!app.input_runtime.picker.key_field_open);
+            try std.testing.expect(!app.auth.apiKeyEntryActive());
+            try std.testing.expect(app.input_runtime.model_picker_draft == null);
+            try std.testing.expectEqual(@as(usize, 0), app.auth.api_key_input.items.len);
+            try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+            try std.testing.expectEqualStrings(want, app.input_runtime.edit_state.input.items);
+        }
+    }
+}
+
+test "Esc on a key field under a running turn closes the field, as its hint says, and stops no turn" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+        try openTestKeyField(&app, field, worker);
+        // Main's turn runs, as one a subagent's report opened does.
+        app.main_agent.stream.active = true;
+        app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expect(!app.auth.apiKeyEntryActive());
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.main_agent.stream.active);
+        try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
+    }
+}
+
+test "Ctrl+X over a wait card that covers a key field closes the field with its line before the agent list sets the draft aside" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        defer app.auth.closePicker(alloc);
+        const payer = try addTestChildAgent(&app, "payer-id");
+        payer.name = try alloc.dupe(u8, "payer");
+        defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+            agent.approval_prompt.deinit(alloc);
+            agent.question_prompt.deinit(alloc);
+        };
+        try openTestKeyField(&app, field, payer);
+        // The subagent's wait card covers the field, so the field sees none
+        // of the keys.
+        testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+        App.AgentsAppRuntime.lendPrompt(&app);
+        try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+
+        try sendTerminalBytes(&app, "\x18");
+
+        try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expect(!app.auth.pickerView().active);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(field.draftAfter(), app.instances.agents_menu.draft.?.edit.input.items);
+
+        try sendTerminalBytes(&app, "\x18");
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "Ctrl+X while a key saves takes the key line out before the agent list sets the draft aside, so Esc on the list or a switch from it keeps no key line" {
+    const alloc = std.testing.allocator;
+    const Exit = enum { escape, switch_to_reviewer };
+    for (std.enums.values(OpenKeyField)) |field| {
+        for (std.enums.values(Exit)) |exit| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer app.auth.closePicker(alloc);
+            // Main comes back before the children are freed, even after a
+            // failed check; the passing path shows main itself with `try`.
+            defer App.AgentsAppRuntime.show(&app, null) catch {};
+            const reviewer = try addTestChildAgent(&app, "reviewer-id");
+            reviewer.name = try alloc.dupe(u8, "reviewer");
+            try openTestKeyField(&app, field, reviewer);
+            try startTestKeySave(&app, field.line());
+
+            try sendTerminalBytes(&app, "\x18");
+            try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+            try std.testing.expect(!app.input_runtime.picker.key_field_open);
+            try std.testing.expectEqualStrings(field.draftAfter(), app.instances.agents_menu.draft.?.edit.input.items);
+
+            switch (exit) {
+                .escape => {
+                    try sendTerminalBytes(&app, "\x1b[27u");
+                    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+                    try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+                },
+                .switch_to_reviewer => {
+                    try sendTerminalBytes(&app, "\x1b[B\r");
+                    try std.testing.expect(app.agent_on_screen == reviewer);
+                    try std.testing.expectEqualStrings(field.draftAfter(), app.main_screen.draft.edit.input.items);
+                },
+            }
+
+            app.auth.api_key_save.running = false;
+            try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+            try App.AgentsAppRuntime.show(&app, null);
+            try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        }
+    }
+}
+
+test "Esc on the /provider list while a key saves closes the key column with its line, and the save's end changes nothing" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+        try openTestKeyField(&app, field, worker);
+        try startTestKeySave(&app, field.line());
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+
+        app.auth.api_key_save.running = false;
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "an agent switch while a key saves takes the key line out of the leaving draft, and the save's end leaves the arriving composer alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        // Main comes back before the children are freed, even after a failed
+        // check; the passing path shows main itself with `try`.
+        defer App.AgentsAppRuntime.show(&app, null) catch {};
+        const reviewer = try addTestChildAgent(&app, "reviewer-id");
+        reviewer.name = try alloc.dupe(u8, "reviewer");
+        try openTestKeyField(&app, field, reviewer);
+        try startTestKeySave(&app, field.line());
+
+        try App.AgentsAppRuntime.show(&app, reviewer);
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expectEqualStrings(field.draftAfter(), app.main_screen.draft.edit.input.items);
+
+        // The reviewer's own `/provider` command, typed before the save ends.
+        try sendTerminalBytes(&app, "/provider vercel");
+        app.auth.api_key_save.running = false;
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
+
+        try App.AgentsAppRuntime.show(&app, null);
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    }
+}
+
+/// What closes a key field that still takes keys: an agent switch, a picker
+/// that takes the composer, as a wait card's "Change model" opens, or Esc.
+const KeyFieldCloser = enum { agent_switch, picker_replacement, escape };
+
+/// Opens `field` on main with a key typed in it while a prompt waits for the
+/// sign-in, and closes it with `close_by`. The field closes as the sign-in
+/// picker's close does: the waiting prompt is not sent, a switch or a picker
+/// traces `auth picker closed`, and main gets back the draft it had.
+fn expectKeyFieldCloseCancelsWaitingPrompt(field: OpenKeyField, close_by: KeyFieldCloser) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "key-field-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.auth.closePicker(alloc);
+    // Main comes back before the children are freed, even after a failed
+    // check; the passing path shows main itself with `try`.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const reviewer = try addTestChildAgent(&app, "reviewer-id");
+    reviewer.name = try alloc.dupe(u8, "reviewer");
+    try openTestKeyField(&app, field, reviewer);
+    // A prompt sent with no key waits for the sign-in.
+    app.main_agent.submission.pending = .{ .draft = .{ .turn_id = 9, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.main_agent.submission.pending.?.phase = .awaiting_auth;
+    app.main_agent.submission.retry_after_auth = true;
+
+    switch (close_by) {
+        .agent_switch => try App.AgentsAppRuntime.show(&app, reviewer),
+        .picker_replacement => try app.openModelPickerFor(&reviewer.agent),
+        .escape => try sendTerminalBytes(&app, "\x1b[27u"),
+    }
+
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.api_key_input.items.len);
+    try std.testing.expect(!app.main_agent.submission.retry_after_auth);
+    try std.testing.expect(app.main_agent.submission.pending == null);
+    const main_draft = switch (close_by) {
+        .agent_switch => app.main_screen.draft.edit.input.items,
+        .picker_replacement => app.input_runtime.model_picker_draft.?.draft.edit.input.items,
+        .escape => app.input_runtime.edit_state.input.items,
+    };
+    try std.testing.expectEqualStrings(field.draftAfter(), main_draft);
+
+    const trace = try readClosedTrace(alloc, trace_path);
+    defer alloc.free(trace);
+    if (close_by != .escape) try std.testing.expect(std.mem.find(u8, trace, "auth picker closed reason=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "sk-test") == null);
+}
+
+test "an agent switch from a key field that takes keys closes it as the sign-in picker's close, so the prompt that waits for it is not sent" {
+    for (std.enums.values(OpenKeyField)) |field| try expectKeyFieldCloseCancelsWaitingPrompt(field, .agent_switch);
+}
+
+test "a picker that takes the composer from a key field that takes keys closes it as the sign-in picker's close, so the prompt that waits for it is not sent" {
+    for (std.enums.values(OpenKeyField)) |field| try expectKeyFieldCloseCancelsWaitingPrompt(field, .picker_replacement);
+}
+
+test "Esc on a key field that takes keys closes it and drops the prompt that waits for it, and a worker's prompt gives its draft back" {
+    for (std.enums.values(OpenKeyField)) |field| try expectKeyFieldCloseCancelsWaitingPrompt(field, .escape);
+}
+
+test "a failed prompt that lands while a key field takes keys leaves the field open and masked, and waits in the draft a worker's prompt set aside" {
+    const alloc = std.testing.allocator;
+    const Case = struct { field: OpenKeyField, draft: []const u8, after_esc: []const u8 };
+    const cases = [_]Case{
+        .{ .field = .vercel_key, .draft = "keep my draft", .after_esc = "" },
+        .{ .field = .google_key, .draft = "keep my draft", .after_esc = "" },
+        // The person's own draft stays, as a draft typed while the turn
+        // retried does.
+        .{ .field = .google_worker_prompt, .draft = "keep my draft", .after_esc = "keep my draft" },
+        .{ .field = .google_worker_prompt, .draft = "", .after_esc = "failed prompt" },
+    };
+    for (cases) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+        if (case.draft.len > 0) {
+            try openTestKeyField(&app, case.field, worker);
+        } else {
+            // The worker's prompt opened over an empty composer.
+            const handlers = app_callbacks.Bindings(App).workerEventHandlers(&worker.agent);
+            try handlers.open_google_api_key_picker(handlers.ctx);
+            try sendTerminalBytes(&app, "sk-test");
+        }
+        try std.testing.expect(app.auth.apiKeyEntryActive());
+
+        try failPromptOnScreen(&app, "failed prompt");
+
+        try std.testing.expect(app.auth.apiKeyEntryActive());
+        try std.testing.expect(app.input_runtime.picker.key_field_open);
+        try std.testing.expectEqualStrings(case.field.line(), app.input_runtime.edit_state.input.items);
+        // Keys typed after it still go to the masked field.
+        try sendTerminalBytes(&app, "more");
+        try std.testing.expectEqualStrings(case.field.line(), app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, "sk-testmore".len), app.auth.api_key_input.items.len);
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expectEqualStrings(case.after_esc, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+    }
+}
+
+test "prompts a resume restores while a key field takes keys wait for the field to close and then land in main's draft" {
+    const alloc = std.testing.allocator;
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    for (std.enums.values(OpenKeyField)) |field| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var store = try test_session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        const sid = blk: {
+            var model = "test-model".*;
+            const writer = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+                .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+                .language = types.ConversationLanguage.default(),
+                .permission_state = .{},
+            });
+            defer writer.close();
+            try writer.commitTurn(.{ .assistant = .{
+                .user = .{ .text = @constCast("turn one") },
+                .assistant = @constCast("done"),
+            } }, types.ConversationLanguage.default());
+            _ = try writer.recordInputAccepted("restored prompt");
+            break :blk try alloc.dupe(u8, writer.id());
+        };
+        defer alloc.free(sid);
+
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const persistence = &app.main_agent.session_persistence;
+        defer {
+            persistence.pending_input_restore.deinit();
+            if (persistence.v2) |v2| v2.close();
+        }
+        persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
+        try persistence.pending_input_restore.queue(persistence.v2.?.id(), persistence.v2.?.pendingInputsReader());
+        const worker = try addTestChildAgent(&app, "worker-id");
+        try openTestKeyField(&app, field, worker);
+
+        try persistence.pending_input_restore.startQueued();
+        @import("core/app/restore_test_controls.zig").awaitRunning(&persistence.pending_input_restore);
+        try App.SessionAppRuntime.pollPendingInputRestore(&app, app.screenAgent());
+
+        try std.testing.expect(app.auth.apiKeyEntryActive());
+        try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+        try sendTerminalBytes(&app, "more");
+        try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, "sk-testmore".len), app.auth.api_key_input.items.len);
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try App.SessionAppRuntime.pollPendingInputRestore(&app, app.screenAgent());
+        const want = if (field.draftAfter().len > 0) "keep my draft\n\nrestored prompt" else "restored prompt";
+        try std.testing.expectEqualStrings(want, app.input_runtime.edit_state.input.items);
+    }
+}
+
+/// A shell with a width, so a notice wraps and lands in the transcript.
+fn keyFieldClipboardTestShellLayout() @FieldType(@FieldType(App, "shell"), "layout") {
+    return .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+}
+
+/// A clipboard read that ended while `field` took keys went nowhere: the key
+/// line holds only the field's own text, the field stays open and masked,
+/// keys typed after it go to the field, and `notice` says to paste again.
+/// Esc gives back only the draft the field set aside, without the clipboard.
+fn expectKeyFieldKeptOverClipboard(app: *App, field: OpenKeyField, notice: []const u8) !void {
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+    try sendTerminalBytes(app, "more");
+    try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("sk-testmore", app.auth.api_key_input.items);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) != null);
+
+    try sendTerminalBytes(app, "\x1b[27u");
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+}
+
+test "a clipboard image read that ends while a key field takes keys is dropped with a notice and leaves the field and its key alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        app.clipboard_read.loader = .{ .load = loadClipboardPngForTest };
+        defer app.clipboard_read.deinit(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+
+        // `/paste` started the read before the field opened.
+        try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &app.main_agent, .notice));
+        try waitClipboardReadDoneForTest(&app.clipboard_read);
+        try openTestKeyField(&app, field, worker);
+
+        try App.InputAppRuntime.collectClipboardImageFacts(&app);
+
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+    }
+}
+
+test "a terminal clipboard image that arrives while a key field takes keys is dropped with a notice and leaves the field and its key alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var write_buf: [512]u8 = undefined;
+        var write_sink: std.Io.Writer = .fixed(&write_buf);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+        app.terminal.test_write_sink = &write_sink;
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+
+        // Ctrl+V over SSH asked the terminal for the image before the field opened.
+        try App.TerminalClipboardAppRuntime.request(&app);
+        try openTestKeyField(&app, field, worker);
+        deliverTestClipboardPacket(&app, "type=read:status=OK");
+        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+        try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+    }
+}
+
+test "a terminal paste event's text that arrives while a key field takes keys is dropped with a notice and leaves the field and its key alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var write_buf: [512]u8 = undefined;
+        var write_sink: std.Io.Writer = .fixed(&write_buf);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+        app.terminal.test_write_sink = &write_sink;
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+
+        // The paste event came while the composer took text, so fx asked
+        // for the text for the composer; the field opened before it came.
+        deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+        try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try openTestKeyField(&app, field, worker);
+        deliverTestClipboardPacket(&app, "type=read:status=OK");
+        // "clip text"
+        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcCB0ZXh0");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+        try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while the key field is open; paste again");
+    }
+}
+
+test "a bracketed paste into the composer that ends after a worker's Gemini key prompt opened is dropped with a notice and leaves the field alone" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.auth.closePicker(alloc);
+    const worker = try addTestChildAgent(&app, "worker-id");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+
+    // The paste began in the composer; the worker's prompt opened before
+    // its end marker came, in a later read.
+    try sendTerminalBytes(&app, "\x1b[200~clip text");
+    try std.testing.expect(app.input_runtime.paste.owner == .composer);
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&worker.agent);
+    try handlers.open_google_api_key_picker(handlers.ctx);
+    try sendTerminalBytes(&app, "\x1b[201~");
+    try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
+    try std.testing.expect(app.input_runtime.paste.owner == .none);
+
+    try sendTerminalBytes(&app, "sk-test");
+    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while the key field is open; paste again");
+}
+
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {
     const alloc = std.testing.allocator;
     const Menu = enum { info_panel, statusline, workspace };
@@ -18464,11 +19720,12 @@ test "a picker that takes the composer from the agent list over a $ draft leaves
             },
             .google_api_key_prompt => {
                 try std.testing.expect(app.auth.picker_active);
-                // Ctrl+C closes the prompt and its key line, and no `$` list
-                // shows over the composer it leaves.
+                // Ctrl+C closes the prompt and its key line and gives the
+                // draft back, with the `$` list of its own `$` word, as typed.
                 try sendTerminalBytes(&app, "\x03");
                 try std.testing.expect(!app.auth.picker_active);
-                try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+                try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
+                try expectSkillListAt(&app, "use ".len);
             },
         }
     }
@@ -18664,6 +19921,172 @@ test "a failed prompt that closes a model picker over a $ draft gives the draft 
         try std.testing.expect(app.input_runtime.model_picker_draft == null);
         try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
         try expectSkillListAt(&app, if (esc_hid_list) null else "use ".len);
+    }
+}
+
+/// A menu that sets the person's draft aside while it searches with the
+/// composer, and gives the draft back when it closes.
+const DraftAsideMenu = enum { ctrl_p, worker_model_picker, card_model_picker, google_api_key_prompt, skills_command, usage, help, effort, agent_list };
+
+/// How such a menu closes: a key, or an edit that clears a card's picker
+/// query, which the next pass of the event loop settles.
+const DraftAsideExit = enum { escape, ctrl_c, enter, query_cleared };
+
+/// Fails, naming `label`, unless the `$` list shows on screen for the `$`
+/// word that starts at `start`, or shows nowhere when `start` is null.
+fn expectSkillListNamed(app: *App, label: []const u8, start: ?usize) !void {
+    const alloc = std.testing.allocator;
+    const menu = &app.skills.menu;
+    const shown: ?usize = if (menu.active and app.skills.menuVisible(app.input_runtime.edit_state.input.items)) (if (menu.target) |target| target.start else null) else null;
+    const want = try alloc.print("{s}: $ list at {?d}, active={}", .{ label, start, start != null });
+    defer alloc.free(want);
+    const got = try alloc.print("{s}: $ list at {?d}, active={}", .{ label, shown, menu.active });
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+/// Fails, naming `label` and `fact`, unless `holds`.
+fn expectFactNamed(label: []const u8, fact: []const u8, holds: bool) !void {
+    if (holds) return;
+    const alloc = std.testing.allocator;
+    const want = try alloc.print("{s}: {s}", .{ label, fact });
+    defer alloc.free(want);
+    const got = try alloc.print("{s}: not so", .{label});
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+/// Opens `menu` over the draft, as a shortcut bound to its command does
+/// (`runBoundCommand`), which no key reaches while the `$` list shows.
+fn openDraftAsideMenu(app: *App, child: *app_agents_runtime.ChildAgent, menu: DraftAsideMenu, label: []const u8) !void {
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+    switch (menu) {
+        .ctrl_p => try sendTerminalBytes(app, "\x10"),
+        .worker_model_picker => try handlers.open_model_picker(handlers.ctx),
+        .card_model_picker => try app.openModelPickerFor(&child.agent),
+        .google_api_key_prompt => try handlers.open_google_api_key_picker(handlers.ctx),
+        .skills_command => try app.handleCommand("/skills"),
+        .usage => try app.handleCommand("/usage"),
+        .help => try app.handleCommand("/help"),
+        // `/effort`'s menu branch, for a model with effort levels.
+        .effort => {
+            app_commands.Handlers(App).closeFooterMenus(app);
+            try app.input_runtime.openEffortMenu(app.alloc, "openai/gpt-5", .{}, .auto);
+        },
+        .agent_list => try sendTerminalBytes(app, "\x18"),
+    }
+    try expectFactNamed(label, "the menu holds the draft", app.input_runtime.hasStashedDraft() or App.AgentsAppRuntime.menuActive(app));
+    try expectFactNamed(label, "no $ list over the menu", !(app.skills.menu.active and app.skills.menu.origin.isMention()));
+}
+
+fn closeDraftAsideMenu(app: *App, exit: DraftAsideExit) !void {
+    switch (exit) {
+        .escape => try sendTerminalBytes(app, "\x1b[27u"),
+        .ctrl_c => try sendTerminalBytes(app, "\x03"),
+        .enter => try sendTerminalBytes(app, "\r"),
+        .query_cleared => {
+            try sendTerminalBytes(app, "\x15");
+            // What each pass of the event loop does after the keys.
+            App.AgentsAppRuntime.settleModelChoiceTarget(app);
+            app.syncSkillListToGivenBackDraft();
+        },
+    }
+}
+
+/// Every menu over a `$` draft and each way it closes.
+const draft_aside_cases = [_]struct { menu: DraftAsideMenu, exit: DraftAsideExit }{
+    .{ .menu = .ctrl_p, .exit = .escape },
+    .{ .menu = .ctrl_p, .exit = .ctrl_c },
+    .{ .menu = .worker_model_picker, .exit = .escape },
+    .{ .menu = .worker_model_picker, .exit = .ctrl_c },
+    .{ .menu = .card_model_picker, .exit = .escape },
+    .{ .menu = .card_model_picker, .exit = .query_cleared },
+    .{ .menu = .google_api_key_prompt, .exit = .escape },
+    .{ .menu = .google_api_key_prompt, .exit = .ctrl_c },
+    .{ .menu = .skills_command, .exit = .escape },
+    .{ .menu = .usage, .exit = .escape },
+    .{ .menu = .help, .exit = .escape },
+    .{ .menu = .help, .exit = .ctrl_c },
+    .{ .menu = .help, .exit = .enter },
+    .{ .menu = .effort, .exit = .escape },
+    .{ .menu = .agent_list, .exit = .escape },
+};
+
+test "a menu that sets a $ draft aside gives it back with the skill its $ list highlighted" {
+    const alloc = std.testing.allocator;
+    // Every case runs, and the check names each one that lost the highlight.
+    var failed: std.ArrayList(u8) = .empty;
+    defer failed.deinit(alloc);
+    for (draft_aside_cases) |case| {
+        expectGiveBackKeepsSkillHighlight(case.menu, case.exit) catch |err| {
+            if (err != error.TestExpectedEqual) return err;
+            try failed.print(alloc, "{t}/{t} ", .{ case.menu, case.exit });
+        };
+    }
+    try std.testing.expectEqualStrings("", failed.items);
+}
+
+/// Main's `$` list moves its highlight to sk-gamma, `menu` sets the draft
+/// aside and gives it back as `exit` closes it: the list shows sk-gamma again.
+fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit) !void {
+    // Ctrl+P does not open over a `$` list on screen
+    // (`modelPickerShortcutBlockReason`).
+    if (menu == .ctrl_p) return;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.deinit();
+    const child = try addTestChildAgent(&app, "child-id");
+    child.name = try alloc.dupe(u8, "child");
+    app.skills.items = @constCast(&sk_skills);
+    defer app.skills.items = &.{};
+    const label = try alloc.print("{t} closed by {t}", .{ menu, exit });
+    defer alloc.free(label);
+
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed(label, "moved to", "sk-gamma", shownSkillHighlight(&app));
+    try openDraftAsideMenu(&app, child, menu, label);
+    try closeDraftAsideMenu(&app, exit);
+    try expectTextNamed(label, "composer", "use $sk", app.input_runtime.edit_state.input.items);
+    try expectTextNamed(label, "given back", "sk-gamma", shownSkillHighlight(&app));
+}
+
+test "every menu that sets a $ draft aside gives it back with the $ list the typed draft shows" {
+    const alloc = std.testing.allocator;
+    for (draft_aside_cases) |case| {
+        for ([_]bool{ false, true }) |esc_hid_list| {
+            // Ctrl+P does not open over a `$` list on screen
+            // (`modelPickerShortcutBlockReason`).
+            if (case.menu == .ctrl_p and !esc_hid_list) continue;
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.deinit();
+            const child = try addTestChildAgent(&app, "child-id");
+            child.name = try alloc.dupe(u8, "child");
+            app.skills.items = @constCast(&demo_skills);
+            defer app.skills.items = &.{};
+            const label = try alloc.print("{t} closed by {t}, Esc hid the list first: {}", .{ case.menu, case.exit, esc_hid_list });
+            defer alloc.free(label);
+
+            try sendTerminalBytes(&app, "use $de");
+            try expectSkillListNamed(&app, label, "use ".len);
+            if (esc_hid_list) {
+                try sendTerminalBytes(&app, "\x1b[27u");
+                try expectSkillListNamed(&app, label, null);
+            }
+
+            try openDraftAsideMenu(&app, child, case.menu, label);
+            try closeDraftAsideMenu(&app, case.exit);
+
+            const want_composer = try alloc.print("{s}: composer \"use $de\", draft set aside false", .{label});
+            defer alloc.free(want_composer);
+            const got_composer = try alloc.print("{s}: composer \"{s}\", draft set aside {}", .{ label, app.input_runtime.edit_state.input.items, app.input_runtime.hasStashedDraft() });
+            defer alloc.free(got_composer);
+            try std.testing.expectEqualStrings(want_composer, got_composer);
+            try expectSkillListNamed(&app, label, if (esc_hid_list) null else "use ".len);
+        }
     }
 }
 

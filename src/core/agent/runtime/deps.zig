@@ -109,6 +109,17 @@ pub const LiveToolAuthorityProvider = struct {
         []const u8,
         tool_dispatch.PermissionTargetKind,
     ) anyerror!ResolvedLiveToolAuthority,
+    /// The child's permission mode as its tool calls resolve it now, for what
+    /// its hooks report. Null leaves the host's root mode in its place.
+    permission_mode_fn: ?*const fn (*anyopaque, Allocator) anyerror!PermissionMode = null,
+
+    /// The child's live permission mode, or null when the provider cannot say.
+    /// Only hooks read it, so a lookup that fails reports like a host without
+    /// one instead of failing the turn.
+    pub fn livePermissionMode(self: LiveToolAuthorityProvider, alloc: Allocator) ?PermissionMode {
+        const permission_mode = self.permission_mode_fn orelse return null;
+        return permission_mode(self.context, alloc) catch null;
+    }
 
     pub fn resolve(
         self: LiveToolAuthorityProvider,
@@ -361,6 +372,10 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// The names of the MCP tool `call` runs, directly or through a toolbox
+    /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
+    /// null for any other call. A host with no MCP leaves it null.
+    mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,

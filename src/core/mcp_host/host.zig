@@ -65,6 +65,10 @@ pub const LoadFn = *const fn (
     extras: Extras,
 ) anyerror!?*Host;
 
+/// The names of the trusted servers a workspace configures, read from their
+/// files without starting any. Each name and the slice are owned by `gpa`.
+pub const ServerNamesFn = *const fn (gpa: Allocator, workspace_root: []const u8) anyerror![][]u8;
+
 /// Test only: `destroy` of `host` waits on `release` after its runtime is torn down and before it frees the host, and
 /// sets `reached` when it gets there. It sets `done` as its last step, so a test that owns the hold can wait for the
 /// destroying thread to stop using it.
@@ -116,7 +120,8 @@ pub const Host = struct {
         return h;
     }
 
-    /// Stops every server and frees the host. A retired host counts as gone only once it is freed, so a caller that
+    /// Stops every server and frees the host. A retired host's servers count as gone once they stop, so other hosts
+    /// start theirs while its store cleanups still run; the host counts as gone only once it is freed, so a caller that
     /// waits for the retired hosts (`waitRetired`) never sees one whose memory is still allocated.
     pub fn destroy(h: *Host) void {
         const gpa = h.gpa;
@@ -129,7 +134,7 @@ pub const Host = struct {
             d.release.waitUncancelable(d.io);
         }
         gpa.destroy(h);
-        if (was_retired) runtime_mod.retireEnded();
+        if (was_retired) runtime_mod.retiredHostFreed();
         if (hold) |d| d.done.set(d.io);
     }
 

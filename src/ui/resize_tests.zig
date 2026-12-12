@@ -3657,7 +3657,7 @@ test "thinking shimmer reserves assistant-gap rows and clears back to stable foo
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
     const footer_thinking = try findFirstDividerRowAfter(&h, 1);
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try std.testing.expect(footer_thinking > footer_idle);
     try expectExactlyOneBlankRowBetween(&h, thinking_row, footer_thinking);
 
@@ -3693,7 +3693,7 @@ test "completed presentation tail keeps activity slot until turn summary" {
     try h.flush();
 
     const user_row = try findRowContaining(&h, "explain the renderer");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try expectOnlyBlankRowsBetween(&h, user_row, thinking_row);
     const footer_during_thinking = try findFirstDividerRowAfter(&h, thinking_row);
     try expectExactlyOneBlankRowBetween(&h, thinking_row, footer_during_thinking);
@@ -3707,7 +3707,7 @@ test "completed presentation tail keeps activity slot until turn summary" {
     try h.flush();
 
     const assistant_row = try findRowContaining(&h, "assistant starts here");
-    try expectGridNotContains(&h, "Thinking");
+    try expectGridNotContains(&h, "Working");
     try expectGridContains(&h, "• Generating (4s) (↑200 ↓118)");
     const generating_row = try findRowContaining(&h, "• Generating (4s) (↑200 ↓118)");
     try expectOnlyBlankRowsBetween(&h, assistant_row, generating_row);
@@ -3729,7 +3729,7 @@ test "completed presentation tail keeps activity slot until turn summary" {
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
 
-    try expectGridNotContains(&h, "Thinking");
+    try expectGridNotContains(&h, "Working");
     try expectGridNotContains(&h, "Generating");
     const summary_row = try findRowContaining(&h, "  4s (↑200 ↓118)");
     const footer_after_summary = try findFirstDividerRowAfter(&h, summary_row);
@@ -3756,7 +3756,7 @@ test "thinking shimmer keeps a gap after completed tool status" {
     try h.flush();
 
     const status_row = try findRowContaining(&h, "Listed src");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try expectExactlyOneBlankRowBetween(&h, status_row, thinking_row);
 }
 
@@ -3781,7 +3781,7 @@ test "active tool status stays above the thinking slot" {
     try h.flush();
 
     const status_row = try findRowContaining(&h, "Running read_file");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try std.testing.expect(status_row < thinking_row);
     try expectExactlyOneBlankRowBetween(&h, status_row, thinking_row);
     const footer_row = try findFirstDividerRowAfter(&h, thinking_row);
@@ -3829,7 +3829,7 @@ test "assistant paragraph replaces thinking gap after completed tool status" {
     try h.flush();
 
     const status_row = try findRowContaining(&h, "Inspected file");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try expectExactlyOneBlankRowBetween(&h, status_row, thinking_row);
 
     _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, "\nassistant paragraph after inspect");
@@ -3843,7 +3843,7 @@ test "assistant paragraph replaces thinking gap after completed tool status" {
     const status_after = try findRowContaining(&h, "Inspected file");
     const assistant_row = try findRowContaining(&h, "assistant paragraph after inspect");
     try expectExactlyOneBlankRowBetween(&h, status_after, assistant_row);
-    try expectGridNotContains(&h, "Thinking");
+    try expectGridNotContains(&h, "Working");
 }
 
 test "assistant paragraph and next tool keep one gap after inspected tool" {
@@ -3866,7 +3866,7 @@ test "assistant paragraph and next tool keep one gap after inspected tool" {
     try h.flush();
 
     const inspected_row = try findRowContaining(&h, "Inspected file");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try expectExactlyOneBlankRowBetween(&h, inspected_row, thinking_row);
 
     _ = try h.shell.streamAssistantChunk(
@@ -3891,7 +3891,7 @@ test "assistant paragraph and next tool keep one gap after inspected tool" {
     // The group's only row is its header, one blank row after the paragraph.
     try expectRowTrimmedEquals(&h, assistant_row + 4, "● Creating project");
     try std.testing.expectEqual(assistant_row + 4, creating_row);
-    try expectGridNotContains(&h, "Thinking");
+    try expectGridNotContains(&h, "Working");
 }
 
 test "thinking shimmer keeps a gap after assistant text" {
@@ -3916,7 +3916,7 @@ test "thinking shimmer keeps a gap after assistant text" {
     try h.flush();
 
     const assistant_row = try findRowContaining(&h, "assistant text");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try expectExactlyOneBlankRowBetween(&h, assistant_row, thinking_row);
 }
 
@@ -3949,7 +3949,7 @@ test "thinking shimmer appears after bottom assistant text ending mid-row" {
     try h.flush();
 
     const final_row = try findRowContaining(&h, "final assistant tail");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try expectOnlyBlankRowsBetween(&h, final_row, thinking_row);
     const footer_row = try findFirstDividerRowAfter(&h, thinking_row);
     try expectExactlyOneBlankRowBetween(&h, thinking_row, footer_row);
@@ -3983,7 +3983,7 @@ test "thinking shimmer does not erase user row reclaimed from stale footer" {
 
     const user_row_after = try findRowContaining(&h, "stale footer row repro");
     try std.testing.expectEqual(user_row_before, user_row_after);
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try std.testing.expect(thinking_row > user_row_after);
 }
 
@@ -4018,7 +4018,7 @@ test "thinking shimmer reserves space when submitted user card ends at viewport 
     try h.flush();
 
     const user_row_after = try findRowContaining(&h, "bottom prompt");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try std.testing.expectEqual(user_row_after + 2, thinking_row);
     try expectRowEmpty(&h, user_row_after + 1);
 }
@@ -4465,18 +4465,22 @@ fn streamedReplyGrid(alloc: Allocator, reply: []const u8, cut: usize, cols: u16)
 // later piece of the stream than it.
 test "an assistant row with one column for text draws a wide character's marks with its ?, in one piece or cut after it" {
     const alloc = std.testing.allocator;
-    for ([_]usize{ 1, 30 }) |mark_count| {
+    // FXC-3789: a tab between the character and its marks moves no column
+    // there, so the marks go with the `?` too.
+    for ([_][]const u8{ "", "\t" }) |tab| for ([_]usize{ 1, 30 }) |mark_count| {
         var reply: std.ArrayList(u8) = .empty;
         defer reply.deinit(alloc);
         try reply.appendSlice(alloc, "\u{65e5}");
+        try reply.appendSlice(alloc, tab);
         for (0..mark_count) |_| try reply.appendSlice(alloc, "\u{301}");
         try reply.appendSlice(alloc, "e\u{301}\n");
         const after_character = "\u{65e5}".len;
-        const cuts = [_]usize{ after_character, after_character + "\u{301}".len * (mark_count / 2) };
+        const after_tab = after_character + tab.len;
+        const cuts = [_]usize{ after_character, after_tab, after_tab + "\u{301}".len * (mark_count / 2) };
 
         var cols: u16 = 1;
         while (cols <= 3) : (cols += 1) {
-            errdefer std.debug.print("{d} marks at {d} columns\n", .{ mark_count, cols });
+            errdefer std.debug.print("{d} marks at {d} columns, tab {}\n", .{ mark_count, cols, tab.len > 0 });
             const whole = try streamedReplyGrid(alloc, reply.items, reply.items.len, cols);
             defer alloc.free(whole);
             try std.testing.expect(std.mem.find(u8, whole, "?") != null);
@@ -4488,7 +4492,7 @@ test "an assistant row with one column for text draws a wide character's marks w
                 try std.testing.expectEqualStrings(whole, streamed);
             }
         }
-    }
+    };
 }
 
 test "a diff with a wide character in Ctrl+O survives a resize to one column" {
@@ -4593,10 +4597,12 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\x1b[1\tmK", .drawn = "\\x1b[1 mK" },
         .{ .cell = "\x1b[1\x07mK", .drawn = "\\x1b[1\\x07mK" },
         .{ .cell = "\x1b[1\x1bmK", .drawn = "\\x1b[1\\x1bmK" },
+        .{ .cell = "\x1b[1\x7fmK", .drawn = "\\x1b[1\\x7fmK" },
         .{ .cell = "\x1b]8;;https://a\rb\x07K", .drawn = "\\x1b]8;;https://a\\x0db\\x07K" },
         .{ .cell = "\x1b]8;;https://a\tb\x1b\\K", .drawn = "\\x1b]8;;https://a b\\x1b\\K" },
         .{ .cell = "\x1b]8;;https://a\x1bcb\x07K", .drawn = "\\x1b]8;;https://a\\x1bcb\\x07K" },
         .{ .cell = "\x1b]8;;https://a\x00b\x1b\\K", .drawn = "\\x1b]8;;https://a\\x00b\\x1b\\K" },
+        .{ .cell = "\x1b]8;;https://a\x7fb\x1b\\K", .drawn = "\\x1b]8;;https://a\\x7fb\\x1b\\K" },
         .{ .cell = "\x1b[1\u{85}mK", .drawn = "\\x1b[1\\u{0085}mK" },
         .{ .cell = "\x1b[1\u{e4}mK", .drawn = "\\x1b[1\u{e4}mK" },
         .{ .cell = "\x1b]8;;https://a\u{9b}b\x1b\\K", .drawn = "\\x1b]8;;https://a\\u{009b}b\\x1b\\K" },
@@ -5697,7 +5703,7 @@ test "long live command output keeps running tool visible with stable footer" {
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
 
-    try expectGridContains(&h, "Thinking");
+    try expectGridContains(&h, "Working");
     try expectGridOccurrenceCount(&h, "Running python stream", 1);
     _ = try findRowContaining(&h, "Running python stream");
     try expectGridNotContains(&h, "line-2");
@@ -5713,7 +5719,7 @@ test "long live command output keeps running tool visible with stable footer" {
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
 
-    try expectGridContains(&h, "Thinking");
+    try expectGridContains(&h, "Working");
     try expectGridOccurrenceCount(&h, "Running python stream", 1);
     const footer_after_second_batch = try findFirstDividerRowAfter(&h, 1);
     try std.testing.expectEqual(footer_after_first_batch, footer_after_second_batch);
@@ -5758,10 +5764,10 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
 
-    try expectGridOccurrenceCount(&h, "Thinking", 1);
+    try expectGridOccurrenceCount(&h, "Working", 1);
     try expectGridOccurrenceCount(&h, "Resize activity active", 1);
     const status_row = try findRowContaining(&h, "Resize activity active");
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     try std.testing.expect(status_row < thinking_row);
     try expectGridNotContains(&h, "resize-line-2");
     try std.testing.expect(h.shell.shimmer_active);
@@ -5773,10 +5779,10 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try h.flush();
 
     const resized_status_row = try findRowContaining(&h, "Resize activity active");
-    const resized_thinking_row = try findRowContaining(&h, "Thinking");
+    const resized_thinking_row = try findRowContaining(&h, "Working");
     try std.testing.expect(resized_status_row < resized_thinking_row);
     try expectGridNotContains(&h, "resize-line-1");
-    try expectGridOccurrenceCount(&h, "Thinking", 1);
+    try expectGridOccurrenceCount(&h, "Working", 1);
     try expectGridOccurrenceCount(&h, "Resize activity active", 1);
     try std.testing.expect(h.shell.shimmer_active);
     try std.testing.expect(!h.shell.shimmer_is_overlay);
@@ -6057,7 +6063,7 @@ test "render engine preserves transcript footer activity behavior" {
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    const thinking_row = try findRowContaining(&h, "Thinking");
+    const thinking_row = try findRowContaining(&h, "Working");
     const thinking_footer_row = try findFirstDividerRowAfter(&h, thinking_row);
     try std.testing.expect(expected_thinking_footer_delta > 0);
     try std.testing.expectEqual(idle_footer_row + expected_thinking_footer_delta, thinking_footer_row);
@@ -6067,7 +6073,7 @@ test "render engine preserves transcript footer activity behavior" {
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridNotContains(&h, "Thinking");
+    try expectGridNotContains(&h, "Working");
     const restored_footer_row = try findFirstDividerRowAfter(&h, subagent_row);
     try std.testing.expectEqual(idle_footer_row, restored_footer_row);
 
@@ -6412,7 +6418,7 @@ test "long context notice survives full transcript growth and later compact resi
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridContains(&h, "Thinking");
+    try expectGridContains(&h, "Working");
 
     try std.testing.expect(try h.shell.setTranscriptPresentationDepth(alloc, .inline_mode));
     try h.shell.writeTranscriptClassified(
@@ -8629,7 +8635,7 @@ test "compact command completion keeps restored history footer stable" {
     try h.flush();
 
     const running_row = try findRowContaining(&h, "Running sleep 5");
-    const running_thinking_row = try findRowContaining(&h, "Thinking");
+    const running_thinking_row = try findRowContaining(&h, "Working");
     const running_footer_row = try findFirstDividerRowAfter(&h, running_thinking_row);
     try std.testing.expect(h.shell.transcriptCommitDiagnostic().visual_offset > 0);
     try expectExactlyOneBlankRowBetween(&h, running_row, running_thinking_row);
@@ -8645,7 +8651,7 @@ test "compact command completion keeps restored history footer stable" {
     try h.flush();
 
     const completed_row = try findRowContaining(&h, "Ran sleep 5");
-    const completed_thinking_row = try findRowContaining(&h, "Thinking");
+    const completed_thinking_row = try findRowContaining(&h, "Working");
     const completed_footer_row = try findFirstDividerRowAfter(&h, completed_thinking_row);
     try std.testing.expectEqual(running_row, completed_row);
     try std.testing.expectEqual(running_thinking_row, completed_thinking_row);
@@ -10480,7 +10486,7 @@ test "fresh session publishes the last visible transcript rows before clearing" 
     try expectGridContains(&h, "agent_step_limit=0");
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") == null);
 
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") != null);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "Commands 1") == null);
@@ -10514,7 +10520,7 @@ test "fresh session scrollback handoff releases pre-fx rows before the transcrip
     try expectGridContains(&h, "pre-fx first");
     try expectGridContains(&h, "owned last");
 
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "pre-fx first") != null);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "owned last") != null);
@@ -10534,7 +10540,7 @@ test "fresh session handoff waits for an admitted resize" {
     h.shell.render_requests.observeResizeSignal(100, 100);
     try std.testing.expectError(
         error.SessionScrollbackHandoffUnavailable,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try std.testing.expectEqual(before, try h.file.length(io_mod.getIo()));
     try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old session visible") != null);
@@ -10575,7 +10581,7 @@ test "partial fresh session scrollback handoff does not duplicate committed rows
     h.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PartialSink.write };
     try std.testing.expectError(
         error.SessionScrollbackHandoffIncomplete,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "old first"));
@@ -10583,7 +10589,7 @@ test "partial fresh session scrollback handoff does not duplicate committed rows
 
     try std.testing.expect(h.shell.sessionScrollbackHandoffPending());
     h.shell.test_frame_sink = null;
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "old first"));
@@ -10627,7 +10633,7 @@ test "a handoff that gives way after pushing rows leaves each row once in scroll
     h.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PartialSink.write };
     try std.testing.expectError(
         error.SessionScrollbackHandoffIncomplete,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     h.shell.test_frame_sink = null;
     try capturePhysicalFrame(&h, &probe);
@@ -10654,7 +10660,7 @@ test "a handoff that gives way after pushing rows leaves each row once in scroll
     try h.flush();
 
     // Once the agent is idle, the switch hands every row off again.
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
     for ([_][]const u8{ "old first", "old second", "old third", "turn output" }) |row| {
@@ -10680,7 +10686,7 @@ test "resizing after a partial session handoff cancels without clearing transcri
     h.shell.layout.cols = 39;
     try std.testing.expectError(
         error.SessionScrollbackHandoffGeometryChanged,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     h.shell.cancelSessionScrollbackHandoff("geometry_changed");
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
@@ -10706,7 +10712,7 @@ test "failed fresh session scrollback handoff keeps the old transcript" {
     h.shell.test_frame_sink = .{ .ctx = &sink_context, .write_frame = FailSink.write };
     try std.testing.expectError(
         error.TerminalSyncRecoveryFailed,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old transcript still owned") != null);
     try std.testing.expectEqual(@as(usize, 1), h.shell.notebook.entries.items.len);
@@ -14128,6 +14134,16 @@ const TornTopSink = struct {
     torn: bool,
     take: usize,
     writes: usize = 0,
+    /// The shadow when the frame's first write came, and that shadow fed
+    /// every byte of the frame: what the area's top row held before the
+    /// frame, and what the whole frame writes there (`deferredCutTop`).
+    before: ?vt_emulator.Grid = null,
+    painted: ?vt_emulator.Grid = null,
+
+    fn deinit(self: *TornTopSink) void {
+        if (self.before) |*grid| grid.deinit();
+        if (self.painted) |*grid| grid.deinit();
+    }
 
     fn sink(self: *TornTopSink) vt_emulator_frame_sink {
         return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = oweBytes };
@@ -14143,6 +14159,11 @@ const TornTopSink = struct {
         self.writes += 1;
         var taken = bytes.len;
         if (self.writes == 1) {
+            if (self.shell.shadow_vt) |shadow| {
+                self.before = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.painted = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.painted.?.feed(bytes) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+            }
             taken = @min(self.take, bytes.len);
             if (self.torn) {
                 var move_buf: [16]u8 = undefined;
@@ -14201,10 +14222,18 @@ test "a resumed fill whose deferred frames are cut inside the area's top row, th
             drafted = false;
         }
         var cut = TornTopSink{ .file = h.file, .shell = &h.shell, .top = h.shell.committed_frame_layout.transcript_area.top, .torn = tearing, .take = 3000 };
+        defer cut.deinit();
         h.shell.test_frame_sink = cut.sink();
         defer h.shell.test_frame_sink = null;
         try fillFrame(&h, &screen, &input, &approval);
-        if (deferredCutTop(h.last_frame.cut, h.shell.committed_frame_layout.transcript_area.top) == .top_row_torn) {
+        const torn = if (cut.before) |*before| deferredCutTop(
+            h.last_frame.cut,
+            h.shell.shadow_vt orelse return error.TestNoShadow,
+            before,
+            &cut.painted.?,
+            h.shell.committed_frame_layout.transcript_area.top,
+        ) == .top_row_torn else false;
+        if (torn) {
             torn_cuts += 1;
             if (try recoveryRunProven(&h) == 0) torn_unknown += 1;
         }
@@ -14703,8 +14732,8 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
     const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expect(h.last_frame.document_append_clear_rows != null);
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
-    try std.testing.expect(frame_cut.band_kept_by_paint);
-    try std.testing.expectEqual(top + 1, frame_cut.first_row_off_frame);
+    // The shadow proves the blank top row and no row under it.
+    try std.testing.expectEqual(@as(u16, 1), try recoveryRunProven(&h));
     try std.testing.expect(try fillRowBlank(&screen, top));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
@@ -14795,13 +14824,10 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     // them, so the endpoint is the view's end, not the old notice's end.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 56);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
-    try std.testing.expect(!frame_cut.band_kept_by_paint);
-    try std.testing.expectEqual(top + 2, frame_cut.first_row_off_frame);
     // The shadow proves the view's two rows, so the next append starts
-    // under them, at the first row off the frame.
-    try std.testing.expectEqual(frame_cut.first_row_off_frame, top + try recoveryRunProven(&h));
+    // under them.
+    try std.testing.expectEqual(@as(u16, 2), try recoveryRunProven(&h));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
@@ -15402,11 +15428,13 @@ test "a deferred frame cut anywhere in its paint, after the area grows back and 
     // (FXC-3312): before its paint, in its paint before it changed the
     // area's top row, inside that row after the paint changed it (the row is
     // then part old row, part view), and below it.
+    var painted = try deferredFramePainted(std.testing.allocator);
+    defer painted.deinit();
     var seen: std.EnumSet(DeferredCutTop) = .empty;
     var accept: usize = 0;
     while (accept <= 400) : (accept += 1) {
         errdefer std.debug.print("deferred frame cut after {d} bytes\n", .{accept});
-        seen.insert(try expectDeferredCutLandsRows(accept));
+        seen.insert(try expectDeferredCutLandsRows(accept, &painted));
     }
     try std.testing.expect(seen.eql(.full));
 }
@@ -15424,15 +15452,56 @@ fn recoveryRunProven(h: *Harness) !u16 {
 /// Where a cut deferred frame's bytes stopped, as the area's top row shows.
 const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, whole };
 
-fn deferredCutTop(frame_cut: ?render_engine.terminal_diff.FrameCut, area_top: u16) DeferredCutTop {
+/// Reads the area's top row in the shadow after the frame: the row the
+/// whole frame writes there (`painted`), the row the shadow held before the
+/// frame (`before`), or neither.
+fn deferredCutTop(
+    frame_cut: ?render_engine.terminal_diff.FrameCut,
+    shadow: *const vt_emulator.Grid,
+    before: *const vt_emulator.Grid,
+    painted: *const vt_emulator.Grid,
+    area_top: u16,
+) DeferredCutTop {
     const cut = frame_cut orelse return .whole;
     if (cut.phase != .paint) return .before_paint;
-    if (cut.first_row_off_frame > area_top) return .top_row_painted;
-    if (cut.band_kept_by_paint) return .top_row_unpainted;
+    if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, painted.*, area_top)) return .top_row_painted;
+    if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, before.*, area_top)) return .top_row_unpainted;
     return .top_row_torn;
 }
 
-fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
+/// Lands items 0 to 7, the last through a frame the terminal took none of,
+/// then types a draft that makes the area a row shorter: the next frame is
+/// the deferred one.
+fn setUpDeferredCut(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    try h.shell.initViewport(&h.metrics, 1);
+    try landItemsThroughFx(h, screen, input, approval);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "item 7\n", .unknown_raw);
+    var cut_init = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
+    h.shell.test_frame_sink = cut_init.sink();
+    try fillFrame(h, screen, input, approval);
+    h.shell.test_frame_sink = null;
+    for (0..60) |_| try input.insertionState().insertByte(h.alloc, 'k');
+}
+
+/// The shadow after the deferred frame of `setUpDeferredCut` when the
+/// terminal takes all of it. The caller owns the grid.
+fn deferredFramePainted(alloc: Allocator) !vt_emulator.Grid {
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try setUpDeferredCut(&h, &screen, &input, &approval);
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.cut != null) return error.TestDeferredFrameCut;
+    const shadow = h.shell.shadow_vt orelse return error.TestNoShadow;
+    return shadow.duplicate(alloc);
+}
+
+fn expectDeferredCutLandsRows(accept: usize, painted: *const vt_emulator.Grid) !DeferredCutTop {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -15442,16 +15511,10 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    try h.shell.initViewport(&h.metrics, 1);
-    try landItemsThroughFx(&h, &screen, &input, &approval);
-    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 7\n", .unknown_raw);
-    var cut_init = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
-    h.shell.test_frame_sink = cut_init.sink();
-    try fillFrame(&h, &screen, &input, &approval);
-    h.shell.test_frame_sink = null;
-
     // A draft makes the area a row shorter, and the deferred frame is cut.
-    for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
+    try setUpDeferredCut(&h, &screen, &input, &approval);
+    var before = try (h.shell.shadow_vt orelse return error.TestNoShadow).duplicate(alloc);
+    defer before.deinit();
     var cut_defer = PartialFrameSink{ .file = h.file, .accept = accept, .shell = &h.shell };
     h.shell.test_frame_sink = cut_defer.sink();
     try fillFrame(&h, &screen, &input, &approval);
@@ -15460,7 +15523,7 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     // The screen's top row stays the progress's next row until the paint
     // changes it, and no row is known there once it is half painted.
     const area_top = h.shell.committed_frame_layout.transcript_area.top;
-    const top = deferredCutTop(h.last_frame.cut, area_top);
+    const top = deferredCutTop(h.last_frame.cut, h.shell.shadow_vt orelse return error.TestNoShadow, &before, painted, area_top);
     switch (top) {
         .before_paint, .top_row_unpainted => try std.testing.expect(try recoveryRunProven(&h) > 0),
         .top_row_torn => try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h)),
@@ -15500,9 +15563,11 @@ test "the resumed fill's busy-frame law catches frames that change the screen bu
 test "a recovery that would scroll more rows than the flow has after its progress fails the frame" {
     // The planted bug plans one row more than the flow has after the
     // progress, which would push a row of no flow row into scrollback.
+    var painted = try deferredFramePainted(std.testing.allocator);
+    defer painted.deinit();
     screen_proof.test_plant_follows = .scroll_past_flow;
     defer screen_proof.test_plant_follows = .none;
-    try std.testing.expectError(error.FrameScrollPastFlow, expectDeferredCutLandsRows(0));
+    try std.testing.expectError(error.FrameScrollPastFlow, expectDeferredCutLandsRows(0, &painted));
 }
 
 test "the resumed fill's laws catch a screen proof that trusts every row" {
@@ -15858,4 +15923,201 @@ test "a taller footer that replays rows owed behind the view, cut on a busy term
 
 test "a taller footer that replays rows owed behind the view, cut on a busy terminal, then live rows, keeps every row once" {
     try expectFooterReplayBehindViewKeepsRows(.scrollback);
+}
+
+/// How a chain ends after its steps, on an idle terminal: with live rows
+/// only, or with live rows and then a taller footer.
+const ResetChainEnd = enum { live_rows, live_rows_then_taller_footer };
+
+/// Lands the live rows on an idle terminal, as the chains in this file end,
+/// then frames until every row is written, and checks that scrollback and
+/// the screen hold every row of the store once, in order. With
+/// `.live_rows_then_taller_footer`, a two-row draft then makes the footer
+/// taller, which asks for rows the history still owes.
+fn settleResetChain(run: *BusyTerminalRun, notice: u32, end: ResetChainEnd) !void {
+    const h = run.h;
+    run.busy = null;
+    try run.clearFooter();
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, h.alloc, notice, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+    try run.frame();
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |live| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, live, .unknown_raw);
+        try run.frame();
+    }
+    var frames: usize = 0;
+    while (!try fillWritten(h) or h.shell.hasOwedBytes()) : (frames += 1) {
+        if (frames >= 60) {
+            const d = h.shell.transcriptCommitDiagnostic();
+            std.debug.print("never written: state {t} view {d} history {d} catch-up {}\n", .{ d.state, d.visual_offset, d.history_visual_offset, h.shell.historyCatchupPending() });
+            // A taller footer then asks for the rows the history owes; the
+            // scrollback check below says whether they are written twice.
+            if (end == .live_rows_then_taller_footer) break;
+            return error.TestOwedRowsNeverWritten;
+        }
+        try h.shell.drainOwedBytes(&h.metrics);
+        try run.frame();
+    }
+    if (end == .live_rows_then_taller_footer) {
+        try run.growFooter(2 * @as(usize, h.shell.layout.cols));
+        for (0..8) |_| try run.frame();
+        const d = h.shell.transcriptCommitDiagnostic();
+        std.debug.print("after the taller footer: state {t} view {d} history {d} catch-up {}\n", .{ d.state, d.visual_offset, d.history_visual_offset, h.shell.historyCatchupPending() });
+    }
+    try capturePhysicalFrameInto(h, run.screen);
+    try expectFillScrollbackIsStore(h, run.screen, &.{});
+}
+
+/// A run's terminal, screen, input and notice, as the reset chains start
+/// them: a pinned three-row notice, then six rows on a 40x12 terminal.
+const ResetChain = struct {
+    h: Harness,
+    screen: FillScrollback,
+    input: InputRuntime = .{},
+    approval: approval_prompt.ApprovalPrompt = .{},
+
+    fn deinit(self: *ResetChain) void {
+        self.approval.deinit(self.h.alloc);
+        self.input.deinit(self.h.alloc);
+        self.screen.deinit();
+        self.h.deinit();
+    }
+
+    fn start(self: *ResetChain, letters: [6]usize) !struct { BusyTerminalRun, u32 } {
+        try self.h.shell.initViewport(&self.h.metrics, 1);
+        var run = BusyTerminalRun{ .h = &self.h, .screen = &self.screen, .input = &self.input, .approval = &self.approval, .tty = .{ .file = self.h.file, .budget = 0 } };
+        const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&self.h.shell, self.h.alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+        for (letters, 0..) |n, i| {
+            try run.row(n);
+            if (i % 2 == 1) try run.frame();
+        }
+        for (0..3) |_| try run.frame();
+        return .{ run, notice };
+    }
+};
+
+/// Footer clears during a recovery on a terminal that takes 1 byte a write:
+/// the composer floats over an empty bottom row, so fx resets the terminal,
+/// and the reset frames get no byte until the terminal is idle.
+fn expectFooterCloseResetsOnBusyTerminalKeepRows(end: ResetChainEnd) !void {
+    var chain = ResetChain{ .h = try Harness.init(std.testing.allocator, 40, 12, 4), .screen = try FillScrollback.init(40, 12) };
+    defer chain.deinit();
+    var run, const notice = try chain.start(.{ 0, 96, 0, 0, 39, 0 });
+    defer chain.h.shell.test_tty = null;
+    try run.clearFooter();
+    run.busy = 1;
+    try run.clearFooter();
+    try run.cutFrame(&.{ 93, 46 }, 696, true);
+    try run.growFooter(80);
+    try run.clearFooter();
+    try run.clearFooter();
+    try run.clearFooter();
+    for (0..3) |_| try run.row(0);
+    try run.frame();
+    run.busy = 7;
+    for (0..4) |_| try run.row(0);
+    try run.frame();
+    try settleResetChain(&run, notice, end);
+}
+
+test "footer-close resets during a recovery on a busy terminal, then live rows, keep every row once and write the history" {
+    try expectFooterCloseResetsOnBusyTerminalKeepRows(.live_rows);
+}
+
+test "footer-close resets during a recovery on a busy terminal, then live rows and a taller footer, keep every row once" {
+    try expectFooterCloseResetsOnBusyTerminalKeepRows(.live_rows_then_taller_footer);
+}
+
+test "a footer-close reset after a resize and cuts on a busy terminal, then live rows, keeps every row once and writes the history" {
+    // A resize resets the terminal, rows owed after cuts at 0 bytes land,
+    // and a footer clear on a terminal that takes 7 bytes a write resets it
+    // again, with no byte taken until the terminal is idle.
+    var chain = ResetChain{ .h = try Harness.init(std.testing.allocator, 40, 12, 4), .screen = try FillScrollback.init(40, 12) };
+    defer chain.deinit();
+    var run, const notice = try chain.start(.{ 0, 82, 0, 0, 103, 0 });
+    defer chain.h.shell.test_tty = null;
+    try run.growFooter(40);
+    run.busy = 7;
+    try run.cutFrame(&.{ 75, 41, 0 }, 684, true);
+    try run.row(35);
+    try run.frame();
+    try run.row(0);
+    try run.row(0);
+    try run.frame();
+    try chain.screen.grid.resize(34, 11);
+    try chain.h.vt.resize(34, 11);
+    try shell_runtime.applyResizeWithLayout(&chain.h.shell, &chain.h.metrics, layoutFor(34, 11, 4), true);
+    run.busy = null;
+    try run.frame();
+    run.busy = 7;
+    try run.row(81);
+    try run.frame();
+    try run.cutFrame(&.{63}, 0, false);
+    try run.cutFrame(&.{ 0, 72, 97 }, 0, false);
+    for (0..4) |_| try run.row(0);
+    try run.frame();
+    for (0..2) |_| try run.row(0);
+    try run.frame();
+    try run.clearFooter();
+    try run.row(77);
+    try run.frame();
+    try run.growFooter(34);
+    try settleResetChain(&run, notice, .live_rows);
+}
+
+/// How much of one try of a reset frame the terminal takes: no byte, so fx
+/// tries the reset again; 7 bytes, so fx owes it the rest of the frame; or
+/// the whole frame.
+const ResetTry = enum { none, part, whole };
+
+/// Lands rows, then resets the terminal through the tries in `tries`, then
+/// lets the terminal take every byte fx owes it. The reset clears the
+/// terminal and writes the whole flow, so after it scrollback holds every
+/// row above the view and the history is at the view, however many tries it
+/// took. A taller footer then asks for no row twice.
+fn expectResetLeavesHistoryAtView(tries: []const ResetTry) !void {
+    var chain = ResetChain{ .h = try Harness.init(std.testing.allocator, 40, 12, 4), .screen = try FillScrollback.init(40, 12) };
+    defer chain.deinit();
+    var run, _ = try chain.start(.{ 0, 30, 0, 0, 30, 0 });
+    defer chain.h.shell.test_tty = null;
+    for (0..12) |_| try run.row(0);
+    try run.frame();
+    try chain.h.shell.requestTerminalReset(&chain.h.metrics);
+    for (tries, 0..) |take, index| {
+        errdefer std.debug.print("reset try {d} of {d}, the terminal takes {t}\n", .{ index + 1, tries.len, take });
+        run.busy = switch (take) {
+            .none => 0,
+            .part => 7,
+            .whole => null,
+        };
+        try run.frame();
+        if (take == .none) try std.testing.expect(chain.h.shell.terminal_reset_pending);
+    }
+    run.busy = null;
+    chain.h.shell.test_tty = null;
+    try chain.h.shell.drainOwedBytes(&chain.h.metrics);
+    try std.testing.expect(!chain.h.shell.hasOwedBytes());
+    try std.testing.expect(!chain.h.shell.terminal_reset_pending);
+    const d = chain.h.shell.transcriptCommitDiagnostic();
+    errdefer std.debug.print("after the reset: state {t} view {d} history {d} catch-up {}\n", .{ d.state, d.visual_offset, d.history_visual_offset, chain.h.shell.historyCatchupPending() });
+    try std.testing.expectEqual(.stable, d.state);
+    try std.testing.expect(d.visual_offset > 0);
+    try std.testing.expectEqual(d.visual_offset, d.history_visual_offset);
+    try capturePhysicalFrameInto(&chain.h, &chain.screen);
+    try expectFillScrollbackIsStore(&chain.h, &chain.screen, &.{});
+    try run.growFooter(2 * @as(usize, chain.h.shell.layout.cols));
+    for (0..4) |_| try run.frame();
+    try capturePhysicalFrameInto(&chain.h, &chain.screen);
+    try expectFillScrollbackIsStore(&chain.h, &chain.screen, &.{});
+}
+
+test "a reset that the terminal takes no byte of, then takes whole, leaves the history at the view" {
+    try expectResetLeavesHistoryAtView(&.{ .none, .whole });
+}
+
+test "a reset that the terminal takes part of leaves the history at the view once its tail goes out" {
+    try expectResetLeavesHistoryAtView(&.{.part});
+}
+
+test "a reset that the terminal takes no byte of, then part of, leaves the history at the view once its tail goes out" {
+    try expectResetLeavesHistoryAtView(&.{ .none, .part });
 }

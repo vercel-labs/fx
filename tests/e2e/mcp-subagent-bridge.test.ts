@@ -4,6 +4,7 @@
 // the call, and whether the tool's list was loaded when the command began does not.
 // tests/tla/drivers/mcp_host/subagent-access.test.ts runs the same scripts against the model.
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { FX_BIN } from "../evals/eval-helpers";
 import { LARGE_RESULT, LARGE_TOOL, LIST_CHANGE_RELEASE, NOT_SET_VARIABLE, OTHER_TOOL, SMALL_RESULT, SMALL_TOOL, runPaths, seen, shellStep, type PathsRun } from "./mcp-rules-paths";
 
@@ -156,6 +157,9 @@ describe("a subagent's fx mcp call", () => {
   // `linear_dev`'s list lacks could be a tool of either by its spelling, and no list or alias binds it, so neither is blamed.
   test("blames no server for a name that two servers' names could own, and the one that could only be one's", async () => {
     const ghost = "mcp_linear_dev_ghost";
+    // The two names overlap, so linear_dev's echo has its hashed alias: the plain name, "_", and 16 hex digits of the
+    // SHA-256 of its identity (src/core/mcp/tool_names.zig).
+    const twinEcho = `mcp_linear_dev_echo_${createHash("sha256").update("10:linear_devecho").digest("hex").slice(0, 16)}`;
     const run = await runPaths({
       bin: FX_BIN, mode: "full", agent: "main", only: [], label: "prefix-twins", rules: {}, extraServers: ["linear", "linear_dev"],
       extra: [
@@ -164,7 +168,7 @@ describe("a subagent's fx mcp call", () => {
         { id: "open", name: "toolbox", args: { open: ghost } },
         { id: "open_unknown", name: "toolbox", args: { open: "mcp_nothing_here" } },
         // `linear_dev`'s own tool runs, and a name only `linear` could own still hears why `linear` is held.
-        shellStep("twin_call", mcp("mcp_linear_dev_echo '{\"text\":\"hi\"}'")),
+        shellStep("twin_call", mcp(`${twinEcho} '{"text":"hi"}'`)),
         shellStep("linear_call", mcp("mcp_linear_list '{}'")),
         { id: "linear_open", name: "toolbox", args: { open: "mcp_linear_list" } },
       ],
@@ -232,5 +236,33 @@ describe("a subagent's fx mcp call", () => {
     expect(run.texts.change_list, "fx should list the added tool before the call runs").toContain("exit=0");
     expectRan(run.texts.call_after!, SMALL_RESULT);
     expect(run.fixtureCalls).toEqual(["added"]);
+  }, 240_000);
+
+  // linear and linear_dev overlap, so linear_dev's echo has a hashed alias, and its permission name is mcp_linear_dev_echo.
+  const hashedEcho = `${"mcp_linear_dev_echo".slice(0, 47)}_${createHash("sha256").update("10:linear_devecho").digest("hex").slice(0, 16)}`;
+  const childRun = { id: "child_run", name: "toolbox", args: { run: hashedEcho, arguments: { text: "hi" } } };
+
+  test("a subagent's own toolbox run is checked by the tool's both names: a deny of every MCP tool and an ask by its permission name asks, not refuses", async () => {
+    // fx ask has no one to answer the child's approval request, so fx is stopped once the trace says the child waits
+    // on it; the trace shows whether the live check refused the call or the child asked.
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { "mcp_*": "deny", mcp_linear_dev_echo: "ask" },
+      extraServers: ["linear", "linear_dev"], childServers: ["linear", "linear_dev"], only: [], label: "live-ask-by-permission-name",
+      env: { FX_TRACE_SCOPES: "subagent,permission", FX_TRACE_STDERR: "1" }, stopWhen: "event=approval_wait_registered", extra: [childRun],
+    });
+    expect(run.stderr).not.toContain("event=live_authority_rejected");
+    expect(run.stopped).toBe(true);
+    expect(run.stderr).toMatch(/event=permission_requested [^\n]*call_id=child_run/);
+    expect(run.stderr).toContain("event=approval_wait_registered");
+    expect(run.fixtureCalls).toEqual([]);
+  }, 60_000);
+
+  test("a subagent's own toolbox run of a hashed tool runs by an allow of its alias beside a deny of every MCP tool", async () => {
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { "mcp_*": "deny", [hashedEcho]: "allow" },
+      extraServers: ["linear", "linear_dev"], childServers: ["linear", "linear_dev"], only: [], label: "live-allow-by-alias", extra: [childRun],
+    });
+    ok(run);
+    expect(run.texts.child_run).toContain(`${SMALL_RESULT}:hi`);
   }, 240_000);
 });

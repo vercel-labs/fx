@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+import unittest.mock
 import hashlib
 import json
 import os
@@ -8,26 +9,41 @@ import shlex
 import subprocess
 import tempfile
 import textwrap
+import time
 
 import pathlib
 import dataclasses
 import re
 
-from scripts.pgso.corpus import Corpus, Scenario
+from scripts.pgso.corpus import CONTROL_FAILED, CONTROL_PASSED, ControlCheck, Corpus, CorpusResult, CorpusRunError, Scenario, ScenarioResult, run_behavior_corpus
 from scripts.pgso import linux, macos
+from scripts.pgso import distributed
+from scripts.pgso.corpus import load_corpus
 from scripts.pgso.distributed import (
+    DEFAULT_CORPUS,
+    DEFAULT_WEIGHTS,
+    REPO_ROOT,
+    SHARD_COUNTS,
+    SHARD_PHASES,
     _load_documents,
     aggregate_measurement_shards,
     aggregate_scenario_shards,
     collect_startup_profiles,
+    load_shard_weights,
     matrix_payload,
+    measurement_names,
     plan_shards,
+    require_exact_weights,
+    run_measurement_shard,
     run_plan,
+    run_shard_scenarios,
+    scenario_time_limit,
     select_corpus,
     shard_startup_scenarios,
     validate_seed_identity,
 )
 from scripts.pgso.model import BuildIdentity, PgsoError
+from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
 
 
@@ -147,7 +163,7 @@ class WorkflowContractTests(unittest.TestCase):
     workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
 
     def test_producer_uploads_scope_overwrite_to_the_run_attempt(self) -> None:
-        jobs = ("seed", "train", "candidate", "behavior", "startup", "heavy", "aggregate")
+        jobs = ("seed", "train", "candidate", "behavior", "measure", "aggregate")
         for name, extra in (
             ("pgso-macos-arm64.yml", ()),
             ("pgso-linux-arm64.yml", ("unit-tests",)),
@@ -204,7 +220,7 @@ class WorkflowContractTests(unittest.TestCase):
                     f"name: {prefix}unit-tests-${{{{ github.sha }}}}-shard-${{{{ matrix.shard }}}}-attempt-${{{{ github.run_attempt }}}}",
                     unit_job,
                 )
-                self.assertIn("needs: [unit-tests, candidate, behavior, startup, heavy]", aggregate)
+                self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
 
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
@@ -326,8 +342,8 @@ class WorkflowContractTests(unittest.TestCase):
                 stubs.mkdir()
                 calls = root / "calls.txt"
                 # Each download fails on purpose, so the step stops before it
-                # would unpack or link anything. LLVM checks its digest with
-                # sha256sum; Hyperfine goes through scripts/download-verified.sh.
+                # would unpack or link anything. LLVM and Hyperfine both go
+                # through scripts/download-verified.sh, which checks the digest.
                 workspace = root / "workspace"
                 (workspace / "scripts").mkdir(parents=True)
                 log = shlex.quote(str(calls))
@@ -355,16 +371,14 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn(f"::error::no pinned", result.stdout)
                     self.assertIn(arch, result.stdout)
                     self.assertEqual("", recorded)
-                elif step_id.startswith("hyperfine"):
+                else:
                     archive = f"{tmp}/{url.rsplit('/', 1)[1]}"
+                    project = "llvm/llvm-project" if step_id.startswith("llvm") else "sharkdp/hyperfine"
                     self.assertEqual(
                         ["download-verified.sh",
-                         f"https://github.com/sharkdp/hyperfine/releases/download/{url}", digest, archive],
+                         f"https://github.com/{project}/releases/download/{url}", digest, archive],
                         recorded.splitlines(),
                     )
-                else:
-                    self.assertIn(f"/releases/download/{url} ", recorded)
-                    self.assertIn(f"sha256sum {digest}  ", recorded)
 
     def test_behavior_workers_install_pinned_zig_without_llvm(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
@@ -372,9 +386,7 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = (
             repo_root / ".github/workflows/pgso-macos-arm64.yml"
         ).read_text()
-        behavior_job = workflow.split("\n  behavior:\n", 1)[1].split(
-            "\n  startup:\n", 1
-        )[0]
+        behavior_job = _job(workflow, "behavior")
 
         self.assertIn("  zig:\n", action)
         for runner_os in ("macOS", "Linux"):
@@ -385,17 +397,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('          zig: "true"', behavior_job)
         self.assertNotIn('          llvm: "true"', behavior_job)
 
-    def test_heavy_workers_measure_candidate_built_profile_pairs(self) -> None:
+    def test_measure_workers_measure_candidate_built_profile_pairs(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
         workflow = (
             repo_root / ".github/workflows/pgso-macos-arm64.yml"
         ).read_text()
-        candidate_job = workflow.split("\n  candidate:\n", 1)[1].split(
-            "\n  behavior:\n", 1
-        )[0]
-        heavy_job = workflow.split("\n  heavy:\n", 1)[1].split(
-            "\n  aggregate:\n", 1
-        )[0]
+        candidate_job = _job(workflow, "candidate")
+        measure_job = _job(workflow, "measure")
 
         self.assertIn("profiles/merged.profdata", candidate_job)
         self.assertIn("heavy/file_index/candidate/file-index-bench", candidate_job)
@@ -403,104 +411,236 @@ class WorkflowContractTests(unittest.TestCase):
             "heavy/approval_review/candidate/approval-review-bench",
             candidate_job,
         )
-        self.assertNotIn('          llvm: "true"', heavy_job)
-        self.assertNotIn("--llvm-bin", heavy_job)
+        self.assertNotIn('          llvm: "true"', measure_job)
+        self.assertNotIn("--llvm-bin", measure_job)
 
-    def test_measurement_matrices_are_generated_from_python_definitions(self) -> None:
-        repo_root = pathlib.Path(__file__).resolve().parents[3]
-        workflow = (
-            repo_root / ".github/workflows/pgso-macos-arm64.yml"
-        ).read_text()
-        startup_job = workflow.split("\n  startup:\n", 1)[1].split(
-            "\n  heavy:\n", 1
-        )[0]
-        heavy_job = workflow.split("\n  heavy:\n", 1)[1].split(
-            "\n  aggregate:\n", 1
-        )[0]
+    def test_every_workflow_plans_its_matrices_in_python(self) -> None:
+        for name, target in (
+            ("pgso-macos-arm64.yml", "aarch64-macos"),
+            ("pgso-linux-arm64.yml", "aarch64-linux"),
+            ("pgso-linux-x86_64.yml", "x86_64-linux"),
+        ):
+            workflow = (self.workflows / name).read_text()
+            with self.subTest(workflow=name):
+                seed = _job(workflow, "seed")
+                self.assertIn(f"--target {target} \\\n", seed)
+                for phase in SHARD_PHASES:
+                    self.assertIn(
+                        f'{phase}="$(python3 -m scripts.pgso.distributed plan --phase {phase} --target {target})"\n',
+                        seed,
+                    )
+                self.assertNotIn("--maximum-shards", workflow)
+                self.assertIn("fromJSON(needs.seed.outputs.training)", _job(workflow, "train"))
+                self.assertIn("fromJSON(needs.seed.outputs.behavior)", _job(workflow, "behavior"))
+                self.assertIn("fromJSON(needs.seed.outputs.measure)", _job(workflow, "measure"))
+                for job in ("startup", "heavy"):
+                    self.assertNotIn(f"\n  {job}:\n", workflow)
 
-        self.assertIn("fromJSON(needs.seed.outputs.startup)", startup_job)
-        self.assertIn("fromJSON(needs.seed.outputs.heavy)", heavy_job)
-        self.assertNotIn("name: [help, version", startup_job)
-        self.assertNotIn("- file-index-100k", heavy_job)
+    def test_measure_jobs_upload_each_kind_where_the_aggregate_reads_it(self) -> None:
+        for name, prefix in (
+            ("pgso-macos-arm64.yml", "pgso-"),
+            ("pgso-linux-arm64.yml", "pgso-linux-arm64-"),
+            ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-"),
+        ):
+            workflow = (self.workflows / name).read_text()
+            measure = _job(workflow, "measure")
+            aggregate = _job(workflow, "aggregate")
+            with self.subTest(workflow=name):
+                self.assertIn('--startup "${{ matrix.startup }}"', measure)
+                self.assertIn('--heavy "${{ matrix.heavy }}"', measure)
+                self.assertIn("--samples 50\n", measure)
+                for kind in ("startup", "heavy"):
+                    self.assertIn(f"if: always() && matrix.{kind} != ''\n", measure)
+                    self.assertIn(
+                        f"name: {prefix}{kind}-${{{{ github.sha }}}}-${{{{ matrix.id }}}}-attempt-",
+                        measure,
+                    )
+                    self.assertIn(
+                        f"fx-pgso-measure-${{{{ matrix.id }}}}/{kind}/*/manifest.json\n",
+                        measure,
+                    )
+                    self.assertIn(f"pattern: {prefix}{kind}-${{{{ github.sha }}}}-*\n", aggregate)
+                self.assertIn("candidate, behavior, measure]", aggregate)
+
+
+def item_weights(*pairs: tuple[str, float]) -> tuple[tuple[str, float], ...]:
+    return pairs
 
 
 class ShardPlanningTests(unittest.TestCase):
-    def test_measurement_plans_come_from_the_authoritative_definitions(self) -> None:
+    def test_every_scenario_and_measurement_has_exactly_one_weight(self) -> None:
+        # Normal pull request CI runs this test, so a new corpus scenario
+        # without a weight fails there, not in the nightly PGSO run.
+        weights = load_shard_weights(DEFAULT_WEIGHTS)
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+
+        require_exact_weights(
+            weights.scenarios,
+            [scenario.name for scenario in corpus.candidate_scenarios],
+            "scenario",
+            DEFAULT_WEIGHTS,
+        )
+        require_exact_weights(weights.measurements, measurement_names(), "measurement", DEFAULT_WEIGHTS)
+
+    def test_exact_weights_reject_missing_and_stale_names(self) -> None:
+        source = pathlib.Path("/tmp/given-weights.json")
+        with self.assertRaisesRegex(PgsoError, "scenario without a weight in /tmp/given-weights.json: new-one"):
+            require_exact_weights({"old": 1}, ["old", "new-one"], "scenario", source)
+        with self.assertRaisesRegex(PgsoError, "stale measurement weight in /tmp/given-weights.json: gone"):
+            require_exact_weights({"kept": 1, "gone": 2}, ["kept"], "measurement", source)
+
+    def test_weights_file_holds_positive_whole_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "weights.json"
+            for document, message in (
+                ({"scenarios": {"a": 1}}, "exactly scenarios and measurements"),
+                ({"scenarios": {"a": 1}, "measurements": {}, "extra": {}}, "exactly scenarios"),
+                ({"scenarios": {}, "measurements": {"m": 1}}, "scenarios must be a nonempty object"),
+                ({"scenarios": {"a": 0}, "measurements": {"m": 1}}, "weight of a must be a positive"),
+                ({"scenarios": {"a": 1.5}, "measurements": {"m": 1}}, "weight of a must be a positive"),
+                ({"scenarios": {"a": True}, "measurements": {"m": 1}}, "weight of a must be a positive"),
+            ):
+                with self.subTest(document=document):
+                    path.write_text(json.dumps(document))
+                    with self.assertRaisesRegex(PgsoError, message):
+                        load_shard_weights(path)
+
+    def test_every_pgso_target_has_a_job_count_for_each_phase(self) -> None:
+        targets = {platform.TARGET for platform in (macos, linux.ARM64, linux.X86_64)}
+
+        self.assertEqual(targets, set(SHARD_COUNTS))
+        for target, counts in SHARD_COUNTS.items():
+            with self.subTest(target=target):
+                self.assertEqual(set(SHARD_PHASES), set(counts))
+                self.assertTrue(all(count > 0 for count in counts.values()))
+
+    def test_linux_keeps_more_jobs_than_macos(self) -> None:
+        # Linux runners have no wait, so fewer jobs there would only make the
+        # run longer.
+        for target in ("aarch64-linux", "x86_64-linux"):
+            for phase in SHARD_PHASES:
+                with self.subTest(target=target, phase=phase):
+                    self.assertGreaterEqual(
+                        SHARD_COUNTS[target][phase], SHARD_COUNTS["aarch64-macos"][phase]
+                    )
+
+    def test_plans_use_the_set_job_counts_and_cover_each_item_once(self) -> None:
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        for target, counts in SHARD_COUNTS.items():
+            for phase, expected in (
+                ("training", [scenario.name for scenario in corpus.scenarios]),
+                ("behavior", [scenario.name for scenario in corpus.candidate_scenarios]),
+            ):
+                with self.subTest(target=target, phase=phase):
+                    jobs = run_plan(phase, target, DEFAULT_CORPUS, DEFAULT_WEIGHTS)["include"]
+                    assigned = [name for job in jobs for name in job["scenarios"].split(",")]
+                    self.assertEqual(counts[phase], len(jobs))
+                    self.assertEqual(sorted(expected), sorted(assigned))
+
+            with self.subTest(target=target, phase="measure"):
+                self.assert_measure_plan_covers_each_measurement_once(target, DEFAULT_CORPUS)
+
+    def assert_measure_plan_covers_each_measurement_once(self, target: str, corpus_path: pathlib.Path) -> None:
+        jobs = run_plan("measure", target, corpus_path, DEFAULT_WEIGHTS)["include"]
+        self.assertEqual(SHARD_COUNTS[target]["measure"], len(jobs))
+        startup = [name for job in jobs for name in job["startup"].split(",") if name]
+        heavy = [name for job in jobs for name in job["heavy"].split(",") if name]
+        self.assertEqual(sorted(("help", "version", "status", "sessions")), sorted(startup))
+        self.assertEqual(
+            sorted(
+                (
+                    "file-index-100k",
+                    "ui-activity",
+                    "approval-transcript",
+                    "approval-diff",
+                    "approval-combined",
+                    "approval-payload",
+                )
+            ),
+            sorted(heavy),
+        )
+
+    def test_measure_plan_needs_no_corpus(self) -> None:
         missing_corpus = pathlib.Path("/does/not/need/to/exist.json")
 
-        self.assertEqual(
-            {
-                "include": [
-                    {"name": name}
-                    for name in ("help", "version", "status", "sessions")
-                ]
-            },
-            run_plan("startup", missing_corpus, 20),
-        )
-        self.assertEqual(
-            {
-                "include": [
-                    {"name": name}
-                    for name in (
-                        "file-index-100k",
-                        "ui-activity",
-                        "approval-transcript",
-                        "approval-diff",
-                        "approval-combined",
-                        "approval-payload",
+        self.assert_measure_plan_covers_each_measurement_once("aarch64-macos", missing_corpus)
+
+    def test_plan_refuses_an_unknown_target(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "unsupported shard plan target: riscv64-linux"):
+            run_plan("training", "riscv64-linux", DEFAULT_CORPUS, DEFAULT_WEIGHTS)
+
+    def test_plan_fails_for_a_scenario_without_a_weight(self) -> None:
+        weights = json.loads(DEFAULT_WEIGHTS.read_text())
+        del weights["scenarios"]["direct-help"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "weights.json"
+            path.write_text(json.dumps(weights))
+            for phase in ("training", "behavior"):
+                with self.subTest(phase=phase):
+                    with self.assertRaisesRegex(PgsoError, f"without a weight in {re.escape(str(path))}: direct-help"):
+                        run_plan(phase, "aarch64-macos", DEFAULT_CORPUS, path)
+
+    def test_no_shard_exceeds_the_mean_plus_the_heaviest_item(self) -> None:
+        # Greedy packing into the lightest shard bounds every shard by the
+        # mean load plus the heaviest single item.
+        weights = load_shard_weights(DEFAULT_WEIGHTS)
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        for phase, items in (
+            ("training", [(s.name, weights.scenarios[s.name]) for s in corpus.scenarios]),
+            ("behavior", [(s.name, weights.scenarios[s.name]) for s in corpus.candidate_scenarios]),
+            ("measure", [(name, weights.measurements[name]) for name in measurement_names()]),
+        ):
+            for target, counts in SHARD_COUNTS.items():
+                with self.subTest(target=target, phase=phase):
+                    shards = plan_shards(items, maximum_shards=counts[phase], prefix=phase)
+                    total = sum(weight for _name, weight in items)
+                    heaviest = max(weight for _name, weight in items)
+                    self.assertLessEqual(
+                        max(shard.weight for shard in shards),
+                        total / len(shards) + heaviest,
                     )
-                ]
-            },
-            run_plan("heavy", missing_corpus, 20),
-        )
 
-    def test_plan_assigns_every_scenario_exactly_once(self) -> None:
-        scenarios = tuple(
-            scenario(f"scenario-{index:02d}", float(index + 1))
-            for index in range(36)
-        )
+    def test_plan_assigns_every_item_exactly_once(self) -> None:
+        items = tuple((f"scenario-{index:02d}", float(index + 1)) for index in range(36))
 
-        shards = plan_shards(scenarios, maximum_shards=20, prefix="training")
+        shards = plan_shards(items, maximum_shards=20, prefix="training")
 
-        assigned = [name for shard in shards for name in shard.scenario_names]
+        assigned = [name for shard in shards for name in shard.names]
         self.assertEqual(20, len(shards))
-        self.assertEqual(sorted(item.name for item in scenarios), sorted(assigned))
+        self.assertEqual(sorted(name for name, _weight in items), sorted(assigned))
         self.assertEqual(len(assigned), len(set(assigned)))
-        self.assertTrue(all(shard.scenario_names for shard in shards))
+        self.assertTrue(all(shard.names for shard in shards))
 
     def test_plan_is_deterministic_and_weight_balanced(self) -> None:
-        scenarios = (
-            scenario("slow", 100.0),
-            scenario("medium", 50.0),
-            scenario("quick-a", 1.0),
-            scenario("quick-b", 1.0),
+        items = item_weights(
+            ("slow", 100.0),
+            ("medium", 50.0),
+            ("quick-a", 1.0),
+            ("quick-b", 1.0),
         )
 
-        first = plan_shards(scenarios, maximum_shards=2, prefix="verify")
-        second = plan_shards(scenarios, maximum_shards=2, prefix="verify")
+        first = plan_shards(items, maximum_shards=2, prefix="verify")
+        second = plan_shards(items, maximum_shards=2, prefix="verify")
 
         self.assertEqual(first, second)
-        self.assertEqual(("slow",), first[0].scenario_names)
-        self.assertEqual(
-            ("medium", "quick-a", "quick-b"),
-            first[1].scenario_names,
-        )
+        self.assertEqual(("slow",), first[0].names)
+        self.assertEqual(("medium", "quick-a", "quick-b"), first[1].names)
 
-    def test_plan_uses_one_nonempty_shard_per_scenario_when_below_limit(self) -> None:
-        scenarios = (scenario("one", 1.0), scenario("two", 1.0))
+    def test_plan_rejects_duplicate_or_weightless_items(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "duplicate names"):
+            plan_shards((("a", 1.0), ("a", 2.0)), maximum_shards=2, prefix="training")
+        with self.assertRaisesRegex(PgsoError, "weights must be positive"):
+            plan_shards((("a", 0.0),), maximum_shards=2, prefix="training")
 
-        shards = plan_shards(scenarios, maximum_shards=20, prefix="training")
+    def test_plan_uses_one_nonempty_shard_per_item_when_below_limit(self) -> None:
+        shards = plan_shards((("one", 1.0), ("two", 1.0)), maximum_shards=20, prefix="training")
 
         self.assertEqual(2, len(shards))
-        self.assertEqual(("one",), shards[0].scenario_names)
-        self.assertEqual(("two",), shards[1].scenario_names)
+        self.assertEqual(("one",), shards[0].names)
+        self.assertEqual(("two",), shards[1].names)
 
     def test_matrix_payload_is_compact_and_contains_no_empty_jobs(self) -> None:
-        shards = plan_shards(
-            (scenario("one", 1.0), scenario("two", 2.0)),
-            maximum_shards=20,
-            prefix="training",
-        )
+        shards = plan_shards((("one", 1.0), ("two", 2.0)), maximum_shards=20, prefix="training")
 
         payload = matrix_payload(shards)
 
@@ -513,6 +653,330 @@ class ShardPlanningTests(unittest.TestCase):
             },
             payload,
         )
+
+
+class MeasurementShardTests(unittest.TestCase):
+    def arguments(self, output: pathlib.Path, startup: str, heavy: str) -> object:
+        return distributed.argparse.Namespace(output_dir=output, startup=startup, heavy=heavy)
+
+    def test_every_assigned_measurement_runs_in_its_own_folder(self) -> None:
+        calls: list[tuple[str, str, pathlib.Path]] = []
+
+        def measure_one(_arguments, kind, name, output_dir):
+            calls.append((kind, name, output_dir))
+            return output_dir / "manifest.json"
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+            distributed, "_measure_one", measure_one
+        ):
+            output = pathlib.Path(tmp).resolve() / "out"
+            run_measurement_shard(self.arguments(output, "help,version", "file-index-100k"))
+            self.assertEqual(
+                [
+                    ("startup", "help", output / "startup" / "help"),
+                    ("startup", "version", output / "startup" / "version"),
+                    ("heavy", "file-index-100k", output / "heavy" / "file-index-100k"),
+                ],
+                calls,
+            )
+
+    def test_a_failed_measurement_does_not_stop_the_others_and_fails_the_job(self) -> None:
+        calls: list[str] = []
+
+        def measure_one(_arguments, kind, name, output_dir):
+            calls.append(name)
+            if name == "help":
+                raise PgsoError("startup qualification failed: startup-help")
+            return output_dir / "manifest.json"
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+            distributed, "_measure_one", measure_one
+        ):
+            output = pathlib.Path(tmp) / "out"
+            with self.assertRaisesRegex(
+                PgsoError, "measurement failed: startup help: startup qualification failed"
+            ):
+                run_measurement_shard(self.arguments(output, "help", "approval-diff"))
+            self.assertEqual(["help", "approval-diff"], calls)
+            failure = json.loads((output / "startup" / "help" / "failure.json").read_text())
+            self.assertEqual("failed", failure["status"])
+            self.assertIn("startup-help", failure["error"])
+
+    def test_a_cancel_stops_the_shard_at_once(self) -> None:
+        calls: list[str] = []
+
+        def measure_one(_arguments, kind, name, output_dir):
+            calls.append(name)
+            raise PipelineCancelled("pipeline cancelled by SIGTERM")
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+            distributed, "_measure_one", measure_one
+        ):
+            with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"):
+                run_measurement_shard(
+                    self.arguments(pathlib.Path(tmp) / "out", "help,version", "approval-diff")
+                )
+        self.assertEqual(["help"], calls)
+
+    def test_a_shard_with_nothing_assigned_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(PgsoError, "no assigned measurements"):
+                run_measurement_shard(self.arguments(pathlib.Path(tmp) / "out", "", ""))
+
+
+class BehaviorControlCheckTests(unittest.TestCase):
+    def run_failed_shard(self, check: ControlCheck | None, summary: pathlib.Path | None):
+        """run_behavior_shard on a shard whose scenario `a` fails on the
+        candidate, with `check` as what its control run found. Returns the
+        raised error, the manifest, and the run_behavior_corpus call."""
+        import argparse
+        import contextlib
+        import io
+
+        identity = BuildIdentity(
+            source_sha="s", target="aarch64-linux", host_arch="aarch64", zig_version="0.17.1", llvm_version="22.1.8",
+            bitcode_sha256="b" * 64, corpus_sha256="c" * 64, update_channel="stable", generation_flags=(),
+        )
+        failed = CorpusRunError(
+            "behavior corpus scenario failed: a: boom",
+            CorpusResult(passed=0, skipped=0, failed=1, merged_raw_profiles=0,
+                         results=(ScenarioResult(name="a", status="failed", elapsed_seconds=2.0, raw_profiles=0, error="boom"),)),
+        )
+        failed.control_check = check
+        paths = unittest.mock.Mock(candidate_binary=pathlib.Path("/c/candidate/fx"), control_binary=pathlib.Path("/c/control/bin/fx"))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = pathlib.Path(tmp) / "out"
+            selected = Corpus(
+                repo_root=pathlib.Path(tmp),
+                manifest_path=pathlib.Path(tmp) / "corpus.json",
+                manifest_sha256="c" * 64,
+                scenarios=(scenario("a", 1800.0),),
+                intentional_exclusions=(),
+            )
+            arguments = argparse.Namespace(
+                output_dir=output, corpus=pathlib.Path(tmp) / "corpus.json", weights=pathlib.Path(tmp) / "weights.json",
+                candidate_dir=pathlib.Path("/c"), bun="bun", scenarios="a", shard_id="behavior-03",
+            )
+            environment = {"GITHUB_STEP_SUMMARY": str(summary)} if summary is not None else {}
+            stderr = io.StringIO()
+            with unittest.mock.patch.object(distributed, "load_corpus"), \
+                    unittest.mock.patch.object(distributed, "_require_version", return_value=pathlib.Path("/bun")), \
+                    unittest.mock.patch.object(distributed, "select_corpus", return_value=selected), \
+                    unittest.mock.patch.object(
+                        distributed, "load_shard_weights", return_value=distributed.ShardWeights(scenarios={"a": 400}, measurements={})
+                    ), \
+                    unittest.mock.patch.object(distributed, "_load_candidate", return_value=(paths, {}, identity, "h" * 64)), \
+                    unittest.mock.patch.object(distributed, "run_behavior_corpus", side_effect=failed) as run, \
+                    unittest.mock.patch.dict(os.environ, environment, clear=False), \
+                    contextlib.redirect_stderr(stderr):
+                if summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                with self.assertRaises(CorpusRunError) as caught:
+                    distributed.run_behavior_shard(arguments)
+                manifest = json.loads((output / "manifest.json").read_text())
+        return caught.exception, manifest, run.call_args, stderr.getvalue()
+
+    def test_the_failed_shard_records_what_the_control_run_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "summary.md"
+            check = ControlCheck("a", "failed", CONTROL_FAILED, 1.5, "a failed on control")
+            error, manifest, call, _stderr = self.run_failed_shard(check, summary)
+
+            self.assertEqual(pathlib.Path("/c/control/bin/fx"), call.kwargs["control_binary"])
+            self.assertEqual(pathlib.Path("/c/candidate/fx"), call.args[1])
+            # The corpus the candidate runs is the one with the shard's limits.
+            self.assertEqual((1200,), tuple(item.timeout_seconds for item in call.args[0].candidate_scenarios))
+            # The shard fails exactly as before.
+            self.assertEqual("behavior-03: behavior corpus scenario failed: a: boom", str(error))
+            self.assertEqual("failed", manifest["status"])
+            self.assertEqual(
+                {"scenario": "a", "status": "failed", "verdict": CONTROL_FAILED, "elapsed_seconds": 1.5, "error": "a failed on control"},
+                manifest["control_check"],
+            )
+            self.assertEqual(
+                "### behavior-03: a failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {CONTROL_FAILED}.\n",
+                summary.read_text(),
+            )
+
+    def test_a_possible_pgso_fault_is_named_in_the_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "summary.md"
+            _error, manifest, _call, _stderr = self.run_failed_shard(ControlCheck("a", "passed", CONTROL_PASSED, 1.0), summary)
+
+            self.assertEqual("failed", manifest["status"])
+            self.assertIn(CONTROL_PASSED, summary.read_text())
+
+    def test_a_summary_that_cannot_be_written_changes_nothing_else(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            error, manifest, _call, stderr = self.run_failed_shard(
+                ControlCheck("a", "failed", CONTROL_FAILED, 1.0), pathlib.Path(tmp)
+            )
+
+            self.assertEqual("behavior-03: behavior corpus scenario failed: a: boom", str(error))
+            self.assertEqual(CONTROL_FAILED, manifest["control_check"]["verdict"])
+            self.assertIn("could not write the job summary", stderr)
+
+    def test_no_control_check_leaves_the_manifest_as_it_was(self) -> None:
+        _error, manifest, _call, _stderr = self.run_failed_shard(None, None)
+
+        self.assertNotIn("control_check", manifest)
+
+    def test_a_failed_shard_with_a_control_check_never_aggregates(self) -> None:
+        _error, manifest, _call, _stderr = self.run_failed_shard(ControlCheck("a", "passed", CONTROL_PASSED, 1.0), None)
+        identity = distributed.identity_from_mapping(manifest["identity"])
+
+        with self.assertRaisesRegex(PgsoError, "behavior shard did not pass"):
+            aggregate_scenario_shards(
+                [manifest], phase="behavior", expected_names=("a",), expected_identity=identity, expected_artifact_sha256="h" * 64,
+            )
+
+    def test_the_control_run_takes_the_scenarios_shard_limit(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            candidate = root / "candidate-fx"
+            candidate.write_bytes(b"candidate")
+            control = root / "control-fx"
+            control.write_bytes(b"control")
+            control.chmod(0o755)
+            corpus = Corpus(
+                repo_root=root,
+                manifest_path=root / "corpus.json",
+                manifest_sha256="c" * 64,
+                scenarios=(dataclasses.replace(scenario("a", 1800.0), env_set=(("FX_SOUND", "0"),)),),
+                intentional_exclusions=(),
+            )
+            runs: list[tuple[str, float]] = []
+
+            def command_runner(argv, **kwargs):
+                runs.append(((root / "zig-out" / "bin" / "fx").read_bytes().decode(), kwargs["timeout_s"]))
+                raise CommandFailed("a failed")
+
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(CorpusRunError) as caught:
+                run_shard_scenarios(
+                    "behavior-01",
+                    corpus,
+                    {"a": 400},
+                    lambda limited: run_behavior_corpus(
+                        limited, candidate, root / "out", command_runner=command_runner, control_binary=control
+                    ),
+                )
+
+        # Three times the 400 s weight for the candidate and for the control.
+        self.assertEqual([("candidate", 1200), ("control", 1200)], runs)
+        # The shard's error keeps what the control run found.
+        self.assertEqual("behavior-01: behavior corpus scenario failed: a: a failed", str(caught.exception))
+        self.assertEqual(("failed", CONTROL_FAILED), (caught.exception.control_check.status, caught.exception.control_check.verdict))
+
+    def test_every_behavior_job_uploads_the_control_runs_logs_and_traces(self) -> None:
+        workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
+        for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            behavior = _job((workflows / name).read_text(), "behavior")
+            upload = behavior.split("uses: actions/upload-artifact@", 1)[1]
+            with self.subTest(workflow=name):
+                self.assertIn('"$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"', behavior)
+                for folder in ("logs", "traces"):
+                    self.assertIn(f"fx-pgso-behavior-${{{{ matrix.id }}}}/behavior/control-check/{folder}\n", upload)
+
+
+class ShardTimeLimitTests(unittest.TestCase):
+    def test_a_hung_scenario_fails_at_its_limit_naming_the_shard_and_scenario(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            pid_file = root / "hung.pid"
+            binary = root / "candidate-fx"
+            binary.write_text(f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec sleep 600\n")
+            binary.chmod(0o755)
+            hung = dataclasses.replace(scenario("hung-scenario", 1800.0), env_set=(("FX_SOUND", "0"),))
+            corpus = Corpus(
+                repo_root=root,
+                manifest_path=root / "corpus.json",
+                manifest_sha256="a" * 64,
+                scenarios=(hung,),
+                intentional_exclusions=(),
+            )
+            started = time.monotonic()
+            with unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FLOOR_SECONDS", 1), \
+                    unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FACTOR", 1), \
+                    self.assertRaises(CorpusRunError) as caught:
+                run_shard_scenarios(
+                    "behavior-03",
+                    corpus,
+                    {"hung-scenario": 1},
+                    lambda limited: run_behavior_corpus(limited, binary, root / "out"),
+                )
+            elapsed = time.monotonic() - started
+
+            # It failed at its 1 s limit, not at its 1800 s corpus timeout.
+            self.assertLess(elapsed, 60)
+            error = caught.exception
+            self.assertEqual(
+                "behavior-03: behavior corpus scenario failed: hung-scenario: "
+                "command timed out after 1 seconds: " + str(root / "zig-out" / "bin" / "fx"),
+                str(error),
+            )
+            self.assertIn(
+                "hung-scenario has a time limit of 1 s in behavior-03: 1 times its 1 s "
+                "in scripts/pgso/shard-weights.json",
+                "\n".join(error.__notes__),
+            )
+            self.assertEqual((0, 0, 1), (error.result.passed, error.result.skipped, error.result.failed))
+            self.assertEqual("failed", error.result.results[0].status)
+            # The hung process ended with its scenario.
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+
+    def test_each_scenario_runs_with_its_limit_as_its_timeout(self) -> None:
+        corpus = Corpus(
+            repo_root=pathlib.Path("/tmp/repo"),
+            manifest_path=pathlib.Path("/tmp/repo/scripts/pgso/corpus.json"),
+            manifest_sha256="c" * 64,
+            scenarios=(scenario("quick", 1800.0), scenario("long", 1800.0)),
+            intentional_exclusions=(),
+            verification_scenarios=(scenario("capped", 1000.0),),
+        )
+        seen: dict[str, float] = {}
+
+        def run(limited: Corpus) -> CorpusResult:
+            seen.update((item.name, item.timeout_seconds) for item in limited.candidate_scenarios)
+            return CorpusResult(passed=3, skipped=0, failed=0, merged_raw_profiles=0, results=())
+
+        run_shard_scenarios("behavior-01", corpus, {"quick": 5, "long": 400, "capped": 900}, run)
+
+        # The floor, three times the weight, and the corpus timeout as the ceiling.
+        self.assertEqual({"quick": 120, "long": 1200, "capped": 1000}, seen)
+
+    def test_a_scenario_without_a_weight_fails_before_any_runs(self) -> None:
+        corpus = Corpus(
+            repo_root=pathlib.Path("/tmp/repo"),
+            manifest_path=pathlib.Path("/tmp/repo/scripts/pgso/corpus.json"),
+            manifest_sha256="c" * 64,
+            scenarios=(scenario("weighed", 1800.0), scenario("unweighed", 1800.0)),
+            intentional_exclusions=(),
+        )
+        runs: list[Corpus] = []
+        with self.assertRaisesRegex(PgsoError, "training-02: scenario without a weight .*: unweighed"):
+            run_shard_scenarios("training-02", corpus, {"weighed": 1}, runs.append)
+        self.assertEqual([], runs)
+
+    def test_no_corpus_scenario_gets_longer_than_its_corpus_timeout(self) -> None:
+        weights = load_shard_weights(DEFAULT_WEIGHTS).scenarios
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        for item in corpus.candidate_scenarios:
+            with self.subTest(scenario=item.name):
+                limit = scenario_time_limit(item, weights[item.name])
+                self.assertLessEqual(limit, item.timeout_seconds)
+                self.assertGreaterEqual(limit, min(item.timeout_seconds, 3 * weights[item.name], 120))
+
+    def test_both_scenario_shards_run_under_the_limits(self) -> None:
+        import inspect
+
+        for shard in (distributed.run_training_shard, distributed.run_behavior_shard):
+            with self.subTest(shard=shard.__name__):
+                self.assertIn("run_shard_scenarios(", inspect.getsource(shard))
 
 
 class CorpusSelectionTests(unittest.TestCase):

@@ -37,6 +37,9 @@ pub const SessionInfo = struct {
     session_id: []const u8,
     surface: hooks.Surface,
     cwd: []const u8,
+    /// The mode the session's turn started in. SessionEnd reports it only when
+    /// `deinit` ends a session that its surface left open; `endSession` takes
+    /// the mode the session ends in.
     permission_mode: []const u8,
     /// Whether this surface's hooks must be trusted before they run.
     trust_required: bool,
@@ -367,7 +370,7 @@ pub const Runtime = struct {
             .trust_required = trust_required,
         };
         var engine = hooks.Engine{ .host = gate.host(), .builtins = self.builtins };
-        if (!engine.wants(runnable, ev.name, ev.match_value)) return null;
+        if (!engine.wantsEvent(runnable, ev)) return null;
         const outcome = try engine.run(alloc, runnable, ev, cancel);
         // Background runs come through here too, so one call logs both.
         if (outcome.ran > 0 or outcome.changed > 0) self.logRun(ev, &outcome);
@@ -707,8 +710,9 @@ pub const Runtime = struct {
     /// Ends a session that started here: removes it and what it left in the queued notes and the
     /// instruction answers, runs its SessionEnd hooks with `reason`, and frees it. An exit runs them under
     /// the exit budget and waits for them; any other reason (a switch) runs them in the background and returns
-    /// at once. An unknown session does nothing.
-    pub fn endSession(self: *Runtime, session_id: []const u8, reason: []const u8) void {
+    /// at once. An unknown session does nothing. The hooks report `permission_mode`, the mode the session
+    /// works in as it ends.
+    pub fn endSession(self: *Runtime, session_id: []const u8, reason: []const u8, permission_mode: []const u8) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         const index = self.sessionIndexLocked(session_id) orelse {
@@ -720,7 +724,7 @@ pub const Runtime = struct {
         const project_dir = self.alloc.dupe(u8, self.workspace_root);
         self.mutex.unlock(io);
         defer if (project_dir) |text| self.alloc.free(text) else |_| {};
-        self.finishSession(entry, project_dir, reason, self.exitDeadline(reason));
+        self.finishSession(entry, project_dir, reason, self.exitDeadline(reason), permission_mode);
     }
 
     /// Ends every session still open, with reason "exit". The list and the workspace copy are taken
@@ -736,14 +740,21 @@ pub const Runtime = struct {
         defer open.deinit(self.alloc);
         // One deadline for all of them, so exit with many open sessions still waits at most one budget.
         const deadline = self.exitDeadline("exit");
-        for (open.items) |entry| self.finishSession(entry, project_dir, "exit", deadline);
+        for (open.items) |entry| self.finishSession(entry, project_dir, "exit", deadline, entry.info.permission_mode);
     }
 
     /// Runs SessionEnd for an ended session, then frees it. `project_dir` is the workspace copy the caller
     /// made under the lock; it is borrowed here.
     /// `deadline` is the exit budget's end on the awake clock, or null when the session does not end at exit, in
-    /// which case the hooks run in the background.
-    fn finishSession(self: *Runtime, entry: SessionEntry, project_dir: std.mem.Allocator.Error![]u8, reason: []const u8, deadline: ?i64) void {
+    /// which case the hooks run in the background. `permission_mode` is the mode the hooks report.
+    fn finishSession(
+        self: *Runtime,
+        entry: SessionEntry,
+        project_dir: std.mem.Allocator.Error![]u8,
+        reason: []const u8,
+        deadline: ?i64,
+        permission_mode: []const u8,
+    ) void {
         defer freeSession(self.alloc, entry);
         // Subagent sessions end with SubagentStop, not SessionEnd.
         if (entry.info.surface == .subagent) return;
@@ -762,7 +773,7 @@ pub const Runtime = struct {
                 .session_id = entry.info.session_id,
                 .cwd = entry.info.cwd,
                 .project_dir = project,
-                .permission_mode = entry.info.permission_mode,
+                .permission_mode = permission_mode,
             },
             .match_value = reason,
             .fields = &fields,
@@ -1982,9 +1993,10 @@ test "endSession runs the SessionEnd hooks once, with the reason" {
     runtime.refresh();
     _ = try runtime.beginSession(testSession("s-1", fixture.workspace, false));
 
-    runtime.endSession("s-1", "clear");
+    // The session started in auto and ends in ask; the hook reports the mode it ends in.
+    runtime.endSession("s-1", "clear", "ask");
     // The session is gone after the first end, so a second end runs no hook.
-    runtime.endSession("s-1", "clear");
+    runtime.endSession("s-1", "clear", "ask");
     // A switch runs its hook in the background, so the test waits for that run before it reads what the hook wrote.
     runtime.waitDetached();
 
@@ -1992,6 +2004,7 @@ test "endSession runs the SessionEnd hooks once, with the reason" {
     defer alloc.free(written);
     try std.testing.expect(std.mem.find(u8, written, "\"hook_event_name\":\"SessionEnd\"") != null);
     try std.testing.expect(std.mem.find(u8, written, "\"reason\":\"clear\"") != null);
+    try std.testing.expect(std.mem.find(u8, written, "\"permission_mode\":\"ask\"") != null);
     const first = std.mem.find(u8, written, "SessionEnd") orelse return error.MissingSessionEnd;
     try std.testing.expect(std.mem.find(u8, written[first + 1 ..], "SessionEnd") == null);
 }
@@ -2028,7 +2041,7 @@ test "a subagent session never runs SessionEnd, when it ends or when the runtime
 
     // A control: an interactive session's end runs its hook, so the subagent checks below are not vacuous.
     _ = try runtime.beginSession(testSession("s-1", fixture.workspace, false));
-    runtime.endSession("s-1", "clear");
+    runtime.endSession("s-1", "clear", "auto");
     runtime.waitDetached();
     const control = try readSessionEndOutput(alloc, &fixture);
     defer alloc.free(control);
@@ -2037,7 +2050,7 @@ test "a subagent session never runs SessionEnd, when it ends or when the runtime
     var child = testSession("child-1", fixture.workspace, false);
     child.surface = .subagent;
     _ = try runtime.beginSession(child);
-    runtime.endSession("child-1", "clear");
+    runtime.endSession("child-1", "clear", "auto");
 
     var open_child = testSession("child-2", fixture.workspace, false);
     open_child.surface = .subagent;
@@ -2388,7 +2401,7 @@ test "endSession with reason exit runs its SessionEnd hook under the same budget
     runtime.refresh();
     _ = try runtime.beginSession(testSession("s-6", fixture.workspace, false));
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
-    runtime.endSession("s-6", "exit");
+    runtime.endSession("s-6", "exit", "auto");
     const elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - started;
 
     const pid = try waitForHookPid(&pid_signal);
@@ -2413,7 +2426,7 @@ test "endSession with reason other returns at once, and deinit stops its Session
 
     // A switch is not an exit: its SessionEnd hook runs in the background, so the call returns before the hook's 30 s sleep.
     const switched = std.Io.Clock.awake.now(io).toMilliseconds();
-    runtime.endSession("s-9", "other");
+    runtime.endSession("s-9", "other", "auto");
     const switch_elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - switched;
     try std.testing.expect(switch_elapsed < exit_limit_ms);
 
@@ -2449,8 +2462,8 @@ test "exit SessionEnd runs of one runtime share one budget, not one budget each"
     _ = try runtime.beginSession(testSession("s-8", fixture.workspace, false));
     // Each session's SessionEnd hook would sleep 30 s. With one shared budget, the second exit finds it spent.
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
-    runtime.endSession("s-7", "exit");
-    runtime.endSession("s-8", "exit");
+    runtime.endSession("s-7", "exit", "auto");
+    runtime.endSession("s-8", "exit", "auto");
     const elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - started;
 
     const pid = try waitForHookPid(&pid_signal);
@@ -2494,7 +2507,7 @@ test "ending a session drops its queued notes and instruction answers, and keeps
     try runtime.rememberInstructionDecision("s-1", "/workspace/AGENTS.md", 3, true);
     try runtime.rememberInstructionDecision("s-2", "/workspace/AGENTS.md", 3, false);
 
-    runtime.endSession("s-1", "exit");
+    runtime.endSession("s-1", "exit", "auto");
 
     try std.testing.expect((try runtime.takeSessionNotes(alloc, "s-1")) == null);
     try std.testing.expectEqual(@as(?bool, null), runtime.instructionDecision("s-1", "/workspace/AGENTS.md", 3));

@@ -107,6 +107,7 @@ const SurfaceFrameShell = struct {
     shadow_vt: ?*vt_emulator.Grid,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
+    frame_presentation: render_engine.frame_builder.FramePresentation,
     paste_events_enabled: bool,
 
     fn init(
@@ -121,6 +122,7 @@ const SurfaceFrameShell = struct {
             .shadow_vt = output.shadow_vt,
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
+            .frame_presentation = output.frame_presentation,
             .paste_events_enabled = paste_events_enabled,
         };
     }
@@ -655,8 +657,9 @@ pub fn Runtime(comptime App: type) type {
         /// Whether the next frame keeps the terminal's background, since a read
         /// of the terminal's own waits to ask: a frame that gave it fx's first
         /// would make the read find fx's color, so fx would settle on a guess
-        /// (`theme_monitor.Monitor.keepsTerminalBackground`).
-        fn keepsTerminalBackground(app: *App) bool {
+        /// (`theme_monitor.Monitor.keepsTerminalBackground`). Every frame asks
+        /// it, also the `/new` scrollback handoff's (`App.keepsTerminalBackground`).
+        pub fn keepsTerminalBackground(app: *App) bool {
             if (comptime !@hasField(App, "terminal_input_runtime")) return false;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             if (!monitor.keepsTerminalBackground()) return false;
@@ -4406,6 +4409,7 @@ fn expectPendingCardFramesAfter(
         } },
         .steering => {
             app.agent().stream.active = true;
+            app.agent().stream.phase = .thinking;
             app.agent().worker.steering_messages = &.{message};
         },
     }
@@ -4436,11 +4440,12 @@ fn expectPendingCardFramesAfter(
 }
 
 /// The activity row under a pending card: a submitted prompt that waits to
-/// start shows only its bullet until its wait has lasted the grace
-/// (`wait.wait_grace_ms`), and steering joins a turn whose model runs.
+/// start says Working from its first frame, also before its wait has lasted
+/// the grace (`wait.wait_grace_ms`), and steering shows the word of the turn
+/// it joins, here one whose model thinks.
 inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
     return switch (kind) {
-        .submitted_prompt => "•",
+        .submitted_prompt => "• Working",
         .steering => "• Thinking",
     };
 }
@@ -4818,7 +4823,7 @@ test "turning the message background on repaints the sent messages on screen at 
 
 test "pending steering keeps every row above the thinking row after a terminal reset" {
     const alloc = std.testing.allocator;
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     // Two queued messages, stacked.
     const stacked = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
     defer alloc.free(stacked);
@@ -4851,7 +4856,7 @@ test "pending steering after a reset keeps every row when the turn's prompt ends
     const alloc = std.testing.allocator;
     const wrapped_message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
     const prompt_to_footer = "\n┃ run the tests\n\n";
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     const stacked_cards = "┃ SKILL_3_OLDER\n\n┃ SKILL_4_NEWER\n";
     const wrapped_card =
         "┃ let's take it further though, and have astra implement it. have it be super\n" ++

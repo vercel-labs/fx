@@ -6,8 +6,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const display_width = @import("../../core/shared/display_width.zig");
-const vt_emulator = @import("../../core/terminal/engine.zig");
+const display_width = @import("display_width.zig");
+const vt_emulator = @import("../terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -273,6 +273,13 @@ pub const test_texts = [_]TestText{
     // From #5352's deep review: a one-row cut that keeps a close with no link
     // open, as the activity label's does.
     .{ .text = "ooo" ++ link_close ++ "oooooooooooo" },
+    // From #5491's deep review (FXC-3834): the card skipped a row of only
+    // spaces wider than the row without the link that its sequences open or
+    // close, and read only a close that ends in ST right before a cut.
+    .{ .text = "ooo " ++ test_link_b ++ "      bbb" ++ link_close, .linked_spaces = true },
+    .{ .text = test_link_a ++ "aaa " ++ link_close ++ "      ooo", .linked_spaces = true },
+    .{ .text = test_link_a ++ "aaaa\x1b]8;;\x07oooo" },
+    .{ .text = test_link_a ++ "aaaa\x1b]8;id=k1;\x1b\\oooo" },
 };
 
 /// FXC-3672: at a cut, a zero-width mark stays on the row above, and the

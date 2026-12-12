@@ -84,29 +84,46 @@ pub fn serversLeftForExit() usize {
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until
-/// their servers are gone and the host that holds them is freed: still in use by
-/// calls that began on them, or stopping on a thread of their own (`Host.stop`).
-/// Until then, no other runtime takes a request that could start a server, so one
-/// never runs twice.
+/// their servers are gone: still in use by calls that began on them, or stopping
+/// on a thread of their own (`Host.stop`). Until then, no other runtime takes a
+/// request that could start a server, so one never runs twice.
 var retiring: std.atomic.Value(u32) = .init(0);
+/// Retired runtimes from when they were replaced until the host that holds them
+/// is freed, after their servers are gone and their store cleanups have ended
+/// (`waitRetired`).
+var retired_unfreed: std.atomic.Value(u32) = .init(0);
 /// How often a held runtime looks again.
 const retiring_wait_ms: u32 = 50;
 
 fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
+    _ = retired_unfreed.fetchAdd(1, .acq_rel);
 }
 
-/// A retired runtime's servers are gone and its memory is freed: the others may start theirs.
-pub fn retireEnded() void {
+/// A retired runtime's servers are gone: the others may start theirs. Its store
+/// cleanups may still run, and its host is not freed yet.
+fn retiredServersGone() void {
     _ = retiring.fetchSub(1, .acq_rel);
+}
+
+/// The host that held a retired runtime is freed, after `teardown` counted its
+/// servers as gone.
+pub fn retiredHostFreed() void {
+    _ = retired_unfreed.fetchSub(1, .acq_rel);
+}
+
+/// A retired runtime's servers are gone and its host is freed, in one step.
+fn retireEnded() void {
+    retiredServersGone();
+    retiredHostFreed();
 }
 
 /// How often a wait for the retired runtimes looks again, in milliseconds.
 const retire_poll_ms: u32 = 5;
 
-/// Waits until every retired runtime's servers are gone and its host is freed.
+/// Waits until every retired runtime's servers are gone, its store cleanups have ended, and its host is freed.
 pub fn waitRetired() void {
-    while (retiring.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
+    while (retired_unfreed.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
 /// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone and its
@@ -114,7 +131,7 @@ pub fn waitRetired() void {
 pub fn retiredGoneWithin(limit_ms: u32) bool {
     if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
     var waited: u32 = 0;
-    while (retiring.load(.acquire) != 0) : (waited += retire_poll_ms) {
+    while (retired_unfreed.load(.acquire) != 0) : (waited += retire_poll_ms) {
         if (waited >= limit_ms) return false;
         io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
     }
@@ -333,9 +350,15 @@ pub const Notice = union(enum) {
     login_dropped: struct { server: []const u8, reason: login_words.Reason },
     /// A new login couldn't be saved: it works in this process only.
     not_saved: struct { server: []const u8, reason: []const u8 },
+    /// A listed tool got no name, because the name fx would give it is another
+    /// tool's or a built-in's (`tool_names.Registry.name`), so the model can't
+    /// use it. Sent once per tool, on the thread that loaded the list.
+    tool_left_out: struct { server: []const u8, tool: []const u8 },
 };
 
-/// Called on the owner thread; the slices in a notice are valid for the call.
+/// Called on the owner thread, but `tool_left_out` on the thread that loaded
+/// the list, so a sink locks what it keeps; the slices in a notice are valid
+/// for the call.
 pub const Notify = struct {
     context: *anyopaque,
     notice: *const fn (context: *anyopaque, notice: Notice) void,
@@ -705,8 +728,11 @@ pub const Runtime = struct {
         fn prepare(_: *@This(), _: Allocator, _: std.Io, _: ModPinsArg, _: ModsRootArg, _: []mcp.engine.Config, _: []const usize, _: []const config.Server, _: ?*const mcp.engine.Engine) !void {}
         fn rollback(_: *@This(), _: Allocator) void {}
         fn commit(_: *@This(), _: Allocator, _: ModPinsArg) void {}
+        fn awaitCleanups(_: *@This(), _: std.Io) void {}
     } else struct {
         io: std.Io = undefined,
+        /// The store cleanups `sweepUnused` started, which `awaitCleanups` awaits.
+        cleanups: std.Io.Group = .init,
         mods_root: ?[]u8 = null,
         held_versions: std.ArrayList(HeldVersion) = .empty,
         slot_tags: std.ArrayList(SlotTag) = .empty,
@@ -903,7 +929,14 @@ pub const Runtime = struct {
                 debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
                 return;
             };
-            mods.mod_pins.collectDetached(bg_alloc, root_copy, owned_names, mods.realModPinsOps());
+            mods.mod_pins.collectInGroup(&pt.cleanups, pt.io, bg_alloc, root_copy, owned_names, mods.realModPinsOps());
+        }
+
+        /// Waits until every store cleanup `sweepUnused` started has ended. Each waits on another fx's store
+        /// lock at most `mods.default_lock_deadline_ms` for each mod it collects.
+        fn awaitCleanups(pt: *@This(), io: std.Io) void {
+            // A cancel of the caller still waits for every task (`std.Io.Group.await`), so none runs after this.
+            pt.cleanups.await(io) catch {};
         }
     };
 
@@ -913,6 +946,11 @@ pub const Runtime = struct {
         /// The last saved credential this server had or tried, so a stale
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
+        /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
+        /// server had or tried before it. The store may still hold it, and a refresh takes it as no
+        /// newer login; once it is gone, another fx logged out of it, and the refresh signs out
+        /// (`tests/tla/mcp_host/SharedLogins.tla` `seen`, LogoutStays).
+        replaced: ?[32]u8 = null,
         /// A save failed, and the user heard so.
         not_saved: bool = false,
         /// Its tools were asked for again with a login read after a 401, so
@@ -1084,7 +1122,7 @@ pub const Runtime = struct {
         if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
 
-    /// Replaced: from now until the end of the retired count (`retireEnded`), no other runtime starts a server.
+    /// Replaced: from now until `teardown` counts its servers as gone, no other runtime starts a server.
     /// This one still takes every request, so calls that began here finish.
     pub fn retire(r: *Runtime) void {
         if (!r.retired.swap(true, .acq_rel)) retireStarted();
@@ -1099,12 +1137,14 @@ pub const Runtime = struct {
     /// `teardown`, then the end of the retired count, for a runtime that does not live inside something that is
     /// freed after it.
     pub fn deinit(r: *Runtime) void {
-        if (r.teardown()) retireEnded();
+        if (r.teardown()) retiredHostFreed();
     }
 
-    /// Ends every waiting request, stops the servers, and joins the owner. Returns whether the runtime was retired:
-    /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
-    /// that memory is still allocated.
+    /// Ends every waiting request, stops the servers, joins the owner, and awaits the store cleanups it started.
+    /// A retired runtime's servers count as gone before that wait, so a cleanup that waits on another fx's store lock
+    /// never holds back another runtime's servers. Returns whether the runtime was retired: then the caller frees the
+    /// memory it lives in and calls `retiredHostFreed`, so that nothing counts it as freed while that memory is still
+    /// allocated.
     pub fn teardown(r: *Runtime) bool {
         r.mutex.lockUncancelable(r.io);
         r.stopping = true;
@@ -1115,6 +1155,13 @@ pub const Runtime = struct {
         if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
         // The owner ended every request; let their callers leave first.
         while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
+        // The owner stopped the servers and has ended: other runtimes may start theirs now, while the store cleanups
+        // the owner started still run (`tests/tla/mcp_host/HostSwap.tla` `NoServerBesideRetired`).
+        const was_retired = r.retired.load(.acquire);
+        if (was_retired) retiredServersGone();
+        // No more cleanups start: once they end, nothing of this runtime still runs. fx's own exit never tears a
+        // runtime down (`signalServersForExit`), so this wait is not part of its exit budget.
+        r.pin_tracker.awaitCleanups(r.io);
         r.queue.deinit(r.gpa);
         r.calls.deinit(r.gpa);
         r.tool_waiters.deinit(r.gpa);
@@ -1134,7 +1181,6 @@ pub const Runtime = struct {
         r.snapshot_arena.deinit();
         r.arena.deinit();
         r.pin_tracker.deinit(r.gpa);
-        const was_retired = r.retired.load(.acquire);
         r.* = undefined;
         return was_retired;
     }
@@ -2596,11 +2642,10 @@ pub const Runtime = struct {
     fn saveCredential(r: *Runtime, i: usize) !void {
         const s = r.resolved.servers[i];
         if (s.url == null) return;
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The credential grows as it is written, so each block its growth gives back, and the last, are wiped.
+        var wiping: secret.Wiping = .init(r.gpa);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         if (try r.engine.saveCredential(s.name, &out.writer)) {
             // A refresh's save is its last step under the refresh lock.
             for (r.refreshes.items) |*f| if (f.server == i) if (f.lock) |*l| l.restamp();
@@ -3181,6 +3226,11 @@ pub const Runtime = struct {
         if (r.options.notify) |n| n.notice(n.context, notice);
     }
 
+    /// Tells the surface that server `server`'s tool `tool` got no name.
+    pub fn noticeToolLeftOut(r: *Runtime, server: []const u8, tool: []const u8) void {
+        r.notify(.{ .tool_left_out = .{ .server = server, .tool = tool } });
+    }
+
     /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
     /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
@@ -3524,9 +3574,10 @@ pub const Runtime = struct {
         if (saved) |c| {
             defer secret.zeroAndFree(r.gpa, c);
             if (try r.take(f.server, c)) debug_trace.logf("mcp", "MCP refresh replaced server={s} reason=another fx refreshed", .{s.name});
-        } else if (r.flags[f.server].tried != null) {
-            // This fx's saved login is gone. Refreshing would save it back and
-            // undo that (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
+        } else if (r.flags[f.server].tried != null or r.flags[f.server].replaced != null) {
+            // This fx's saved login is gone, or the one its sign-in replaced.
+            // Refreshing would save a login back and undo the logout that removed
+            // it (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays, EndedElsewhere).
             if (f.lock) |*l| l.release();
             f.lock = null;
             return r.signOutAfterLoginGone(f.server);
@@ -3570,8 +3621,10 @@ pub const Runtime = struct {
     /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
     /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
     fn saveSignedIn(r: *Runtime, i: usize) !void {
+        const before = r.flags[i].tried;
         r.setLoginFlags(i, .{ .signed_in = true });
         try r.saveCredential(i);
+        if (r.flags[i].not_saved) r.flags[i].replaced = before;
     }
 
     /// The flags of a server whose saved login another fx removed: signed out
@@ -3634,6 +3687,12 @@ pub const Runtime = struct {
         return std.mem.eql(u8, &tried, &credentials.digest(saved));
     }
 
+    /// Whether `saved` is the login server `i`'s sign-in replaced but couldn't save over.
+    fn replacedBy(r: *const Runtime, i: usize, saved: []const u8) bool {
+        const replaced = r.flags[i].replaced orelse return false;
+        return std.mem.eql(u8, &replaced, &credentials.digest(saved));
+    }
+
     fn retryRefreshes(r: *Runtime) void {
         for (r.refreshes.items) |*f| if (!f.sent) r.tryRefresh(f) catch |err| {
             debug_trace.logf("mcp", "MCP refresh not started server={s} err={s}", .{ r.resolved.servers[f.server].name, @errorName(err) });
@@ -3690,7 +3749,7 @@ pub const Runtime = struct {
     /// and another fx then logged out of it or dropped it. It signs out as a
     /// refresh does (`signOutAfterLoginGone`), not only at its next refresh.
     fn lostHeldLogin(taken: Taken, flags: Flags) bool {
-        return taken == .none_saved and flags.signed_in and flags.tried != null;
+        return taken == .none_saved and flags.signed_in and (flags.tried != null or flags.replaced != null);
     }
 
     /// Whether server `i` needs a login once `pickUpLogin` has looked at the
@@ -3706,7 +3765,7 @@ pub const Runtime = struct {
     /// `saved` given to server `i`, as `takeSaved` does.
     fn take(r: *Runtime, i: usize, saved: []const u8) !bool {
         const s = r.resolved.servers[i];
-        if (r.holds(i, saved)) return false;
+        if (r.holds(i, saved) or r.replacedBy(i, saved)) return false;
         r.flags[i].tried = credentials.digest(saved);
         // One the server can't use isn't a login: the server still needs one.
         if (!try r.engine.useCredential(s.name, saved)) {
@@ -3827,6 +3886,7 @@ fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_event
         // Its `needs_login` came just before and left the event.
         .login_dropped => null,
         .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
+        .tool_left_out => null,
     };
 }
 
@@ -4107,6 +4167,36 @@ test "one server's read of the store that works leaves another server's login un
         try testing.expectEqual(sign_in_events.Kind.signed_in, snap.events[snap.events.len - 1].kind);
         try testing.expectEqualStrings("b", snap.events[snap.events.len - 1].server());
     }
+}
+
+// A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
+// does not overwrite the block (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+test "saving a login gives back no block that still holds its credential" {
+    const needle = "SECRET_MARK_mcp_save";
+    // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    const login = "{\"access\":\"" ++ needle ++ "\",\"refresh\":\"" ++ padding ++ "\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://a.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://a.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "a", .url = "https://a.example.invalid/mcp" }, login);
+    try testing.expect(try r.pickUpLogin(0));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    try r.saveCredential(0);
+    try scan.expectWiped();
+    try testing.expect(!r.flags[0].not_saved);
 }
 
 test "a server's own refused refresh is its own drop, said once, while another server's saved login went unread" {
@@ -6285,6 +6375,16 @@ test "a server that still holds its login signs out when the saved copy is gone,
     try testing.expect(!Runtime.lostHeldLogin(.unread, stepped_up));
     // A login this fx dropped itself is gone from it already; one it never saved isn't its own.
     try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .tried = digest }));
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
+}
+
+test "a server whose sign-in replaced a saved login it couldn't save over signs out when that login is gone" {
+    const digest: [32]u8 = @splat(7);
+    // A stepped-up login from a sign-in whose save failed: no saved login is its own, but it replaced one.
+    const replaced: Runtime.Flags = .{ .needs_login = true, .signed_in = true, .replaced = digest };
+    try testing.expect(Runtime.lostHeldLogin(.none_saved, replaced));
+    try testing.expect(!Runtime.lostHeldLogin(.kept_out, replaced));
+    // One that replaced nothing can't tell a logout from a store that was empty.
     try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
 }
 

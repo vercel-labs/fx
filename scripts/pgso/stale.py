@@ -1,0 +1,722 @@
+"""Build a PGSO candidate early, from the last qualified night's profile.
+
+The nightly release dry run qualifies a PGSO candidate with fresh profiles and
+strict identity checks, so a change that breaks the pipeline (an IR outliner
+or parser error, an `ir_size.py` pass, profile-use stderr, the size ceiling or
+its headroom) shows up only the next night. This mode finds it within hours.
+It changes nothing in the nightly or release qualification, which never call
+it.
+
+`find-profile` names the newest release dry run on main whose aggregate
+qualification of the target passed, and its candidate artifact. That artifact
+is the one source of the profile: `profiles/merged.profdata`, the production
+profile after the benchmark supplements and the startup exemption, and the
+function lists the night's candidate build wrote to `logs/`. TARGETS names
+each target's nightly job and artifact; Linux arm64 and macOS arm64 have one.
+
+`candidate` rebuilds the control and the bitcode from this checkout, applies
+that profile with the night's lists, outlines, runs the `ir_size.py` passes,
+links, and runs the candidate gates: the binary layout against the control, the
+release-safe IR evidence, the target's size ceiling and the preferred headroom,
+and the candidate's `help` and `--version`.
+
+Code changed since the night no longer fits all of the profile: a function
+whose control flow changed has a record with another hash, and a new function,
+or a Zig generic whose `__func_N` number moved, has no record at all. LLVM
+compiles both as unprofiled, at -O2, where the nightly, whose profile has a
+record for every function, compiles a function that never ran as `cold` and
+`minsize`. So before profile use, a probe run of the same profile use, with
+`-pgo-warn-missing-function`, names every such function, and each gets a
+record of zero counts with its own control-flow hash and counter count, from
+an instrumentation of this commit's bitcode, merged into the night's profile.
+Profile use then gives it the nightly's own cold treatment. Marking the
+functions in the IR instead changes the inliner's choices for their callers
+before profile use, and with them the callers' hashes. On a target with
+startup scenarios, the night's startup-exempt functions get no record: the
+nightly removes theirs on purpose. The mode refuses a profile when the drifted functions, mismatched
+records and functions with no record that are not renumbered Zig generics
+(`<name>__func_<N>`, counted apart), pass MAX_STALE_MISMATCH_SHARE of its
+functions. Every other line profile use
+writes to stderr is judged by the nightly's own rule
+(`check_profile_use_stderr`). `fidelity` compares a stale
+candidate of a night's own source commit and profile with the candidate that
+night built.
+
+`already-checked` says whether a scheduled check of a commit already built and
+reported. `report` opens or comments on the target's issue when a run on main
+fails, and closes it when one passes.
+
+Usage:
+  python3 -m scripts.pgso.stale find-profile --repo OWNER/NAME [--target T]
+  python3 -m scripts.pgso.stale candidate --profile-dir DIR --output-dir DIR --llvm-bin DIR [--target T] [--zig ZIG]
+  python3 -m scripts.pgso.stale already-checked --repo OWNER/NAME --sha SHA --run-id ID [--target T]
+  python3 -m scripts.pgso.stale fidelity --stale-manifest FILE --night-dir DIR
+  python3 -m scripts.pgso.stale report --repo OWNER/NAME --result success|failure --run-url URL --commit SHA [--target T]
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import pathlib
+import re
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
+
+from scripts import release_dry_run
+from scripts.pgso import platforms
+from scripts.pgso.model import PgsoError, copy_file, move_file, read_sha256, read_text, remove_file, text_lines, write_text
+from scripts.pgso.pipeline import (
+    ArtifactSpec,
+    PipelinePaths,
+    apply_profile,
+    build_control,
+    check_profile_use_stderr,
+    emit_bitcode,
+    GENERATION_FLAGS,
+    instrumentation_argv,
+    link_candidate,
+    profile_use_argv,
+    verify_candidate,
+)
+from scripts.pgso.runner import emit_progress, run_checked
+from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import show_error
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+# The words of the error when too many functions drifted. The PGSO bisect
+# reads them in a probe's build log to call the probe skip, not bad.
+DRIFT_MESSAGE = "profiled functions drifted from the night's profile"
+
+# The most functions of this commit whose code drifted from the night's
+# profile, as a share of the profile's functions: a record whose hash no longer
+# matches, and a function with no record that is not a renumbered Zig generic.
+# A generic named `<name>__func_<N>` with no record is counted apart: Zig
+# numbers generics anew as code elsewhere changes, so its record is there under
+# another number. Every function without a usable record still gets a
+# zero-count record. Past this share, the profile has drifted too far from the
+# code for the candidate to show what the nightly would build. Measured on
+# Dec 11: main's head against the Dec 11 profile had 207 mismatched, 2,826
+# renumbered generics, and 144 other functions with no record.
+MAX_STALE_MISMATCH_SHARE = 0.10
+
+# A Zig generic's instance name, which Zig numbers anew as other code changes.
+_RENUMBERED_GENERIC = re.compile(r"__func_\d+")
+
+
+def is_renumbered_generic(function: str) -> bool:
+    return _RENUMBERED_GENERIC.search(function) is not None
+
+# How close the stale candidate built on a night's own source commit, with that
+# night's profile, must come to the size of the candidate the night built.
+# `fidelity` checks it; past it, the stale path does not build what the
+# nightly builds.
+MAX_FIDELITY_SIZE_GAP_MIB = 0.05
+
+@dataclasses.dataclass(frozen=True)
+class StaleTarget:
+    """Where a target's nightly qualification puts its verdict and its
+    profile, and where its stale-profile check runs and reports."""
+
+    # The aggregate job as the release dry run names it.
+    aggregate_job: str
+    # The night's candidate artifact name before its commit and attempt.
+    artifact_prefix: str
+    workflow: str
+    candidate_job: str
+    issue_title: str
+
+
+TARGETS = {
+    "aarch64-linux": StaleTarget(
+        aggregate_job="build-linux-aarch64 / Aggregate release eligibility",
+        artifact_prefix="pgso-linux-arm64-candidate-",
+        workflow="pgso-stale-linux-arm64.yml",
+        candidate_job="Stale-profile PGSO candidate (Linux arm64)",
+        issue_title="Stale-profile PGSO check failed",
+    ),
+    "aarch64-macos": StaleTarget(
+        aggregate_job="build-macos-arm64 / Aggregate release eligibility",
+        artifact_prefix="pgso-candidate-",
+        workflow="pgso-stale-macos-arm64.yml",
+        candidate_job="Stale-profile PGSO candidate (macOS arm64)",
+        issue_title="Stale-profile PGSO check failed on macOS arm64",
+    ),
+}
+NIGHTLY_WORKFLOW = "release-dry-run.yml"
+NIGHTLY_RUNS_SEARCHED = 20
+STALE_REPORT_JOB = "Report the result"
+
+# The lists the night's candidate build wrote, which its profile goes with. A
+# target with startup scenarios also writes the startup lists.
+STARTUP_LISTS = ("startup-exempt.txt", "startup-order.txt")
+NIGHT_LISTS = ("no-merge-functions.txt", "cold-rodata-exclude.txt")
+
+
+def stale_target(target: str) -> StaleTarget:
+    try:
+        return TARGETS[target]
+    except KeyError:
+        raise PgsoError(f"no nightly qualification for target {target!r}") from None
+
+
+def has_startup_lists(target: str) -> bool:
+    return bool(platforms.for_target(target).STARTUP_SCENARIOS)
+
+
+def night_lists(target: str) -> tuple[str, ...]:
+    return (STARTUP_LISTS if has_startup_lists(target) else ()) + NIGHT_LISTS
+
+# LLVM's warning for a function whose profile record no longer fits its code:
+# its control flow or its number of counters changed. The function is then
+# compiled as if it had no profile.
+_STALE_RECORD_WARNING = re.compile(
+    r"warning: \S+: function (?:control flow|basic block count) change detected"
+    r" \((?:hash|counter) mismatch\) (.+) Hash = \d+(?: up to \d+ count discarded)?",
+    re.IGNORECASE,
+)
+# LLVM's warning, with `-pgo-warn-missing-function`, for a function the
+# profile has no record for. A Zig name can hold spaces, such as a generic's
+# arguments, so a name runs to the hash.
+_MISSING_RECORD_WARNING = re.compile(
+    r"warning: \S+: no profile data available for function (.+) Hash = \d+(?: up to \d+ count discarded)?",
+    re.IGNORECASE,
+)
+_TOTAL_FUNCTIONS = re.compile(r"(?m)^Total functions: (\d+)$")
+
+
+def split_stale_warnings(stderr: str) -> tuple[set[str], set[str], str]:
+    """The functions profile use found a mismatched record for, the functions
+    it found no record for, and every other line of `stderr`."""
+    mismatched: set[str] = set()
+    missing: set[str] = set()
+    rest = []
+    for line in stderr.splitlines():
+        if found := _STALE_RECORD_WARNING.fullmatch(line.strip()):
+            mismatched.add(found.group(1))
+        elif found := _MISSING_RECORD_WARNING.fullmatch(line.strip()):
+            missing.add(found.group(1))
+        else:
+            rest.append(line)
+    return mismatched, missing, "\n".join(rest)
+
+
+def stale_profile_use_stderr(stderr: str) -> None:
+    """The stderr rule for profile use with an older commit's profile: the
+    nightly's own rule, after the warnings for records that no longer fit."""
+    check_profile_use_stderr(split_stale_warnings(stderr)[2])
+
+
+@dataclasses.dataclass(frozen=True)
+class StaleRecords:
+    """The functions of this commit that the night's profile has no usable
+    record for. `exempt` are the night's startup-exempt functions, whose
+    records the nightly removes on purpose, so they stay unprofiled here too."""
+
+    mismatched: frozenset[str]
+    missing: frozenset[str]
+    exempt: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_probe(cls, stderr: str, exempt: frozenset[str] = frozenset()) -> StaleRecords:
+        mismatched, missing, rest = split_stale_warnings(stderr)
+        check_profile_use_stderr(rest)
+        return cls(frozenset(mismatched), frozenset(missing), exempt)
+
+    @property
+    def unusable(self) -> tuple[str, ...]:
+        """The functions that get the nightly's cold treatment: every one with
+        no usable record, but the exempt ones."""
+        return tuple(sorted((self.mismatched | self.missing) - self.exempt))
+
+    @property
+    def renumbered(self) -> tuple[str, ...]:
+        """The renumbered Zig generics with no record, counted apart from the
+        share."""
+        return tuple(sorted(name for name in self.missing - self.exempt - self.mismatched if is_renumbered_generic(name)))
+
+    @property
+    def drifted(self) -> tuple[str, ...]:
+        """The functions the share counts: every mismatched record, and every
+        other function with no record."""
+        return tuple(sorted(set(self.unusable) - set(self.renumbered)))
+
+    def check_share(self, profiled_functions: int) -> float:
+        if profiled_functions <= 0:
+            raise PgsoError("the night's profile has no functions")
+        share = len(self.drifted) / profiled_functions
+        mismatched = len(self.mismatched - self.exempt)
+        emit_progress(
+            f"stale profile: {len(self.unusable)} functions have no usable record: {mismatched} mismatched,"
+            f" {len(self.drifted) - mismatched} with none, and {len(self.renumbered)} renumbered Zig generics with none;"
+            f" {len(self.drifted)} drifted of {profiled_functions} profiled functions ({share:.1%})"
+        )
+        if share > MAX_STALE_MISMATCH_SHARE:
+            raise PgsoError(
+                f"{len(self.drifted)} of {profiled_functions} {DRIFT_MESSAGE}"
+                f" ({share:.1%}, limit {MAX_STALE_MISMATCH_SHARE:.0%}; {len(self.renumbered)} renumbered generics not counted)"
+            )
+        return share
+
+
+def probe_profile_use(toolchain: Toolchain, paths: PipelinePaths, exempt: frozenset[str]) -> StaleRecords:
+    """Runs profile use as the candidate will, with LLVM naming every function
+    the profile has no record for, and keeps only what it names."""
+    probe = paths.candidate / f"{paths.binary_name}.stale-probe.bc"
+    argv = list(profile_use_argv(toolchain, paths, output=probe))
+    argv.insert(1, "-pgo-warn-missing-function")
+    try:
+        result = run_checked(
+            argv,
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "stale-profile-probe.json",
+        )
+    finally:
+        remove_file(probe, "stale profile probe bitcode", missing_ok=True)
+    return StaleRecords.from_probe(result.stderr, exempt)
+
+
+# The instrumented module's counters and data for one function, as llvm-dis
+# prints them. A name with spaces or other marks is quoted.
+_COUNTERS = re.compile(r'^@(?:"__profc_(.+)"|__profc_(\S+)) = private global \[(\d+) x i64\]')
+_DATA = re.compile(r'^@(?:"__profd_(.+)"|__profd_(\S+)) = private global \{[^}]*\} \{ i64 (-?\d+), i64 (-?\d+),')
+_SOURCE_FILENAME = re.compile(r'^source_filename = "(.*)"$')
+
+# --pgo-temporal-instrumentation adds a timestamp to each function's counters
+# that its profile record does not hold.
+TEMPORAL_COUNTERS = 1 if "--pgo-temporal-instrumentation" in GENERATION_FLAGS else 0
+
+
+def name_hash(name: str) -> int:
+    """LLVM's hash of a function's profile name: the first 8 bytes of its
+    MD5, little-endian, as the signed number the IR prints."""
+    return int.from_bytes(hashlib.md5(name.encode()).digest()[:8], "little", signed=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class InstrumentedFunctions:
+    """Each instrumented function's record shape, by the hash of its profile
+    name: its control-flow hash and its number of counters."""
+
+    source_filename: str
+    by_name_hash: Mapping[int, tuple[int, int]]
+
+    @classmethod
+    def from_ir(cls, lines: Iterable[str]) -> InstrumentedFunctions:
+        source_filename = ""
+        counters: dict[str, int] = {}
+        data: dict[str, tuple[int, int]] = {}
+        for line in lines:
+            if found := _COUNTERS.match(line):
+                counters[found.group(1) or found.group(2)] = int(found.group(3)) - TEMPORAL_COUNTERS
+            elif found := _DATA.match(line):
+                data[found.group(1) or found.group(2)] = (int(found.group(3)), int(found.group(4)) % 2**64)
+            elif found := _SOURCE_FILENAME.match(line.rstrip("\n")):
+                source_filename = found.group(1)
+        by_name_hash = {name: (function_hash, counters[symbol]) for symbol, (name, function_hash) in data.items() if symbol in counters}
+        return cls(source_filename, by_name_hash)
+
+    def record_name(self, function: str) -> tuple[str, int, int] | None:
+        """The profile name, control-flow hash, and counter count of the IR
+        function `function`: its name with the module's file before it, as a
+        local function's profile name has, or its own name."""
+        for name in (f"{self.source_filename};{function}", function):
+            if (shape := self.by_name_hash.get(name_hash(name))) is not None:
+                return name, *shape
+        return None
+
+
+def zero_records(functions: Sequence[str], instrumented: InstrumentedFunctions) -> tuple[str, list[str]]:
+    """A text profile with a record of zero counts for each of `functions`,
+    and the functions the instrumented module has no data for."""
+    lines = ["# IR level Instrumentation Flag", ":ir", ""]
+    unknown = []
+    for function in functions:
+        found = instrumented.record_name(function)
+        if found is None:
+            unknown.append(function)
+            continue
+        name, function_hash, count = found
+        lines += [name, "# Func Hash:", str(function_hash), "# Num Counters:", str(count), "# Counter Values:", *(["0"] * count), ""]
+    return "\n".join(lines) + "\n", unknown
+
+
+def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleRecords) -> tuple[int, list[str]]:
+    """Gives every function without a usable record a record of zero counts,
+    merged into the night's profile, so profile use gives it what it gives the
+    nightly's functions that never ran: `cold`, `minsize`
+    (`-pgo-cold-func-opt=minsize`), and an entry count of zero. The record
+    holds the function's control-flow hash and counter count from an
+    instrumentation of this commit's bitcode, as the nightly instruments it.
+    Returns how many records it added, and the functions it found no data for."""
+    names = records.unusable
+    if not names:
+        return 0, []
+    run_checked(
+        instrumentation_argv(toolchain, paths),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / "stale-instrument.json",
+        require_empty_stderr=True,
+    )
+    listing = paths.instrumented_bitcode.with_suffix(".ll")
+    try:
+        run_checked(
+            (str(toolchain.llvm_bin / "llvm-dis"), str(paths.instrumented_bitcode), "-o", str(listing)),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "stale-instrument-dis.json",
+            require_empty_stderr=True,
+        )
+        instrumented = InstrumentedFunctions.from_ir(text_lines(listing, "instrumented IR"))
+    finally:
+        remove_file(listing, "instrumented IR text", missing_ok=True)
+        remove_file(paths.instrumented_bitcode, "instrumented bitcode", missing_ok=True)
+    text, unknown = zero_records(names, instrumented)
+    zero = paths.logs / "stale-zero-records.proftext"
+    write_text(zero, text, "stale zero-count records")
+    merged = paths.merged_profile.with_name("stale-merged.profdata")
+    run_checked(
+        (str(toolchain.llvm_profdata), "merge", str(paths.merged_profile), str(zero), "-o", str(merged)),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=300,
+        log_path=paths.logs / "stale-merge-zero-records.json",
+        require_empty_stderr=True,
+    )
+    move_file(merged, paths.merged_profile, "stale candidate profile")
+    return len(names) - len(unknown), unknown
+
+
+def profiled_function_count(toolchain: Toolchain, profile: pathlib.Path, log_dir: pathlib.Path) -> int:
+    result = run_checked(
+        (str(toolchain.llvm_profdata), "show", str(profile)),
+        cwd=log_dir,
+        env=None,
+        timeout_s=300,
+        log_path=log_dir / "stale-profile-show.json",
+        require_empty_stderr=True,
+    )
+    found = _TOTAL_FUNCTIONS.search(result.stdout)
+    if found is None:
+        raise PgsoError("llvm-profdata show did not report the profile's function count")
+    return int(found.group(1))
+
+
+@dataclasses.dataclass(frozen=True)
+class NightProfile:
+    profile: pathlib.Path
+    lists: Mapping[str, pathlib.Path]
+    source_sha: str
+    update_channel: str
+    profile_sha256: str
+
+
+def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
+    """The night's candidate artifact, checked against its own manifest."""
+    manifest_path = directory / "manifest.json"
+    try:
+        manifest = json.loads(read_text(manifest_path, "night's candidate manifest"))
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"the night's candidate manifest is not JSON: {error.msg}") from None
+    if not isinstance(manifest, dict) or manifest.get("status") != "passed" or manifest.get("stage") != "candidate-complete":
+        raise PgsoError("the night's candidate build did not pass")
+    evidence = manifest.get("evidence")
+    identity = evidence.get("identity") if isinstance(evidence, dict) else None
+    profile_record = evidence.get("profile") if isinstance(evidence, dict) else None
+    if not isinstance(identity, dict) or not isinstance(profile_record, dict):
+        raise PgsoError("the night's candidate manifest has no identity or profile")
+    if identity.get("target") != target:
+        raise PgsoError(f"the night's profile is for {identity.get('target')!r}, not {target!r}")
+    profile = directory / "profiles" / "merged.profdata"
+    profile_sha256 = read_sha256(profile, "night's profile")
+    if profile_sha256 != profile_record.get("sha256"):
+        raise PgsoError("the night's profile does not match its manifest")
+    lists = {name: directory / "logs" / name for name in night_lists(target)}
+    for name, path in lists.items():
+        read_text(path, f"night's {name}")
+    source_sha = identity.get("source_sha")
+    update_channel = identity.get("update_channel")
+    if not isinstance(source_sha, str) or not isinstance(update_channel, str):
+        raise PgsoError("the night's identity has no source commit or update channel")
+    return NightProfile(profile, lists, source_sha, update_channel, profile_sha256)
+
+
+def checkout_sha(log_dir: pathlib.Path) -> str:
+    result = run_checked(
+        ("git", "rev-parse", "HEAD"),
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        timeout_s=60,
+        log_path=log_dir / "source-sha.json",
+        require_empty_stderr=True,
+    )
+    return result.stdout.strip()
+
+
+def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
+    paths = PipelinePaths.create(arguments.output_dir)
+    night = load_night_profile(arguments.profile_dir, arguments.target)
+    toolchain = Toolchain.discover(arguments.zig, arguments.llvm_bin, arguments.target)
+    spec = ArtifactSpec(repo_root=REPO_ROOT, target=arguments.target, update_channel=night.update_channel)
+
+    control = build_control(toolchain, spec, paths)
+    control_identity = toolchain.platform.read_control_identity(toolchain, control, paths.logs / "control-load-commands.json")
+    bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
+
+    copy_file(night.profile, paths.merged_profile, "night's profile", "stale candidate profile")
+    for name, path in night.lists.items():
+        copy_file(path, paths.logs / name, f"night's {name}", f"stale candidate {name}")
+    profiled_functions = profiled_function_count(toolchain, paths.merged_profile, paths.logs)
+    # The same lists the nightly's candidate build passes for this target.
+    startup = has_startup_lists(arguments.target)
+    exempt = (
+        frozenset(line.strip() for line in read_text(paths.startup_exempt, "night's startup-exempt.txt").splitlines() if line.strip())
+        if startup
+        else frozenset()
+    )
+    records = probe_profile_use(toolchain, paths, exempt)
+    share = records.check_share(profiled_functions)
+    added, unknown = add_zero_records(toolchain, paths, records)
+    apply_profile(
+        toolchain,
+        paths,
+        bitcode_sha256,
+        opt_size_functions=paths.startup_exempt if startup else None,
+        no_outline_functions=paths.startup_order if startup else None,
+        no_merge_functions=paths.no_merge_functions,
+        cold_rodata_exclude_functions=paths.logs / "cold-rodata-exclude.txt",
+        stderr_check=stale_profile_use_stderr,
+    )
+    link_candidate(toolchain, paths)
+    candidate = verify_candidate(toolchain, paths, control_identity)
+    if not candidate.artifact.preferred_headroom_met:
+        raise PgsoError("candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom")
+
+    payload = {
+        "schema_version": 1,
+        "status": "passed",
+        "stage": "stale-candidate-complete",
+        # A candidate from an older commit's profile is never released.
+        "eligible": False,
+        "evidence": {
+            "bitcode_sha256": bitcode_sha256,
+            "source_sha": checkout_sha(paths.logs),
+            "night": {"source_sha": night.source_sha, "profile_sha256": night.profile_sha256},
+            "profile_use": {
+                "profiled_functions": profiled_functions,
+                "mismatched_functions": len(records.mismatched - records.exempt),
+                "missing_functions": len(records.missing - records.exempt),
+                "renumbered_generics": len(records.renumbered),
+                "drifted_functions": len(records.drifted),
+                "unusable_functions": len(records.unusable),
+                "zero_records": added,
+                "functions_without_instrumentation": unknown,
+                "share": share,
+                "limit_share": MAX_STALE_MISMATCH_SHARE,
+                "mismatched": sorted(records.mismatched - records.exempt),
+                "missing": sorted(records.missing - records.exempt),
+            },
+            "candidate": {
+                "sha256": candidate.sha256,
+                "size": dataclasses.asdict(candidate.artifact),
+                "version": candidate.version_output,
+            },
+        },
+    }
+    manifest = paths.root / "manifest.json"
+    write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n", "stale candidate manifest")
+    return manifest
+
+
+def _read_manifest(path: pathlib.Path, what: str) -> dict:
+    try:
+        manifest = json.loads(read_text(path, what))
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"the {what} is not JSON: {error.msg}") from None
+    if not isinstance(manifest, dict):
+        raise PgsoError(f"the {what} is not an object")
+    return manifest
+
+
+def check_fidelity(stale_manifest: pathlib.Path, night_dir: pathlib.Path) -> str:
+    """Whether a stale candidate built on a night's own source commit, with
+    that night's profile, is the size of the candidate the night built, within
+    MAX_FIDELITY_SIZE_GAP_MIB. Two nights can build the same commit, so the
+    profile must be the given night's too."""
+    built = _read_manifest(stale_manifest, "stale candidate manifest")
+    night = _read_manifest(night_dir / "manifest.json", "night's candidate manifest")
+    try:
+        evidence = built["evidence"]
+        source_sha, night_sha = evidence["source_sha"], evidence["night"]["source_sha"]
+        profile_sha256 = evidence["night"]["profile_sha256"]
+        size = evidence["candidate"]["size"]["size_mib"]
+        night_source = night["evidence"]["identity"]["source_sha"]
+        night_profile_sha256 = night["evidence"]["profile"]["sha256"]
+        night_size = night["evidence"]["artifacts"]["candidate"]["size"]["size_mib"]
+        share = evidence["profile_use"]["share"]
+    except (KeyError, TypeError):
+        raise PgsoError("a manifest lacks the commit, the night, the profile, the candidate size, or the share") from None
+    if night_sha != night_source:
+        raise PgsoError(f"wrong night: the stale candidate used the profile of {night_sha}, but the night given is of {night_source}; sizes not compared")
+    if profile_sha256 != night_profile_sha256:
+        raise PgsoError(
+            f"wrong night: the stale candidate used the profile {profile_sha256}, but the night given has the profile"
+            f" {night_profile_sha256}; sizes not compared"
+        )
+    if source_sha != night_source:
+        raise PgsoError(
+            f"wrong commit: the stale candidate was built from {source_sha}, not the night's source commit {night_source};"
+            " fidelity compares only a build of the night's own commit, so sizes were not compared"
+        )
+    gap = size - night_size
+    summary = f"stale candidate {size:.3f} MiB, the night's {night_size:.3f} MiB ({gap:+.3f} MiB); {share:.2%} of functions without a usable record"
+    if abs(gap) > MAX_FIDELITY_SIZE_GAP_MIB:
+        raise PgsoError(f"{summary}: past the {MAX_FIDELITY_SIZE_GAP_MIB:.3f} MiB the stale path may differ from the nightly")
+    return summary
+
+
+# Answers `gh api PATH`. With `every_page`, it reads every page and joins the
+# list under `key` from each.
+GhApi = Callable[..., object]
+
+
+def _gh_api(path: str, *, key: str | None = None) -> object:
+    every_page = key is not None
+    try:
+        answer = json.loads(release_dry_run.run_gh(["api", *(("--paginate", "--slurp") if every_page else ()), path], None))
+    except release_dry_run.ReleaseDryRunError as error:
+        raise PgsoError(str(error)) from None
+    except json.JSONDecodeError:
+        raise PgsoError(f"gh api {path} did not return JSON") from None
+    if not every_page:
+        return answer
+    if not isinstance(answer, list) or not all(isinstance(page, dict) and isinstance(page.get(key), list) for page in answer):
+        raise PgsoError(f"gh api {path} did not return pages of {key}")
+    return {key: [item for page in answer for item in page[key]]}
+
+
+def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str, object]:
+    """The newest release dry run on main whose qualification of `target`
+    passed, and the name of its newest candidate artifact that has not
+    expired. A release dry run has more jobs than one page lists, so its jobs
+    and artifacts are read page by page."""
+    nightly = stale_target(target)
+    aggregate_job, artifact_prefix = nightly.aggregate_job, nightly.artifact_prefix
+    runs = api(f"repos/{repo}/actions/workflows/{NIGHTLY_WORKFLOW}/runs?branch=main&status=completed&per_page={NIGHTLY_RUNS_SEARCHED}")
+    for run in runs["workflow_runs"]:
+        jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
+        if not any(job["name"] == aggregate_job and job["conclusion"] == "success" for job in jobs):
+            continue
+        artifacts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100", key="artifacts")["artifacts"]
+        candidates = sorted(
+            (artifact for artifact in artifacts if artifact["name"].startswith(artifact_prefix) and not artifact["expired"]),
+            key=lambda artifact: artifact["created_at"],
+        )
+        if candidates:
+            return {"run_id": run["id"], "head_sha": run["head_sha"], "artifact": candidates[-1]["name"]}
+    raise PgsoError(f"no qualified nightly profile for {target} in the last {NIGHTLY_RUNS_SEARCHED} release dry runs")
+
+
+def already_checked(repo: str, sha: str, run_id: int, target: str, api: GhApi = _gh_api) -> bool:
+    """Whether an earlier scheduled check of `sha` built the candidate and
+    reported its result. A run that ended before that, such as one whose
+    decision or report failed, does not count, and an answer that cannot be
+    read counts as no check, so the commit is checked again."""
+    check = stale_target(target)
+    try:
+        runs = api(f"repos/{repo}/actions/workflows/{check.workflow}/runs?event=schedule&head_sha={sha}&status=completed&per_page=20")
+        for run in runs["workflow_runs"]:
+            if run["id"] == run_id:
+                continue
+            jobs = {job["name"]: job["conclusion"] for job in api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs")["jobs"]}
+            if jobs.get(check.candidate_job) in ("success", "failure") and jobs.get(STALE_REPORT_JOB) == "success":
+                return True
+    except (PgsoError, KeyError, TypeError) as error:
+        emit_progress(f"cannot read the earlier checks of {sha}, so checking it: {error}", sink=sys.stderr)
+    return False
+
+
+def report(
+    result: str, *, repo: str, run_url: str, commit: str, target: str, gh: release_dry_run.GhRunner = release_dry_run.run_gh
+) -> str:
+    """Opens or comments on the target's issue after a failure on main, and
+    closes it after a pass."""
+    title = stale_target(target).issue_title
+    numbers = release_dry_run.open_issue_numbers(repo, gh, title=title)
+    if result == "failure":
+        body = (
+            f"The stale-profile PGSO check failed on `{commit}`.\n\n"
+            f"Run: {run_url}\n\n"
+            "The nightly PGSO qualification of this commit would likely fail the same way. "
+            "Fix it on main; the next passing check closes this issue."
+        )
+        if not numbers:
+            gh(["issue", "create", "--repo", repo, "--title", title, "--body-file", "-"], body)
+            return "opened an issue"
+        gh(["issue", "comment", str(numbers[0]), "--repo", repo, "--body-file", "-"], body)
+        return f"commented on #{numbers[0]}"
+    for number in numbers:
+        gh(["issue", "comment", str(number), "--repo", repo, "--body-file", "-"], f"The stale-profile PGSO check passed on `{commit}`.\n\nRun: {run_url}")
+        gh(["issue", "close", str(number), "--repo", repo], None)
+    return "closed " + ", ".join(f"#{number}" for number in numbers) if numbers else "nothing to report"
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python3 -m scripts.pgso.stale")
+    commands = parser.add_subparsers(dest="command", required=True)
+    find = commands.add_parser("find-profile", help="name the last qualified night's candidate artifact")
+    find.add_argument("--repo", required=True)
+    find.add_argument("--target", default="aarch64-linux")
+    candidate = commands.add_parser("candidate", help="build a candidate from the night's profile")
+    candidate.add_argument("--profile-dir", required=True, type=pathlib.Path)
+    candidate.add_argument("--output-dir", required=True, type=pathlib.Path)
+    candidate.add_argument("--llvm-bin", required=True)
+    candidate.add_argument("--target", default="aarch64-linux")
+    candidate.add_argument("--zig", default="zig")
+    checked = commands.add_parser("already-checked", help="print true when a scheduled check of the commit already reported")
+    checked.add_argument("--repo", required=True)
+    checked.add_argument("--sha", required=True)
+    checked.add_argument("--run-id", required=True, type=int)
+    checked.add_argument("--target", default="aarch64-linux")
+    fidelity = commands.add_parser("fidelity", help="compare a stale candidate of a night's own commit with the night's candidate")
+    fidelity.add_argument("--stale-manifest", required=True, type=pathlib.Path)
+    fidelity.add_argument("--night-dir", required=True, type=pathlib.Path)
+    reporter = commands.add_parser("report", help="open, update, or close the stale-profile issue")
+    reporter.add_argument("--repo", required=True)
+    reporter.add_argument("--result", required=True, choices=("success", "failure"))
+    reporter.add_argument("--run-url", required=True)
+    reporter.add_argument("--commit", required=True)
+    reporter.add_argument("--target", default="aarch64-linux")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = _parser().parse_args(argv)
+    try:
+        if arguments.command == "find-profile":
+            print(json.dumps(find_night_profile(arguments.repo, arguments.target)))
+        elif arguments.command == "candidate":
+            print(run_candidate(arguments))
+        elif arguments.command == "fidelity":
+            print(check_fidelity(arguments.stale_manifest, arguments.night_dir))
+        elif arguments.command == "already-checked":
+            print("true" if already_checked(arguments.repo, arguments.sha, arguments.run_id, arguments.target) else "false")
+        else:
+            print(report(arguments.result, repo=arguments.repo, run_url=arguments.run_url, commit=arguments.commit, target=arguments.target))
+    except (PgsoError, release_dry_run.ReleaseDryRunError) as error:
+        show_error("pgso stale", error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
