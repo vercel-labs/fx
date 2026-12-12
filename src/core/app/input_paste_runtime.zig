@@ -21,6 +21,7 @@ const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 
 pub const PasteCaptureTarget = struct {
     owner: paste_framing.Owner,
@@ -109,6 +110,12 @@ test "pasted image slash removes only a prefix before a captured path" {
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
 /// share it.
 pub const no_text_notice = "this prompt doesn't take pasted text";
+
+/// The notices for clipboard text or an image that ends after a masked key
+/// field opened: it is dropped, never held, so it can neither mix with the
+/// key nor land in the draft after it, and the person pastes again.
+pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
+pub const key_field_image_notice = "image not attached while the key field is open; paste again";
 
 /// The notice for a sign-in paste longer than its entry takes.
 pub fn secretTooLongNotice(owner: paste_framing.Owner) []const u8 {
@@ -402,6 +409,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
+            // A composer paste that began before a key field opened would end
+            // in the field's line, which nothing else writes while the field
+            // takes keys (`provider_picker_runtime.keyFieldTakesKeys`).
+            if (app.input_runtime.paste.owner == .composer and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
+                return dropComposerPasteOverKeyField(app);
+            }
             // A sign-in paste with nowhere to go is dropped with one notice,
             // whatever it holds: too long, unsupported, or control bytes.
             if (app.input_runtime.paste.owner == .auth_picker and !captureTakesText(app, .auth_picker)) {
@@ -598,6 +611,21 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .topic = "auth",
                 .tone = .@"error",
                 .body = secretTooLongNotice(owner),
+            }, true);
+        }
+
+        /// Drops a composer paste that ends while a key field takes keys, and
+        /// says so. The paste's bytes are zeroed, as they may hold the key.
+        fn dropComposerPasteOverKeyField(app: *App) !void {
+            const paste = &app.input_runtime.paste;
+            debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
+            paste.beginHandling();
+            paste.finishSecretHandled();
+            app.shell.render_requests.request(.footer);
+            try app.writeDomainNotice(.{
+                .topic = "input",
+                .tone = .neutral,
+                .body = key_field_paste_notice,
             }, true);
         }
 
@@ -915,8 +943,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime !@hasField(App, "skills")) return;
             // A pasted `$name` is part of a borrowed query, not a mention.
             if (composerBorrowedAsQuery(app)) return;
-            // A `$` list's highlight is its draft's.
-            defer if (comptime @hasDecl(App, "keepSkillHighlightWithDraft")) app.keepSkillHighlightWithDraft();
             const input = app.input_runtime.edit_state.input.items;
             // The paste can end the `$` mention a menu follows, as `. $beta`
             // after `$alpha` does, so the menu follows the text first.

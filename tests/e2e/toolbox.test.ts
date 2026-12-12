@@ -1503,6 +1503,30 @@ describe("MCP tool names", () => {
     expect(calledTools(listed, "files")).toEqual(["write"]);
   }, 60_000);
 
+  // An older fx cut a long name at 64 bytes and gave a clashing one `_2`. A deny or
+  // ask written with such a name must still stop its tool after the hashed names came,
+  // so an upgrade never makes a policy more permissive; such a name never allows.
+  test("a deny or ask written with an older fx's cut or numbered name still stops the tool beside mcp_*: allow, and never allows it (#106)", async () => {
+    const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+    const cut = `mcp_${long}_send_message`.slice(0, 64);
+    const cases = [
+      { label: "cut deny", server: long, tools: ["send_message"], rule: { "mcp_*": "allow", [cut]: "deny" }, run: hashedAlias(long, "send_message"), mode: "auto" },
+      { label: "numbered deny", server: "fixture", tools: ["get_item", "get.item"], rule: { "mcp_*": "allow", mcp_fixture_get_item_2: "deny" }, run: hashedAlias("fixture", "get.item"), mode: "auto" },
+      { label: "cut ask", server: long, tools: ["send_message"], rule: { "mcp_*": "allow", [cut]: "ask" }, run: hashedAlias(long, "send_message"), mode: "ask" },
+      { label: "cut allow", server: long, tools: ["send_message"], rule: { [cut]: "allow" }, run: hashedAlias(long, "send_message"), mode: "ask" },
+    ];
+    for (const { label, server, tools, rule, run: alias, mode } of cases) {
+      const listed = listedRoot([server], { permission: rule });
+      serve(listed, server, tools);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall("legacy_106", "toolbox", { run: alias, arguments: { text: label } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run the tool."], mode);
+      expect({ label, called: calledTools(listed, server) }).toEqual({ label, called: [] });
+      if (mode === "ask") expect({ label, error: JSON.parse(run.result.stdout).error }).toEqual({ label, error: "NonInteractivePermissionRequired" });
+    }
+  }, 120_000);
+
   test("a rule written with a hashed alias, the name toolbox search shows, covers that tool: a deny beside mcp_*: allow stops it, and an allow runs it", async () => {
     const alias = hashedAlias("files", "read.page");
     for (const action of ["deny", "allow"] as const) {

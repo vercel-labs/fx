@@ -52,6 +52,20 @@ pub const TestPty = struct {
         closeTestFd(self.master);
         closeTestFd(self.slave);
     }
+
+    /// Gives the terminal `rows` by `cols`, as a terminal emulator does.
+    pub fn setSize(self: TestPty, rows: u16, cols: u16) !void {
+        var size: std.posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
+        if (std.c.ioctl(self.slave, set_window_size, &size) != 0) return error.PtyUnavailable;
+    }
+};
+
+/// TIOCSWINSZ. Zig's `std.c.T` has no such member on macOS, so it is
+/// spelled out there and on the BSDs, as `ioctl_set_window_size` in
+/// `src/core/terminal/native_session.zig` does.
+const set_window_size: c_int = switch (builtin.target.os.tag) {
+    .linux => @intCast(std.os.linux.T.IOCSWINSZ),
+    else => @bitCast(@as(u32, 0x80087467)),
 };
 
 pub fn closeTestFd(fd: std.posix.fd_t) void {
