@@ -1552,6 +1552,35 @@ describe("MCP tool names", () => {
     expect(results).toEqual(cases.map(({ label, called }) => ({ label, code: 0, called })));
   }, 120_000);
 
+  // An older fx ended a clashing name with `_2` after as much of it as fit in
+  // 64 bytes. So a short `_2` name was only ever the name of a tool whose
+  // permission name is what it kept, and a deny of it leaves get_item_extra
+  // alone; a 64-byte one could be any tool whose name starts with what it
+  // kept. fx permissions says "each tool an older fx could have given that
+  // name", true in both cases.
+  test("a deny of an older fx's _2 name holds only the tools an older fx could have given it, and fx permissions claims no more (#106)", async () => {
+    const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+    const numbered64 = `${`mcp_${long}_send_message`.slice(0, 62)}_2`;
+    const cases = [
+      { label: "short _2", server: "fixture", tools: ["get_item", "get.item", "get_item_extra"], denied: "mcp_fixture_get_item_2", runs: ["mcp_fixture_get_item", hashedAlias("fixture", "get.item"), "mcp_fixture_get_item_extra"], called: ["get_item_extra"] },
+      { label: "64-byte _2", server: long, tools: ["send_message", "send_message_two"], denied: numbered64, runs: [hashedAlias(long, "send_message"), hashedAlias(long, "send_message_two")], called: [] },
+    ];
+    const results = [];
+    for (const { label, server, tools, denied, runs } of cases) {
+      const listed = listedRoot([server], { permission: { "mcp_*": "allow", [denied]: "deny" } });
+      serve(listed, server, tools);
+      const run = await askIn(listed, [
+        ...runs.map((alias, index) => fakeGatewayToolCall(`numbered_${index}`, "toolbox", { run: alias, arguments: { text: label } })),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run the tools."]);
+      const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+      const warning = shown.stdout.split("\n").find((line) => line.startsWith(`[permissions] warning: the rule deny ${denied} `)) ?? "";
+      results.push({ label, code: run.result.code, called: calledTools(listed, server), shown: shown.code, warning });
+    }
+    const words = (denied: string) => `[permissions] warning: the rule deny ${denied} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule still denies each tool an older fx could have given that name. To deny only the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.`;
+    expect(results).toEqual(cases.map(({ label, called, denied }) => ({ label, code: 0, called, shown: 0, warning: words(denied) })));
+  }, 120_000);
+
   test("a rule written with a hashed alias, the name toolbox search shows, covers that tool: a deny beside mcp_*: allow stops it, and an allow runs it", async () => {
     const alias = hashedAlias("files", "read.page");
     for (const action of ["deny", "allow"] as const) {
