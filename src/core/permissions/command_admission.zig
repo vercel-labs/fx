@@ -29,6 +29,12 @@ pub const CommandContext = struct {
     /// sets none. Like `sandbox`, it is configuration, so `AdmissionFingerprint`
     /// leaves it out.
     timeout_ms: ?usize = null,
+    /// Monitor recurrence bound into the admission fingerprint so single-command
+    /// approvals never authorize recurring scheduled runs (`vercel-labs/fx/92`).
+    monitor_kind: command_environment.MonitorKind = .none,
+    monitor_every: ?[]const u8 = null,
+    /// Optional `until` pattern disclosed to ask prompts and auto review.
+    monitor_until: ?[]const u8 = null,
 };
 
 pub const AdmissionFingerprint = struct {
@@ -39,6 +45,8 @@ pub const AdmissionFingerprint = struct {
     execution_mode: CommandExecutionMode = .captured,
     placement: command_environment.Placement = .local,
     placement_profile: ?[]const u8 = null,
+    monitor_kind: command_environment.MonitorKind = .none,
+    monitor_every: ?[]const u8 = null,
 
     pub fn init(ctx: CommandContext) AdmissionFingerprint {
         return .{
@@ -49,6 +57,8 @@ pub const AdmissionFingerprint = struct {
             .execution_mode = ctx.execution_mode,
             .placement = ctx.placement,
             .placement_profile = ctx.placement_profile,
+            .monitor_kind = ctx.monitor_kind,
+            .monitor_every = ctx.monitor_every,
         };
     }
 
@@ -59,7 +69,9 @@ pub const AdmissionFingerprint = struct {
             self.environment.eql(ctx.environment) and
             self.execution_mode == ctx.execution_mode and
             self.placement == ctx.placement and
-            sameProfile(self.placement_profile, ctx.placement_profile);
+            sameProfile(self.placement_profile, ctx.placement_profile) and
+            self.monitor_kind == ctx.monitor_kind and
+            sameOptionalSlice(self.monitor_every, ctx.monitor_every);
     }
 
     pub fn eql(self: AdmissionFingerprint, other: AdmissionFingerprint) bool {
@@ -71,9 +83,17 @@ pub const AdmissionFingerprint = struct {
             .execution_mode = other.execution_mode,
             .placement = other.placement,
             .placement_profile = other.placement_profile,
+            .monitor_kind = other.monitor_kind,
+            .monitor_every = other.monitor_every,
         });
     }
 };
+
+fn sameOptionalSlice(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
 
 /// Whether a run at `placement` and `profile` keeps the placement that
 /// `fingerprint` admitted. The rest of the context is checked where the run
@@ -190,6 +210,7 @@ pub fn defaultForRunCommand(
     permission_mode: types.PermissionMode,
 ) std.mem.Allocator.Error!DefaultApproval {
     const requires_shell_authority = command_ctx.execution_mode == .tty or
+        command_ctx.monitor_kind == .scheduled or
         switch (command_ctx.environment) {
             .user => true,
             .clean => permission_mode != .auto,

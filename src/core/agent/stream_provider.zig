@@ -191,6 +191,11 @@ pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
     expired_wait: ?ExpiredWait = null,
+    /// The adapter's words for a connection it could not make, such as a
+    /// gateway on this machine that is not running, so the person is not
+    /// told that the network is down. Borrowed until the attempt's failure is
+    /// handled.
+    unreachable_text: ?[]const u8 = null,
 };
 
 /// The words that name the connection, the bound, and the setting to raise,

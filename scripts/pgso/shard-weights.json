@@ -54,6 +54,7 @@
     "verify-compaction-policy": 7,
     "verify-configured-providers": 231,
     "verify-doctor": 45,
+    "verify-gateway-endpoint": 6,
     "verify-google-provider": 25,
     "verify-google-sign-in": 33,
     "verify-hooks-ask": 4,
