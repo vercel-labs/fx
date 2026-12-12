@@ -116,6 +116,9 @@ pub const no_text_notice = "this prompt doesn't take pasted text";
 /// key nor land in the draft after it, and the person pastes again.
 pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
 pub const key_field_image_notice = "image not attached while the key field is open; paste again";
+/// Ctrl+V's text read that a key field opened during, which ends after the
+/// field closed: the clipboard may now hold the key.
+pub const key_field_opened_paste_notice = "paste not added because a key field opened while fx read the clipboard; paste again";
 
 /// The notice for a sign-in paste longer than its entry takes.
 pub fn secretTooLongNotice(owner: paste_framing.Owner) []const u8 {
@@ -292,6 +295,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 debug_trace.logf("input", "decoded paste empty", .{});
                 return;
             }
+            // Decided before any paste state changes: a paste of the key may
+            // still be arriving into the field, and opening a capture would
+            // reset it.
+            if (refusesComposerPaste(app, capture.owner)) return dropDecodedPasteOverKeyField(app, text.len);
 
             openPasteCapture(app, capture);
             // A failed copy is traced once, by the reset, with every byte
@@ -405,13 +412,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return err;
         }
 
+        /// A composer paste that lands while an API key entry holds the
+        /// composer, as one that began before the field opened
+        /// (`provider_picker_runtime.keyEntryHoldsComposer`).
+        fn refusesComposerPaste(app: *App, owner: paste_framing.Owner) bool {
+            return owner == .composer and provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app);
+        }
+
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            // A composer paste that began before a key field opened would end
-            // in the field's line, which nothing else writes while the field
-            // takes keys (`provider_picker_runtime.keyFieldTakesKeys`).
-            if (app.input_runtime.paste.owner == .composer and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
-                return dropComposerPasteOverKeyField(app);
-            }
+            if (refusesComposerPaste(app, app.input_runtime.paste.owner)) return dropComposerPasteOverKeyField(app);
             // A sign-in paste with nowhere to go is dropped with one notice,
             // whatever it holds: too long, unsupported, or control bytes.
             if (app.input_runtime.paste.owner == .auth_picker and !captureTakesText(app, .auth_picker)) {
@@ -611,11 +620,25 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
-        /// Drops a composer paste that ends while a key field takes keys, and
-        /// says so. The paste's bytes are zeroed, as they may hold the key.
+        /// Drops decoded text for the composer, such as a terminal paste
+        /// event's, that lands while a key field holds the composer, and says
+        /// so. Its owner zeroes the bytes (`clipboard_protocol.TextOutcome`).
+        fn dropDecodedPasteOverKeyField(app: *App, byte_count: usize) !void {
+            debug_trace.logf("input", "decoded composer paste dropped bytes={d} reason=key_field_holds_composer", .{byte_count});
+            app.shell.render_requests.request(.footer);
+            try app.writeDomainNotice(.{
+                .topic = "input",
+                .tone = .neutral,
+                .body = key_field_paste_notice,
+            }, true);
+        }
+
+        /// Drops a composer paste that ends while a key field holds the
+        /// composer, and says so. The paste's bytes are zeroed, as they may
+        /// hold the key.
         fn dropComposerPasteOverKeyField(app: *App) !void {
             const paste = &app.input_runtime.paste;
-            debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
+            debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_holds_composer", .{paste.carried_bytes});
             paste.beginHandling();
             paste.finishSecretHandled();
             app.shell.render_requests.request(.footer);
