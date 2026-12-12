@@ -2,6 +2,7 @@ const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const assistant_wrap = @import("assistant_wrap.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
 
 pub const WalkResult = struct {
     end_row: u32,
@@ -51,7 +52,7 @@ pub fn walkText(start_row: u32, start_col: u16, bytes: []const u8, cols: u16) Wa
         }
 
         if (ch == '\t') {
-            col = afterTab(col, cols);
+            col = display_width.nextTabStopColumn(col, cols);
             i += 1;
             continue;
         }
@@ -77,13 +78,6 @@ pub fn walkText(start_row: u32, start_col: u16, bytes: []const u8, cols: u16) Wa
         i += unit.byte_len;
     }
     return .{ .end_row = row, .end_col = col };
-}
-
-/// The column after a tab at `col`: the next stop, but never back. Past the
-/// row's end a tab leaves the next character to wrap, as the wrap
-/// (`assistant_wrap`) and tmux do (FXC-3989).
-fn afterTab(col: u16, cols: u16) u16 {
-    return @max(col, display_width.nextTabStopColumn(col, cols));
 }
 
 /// The end of the run of printable ASCII that starts at `start`. A rune after
@@ -147,7 +141,7 @@ pub fn skipVisualRowsInLine(text: []const u8, cols: u16, skip_rows: u16) usize {
             continue;
         }
         if (ch == '\t') {
-            col = afterTab(col, cols);
+            col = display_width.nextTabStopColumn(col, cols);
             i += 1;
             continue;
         }
@@ -207,7 +201,7 @@ pub fn visualRowsForLine(text: []const u8, cols: u16) u16 {
             else => {},
         }
         if (ch == '\t') {
-            col = afterTab(col, cols);
+            col = display_width.nextTabStopColumn(col, cols);
             i += 1;
             continue;
         }
@@ -264,15 +258,75 @@ test "positional tab changes following wrap geometry" {
     try std.testing.expectEqual(@as(usize, 10), skipVisualRowsInLine(text, 10, 1));
 }
 
-// From #5540's deep review (FXC-3989): tmux 3.6 draws `a\tx` at one column in
-// two rows, as the wrap does; the measure gave one.
-test "a tab past the row's end leaves the next character to wrap" {
-    try std.testing.expectEqual(@as(u16, 2), visualRowsForLine("a\tx", 1));
-    try std.testing.expectEqual(@as(u32, 2), walkText(1, 1, "a\tx", 1).end_row);
-    try std.testing.expectEqual(@as(u32, 2), walkTextByteWise(1, 1, "a\tx", 1).end_row);
-    try std.testing.expectEqual("a\t".len, skipVisualRowsInLine("a\tx", 1, 1));
-    // A tab before the row's end still moves to the last column.
-    try std.testing.expectEqual(@as(u16, 1), visualRowsForLine("a\tx", 2));
+/// The rows that fx's terminal engine draws for `bytes` at `cols` columns.
+fn engineRows(bytes: []const u8, cols: u16) !u16 {
+    const fed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\n", "\r\n");
+    defer std.testing.allocator.free(fed);
+    var grid = try vt_emulator.Grid.init(std.testing.allocator, cols, @intCast(bytes.len + 2));
+    defer grid.deinit();
+    var stats: vt_emulator.FeedStats = .{};
+    try grid.feedWithStats(fed, &stats);
+    return @max(stats.max_row_touched, 1);
+}
+
+// From #5701's ship gate: the measure kept the column of a tab at a full row
+// past the row's end, so it gave the character after the tab a row of its
+// own. fx's terminal engine, as xterm, keeps such a tab on the row's last
+// column, and the character after it draws there, so the transcript painter
+// found fewer rows than it measured and ended fx with AnsiBandOverflow.
+test "the measure counts the rows that fx's terminal engine draws for tabs" {
+    const alloc = std.testing.allocator;
+    const leads = [_][]const u8{ "a", "\u{754c}", "a\u{301}" };
+    const tails = [_][]const u8{ "\tx", "\t\tx", "\t\u{754c}", "\t", "\t\u{301}x", "x\ty", "\tabc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (1..41) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        // The leads put the tab before, at, and past a row's end.
+        const counts = [_]usize{ 0, 1, cols_usize - 1, cols_usize, cols_usize + 1, 2 * cols_usize - 1, 2 * cols_usize, 2 * cols_usize + 1 };
+        for (leads) |lead| for (counts) |count| for (tails) |tail| {
+            // At one column no row holds a wide character (FXC-3620).
+            const wide = std.mem.find(u8, lead, "\u{754c}") != null or std.mem.find(u8, tail, "\u{754c}") != null;
+            if (cols == 1 and wide) continue;
+            text.clearRetainingCapacity();
+            for (0..count) |_| try text.appendSlice(alloc, lead);
+            try text.appendSlice(alloc, tail);
+            const drawn = try engineRows(text.items, cols);
+            errdefer std.debug.print("{f} at {d} columns: the engine draws {d} rows\n", .{ std.zig.fmtString(text.items), cols, drawn });
+            try std.testing.expectEqual(drawn, visualRowsForLine(text.items, cols));
+            try std.testing.expectEqual(@as(u32, drawn), walkText(1, 1, text.items, cols).end_row);
+            try std.testing.expectEqual(@as(u32, drawn), walkTextByteWise(1, 1, text.items, cols).end_row);
+            try std.testing.expectEqual(text.items.len, skipVisualRowsInLine(text.items, cols, drawn));
+            if (drawn > 1) try std.testing.expect(skipVisualRowsInLine(text.items, cols, drawn - 1) < text.items.len);
+        };
+    }
+}
+
+// From #5540's deep review (FXC-3989): the reply wrap writes a tab as spaces,
+// so after a full row a tab writes nothing and the next character starts the
+// next row. No character is lost, and the wrap's rows draw as measured in
+// every terminal, though a raw tab there keeps the next character on the full
+// row (the test above).
+test "the reply wrap's rows for a tab past the row's end draw as measured" {
+    const alloc = std.testing.allocator;
+    const one_column = try assistant_wrap.wrapAssistantText(alloc, "a\tx", 1);
+    defer alloc.free(one_column);
+    try std.testing.expectEqualStrings("a\nx", one_column);
+    const Case = struct { s: []const u8, min_cols: u16 };
+    for ([_]Case{
+        .{ .s = "a\tx", .min_cols = 1 },
+        .{ .s = "ab\tx", .min_cols = 1 },
+        .{ .s = "a\t\tx", .min_cols = 1 },
+        .{ .s = "abcdefgh\tx", .min_cols = 1 },
+        .{ .s = "\u{65e5}\tx", .min_cols = 2 },
+    }) |case| for ([_]u16{ 1, 2, 4, 8, 10, 40, 80 }) |cols| {
+        if (cols < case.min_cols) continue;
+        const wrapped = try assistant_wrap.wrapAssistantText(alloc, case.s, cols);
+        defer alloc.free(wrapped);
+        errdefer std.debug.print("{f} at {d} columns: {f}\n", .{ std.zig.fmtString(case.s), cols, std.zig.fmtString(wrapped) });
+        try std.testing.expect(std.mem.findScalar(u8, wrapped, '\t') == null);
+        try std.testing.expectEqual(try engineRows(wrapped, cols), @as(u16, @intCast(walkText(1, 1, wrapped, cols).end_row)));
+    };
 }
 
 test "nextCursorColForLine follows the final wrapped row" {
@@ -302,14 +356,6 @@ test "walkText, wrapAssistantText, and visualRowsForLine agree" {
         .{ .s = "\x1b[1;31mabc\x1b[0m", .min_cols = 1 },
         .{ .s = "\x1b]8;;http://x\x07link\x1b]8;;\x07", .min_cols = 1 },
         .{ .s = "\t", .min_cols = 1 },
-        // From #5540's deep review (FXC-3989): a tab past the row's end
-        // moved the measured column back, so the next character stayed on
-        // the row that the wrap and tmux end before it.
-        .{ .s = "a\tx", .min_cols = 1 },
-        .{ .s = "ab\tx", .min_cols = 1 },
-        .{ .s = "a\t\tx", .min_cols = 1 },
-        .{ .s = "abcdefgh\tx", .min_cols = 1 },
-        .{ .s = "\u{65e5}\tx", .min_cols = 2 },
     };
     const widths = [_]u16{ 1, 2, 4, 8, 10, 40, 80 };
     for (corpus) |case| {
@@ -375,7 +421,7 @@ fn walkTextByteWise(start_row: u32, start_col: u16, bytes: []const u8, cols: u16
             else => {},
         }
         if (ch == '\t') {
-            col = afterTab(col, cols);
+            col = display_width.nextTabStopColumn(col, cols);
             i += 1;
             continue;
         }

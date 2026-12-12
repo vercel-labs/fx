@@ -1664,29 +1664,31 @@ test "a character drawn as ? takes the marks after its tab, in one piece or past
     // it, or between two marks.
     // From #5540's deep review (FXC-3989): a tab that ended a piece after the
     // `?` was written before the next piece showed whether a mark followed
-    // it, and it moved the column back from past the row's end, so the next
-    // character drew on the `?`'s row. Each split now gives the text's rows
-    // in one piece: the same bytes, the same count, and the same rows in
-    // each window.
+    // it, so the split wrote the tab that one piece drops with the mark, and
+    // the next character drew on the `?`'s cell. Each split now gives the
+    // text's rows in one piece: the same bytes, the same count, and the same
+    // rows in each window, and fx's terminal engine draws them on that count.
     const alloc = std.testing.allocator;
-    const Case = struct { pieces: []const []const u8, rows: []const u8 };
+    const Case = struct { pieces: []const []const u8, rows: []const u8, total_rows: u32 };
     const cases = [_]Case{
-        .{ .pieces = &.{"日\t\u{301}\t\u{302}x"}, .rows = "?x" },
-        .{ .pieces = &.{ "日", "\t\u{301}x" }, .rows = "?x" },
-        .{ .pieces = &.{ "日", "\t", "\u{301}x" }, .rows = "?x" },
-        .{ .pieces = &.{ "日\t", "\t", "", "\u{301}x" }, .rows = "?x" },
-        .{ .pieces = &.{ "日\t\u{301}", "\t\u{302}x" }, .rows = "?x" },
-        // A tab that something other than a mark follows ends the marks.
-        .{ .pieces = &.{ "日\t", "x\u{301}" }, .rows = "?\tx\u{301}" },
-        .{ .pieces = &.{ "日", "\t", "x\u{301}" }, .rows = "?\tx\u{301}" },
-        .{ .pieces = &.{ "日\tx", "\t\u{301}" }, .rows = "?\tx\t\u{301}" },
+        // `?` takes the one column, and what draws next starts a row.
+        .{ .pieces = &.{"日\t\u{301}\t\u{302}x"}, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日", "\t\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日", "\t", "\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日\t", "\t", "", "\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日\t\u{301}", "\t\u{302}x" }, .rows = "?x", .total_rows = 2 },
+        // A tab that something other than a mark follows ends the marks. At
+        // the full row it stays on the row's last column, so what comes next
+        // draws there, on the `?`'s row.
+        .{ .pieces = &.{ "日\t", "x\u{301}" }, .rows = "?\tx\u{301}", .total_rows = 1 },
+        .{ .pieces = &.{ "日", "\t", "x\u{301}" }, .rows = "?\tx\u{301}", .total_rows = 1 },
+        .{ .pieces = &.{ "日\tx", "\t\u{301}" }, .rows = "?\tx\t\u{301}", .total_rows = 1 },
     };
     for (cases) |case| {
         errdefer std.debug.print("pieces {any}\n", .{case.pieces});
         const whole = try std.mem.concat(alloc, u8, case.pieces);
         defer alloc.free(whole);
-        // `?` takes the one column, and what draws next starts a row.
-        const total_rows: u32 = 2;
+        const total_rows = case.total_rows;
         var row: u32 = 0;
         while (row <= total_rows) : (row += 1) {
             const start, const visible: u16 = if (row == total_rows) .{ 0, std.math.maxInt(u16) } else .{ row, 1 };
@@ -1707,6 +1709,11 @@ test "a character drawn as ? takes the marks after its tab, in one piece or past
                 try std.testing.expectEqualStrings(case.rows, rows);
                 try std.testing.expectEqual(total_rows, walker.totalRows());
                 try std.testing.expectEqual(total_rows, one.totalRows());
+                var grid = try vt_emulator.Grid.init(alloc, 1, @intCast(total_rows + 2));
+                defer grid.deinit();
+                var stats: vt_emulator.FeedStats = .{};
+                try grid.feedWithStats(rows, &stats);
+                try std.testing.expectEqual(total_rows, @max(stats.max_row_touched, 1));
             }
         }
     }
@@ -4636,11 +4643,12 @@ const ProjectionRowWalker = struct {
         self.held_tabs = 0;
     }
 
-    /// A tab moves to the next stop, but never back: past the row's end,
-    /// it leaves the next character to wrap, as tmux does (FXC-3989).
+    /// Writes a tab, which moves to the next stop. At a full row it stays on
+    /// the row's last column, where the next character draws, as fx's
+    /// terminal engine and xterm draw it.
     fn appendTab(self: *ProjectionRowWalker) !void {
         try self.emit("\t");
-        self.col = @max(self.col, display_width.nextTabStopColumn(self.col, self.cols));
+        self.col = display_width.nextTabStopColumn(self.col, self.cols);
         self.row_has_bytes = true;
     }
 
