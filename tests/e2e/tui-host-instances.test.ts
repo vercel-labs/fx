@@ -1602,6 +1602,51 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     TIMEOUT,
   );
 
+  for (const [timing, name] of [
+    ["burst", "a second /close right after the first ends fx and still shows the first close's notice, once"],
+    ["shown", "a second /close after the first close's notice shows ends fx without showing that notice again"],
+  ] as const) {
+    test(
+      name,
+      async () => {
+        // The first /close closes the launched instance and owes the notice for its queued prompt. The second closes
+        // the last instance and ends fx. Right after the first, fx ends before a frame paints that notice, so the
+        // exit writes it among its last words; once a frame showed it, the exit does not write it again (R3.8).
+        const respond = (body: string) => {
+          const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+          if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+          return answerByLetter(body);
+        };
+        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" }, remainOnExit: true }, async ({ session }) => {
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C behind the turn");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          session.sendLiteralImmediate("/close");
+          session.sendKeysImmediate(["Enter"]);
+          if (timing === "shown") {
+            await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+          }
+          session.sendLiteralImmediate("/close");
+          session.sendKeysImmediate(["Enter"]);
+          expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+          expect(session.paneStatus().status).toBe(0);
+          const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(printed.split("1 queued prompt was not sent.").length - 1).toBe(1);
+        });
+      },
+      TIMEOUT,
+    );
+  }
+
   for (const command of ["/close", "/new"] as const) {
     test(
       `${command} stops every subagent's worker before it waits for the first one's command, so a later subagent's queued prompt is never sent`,
