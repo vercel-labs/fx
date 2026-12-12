@@ -82,6 +82,12 @@ pub const TurnFinalizationGuard = struct {
     /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
     /// The step sets it while it runs (`orchestrator.zig` `CallRows`).
     waiting_rows: ?WaitingRows = null,
+    /// How many times the turn's messages changed other than at their end:
+    /// a message inserted before the end, or one replaced. Every save carries
+    /// it, and a save that sees it change compares every piece the open turn
+    /// holds (`Session.progressStart`). Only `insertTurnMessages` and
+    /// `replaceTurnMessage` change it.
+    rewrites: u32 = 0,
 
     pub const WaitingRows = struct {
         ctx: *anyopaque,
@@ -93,6 +99,28 @@ pub const TurnFinalizationGuard = struct {
     pub fn showWaitingRows(self: *TurnFinalizationGuard) void {
         const rows = self.waiting_rows orelse return;
         rows.show(rows.ctx);
+    }
+
+    /// Inserts `messages` into the turn's messages `turn` at `index`. Every
+    /// change to the turn's messages other than an append goes through here
+    /// or `replaceTurnMessage`, so the next save compares the whole turn.
+    pub fn insertTurnMessages(
+        self: *TurnFinalizationGuard,
+        arena: Allocator,
+        turn: *std.ArrayList(ChatMessage),
+        index: usize,
+        messages: []const ChatMessage,
+    ) Allocator.Error!void {
+        const before_end = index < turn.items.len;
+        try turn.insertSlice(arena, index, messages);
+        if (before_end and messages.len > 0) self.rewrites +%= 1;
+    }
+
+    /// Puts `message` in place of the turn's message at `index`
+    /// (`insertTurnMessages`).
+    pub fn replaceTurnMessage(self: *TurnFinalizationGuard, turn: *std.ArrayList(ChatMessage), index: usize, message: ChatMessage) void {
+        turn.items[index] = message;
+        self.rewrites +%= 1;
     }
 
     pub fn init(

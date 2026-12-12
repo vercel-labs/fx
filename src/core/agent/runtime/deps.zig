@@ -54,6 +54,9 @@ pub const TurnProgress = struct {
     /// The recovery module's record for the send this write goes before,
     /// saved in the same write (`tests/tla/recovery/Resume.tla`).
     recovery_record: types.RecoveryRecordWrite = .keep,
+    /// How many times the turn's messages changed other than at their end
+    /// (`TurnFinalizationGuard.rewrites`).
+    rewrites: u32 = 0,
 };
 
 /// Borrows checkpoint slices only for the call. A sink must synchronously copy

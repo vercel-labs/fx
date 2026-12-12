@@ -71,6 +71,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
                     progress.saved_execution,
                     .{ .calls = progress.running_calls, .assistant = progress.running_assistant, .waits = waits },
                     progress.recovery_record,
+                    progress.rewrites,
                 ) catch |err| {
                     traceStoreFailed(sink, "turn_progress_save_failed", err);
                     return err;
