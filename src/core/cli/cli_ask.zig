@@ -10559,6 +10559,10 @@ test "render final JSON preserves shape escaping order and newline" {
     tool_calls[0] = .{
         .name = try alloc.dupe(u8, "read_file"),
         .status = try alloc.dupe(u8, "success"),
+        .call_id = try alloc.dupe(u8, "call_1"),
+        .arguments_json = try alloc.dupe(u8, "{\"path\":\"a \\\"b\\\".txt\"}"),
+        .times = .{ .started_ms = 1_700_000_000_000, .ended_ms = 1_700_000_000_042 },
+        .result_preview = try ask_tool_call_json.previewResult(alloc, "line \"one\"\n"),
     };
     const result = PromptRunResult{
         .exit_code = 0,
@@ -10574,7 +10578,7 @@ test "render final JSON preserves shape escaping order and newline" {
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
-        "{\"output\":\"hello \\\"zig\\\"\\n\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"model-x\",\"resolved_provider\":null,\"session_id\":\"123\",\"steps\":2,\"tool_calls\":[{\"name\":\"read_file\",\"status\":\"success\"}],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"notices\":[]}\n",
+        "{\"output\":\"hello \\\"zig\\\"\\n\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"model-x\",\"resolved_provider\":null,\"session_id\":\"123\",\"steps\":2,\"tool_calls\":[{\"name\":\"read_file\",\"status\":\"success\",\"call_id\":\"call_1\",\"arguments\":{\"path\":\"a \\\"b\\\".txt\"},\"started_at\":\"2023-11-14T22:13:20.000Z\",\"ended_at\":\"2023-11-14T22:13:20.042Z\",\"duration_ms\":42,\"result\":{\"text\":\"line \\\"one\\\"\\n\",\"bytes\":11,\"truncated\":false}}],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"notices\":[]}\n",
         json,
     );
 }
