@@ -1460,3 +1460,23 @@ test "a store file whose parse fails after an escaped credential gives back no b
     try testing.expectError(error.CredentialStoreUnreadable, store.lookup(scan.allocator(), wipe_key));
     try scan.expectWiped();
 }
+
+test "a store file too long to read gives back no block that still holds a credential" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The credential comes first, so the read buffer holds it before the file runs past the limit.
+    const too_long = try testing.allocator.alloc(u8, max_store_bytes);
+    defer testing.allocator.free(too_long);
+    @memset(too_long, 'x');
+    @memcpy(too_long[0..wipe_needle.len], wipe_needle);
+    var dir = try store.openDir();
+    defer dir.close();
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = too_long, .flags = .{ .permissions = .fromMode(0o600) } });
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    try testing.expectError(error.StreamTooLong, store.lookup(scan.allocator(), wipe_key));
+    try scan.expectWiped();
+}

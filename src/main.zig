@@ -6515,7 +6515,7 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // keep-alive connections across turns and sessions. The server returns only after its prompts,
     // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
     const pool = try alloc.create(http_pool.HttpPool);
-    pool.* = http_pool.HttpPool.init(alloc);
+    pool.init(alloc);
     defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
     var pooled = cfg;
     pooled.provider_set.useGatewayHttpPool(pool);
