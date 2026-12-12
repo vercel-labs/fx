@@ -5061,7 +5061,9 @@ test "split utf8 keeps cross-stream first-byte ownership and pure ansi is pruned
 // From #5611's gate (FXC-3895): the compact prefix's memory follows its rows
 // only for text with no carriage return, escape, or control byte but a tab
 // (`assistant_wrap.wrapLiteralCommandOutputPrefix`). The writer makes such
-// records of raw output with long runs of them.
+// records of raw output with long runs of them. From #5723's deep review
+// (FXC-4042): an unfinished escape's C1 control in UTF-8 got into the record
+// as it was, and on to the terminal.
 test "compact command output memory follows its rows for raw carriage return, escape and control runs" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
@@ -5071,7 +5073,7 @@ test "compact command output memory follows its rows for raw carriage return, es
         .dim_style = "",
         .red_style = "",
     };
-    const units = [_][]const u8{ "\r", "50%\r", "\x1b[1m", "\x1b]8;;https://example.com\x1b\\", "\x07" };
+    const units = [_][]const u8{ "\r", "50%\r", "\x1b[1m", "\x1b]8;;https://example.com\x1b\\", "\x07", "\x1b[\xc2\x9b?25\x01", "\x1b[\xc2\x9d0;1234\x01" };
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
     var buffer: [32 * 1024]u8 = undefined;
@@ -5101,9 +5103,14 @@ test "compact command output memory follows its rows for raw carriage return, es
         try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
         const block = runtime.notebook.command_output_blocks.items[0];
-        for (block.lines.items) |line| for (line.text) |byte| {
-            try std.testing.expect(byte == '\t' or (byte >= 0x20 and byte != 0x7f));
-        };
+        for (block.lines.items) |line| {
+            errdefer std.debug.print("{f}: record starts {f}\n", .{ std.zig.fmtString(unit), std.zig.fmtString(line.text[0..@min(line.text.len, 120)]) });
+            try std.testing.expect(std.unicode.utf8ValidateSlice(line.text));
+            var view = std.unicode.Utf8View.initUnchecked(line.text).iterator();
+            while (view.nextCodepoint()) |codepoint| {
+                try std.testing.expect(codepoint == '\t' or (codepoint >= 0x20 and codepoint != 0x7f and (codepoint < 0x80 or codepoint > 0x9f)));
+            }
+        }
         for ([_]u16{ 1, 3, 80 }) |cols| {
             errdefer std.debug.print("{f} at {d} columns\n", .{ std.zig.fmtString(unit), cols });
             var fixed = std.heap.FixedBufferAllocator.init(&buffer);
