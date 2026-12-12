@@ -981,9 +981,10 @@ pub const Runtime = struct {
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
         /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
-        /// server had or tried before it, or the one an earlier such sign-in replaced. The store may still hold it, and a refresh takes it as no
-        /// newer login; once it is gone, another fx logged out of it, and the refresh signs out
-        /// (`tests/tla/mcp_host/SharedLogins.tla` `seen`, LogoutStays).
+        /// server had or tried before it, or the one an earlier such sign-in replaced. The store
+        /// may still hold it, and a refresh takes it as no newer login; once it is gone, another
+        /// fx logged out of it, and the refresh signs out (`tests/tla/mcp_host/SharedLogins.tla`
+        /// `seen`, LogoutStays).
         replaced: ?[32]u8 = null,
         /// A save failed, and the user heard so.
         not_saved: bool = false,
