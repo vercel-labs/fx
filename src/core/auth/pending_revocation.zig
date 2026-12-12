@@ -1310,6 +1310,7 @@ test "a retry that runs out of memory at any allocation leaks no copy of a kept 
         var fake: FakeRevoker = .{};
         defer fake.deinit();
         var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = fail_index };
+        // The run fails at the refused allocation; only the leak check after it matters.
         _ = retryAt(once.allocator(), place, 2, fake.revoker(), null) catch {};
         if (!once.induced) break;
     }
