@@ -2631,10 +2631,11 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// The person steers while a PreCompact hook of the turn's second request runs. fx stops the hook to let the steer in,
-// the turn takes it, and the hook runs again for the request that now carries it, so the turn holds a steer that no
-// request has carried. A /quit there must name it: the session is unsaved, so nothing else keeps it (R3.8). Each run
-// of the hook writes its pid and its count, then sleeps; only fx stops it.
+// The person steers while the turn's first command runs; the steer grace is held, so it waits in the queue. When the
+// command ends, the turn's second step takes the steer, and that step's automatic compaction runs a PreCompact hook
+// before its request leaves, so the turn holds a steer that no request has carried. An exit there must name it: the
+// session is unsaved, so nothing else keeps it (R3.8). The hook writes its pid and its run count, then sleeps; only
+// fx stops it.
 const STEER_TAKEN_PROMPT = "STEER_TAKEN_NOT_SENT";
 const UNSAVED_STEER_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
 const RUN_COUNTING_HOOK_CMD = 'N=$(cat "$REV_COUNT" 2>/dev/null || echo 0); echo $$ > "$REV_PID"; echo $((N+1)) > "$REV_COUNT"; exec sleep 30';
@@ -2656,6 +2657,10 @@ for (const [exit, name] of [
     const pidFile = join(fixture.root, "steer-pre.pid");
     const countFile = join(fixture.root, "steer-pre.count");
     const hookRuns = () => (existsSync(countFile) ? Number(readFileSync(countFile, "utf8").trim()) : 0);
+    const startedFile = join(fixture.root, "command-started");
+    const goFile = join(fixture.root, "command-go");
+    const tracePath = join(fixture.root, "trace.log");
+    const steerTaken = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=prompt_steering_consumed");
     writeProjectHooks(fixture, {
       hooks: { PreCompact: [{ hooks: [{ type: "command", id: "steer-pre", command: RUN_COUNTING_HOOK_CMD, timeout: 60 }] }] },
     });
@@ -2675,8 +2680,20 @@ for (const [exit, name] of [
         return fakeGatewayFinalText(COMPACT_SUMMARY);
       }
       turnRequests++;
-      // a.txt's preview puts the turn's next request over the line, so it compacts first.
-      if (turnRequests === 1) return fakeGatewayToolCall("steer-read-a", "read_file", { path: "a.txt", line_count: 1000 });
+      // a.txt's preview puts the turn's next request over the line, so it compacts first. The command holds the
+      // step while the person steers.
+      if (turnRequests === 1) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "steer-read-a", toolName: "read_file", input: { path: "a.txt", line_count: 1000 } },
+          {
+            type: "tool-call",
+            toolCallId: "steer-hold",
+            toolName: "shell",
+            input: { request: { action: "run", yield_time_ms: 30_000, command: `touch '${startedFile}'; while [ ! -f '${goFile}' ]; do sleep 0.1; done` } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
       return fakeGatewayFinalText("UNEXPECTED_TURN");
     }, { models: () => autoCatalog });
     const session = await TmuxSession.create({
@@ -2686,24 +2703,34 @@ for (const [exit, name] of [
       width: 120,
       height: 40,
       remainOnExit: true,
-      env: fxEnv(fixture, gateway, { REV_PID: pidFile, REV_COUNT: countFile }),
+      env: fxEnv(fixture, gateway, {
+        REV_PID: pidFile,
+        REV_COUNT: countFile,
+        FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "worker",
+      }),
     });
     shell = { session, gateway, fixture };
     try {
       await session.waitForText("Sessions are not saved", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read a.txt.");
-      expect(await waitForCondition(() => hookRuns() === 1, TIMEOUT)).toBe(true);
+      expect(await waitForCondition(() => existsSync(startedFile), TIMEOUT)).toBe(true);
       await session.sendText(STEER_TAKEN_PROMPT);
-      expect(await waitForCondition(() => hookRuns() === 2, TIMEOUT)).toBe(true);
+      await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┋") && line.includes(STEER_TAKEN_PROMPT)), TIMEOUT);
+      expect(steerTaken()).toBe(false);
+      writeFileSync(goFile, "");
+      expect(await waitForCondition(() => steerTaken() && hookRuns() === 1, TIMEOUT)).toBe(true);
 
       if (exit === "quit") {
         await session.sendText("/quit");
       } else {
         session.sendKeysImmediate(["C-c"]);
-        // The cancel has ended the turn, well inside the second press's window.
+        // The cancel has ended the turn, well inside the second press's window: the worker says so once it is done.
         await session.waitForPane((pane) => pane.includes("Cancelled"), TIMEOUT);
         await session.waitForComposer(TIMEOUT);
+        expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=processing_finished"), TIMEOUT)).toBe(true);
         session.sendKeysImmediate(["C-c"]);
       }
       expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
