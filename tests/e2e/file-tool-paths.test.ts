@@ -1620,7 +1620,7 @@ describe("filesystem path handling", () => {
           { name: "write_file", status: "error" },
         ]);
         expect(result.stdout).not.toContain("NonInteractivePermissionRequired");
-        expect(result.stderr).not.toContain("permission required");
+        expect(result.stderr).not.toContain("fx ask can't ask you");
         expect(readFileSync(target, "utf8")).toBe("before");
       } finally {
         gateway.stop();

@@ -251,6 +251,7 @@ fn wrapAssistantTextWithBaseGutter(
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
+    var rest_scans: RestOfLineScans = .{};
     if (!literal_command) {
         const line = proseLineStart(text, 0, col, cols, content_cols, too_wide);
         continuation = line.continuation;
@@ -402,7 +403,7 @@ fn wrapAssistantTextWithBaseGutter(
             // The zero-width characters after the row's last break draw no
             // cell, so they go with the break and start no row (FXC-3828).
             // An open line can still go on after them.
-            const rest_end = if (literal_command or in_open_line) null else zeroWidthRestOfLine(text, i + unit.byte_len);
+            const rest_end = if (literal_command or in_open_line) null else try rest_scans.find(text, i + unit.byte_len, checkpoint);
             if (rest_end) |line_end| {
                 drop_blank = .{ .from = i, .until = line_end };
                 continue;
@@ -1138,24 +1139,55 @@ fn zeroWidthRunEndPastEscapes(text: []const u8, start: usize) usize {
     return end;
 }
 
-/// Where the line that holds `start` ends when, from `start` to there, it
-/// holds only spaces, tabs, escapes, and at least one zero-width character;
-/// null otherwise. Such a rest draws no cell after a break (FXC-3828): a tab
-/// there moves to a stop and draws no cell of the line's own (FXC-4008).
-fn zeroWidthRestOfLine(text: []const u8, start: usize) ?usize {
+/// How many steps the scans for a zero-width rest of a line have taken in
+/// tests, so a test can pin how much work a wrap does without reading a
+/// clock (`RULES.md` R7.3).
+threadlocal var test_rest_of_line_steps: usize = 0;
+
+/// What a scan from `start` found in the rest of the line that holds it.
+/// When, from `start` to the line's end, the line holds only spaces, tabs,
+/// escapes, and at least one zero-width character, `zero_width_rest` is true
+/// and `end` is the line's end. Such a rest draws no cell after a break
+/// (FXC-3828): a tab there moves to a stop and draws no cell of the line's
+/// own (FXC-4008). Otherwise `end` is the first byte that rules such a rest
+/// out, or the line's end when the rest holds no zero-width character.
+const RestOfLineScan = struct { end: usize, zero_width_rest: bool };
+
+fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
     var zero_width = false;
     var i = start;
     while (i < text.len and text[i] != '\n' and text[i] != '\r') {
+        if (builtin.is_test) test_rest_of_line_steps += 1;
         if (text[i] == ' ' or text[i] == '\t') {
             i += 1;
             continue;
         }
-        const step = noCellStep(text, i) orelse return null;
+        const step = noCellStep(text, i) orelse return .{ .end = i, .zero_width_rest = false };
         if (step.marks) zero_width = true;
         i = step.end;
     }
-    return if (zero_width) i else null;
+    return .{ .end = i, .zero_width_rest = zero_width };
 }
+
+/// The scans for a zero-width rest of a line that one wrap makes at its
+/// breaks, whose starts only move forward. A scan that finds none stopped at
+/// a byte that rules one out, or at the line's end with no zero-width
+/// character, so every later start up to there finds none too. A later scan
+/// from there reads nothing again, and the scans read each byte of a line
+/// once, where the wrap after a break goes on at the next tab
+/// (vercel-labs/fx/115). The bytes a scan reads count as work (R2.1).
+const RestOfLineScans = struct {
+    none_until: ?usize = null,
+
+    fn find(self: *RestOfLineScans, text: []const u8, start: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !?usize {
+        if (self.none_until) |until| if (start <= until) return null;
+        const scan = scanRestOfLine(text, start);
+        try build_checkpoint.consume(checkpoint, scan.end - start);
+        if (scan.zero_width_rest) return scan.end;
+        self.none_until = scan.end;
+        return null;
+    }
+};
 
 /// The spaces, tabs, and zero-width characters from `from` to `until` that
 /// make no cell and no row: a break left them alone (FXC-3828).
@@ -3082,7 +3114,7 @@ test "no reply row draws only zero-width characters, at every width" {
         defer alloc.free(wrapped);
         errdefer std.debug.print("text {f} at {d} columns: {f}\n", .{ std.zig.fmtString(text), cols, std.zig.fmtString(wrapped) });
         var rows = std.mem.splitScalar(u8, wrapped, '\n');
-        while (rows.next()) |row| try std.testing.expect(zeroWidthRestOfLine(row, 0) == null);
+        while (rows.next()) |row| try std.testing.expect(!scanRestOfLine(row, 0).zero_width_rest);
         try expectNoMarkOnRowBlanks(wrapped, cols);
         // The retention map gives each row its start.
         const starts = try retentionSourceRows(alloc, text, cols);
@@ -3406,6 +3438,64 @@ test "the zero-width characters after a line's last break go with it past a tab"
         defer alloc.free(wrapped);
         try std.testing.expect(std.mem.findScalar(u8, wrapped, '\n') != null);
     }
+}
+
+// From vercel-labs/fx/115: since FXC-4008 the scan for a zero-width rest of
+// a line goes on past tabs, but the wrap at a space that does not fit stops
+// at the next tab, so each row's scan read again the rest of a long run of
+// spaces and tabs, and a line of them took work that grew with its square.
+test "the rest-of-line scans read a long run of spaces and tabs once" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ " \t", " \t\x1b[3m", " \t\u{301}" }) |unit| {
+        for ([_]u16{ 12, 40 }) |cols| {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try text.appendSlice(alloc, "word");
+            for (0..4000) |_| try text.appendSlice(alloc, unit);
+            try text.append(alloc, 'x');
+            const before = test_rest_of_line_steps;
+            const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+            defer alloc.free(wrapped);
+            const steps = test_rest_of_line_steps - before;
+            errdefer std.debug.print("unit {f} at {d} columns: {d} steps for {d} bytes\n", .{ std.zig.fmtString(unit), cols, steps, text.items.len });
+            try std.testing.expect(std.mem.endsWith(u8, wrapped, "x"));
+            try std.testing.expect(steps <= 2 * text.items.len);
+        }
+    }
+}
+
+// From vercel-labs/fx/115: the bytes that a rest-of-line scan reads count
+// as work, so a key pressed during a long scan stops the wrap there, not
+// after the wrap has read the run again on later rows (R2.1).
+test "a pending key stops the wrap at a long rest-of-line scan" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        unit_reads_at_poll: ?usize = null,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.unit_reads_at_poll == null) self.unit_reads_at_poll = display_width.unitReadsForTest();
+            return true;
+        }
+    };
+    // More blanks than the checkpoint's work between two polls, after the
+    // first space that does not fit.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "abcdefghij");
+    for (0..2 * 4096) |_| try text.appendSlice(alloc, " \t");
+    try text.append(alloc, 'x');
+    var probe = Probe{};
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+    const before = display_width.unitReadsForTest();
+    if (wrapTranscriptAssistantTextInterruptible(alloc, text.items, 12, &checkpoint)) |out| {
+        alloc.free(out);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.InputPending, err);
+    const reads = probe.unit_reads_at_poll.? - before;
+    errdefer std.debug.print("the first poll came after {d} unit reads\n", .{reads});
+    // The row's own characters and the space that does not fit.
+    try std.testing.expect(reads < 64);
 }
 
 /// Fails when a row of `wrapped` ends inside a link: each row closes the

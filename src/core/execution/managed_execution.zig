@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
@@ -1937,6 +1938,12 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
         }
         self.mutex.unlock(zio);
+        // Only a stop that has something to wait for is the listed wait.
+        const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or self.background.token.load(.acquire) != null)
+            input_loop_guard.beginKnownWait(.command_threads_stop, &.{ .group_await, .thread_join })
+        else
+            null;
+        defer if (known) |scope| scope.end();
         if (builtin.is_test) {
             if (test_stop_window_hook) |hook| hook.run(hook.context);
         }
@@ -1948,6 +1955,7 @@ pub const Runtime = struct {
             "background command work awaited at shutdown err={s}",
             .{@errorName(err)},
         );
+        if (live_len > 0) input_loop_guard.noteBlockingWork(.thread_join);
         for (live[0..live_len]) |entry| {
             self.joinEntry(entry);
             self.releaseEntry(entry);
@@ -2408,6 +2416,10 @@ fn entryCommandContext(
     };
     command_ctx.timeout_ms = input.timeout_ms;
     const approved = admittedFingerprint(input.authority);
+    command_ctx.monitor_kind = approved.monitor_kind;
+    if (approved.monitor_every) |every| {
+        command_ctx.monitor_every = try owned.dupe(u8, every);
+    }
     if (approved.placement == .local) return command_ctx;
     command_ctx.placement = approved.placement;
     if (approved.placement_profile) |name| {

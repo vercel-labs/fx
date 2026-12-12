@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
@@ -340,7 +341,11 @@ pub fn Runtime(comptime App: type) type {
         fn readClipboardText(app: *App) !?[]u8 {
             // Test apps supply a fake reader so tests never read the real clipboard.
             if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
-            if (comptime @hasDecl(App, "clipboard")) return app.clipboard().readText(app.alloc);
+            if (comptime @hasDecl(App, "clipboard")) {
+                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn});
+                defer known.end();
+                return app.clipboard().readText(app.alloc);
+            }
             return null;
         }
 
@@ -3196,17 +3201,7 @@ pub fn Runtime(comptime App: type) type {
             // and closing a query menu gives back a draft another model
             // picker set aside.
             closeMenusForModelCatalog(app);
-            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
-            showModelCatalog(app) catch |err| {
-                restoreModelPickerDraft(app);
-                return err;
-            };
-        }
-
-        fn restoreModelPickerDraft(app: *App) void {
-            if (app.input_runtime.giveBackModelPickerDraft(app.alloc)) {
-                app.shell.render_requests.request(.footer);
-            }
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .ctrl_p, showModelCatalog, .{});
         }
 
         /// A model picker lends the composer for its whole flow: Ctrl+P's
@@ -3240,7 +3235,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             traceBorrowedComposerDrop(app, picker);
-            restoreModelPickerDraft(app);
+            _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
         }
 
         fn traceBorrowedComposerDrop(app: *App, picker: core_input_runtime.ModelPicker) void {
@@ -3254,15 +3249,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Gives back the draft a menu that searches with the composer set
-        /// aside (`app_commands.setDraftAsideForQueryMenu`) once no such menu
-        /// is open, such as `/mcp` closed by its own key, outside
+        /// aside (`app_commands.openQueryMenuOverDraft`) once no such menu is
+        /// open, such as `/mcp` closed by its own key, outside
         /// `app_commands.closeComposerMenu`. The query the menu left goes, and
-        /// the footer paints the draft, as `restoreModelPickerDraft` does.
+        /// the footer paints the draft (`app_commands.giveBackQueryMenuDraft`).
         fn settleQueryMenuDraft(app: *App) void {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return;
             if (app.input_runtime.query_menu_draft == null) return;
             if (composer_menus.active(app, agents.screenAgentOf(app)) != null) return;
-            if (app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed")) app.shell.render_requests.request(.footer);
+            _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed");
         }
 
         /// A model picker still holds the composer until its draft comes
@@ -3717,7 +3712,7 @@ pub fn Runtime(comptime App: type) type {
             // fast stages. A Ctrl+P draft stays stashed while those stages
             // borrow the composer; settleModelPickerDraft hands it back once
             // the flow ends, and a failure here hands it back immediately.
-            errdefer restoreModelPickerDraft(app);
+            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
             app.model_cache.closeMenu();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -6060,7 +6055,7 @@ test "every composer menu answers every key and closes" {
             var app = try RoutingFakeApp.init(alloc);
             defer app.deinit();
             try feedRoutingBytes(&app, "keep");
-            app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
+            app.input_runtime.setDraftAsideForQueryMenu();
             try openRoutingComposerMenu(&app, menu);
             const agent = app.agent();
             try std.testing.expectEqual(menu, Menus.active(&app, agent).?);
@@ -6452,7 +6447,7 @@ fn expectRoutingImageDraft(app: *RoutingFakeApp, draft: []const u8) !void {
 /// Sets the draft aside and opens `menu`, as `/settings`, a typed `/skills`,
 /// and `/resume` do, and checks that its query starts empty.
 fn openRoutingQueryMenuOverDraft(app: *RoutingFakeApp, menu: ComposerMenu) !void {
-    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(app);
+    app.input_runtime.setDraftAsideForQueryMenu();
     try openRoutingComposerMenu(app, menu);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
@@ -6512,7 +6507,7 @@ test "a menu that searches with the composer and closes by its own key gives bac
     defer app.deinit();
     defer app.clearPendingImages(app.agent());
     try stageRoutingImageDraft(&app, "[Image #1] ");
-    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
+    app.input_runtime.setDraftAsideForQueryMenu();
     app.mcp.host_menu_active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "filter");
 

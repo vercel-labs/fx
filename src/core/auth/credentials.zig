@@ -9,6 +9,7 @@ const google_session = @import("google_session.zig");
 const grok_oauth = @import("grok_oauth.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
@@ -544,6 +545,16 @@ pub fn resolvePreferring(
     mode: LoadMode,
     preferred: ?Source,
 ) !Resolution {
+    // The setting beats every saved or environment source, and nothing
+    // stands in for it when it cannot be used.
+    if (gateway_endpoint.isSet()) {
+        const credential = loadGatewayEndpointCredential(alloc) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            debug_trace.logf("auth", "gateway endpoint load failed err={t}", .{err});
+            return .{ .failure = .{ .source = gateway_endpoint_source, .err = err } };
+        };
+        return .{ .credential = credential };
+    }
     if (preferred) |source| {
         const chosen = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
@@ -674,6 +685,7 @@ pub fn loadSource(
     secret_store: host.SecretStore,
     source: Source,
 ) !?Credential {
+    if (isGatewaySource(source) and gateway_endpoint.isSet()) return try loadGatewayEndpointCredential(alloc);
     return switch (source) {
         .vercel_oidc_token => loadEnvCredential(alloc, "VERCEL_OIDC_TOKEN", source),
         .ai_gateway_api_key => loadEnvCredential(alloc, "AI_GATEWAY_API_KEY", source),
@@ -685,6 +697,27 @@ pub fn loadSource(
         .google_subscription => loadGoogleCredential(alloc, transport, .if_needed),
         .host_managed, .configured => null,
     };
+}
+
+/// The source the `gateway_endpoint` key loads as. It holds an API key for
+/// the Gateway, never refreshes and names no team, as an
+/// `AI_GATEWAY_API_KEY` key does; while the setting is there, no other key
+/// loads as this source.
+pub const gateway_endpoint_source: Source = .ai_gateway_api_key;
+
+/// A source that signs in to AI Gateway.
+pub fn isGatewaySource(source: Source) bool {
+    return switch (source) {
+        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key => true,
+        .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => false,
+    };
+}
+
+/// The key `gateway_endpoint` names, as the Gateway credential, while the
+/// setting is there; its error while it cannot be used.
+fn loadGatewayEndpointCredential(alloc: std.mem.Allocator) !Credential {
+    const key = (try gateway_endpoint.loadKey(alloc)) orelse return error.GatewayEndpointInvalid;
+    return .{ .token = key, .source = gateway_endpoint_source };
 }
 
 pub fn sourceExists(
@@ -1017,6 +1050,7 @@ fn loadStoredFxLoginCredential(alloc: std.mem.Allocator) !?Credential {
 /// never calls the issuer, even for an expired one. Null for every other
 /// source and when nothing is stored. The caller owns the result.
 pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
+    if (isGatewaySource(source) and gateway_endpoint.isSet()) return null;
     return switch (source) {
         .fx_login => loadStoredFxLoginCredential(alloc),
         .chatgpt_subscription => loadStoredChatGptCredential(alloc),
@@ -1347,7 +1381,7 @@ fn credentialRefreshAfterMs(expires_at_ms: i64, refreshed_at_ms: ?i64) i64 {
 pub fn sourceLabel(source: Source) []const u8 {
     return switch (source) {
         .vercel_oidc_token => "VERCEL_OIDC_TOKEN",
-        .ai_gateway_api_key => "AI_GATEWAY_API_KEY",
+        .ai_gateway_api_key => if (gateway_endpoint.isSet()) gateway_endpoint.source_label else "AI_GATEWAY_API_KEY",
         .fx_login => "fx login",
         .stored_key => if (native_keychain.mayUseKeychain())
             "stored API key (" ++ keychain_backend_label ++ ")"
@@ -1373,6 +1407,21 @@ pub fn sourceRefreshable(source: Source) bool {
         .configured,
         => false,
     };
+}
+
+/// Whether a Gateway request must not carry a credential of `source`: while
+/// the gateway endpoint setting is there, only the key it names, which loads
+/// as `gateway_endpoint_source`, goes to the Gateway. A sign-in saved
+/// meanwhile, such as a login's team, waits until the setting is removed.
+pub fn gatewayEndpointRefuses(source: ?Source) bool {
+    return gateway_endpoint.isSet() and source != gateway_endpoint_source;
+}
+
+/// Whether fx reads `source` again after the provider refused it with 401: a
+/// source it can refresh, and the gateway endpoint's key, which the gateway's
+/// owner can replace in the key file at any time.
+pub fn sourceRenewsAfterRejection(source: Source) bool {
+    return sourceRefreshable(source) or (source == gateway_endpoint_source and gateway_endpoint.isSet());
 }
 
 test "stored key label discloses the backend that answered" {
@@ -2963,4 +3012,72 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expect(res.credential == null);
         try std.testing.expect(res.failure == null);
     }
+}
+
+test "the gateway endpoint setting beats every Gateway source and has no stand-in when it cannot be used" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const key_file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    try key_file.writeStreamingAll(io_mod.getIo(), "vck_endpoint\n");
+    key_file.close(io_mod.getIo());
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "env-key" },
+        .{ "VERCEL_OIDC_TOKEN", "oidc-token" },
+    });
+    defer env.deinit();
+    var store = SecretStoreFixture{ .value = "stored-key" };
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+
+    // The key file's key, whatever source is saved or in the environment.
+    for ([_]?Source{ null, .fx_login, .stored_key, .ai_gateway_api_key, .vercel_oidc_token }) |preferred| {
+        var resolution = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, preferred);
+        defer if (resolution.credential) |*credential| credential.deinit(alloc);
+        try std.testing.expectEqualStrings("vck_endpoint", resolution.credential.?.token);
+        try std.testing.expectEqual(gateway_endpoint_source, resolution.credential.?.source);
+    }
+    // A session that loads one Gateway source by name gets the key too, and
+    // no saved sign-in is read for it.
+    for ([_]Source{ .fx_login, .stored_key, .ai_gateway_api_key, .vercel_oidc_token }) |source| {
+        var credential = (try loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), source)).?;
+        defer credential.deinit(alloc);
+        try std.testing.expectEqualStrings("vck_endpoint", credential.token);
+        try std.testing.expect(try loadStoredSource(alloc, source) == null);
+    }
+    try std.testing.expectEqualStrings("gateway endpoint", sourceLabel(gateway_endpoint_source));
+    // Only the key goes to the Gateway; any other sign-in waits.
+    try std.testing.expect(!gatewayEndpointRefuses(gateway_endpoint_source));
+    for ([_]?Source{ .fx_login, .stored_key, .vercel_oidc_token, null }) |other| try std.testing.expect(gatewayEndpointRefuses(other));
+    // Other providers keep their own credentials.
+    try std.testing.expect(try loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), .chatgpt_subscription) == null);
+
+    // A key file others can read is refused, and nothing stands in for it.
+    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", .fromMode(0o644), .{});
+    const refused = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, null);
+    try std.testing.expect(refused.credential == null);
+    try std.testing.expectEqual(@as(anyerror, error.GatewayEndpointKeyFileInsecure), refused.failure.?.err);
+    try std.testing.expectError(error.GatewayEndpointKeyFileInsecure, loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), .fx_login));
+
+    // A setting fx cannot use is the same.
+    gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointBaseUrlInvalid };
+    const unusable = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, .stored_key);
+    try std.testing.expect(unusable.credential == null);
+    try std.testing.expectEqual(@as(anyerror, error.GatewayEndpointBaseUrlInvalid), unusable.failure.?.err);
+
+    // Without the setting, the environment's key is the Gateway credential again.
+    gateway_endpoint.resetForTest();
+    var restored = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, .ai_gateway_api_key);
+    defer if (restored.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expectEqualStrings("env-key", restored.credential.?.token);
+    try std.testing.expectEqualStrings("AI_GATEWAY_API_KEY", sourceLabel(.ai_gateway_api_key));
+    try std.testing.expect(!gatewayEndpointRefuses(.fx_login));
 }

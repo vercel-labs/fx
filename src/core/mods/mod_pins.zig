@@ -413,8 +413,12 @@ pub fn collectNames(alloc: std.mem.Allocator, root_path: []const u8, ops: ModPin
     collectEach(root_path, ops, names) catch return ops.store_ops.io.recancel();
     var sweep_ops = ops.store_ops;
     sweep_ops.lock_deadline_ms = 0;
-    // A version that is still pinned or locked stays, and the next sweep collects it.
-    store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch {};
+    store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch |err| switch (err) {
+        // A cancel ends the sweep and stays requested for the caller.
+        error.Canceled => ops.store_ops.io.recancel(),
+        // A version that is still pinned or locked stays, and the next sweep collects it.
+        else => {},
+    };
 }
 
 /// Frees the names `releaseForCleanup` returned.
@@ -1064,4 +1068,52 @@ test "ModPins roots returns only real subfolders and withPinnedMods releases on 
     };
     ex.unlock(std.testing.io);
     ex.close(std.testing.io);
+}
+
+test "a cancel during the sweep of uninstalled mods ends the sweep and stays requested for its task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A version folder of a mod that has no link: the sweep collects it under that mod's lock.
+    try tmp.dir.createDirPath(io, ".store/alpha-0123456789abcdef");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const Sweep = struct {
+        var waiting: std.Io.Event = .unset;
+        /// Never set: only a cancel ends a wait on it.
+        var released: std.Io.Event = .unset;
+
+        /// Another fx holds the mod's lock: the sweep waits for it until a cancel ends the wait.
+        fn acquire(_: ?*anyopaque, lock_io: std.Io, _: []const u8, _: []const u8, _: u64) anyerror!store.LockAttempt {
+            waiting.set(lock_io);
+            released.wait(lock_io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+            };
+            return .busy;
+        }
+
+        /// Whether a cancel of this task is still requested once the sweep returns.
+        fn run(sweep_root: []const u8) bool {
+            const ops: ModPins.Ops = .{
+                .store_ops = .{ .io = std.testing.io, .acquire_lock = acquire },
+                .pin_ops = .{ .io = std.testing.io },
+            };
+            collectNames(std.testing.allocator, sweep_root, ops, &.{});
+            std.testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    Sweep.waiting = .unset;
+    Sweep.released = .unset;
+    var sweeping = try io.concurrent(Sweep.run, .{root});
+    var cancelled = false;
+    defer if (!cancelled) {
+        _ = sweeping.cancel(io);
+    };
+    try Sweep.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    const still_requested = sweeping.cancel(io);
+    cancelled = true;
+    try std.testing.expect(still_requested);
 }

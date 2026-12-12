@@ -1356,12 +1356,9 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             background_policy: BackgroundSessionPolicy,
         ) !void {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "holdSessionTransition")) {
-                agent.worker.holdSessionTransition();
-            }
             // A busy agent's switch waits for its turn, blocked in `prepareLiveSessionTransition` or deferred, and
             // its subagents wait with it.
-            holdSubagentsForSwitch(app, agent);
+            _ = takeSwitchHolds(app, agent);
             errdefer {
                 agent.session_persistence.pending_live_session_wait = null;
                 releaseLiveSessionTransitionHold(app, agent);
@@ -1823,9 +1820,22 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) {
-                agent.worker.releaseSessionTransitionHold();
-            }
+            releaseSwitchHolds(app, agent);
+        }
+
+        /// Takes `agent`'s session switch hold and holds the subagents of its tree with it. Returns whether this
+        /// call took `agent`'s hold, which was not held before. Every hold a switch takes goes through here and
+        /// every release through `releaseSwitchHolds`, so no path lets go of `agent` and keeps its subagents
+        /// held (R3.8).
+        fn takeSwitchHolds(app: *App, agent: *AppAgent) bool {
+            const took = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
+            holdSubagentsForSwitch(app, agent);
+            return took;
+        }
+
+        /// Lets go of `agent`'s session switch hold and of its subagents' (`takeSwitchHolds`).
+        fn releaseSwitchHolds(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) agent.worker.releaseSessionTransitionHold();
             releaseSubagentsForSwitch(app, agent);
         }
 
@@ -1853,14 +1863,10 @@ pub fn Runtime(comptime App: type) type {
             // No queued prompt starts from the cancel below until the worker is idle, so the count, the ids, and
             // the cleared queue in `beginLiveSessionCancellation` are all of the same prompts. `/new` holds it
             // already; `/resume` and `/fork` take it here.
-            const took_hold = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
-            defer if (took_hold) {
-                agent.worker.releaseSessionTransitionHold();
-                releaseSubagentsForSwitch(app, agent);
-            };
             // Nor does a subagent's while the wait below holds for this agent's turn; `stopSubagentsForSwitch`
             // stops them after it.
-            holdSubagentsForSwitch(app, agent);
+            const took_hold = takeSwitchHolds(app, agent);
+            defer if (took_hold) releaseSwitchHolds(app, agent);
             if (preserve_scrollback) {
                 agent.worker.requestCancel();
             } else {

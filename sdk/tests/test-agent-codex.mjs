@@ -370,10 +370,12 @@ for (const host of ["refused", "opaque", "followed"]) {
 // 10. Codex rejects the first token, the refresh succeeds, and the host fetch
 // follows a 307 on the resend to a target that answers 401 with its own body.
 // That answer is not Codex's either: the turn fails at once, and neither the
-// target's body nor its status reaches the turn.
+// target's body nor its status reaches the turn. The host keeps one token: a
+// new one after the 401 is sent again without a refresh.
 {
   const issuer = await redirectingIssuer({ detail: "redirect target refused" }, "application/json", 401);
   const world = codexWorld({ rejectFirstReply: true, refreshedToken: jwt("refreshed", tenDays) });
+  const first = jwt("first", tenDays);
   const shown = [];
   let replies = 0;
   let outcome;
@@ -384,7 +386,7 @@ for (const host of ["refused", "opaque", "followed"]) {
       fetch: (input, init) => String(input?.url ?? input) === "https://chatgpt.com/backend-api/codex/responses" && ++replies === 2
         ? issuer.follow(input, init)
         : world.fetch(input, init),
-      credentials: () => ({ accessToken: jwt("first", tenDays), refreshToken: "rt-1" }),
+      credentials: () => ({ accessToken: first, refreshToken: "rt-1" }),
       onEvent: (event) => shown.push(event),
     }).catch((error) => ({ error }));
     elapsed = performance.now() - startedAt;
