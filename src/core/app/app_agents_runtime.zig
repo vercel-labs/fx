@@ -3913,14 +3913,35 @@ pub fn Runtime(comptime App: type) type {
         /// count after misses (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop, `mutant-join-before-stop`,
         /// `mutant-join-before-stop-all`, `mutant-cancel-then-stop`).
         fn stopWorkersThenCommands(set: []const *ChildAgent, comptime mode: ChildStop) void {
+            stopWorkers(set);
+            for (set) |child| stopCommands(&child.agent, mode);
+        }
+
+        /// Stops each agent's worker in `set`, its cancel and its stop in one step, and ends its commands'
+        /// requests, so a later stop of its commands never waits on them.
+        fn stopWorkers(set: []const *ChildAgent) void {
             for (set) |child| {
                 child.agent.worker.requestShutdown();
                 if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             }
-            for (set) |child| switch (mode) {
-                .cooperative => child.agent.managed_executions.shutdown(),
-                .force => child.agent.managed_executions.terminateForProcessExit(),
-            };
+        }
+
+        fn stopCommands(agent: *AppAgent, comptime mode: ChildStop) void {
+            switch (mode) {
+                .cooperative => agent.managed_executions.shutdown(),
+                .force => agent.managed_executions.terminateForProcessExit(),
+            }
+        }
+
+        /// Stops every child agent's worker, then main's commands, as fx's exit does after it stopped main's own
+        /// worker: the same order as `stopWorkersThenCommands`. A main command that ignores its stop holds its
+        /// join for seconds, and a child's worker still running then would start a queued prompt that the
+        /// exit's count misses (R3.8). The children's commands stop after, in `stopChildren` or
+        /// `stopChildrenForExit`.
+        pub fn stopWorkersThenMainCommands(app: *App, comptime mode: ChildStop) void {
+            stopWorkers(app.child_agents.items);
+            if (comptime agents.hasAgentField(App, "mcp_call")) app.main_agent.mcp_call.end();
+            stopCommands(&app.main_agent, mode);
         }
 
         /// Closes the hand-offs at shutdown, releasing every slot thread still

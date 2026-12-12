@@ -1495,9 +1495,9 @@ const App = struct {
         self.rex_rename.stopForProcessExit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
-        // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-        main_agent.mcp_call.end();
-        main_agent.managed_executions.terminateForProcessExit();
+        // Every child's worker stops before main's commands, whose stop can take seconds, so no child starts a
+        // queued prompt meanwhile; main's commands' requests stop waiting for its thread first.
+        AgentsAppRuntime.stopWorkersThenMainCommands(self, .force);
         // Kills an osascript still exporting the clipboard and joins its worker.
         self.clipboard_read.deinit(self.alloc);
         ControlAppRuntime.deinit(self);
@@ -1615,9 +1615,9 @@ const App = struct {
         shutdown_trace.begin("background_stops");
         main_agent.worker.requestShutdown();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
-        // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-        main_agent.mcp_call.end();
-        main_agent.managed_executions.shutdown();
+        // Every child's worker stops before main's commands, whose stop can take seconds, so no child starts a
+        // queued prompt meanwhile; main's commands' requests stop waiting for its thread first.
+        AgentsAppRuntime.stopWorkersThenMainCommands(self, .cooperative);
         self.terminal_client.closeOwnedTerminals();
         self.upgrader.stop();
         self.rex_rule.deinit();
@@ -9015,6 +9015,42 @@ test "a close, a switch, and fx's end stop every subagent's worker before they j
         }
 
         try std.testing.expectEqual(@as(?bool, true), Seen.all_stopped_at_first_join);
+    }
+}
+
+test "fx's exit stops every child's worker before it joins main's commands" {
+    const managed_execution = @import("core/execution/managed_execution.zig");
+    const Mode = enum { cooperative, force };
+    for ([_]Mode{ .cooperative, .force }) |mode| {
+        const alloc = std.testing.allocator;
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        const instance = try addTestInstanceAgent(&app, "second");
+        const subagent = try addTestChildAgent(&app, "child-1");
+        // Runs inside the join of main's commands, the wait that can take seconds: by then every child's
+        // worker must be stopped, or it starts its queued prompt meanwhile.
+        const Seen = struct {
+            var workers: [2]*WorkerRuntime = undefined;
+            var all_stopped_at_main_join: ?bool = null;
+            fn run(_: *anyopaque) void {
+                if (all_stopped_at_main_join != null) return;
+                all_stopped_at_main_join = workers[0].interactiveAdmissionSnapshot() == .stopped and
+                    workers[1].interactiveAdmissionSnapshot() == .stopped;
+            }
+        };
+        Seen.workers = .{ &instance.agent.worker, &subagent.agent.worker };
+        Seen.all_stopped_at_main_join = null;
+        managed_execution.test_stop_window_hook = .{ .context = &app, .run = Seen.run };
+        defer managed_execution.test_stop_window_hook = null;
+
+        switch (mode) {
+            .cooperative => App.AgentsAppRuntime.stopWorkersThenMainCommands(&app, .cooperative),
+            .force => App.AgentsAppRuntime.stopWorkersThenMainCommands(&app, .force),
+        }
+
+        try std.testing.expectEqual(@as(?bool, true), Seen.all_stopped_at_main_join);
     }
 }
 
