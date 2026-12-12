@@ -12,11 +12,55 @@ const select_watch = @import("../shared/select_watch.zig");
 const secret = @import("../auth/secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
-/// The listed wait for a Keychain child that the input loop starts and waits
-/// for (`input_loop_guard.KnownWait.keychain_child`, N964). Each call that
-/// starts a child opens it right before the start.
-fn beginKeychainChildWait() input_loop_guard.KnownWaitScope {
-    return input_loop_guard.beginKnownWait(.keychain_child, &.{ .process_run, .process_run_child, .process_spawn });
+/// Every Keychain child starts through a `KeychainChild`, which holds the
+/// listed wait for a Keychain child on the input loop
+/// (`input_loop_guard.KnownWait.keychain_child`, N964) from `begin` to
+/// `end`: the start, which reports itself, and on the store path the
+/// cancel of the write and wait it gives up on (`group_cancel`). A start
+/// takes a begun `KeychainChild`, and the test "every Keychain child starts
+/// through KeychainChild" refuses a process door call anywhere else in this
+/// file, so no Keychain child starts outside the listed wait.
+const KeychainChild = struct {
+    scope: input_loop_guard.KnownWaitScope,
+
+    fn begin() KeychainChild {
+        return .{ .scope = input_loop_guard.beginKnownWait(.keychain_child, &.{ .process_run, .process_run_child, .process_spawn, .group_cancel }) };
+    }
+
+    fn end(self: KeychainChild) void {
+        self.scope.end();
+    }
+
+    fn spawn(_: *const KeychainChild, options: std.process.SpawnOptions) process_group.SpawnError!process_group.Spawned {
+        var started = options;
+        started.argv = childArgv(options.argv);
+        return process_group.spawn(io_mod.getIo(), started, .{});
+    }
+
+    fn runChild(_: *const KeychainChild, alloc: std.mem.Allocator, options: std.process.RunOptions) (std.process.RunError || error{TooManyChildren})!std.process.RunResult {
+        var started = options;
+        started.argv = childArgv(options.argv);
+        return process_group.runChild(alloc, io_mod.getIo(), started);
+    }
+
+    fn boundedRun(_: *const KeychainChild, alloc: std.mem.Allocator, options: bounded_process.Options) bounded_process.Outcome {
+        var started = options;
+        started.argv = childArgv(options.argv);
+        return bounded_process.run(alloc, io_mod.getIo(), started);
+    }
+};
+
+/// Tests only: the child every Keychain call starts in place of `security`
+/// or `osascript`. While it is set, the platform check passes, so a test on
+/// any platform runs the store, read, and delete paths without the real
+/// Keychain.
+var test_child_argv: if (builtin.is_test) ?[]const []const u8 else void = if (builtin.is_test) null else {};
+
+fn childArgv(argv: []const []const u8) []const []const u8 {
+    if (comptime builtin.is_test) {
+        if (test_child_argv) |fake| return fake;
+    }
+    return argv;
 }
 
 const err_sec_success: i32 = 0;
@@ -126,6 +170,9 @@ pub fn mayUseKeychain() bool {
 }
 
 fn requireKeychainAllowed() Error!void {
+    if (comptime builtin.is_test) {
+        if (test_child_argv != null) return;
+    }
     if (mayUseKeychain()) return;
     if (switchDisablesKeychain(io_mod.getenv("FX_DISABLE_KEYCHAIN"))) return error.KeychainDisabled;
     return error.UnsupportedPlatform;
@@ -325,15 +372,15 @@ pub fn loadFromChildWithTimeout(alloc: std.mem.Allocator, argv: []const []const 
     // output-cap refusal it is freed unread, so every block goes through an
     // allocator that wipes what it releases. Its blocks come straight from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
-    const known = beginKeychainChildWait();
-    const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    const outcome = keychain.boundedRun(wiping.allocator(), .{
         .argv = argv,
         .stdout_limit = max_key_reply_bytes,
         .stderr_limit = max_key_stderr_bytes,
         .timeout_ms = timeout_ms,
         .scrub_abandoned_stdout = true,
     });
-    known.end();
+    keychain.end();
     const result = switch (outcome) {
         .finished => |finished| finished catch |err| switch (err) {
             error.Timeout => {
@@ -505,14 +552,14 @@ fn geminiStoreArgv(account: []const u8) [8][]const u8 {
 }
 
 fn runInteractiveStore(argv: [8][]const u8) Error!void {
-    const known = beginKeychainChildWait();
-    defer known.end();
-    const spawned = process_group.spawn(io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    const spawned = keychain.spawn(.{
         .argv = &argv,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
-    }, .{}) catch |err| return writeFailed("interactive_spawn", err);
+    }) catch |err| return writeFailed("interactive_spawn", err);
     var child = spawned.child;
     defer process_group.release(spawned.slot);
     const term = child.wait(io_mod.getIo()) catch |err| return writeFailed("interactive_wait", err);
@@ -661,14 +708,14 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = storeValueArgv();
-    const known = beginKeychainChildWait();
-    defer known.end();
-    const spawned = process_group.spawn(io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    const spawned = keychain.spawn(.{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }, .{}) catch |err| return writeFailed("spawn", err);
+    }) catch |err| return writeFailed("spawn", err);
     var child = spawned.child;
     defer child.kill(io_mod.getIo());
     defer process_group.release(spawned.slot);
@@ -774,9 +821,9 @@ fn runMcpKeychainChild(
     // through an allocator that wipes the blocks it gives back (see
     // `loadFromChild`). The result's blocks come straight from `context.alloc`.
     var wiping: secret.Wiping = .init(context.alloc);
-    const known = beginKeychainChildWait();
-    defer known.end();
-    return process_group.runChild(wiping.allocator(), io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    return keychain.runChild(wiping.allocator(), .{
         .argv = context.argv,
         .stdout_limit = context.stdout_limit,
         .stderr_limit = .limited(4096),
@@ -1021,12 +1068,15 @@ fn storeMcpValueMacControlled(
     const argv = mcpScriptArgv("store", account, service);
     // One deadline for the call: writing the value and waiting for the child.
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration);
-    const spawned = process_group.spawn(io_mod.getIo(), .{
+    // Through the write and the wait, whose give-up cancels them.
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    const spawned = keychain.spawn(.{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }, .{}) catch |err| return writeFailed("native_spawn", err);
+    }) catch |err| return writeFailed("native_spawn", err);
     var child = spawned.child;
     defer child.kill(io_mod.getIo());
     defer process_group.release(spawned.slot);
@@ -1054,12 +1104,15 @@ fn deleteMcpValueMac(
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = mcpScriptArgv("delete", account, service);
-    const result = process_group.runChild(alloc, io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    const started = keychain.runChild(alloc, .{
         .argv = &argv,
         .stdout_limit = .limited(16),
         .stderr_limit = .limited(4096),
         .timeout = keychain_process_timeout,
-    }) catch |err| {
+    });
+    keychain.end();
+    const result = started catch |err| {
         debug_trace.logf("keychain", "delete failed step=native err={s}", .{@errorName(err)});
         return error.KeychainDeleteFailed;
     };
@@ -1083,8 +1136,8 @@ fn deleteServiceItem(
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const known = beginKeychainChildWait();
-    const started = process_group.runChild(alloc, io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    const started = keychain.runChild(alloc, .{
         .argv = &.{
             "/usr/bin/security",
             "delete-generic-password",
@@ -1094,7 +1147,7 @@ fn deleteServiceItem(
             service,
         },
     });
-    known.end();
+    keychain.end();
     const result = started catch |err| {
         debug_trace.logf("keychain", "delete failed step=spawn err={s}", .{@errorName(err)});
         return error.KeychainDeleteFailed;
@@ -1500,4 +1553,58 @@ test "the keychain helpers hold at the process door once a close saved" {
     try std.testing.expect(try testing_close_hold.heldAfterSave(Load.run, .{}));
     try std.testing.expect(try testing_close_hold.heldAfterSave(McpRun.run, .{}));
     try std.testing.expect(try testing_close_hold.heldAfterSave(InteractiveStore.run, .{}));
+}
+
+test "every Keychain child starts through KeychainChild" {
+    const source = @embedFile("native_keychain.zig");
+    // Split, so these words are not themselves calls in this file.
+    const doors = [_]struct { call: []const u8, sites: usize }{
+        .{ .call = "process_group" ++ ".spawn(", .sites = 1 },
+        .{ .call = "process_group" ++ ".runChild(", .sites = 1 },
+        .{ .call = "bounded_process" ++ ".run(", .sites = 1 },
+        .{ .call = "process_group" ++ ".run(", .sites = 0 },
+        .{ .call = "process_group" ++ ".spawnOutliving(", .sites = 0 },
+    };
+    const helper_start = std.mem.find(u8, source, "const KeychainChild = struct {").?;
+    const helper_end = helper_start + std.mem.find(u8, source[helper_start..], "\n};\n").?;
+    for (doors) |door| {
+        try std.testing.expectEqual(door.sites, std.mem.count(u8, source, door.call));
+        if (door.sites == 0) continue;
+        const at = std.mem.find(u8, source, door.call).?;
+        try std.testing.expect(at > helper_start and at < helper_end);
+    }
+}
+
+test "Keychain store, read, and delete on the input loop stay inside the listed wait for a Keychain child" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("USER", "fx-keychain-test");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    // Takes any input, then prints a value, as each of these calls expects.
+    test_child_argv = &.{ "/bin/sh", "-c", "cat >/dev/null; printf 1" };
+    defer test_child_argv = null;
+
+    input_loop_guard.enter();
+    defer input_loop_guard.leave();
+    const reports = input_loop_guard.reportCountForTest();
+    const stale = input_loop_guard.staleReportCountForTest();
+
+    // `/logout` and `/logout google` keep and delete sessions this way.
+    try storeOAuthSession("fx-session");
+    const session = (try loadOAuthSession(alloc)).?;
+    secret.zeroAndFree(alloc, session);
+    try std.testing.expect(try deleteOAuthSession(alloc));
+    try storeGoogleSession("fx-google-session");
+    try std.testing.expect(try deleteGoogleSession(alloc));
+    // The API key item.
+    try storeValueMac(test_service_name, "fxsentinel-n964");
+    const key = (try loadFromService(alloc, test_service_name)).?;
+    secret.zeroAndFree(alloc, key);
+    try std.testing.expect(try deleteServiceItem(alloc, test_service_name));
+
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(stale, input_loop_guard.staleReportCountForTest());
 }
