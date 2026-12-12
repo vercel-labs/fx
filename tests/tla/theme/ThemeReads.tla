@@ -17,10 +17,13 @@
 (*   LoopQuery   holds the input, in that order in one pass. While the     *)
 (*               terminal shows fx's background, they ask nothing          *)
 (*               (theme_monitor.zig settleWithoutAsking).                  *)
-(*   FrameBg     core/app/app_render_runtime.zig renderFrameAttempt: a     *)
-(*               frame gives the terminal the theme's background (OSC 11), *)
-(*               unless a read of the terminal's own still has to write    *)
-(*               its query (theme_monitor.zig keepsTerminalBackground).    *)
+(*   FrameBg     core/app/app_render_runtime.zig renderFrameAttempt, and   *)
+(*               the /new scrollback handoff (core/app/                    *)
+(*               app_session_runtime.zig applyIdleLiveSessionTransition):  *)
+(*               a frame gives the terminal the theme's background (OSC    *)
+(*               11), unless a read of the terminal's own still has to     *)
+(*               write its query (theme_monitor.zig                        *)
+(*               keepsTerminalBackground).                                 *)
 (*   GiveBack    theme_monitor.zig noteOwnBackground: fx gives its         *)
 (*               background back, and the read must be done again.         *)
 (*   Deadline    theme_monitor.zig poll: a read with no reply settles the  *)
@@ -50,6 +53,10 @@ CONSTANTS
                   \*   "paint_before_read": a frame gives the terminal fx's background
                   \*     while a read waits to write its query, as during a hold, so the
                   \*     read asks nothing and settles on the guess (#5367's gate, F1)
+                  \*   "paint_over_owed_read": a frame gives the terminal fx's background
+                  \*     while a query is out and a read is owed again since it went out,
+                  \*     so fx drops the reply and the read after it asks nothing
+                  \*     (#5441's deep review)
     MaxSwitches, MaxFlips, MaxHolds,
     MaxBgs        \* how many times fx gives the terminal its background or gives it back
 
@@ -213,8 +220,12 @@ LoopQuery ==
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, bg_vars>>
 
 \* A read of the terminal's own background is owed and its query is not out
-\* yet (theme_monitor.zig keepsTerminalBackground).
-ReadWaitsToAsk == (q = "idle" /\ dirty) \/ q \in {"fence", "ready"}
+\* yet (theme_monitor.zig keepsTerminalBackground). A mark set while a query
+\* is out owes a second read: FxRead drops that query's reply for it, and the
+\* loop asks again.
+ReadWaitsToAsk ==
+    \/ q \in {"fence", "ready"}
+    \/ dirty /\ (q = "idle" \/ (q = "bg" /\ Variant # "paint_over_owed_read"))
 
 \* A frame gives the terminal the theme's background, also during a hold, as
 \* OSC 11 has no reply. It keeps the terminal's own while a read waits to

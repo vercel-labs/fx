@@ -396,6 +396,8 @@ jobs:
             ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/failure.json
             ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/logs
             ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/traces
+            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/control-check/logs
+            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/control-check/traces
             ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/driver-logs
           if-no-files-found: error
           retention-days: 14

@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const experiments = @import("../config/experiments.zig");
 const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -1729,11 +1730,15 @@ pub const SkillMenu = struct {
         self.clamp(items, text);
     }
 
+    /// Every open is a new query, also one that replaces an open list, as a
+    /// new `$` word does, so it starts on the first row.
     fn beginOpen(self: *SkillMenu, origin: SkillMenuOrigin, target: ?SkillMenuTarget) void {
         self.active = true;
         self.source_filter = .all;
         self.origin = origin;
         self.target = target;
+        self.selected_index = 0;
+        self.window_start = 0;
     }
 
     pub fn openFocused(self: *SkillMenu, items: []const Skill, text: []const u8, filter: SkillMenuSourceFilter, index: usize) void {
@@ -2857,7 +2862,9 @@ pub const Runtime = struct {
         };
         if (!task.done.load(.acquire)) return .none;
         if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
             future.await(io_mod.getIo());
+            finished_wait.end();
             task.future = null;
         }
         // The task stays until its result is taken, so an adoption that fails
@@ -3321,6 +3328,41 @@ pub const Runtime = struct {
         );
     }
 
+    /// Highlights the row of the skill at `path` among the open menu's rows
+    /// for `text`, the composer text, with the list's first row at
+    /// `window_start` while that row still shows. When no row lists that
+    /// skill, the menu highlights its first row: never the skill that took
+    /// the row of the one that left.
+    pub fn highlightMenuSkill(self: *Runtime, text: []const u8, path: []const u8, window_start: usize) void {
+        if (!self.menu.active) return;
+        const display_index = self.menuDisplayIndexOfPath(text, path) orelse {
+            self.menu.selected_index = 0;
+            self.menu.window_start = 0;
+            return;
+        };
+        self.menu.selected_index = display_index;
+        self.menu.window_start = list_window.updateEdgeStart(
+            window_start,
+            self.menuItemCount(text),
+            display_index,
+            skill_menu_max_visible_rows,
+        );
+    }
+
+    fn menuDisplayIndexOfPath(self: *const Runtime, text: []const u8, path: []const u8) ?usize {
+        if (self.menu_index_ready) {
+            for (self.menu_index.actual_indices.items, 0..) |actual_index, display_index| {
+                if (actual_index < self.items.len and std.mem.eql(u8, self.items[actual_index].path, path)) return display_index;
+            }
+            return null;
+        }
+        var view = SkillMenuView.init(self.items, self.menu.source_filter, self.menu.query(text));
+        while (view.next()) |entry| {
+            if (std.mem.eql(u8, self.items[entry.actual_index].path, path)) return entry.display_index;
+        }
+        return null;
+    }
+
     pub fn selectedMenuSkill(self: *const Runtime, text: []const u8) ?Skill {
         if (!self.menu.active) return null;
         const item_count = self.menuItemCount(text);
@@ -3780,8 +3822,11 @@ pub fn buildSkillPrompt(
     {
         errdefer section.deinit(alloc);
         if (withheld > 0) {
-            const notice = try alloc.print("{s}[context] {d} skill identities withheld because they cannot be safely represented to the model.\n", .{
-                section.notice orelse "", withheld,
+            const notice = try alloc.print("{s}{d} skill{s} left out because {s} can't be shown to the model safely\n", .{
+                section.notice orelse "",
+                withheld,
+                if (withheld == 1) " was" else "s were",
+                if (withheld == 1) "its name or path" else "their names or paths",
             });
             if (section.notice) |previous| alloc.free(previous);
             section.notice = notice;
@@ -4044,23 +4089,28 @@ fn renderSkillPrompt(
     var notices: std.Io.Writer.Allocating = .init(alloc);
     defer notices.deinit();
     if (description_shortened > 0) try writeDescriptionsShortened(&notices.writer, description_shortened, limits);
+    const budget_unit = if (budget.characters) "characters" else "bytes";
     if (catalog_shortened > 0) {
-        try notices.writer.print("[context] skill catalog shortened {d} descriptions: effective={d} {s} source={s}\n", .{
-            catalog_shortened, budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source.label(),
+        try notices.writer.print("{d} skill description{s} shortened to fit ", .{
+            catalog_shortened, if (catalog_shortened == 1) " was" else "s were",
         });
+        try context_limits.writeLimit(&notices.writer, .skill_catalog_bytes, budget.limit, budget_unit, limits.skill_catalog_bytes.source);
+        try notices.writer.writeByte('\n');
     }
     if (retained < skills.len) {
         const omitted = skills[retained..];
         const shown = @min(omitted.len, catalog_notice_name_count);
-        try notices.writer.print("[context] skill catalog omitted {d} entries (", .{omitted.len});
+        try notices.writer.print("{d} skill{s} left out of the list for the model (", .{
+            omitted.len, if (omitted.len == 1) " was" else "s were",
+        });
         for (omitted[0..shown], 0..) |skill, index| {
             if (index > 0) try notices.writer.writeAll(", ");
             try writeBoundedSkillName(alloc, &notices.writer, skill.name);
         }
         if (shown < omitted.len) try notices.writer.print(", +{d} more", .{omitted.len - shown});
-        try notices.writer.print("): effective={d} {s} source={s}\n", .{
-            budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source.label(),
-        });
+        try notices.writer.writeAll(") to fit ");
+        try context_limits.writeLimit(&notices.writer, .skill_catalog_bytes, budget.limit, budget_unit, limits.skill_catalog_bytes.source);
+        try notices.writer.writeByte('\n');
     }
     const notice = if (notices.written().len > 0) try notices.toOwnedSlice() else null;
     return .{
@@ -4074,15 +4124,17 @@ fn renderSkillPrompt(
 /// fit `skill_catalog_bytes`, as the skill catalog reports its own.
 pub fn writeListShortened(w: *std.Io.Writer, limits: context_limits.Values, context_window: ?u32) std.Io.Writer.Error!void {
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
-    try w.print("[context] toolbox menu shortened to fit skill_catalog_bytes: effective={d} {s} source={s}\n", .{
-        budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source.label(),
-    });
+    try w.writeAll("The list of skills and tools for the model was cut to fit ");
+    try context_limits.writeLimit(w, .skill_catalog_bytes, budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source);
+    try w.writeByte('\n');
 }
 
 /// The notice that `count` skill descriptions were cut to
 /// `skill_description_bytes`, for the skill catalog and the toolbox menu.
 pub fn writeDescriptionsShortened(w: *std.Io.Writer, count: usize, limits: context_limits.Values) std.Io.Writer.Error!void {
-    try w.print("[context] skill descriptions shortened: {d}; source={s}\n", .{ count, limits.skill_description_bytes.source.label() });
+    try w.print("{d} skill description{s} cut to the skill_description_bytes limit {s}\n", .{
+        count, if (count == 1) " was" else "s were", limits.skill_description_bytes.source.phrase(),
+    });
 }
 
 pub const LimitedDescription = struct {
@@ -6280,6 +6332,41 @@ test "skill catalog marks a description it shortened" {
     try std.testing.expect(std.mem.find(u8, result.text, "- review: Review a change. (location:") != null);
 }
 
+test "skill limit notices say what was cut in words, with no tag or key=value" {
+    const alloc = std.testing.allocator;
+    var limits = context_limits.Values{};
+    limits.skill_catalog_bytes = .{ .value = .{ .bytes = 300 }, .source = .command_line };
+    limits.skill_description_bytes = .{ .value = .{ .bytes = 10 }, .source = .command_line };
+    var notice: std.Io.Writer.Allocating = .init(alloc);
+    defer notice.deinit();
+    try writeDescriptionsShortened(&notice.writer, 9, limits);
+    try writeDescriptionsShortened(&notice.writer, 1, .{});
+    try writeListShortened(&notice.writer, limits, null);
+    try std.testing.expectEqualStrings(
+        "9 skill descriptions were cut to the skill_description_bytes limit set on the command line\n" ++
+            "1 skill description was cut to the skill_description_bytes limit set by default\n" ++
+            "The list of skills and tools for the model was cut to fit 300 bytes, the skill_catalog_bytes limit set on the command line\n",
+        notice.written(),
+    );
+
+    var storage: [64][24]u8 = undefined;
+    var skills: [64]Skill = undefined;
+    for (&skills, 0..) |*skill, index| {
+        const name = try std.mem.print(&storage[index], "entry-{d}", .{index});
+        skill.* = .{ .name = name, .description = text_utils.repeat("useful instructions ", 80), .path = name, .source = .global_fx };
+    }
+    var catalog_limits = context_limits.Values{};
+    catalog_limits.skill_catalog_bytes = .{ .value = .{ .bytes = 1600 }, .source = .user_global };
+    var small = try buildSkillPrompt(alloc, &skills, &.{}, catalog_limits, 200_000, null);
+    defer small.deinit(alloc);
+    const catalog_notice = small.notice orelse return error.TestExpectedNotice;
+    try std.testing.expect(std.mem.find(u8, catalog_notice, " skills were left out of the list for the model (entry-") != null);
+    try std.testing.expect(std.mem.find(u8, catalog_notice, "to fit 1600 bytes, the skill_catalog_bytes limit set in your settings\n") != null);
+    for ([_][]const u8{ "[context]", "effective=", "source=" }) |code| {
+        try std.testing.expect(std.mem.find(u8, catalog_notice, code) == null);
+    }
+}
+
 test "skill catalog lists one entry for copies with the same name and description" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
@@ -6439,7 +6526,7 @@ test "bounded skill descriptions measure encoded bytes without cutting an entity
 
     try std.testing.expect(std.mem.find(u8, result.text, ": &lt; (location:") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "&lt;&") == null);
-    try std.testing.expect(std.mem.find(u8, result.notice.?, "source=command line") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, "the skill_description_bytes limit set on the command line") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "- encoded:") != null);
     try std.testing.expect(std.mem.find(u8, result.notice.?, "\x1b") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "BODY MUST NOT APPEAR") == null);
@@ -6463,7 +6550,7 @@ test "skill catalog one-byte overflow reports every omitted name in stable order
 
     try std.testing.expect(result.notice != null);
     try std.testing.expect(std.mem.find(u8, result.notice.?, "first, second") != null);
-    try std.testing.expect(std.mem.find(u8, result.notice.?, "source=workspace settings") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, "the skill_catalog_bytes limit set in this workspace's settings") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "FIRST BODY") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "SECOND BODY") == null);
     try std.testing.expect(result.text.len <= limits.skill_catalog_bytes.effectiveBytes());

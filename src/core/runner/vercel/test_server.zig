@@ -46,6 +46,9 @@ pub const Reply = struct {
     cancel: ?*std.atomic.Value(bool) = null,
     /// The pause between two lines in the line modes, in milliseconds.
     gap_ms: u64 = 0,
+    /// Set on the test's io, so a test can act then: in the line modes once the lines are sent, and
+    /// in the hold modes once the request is read.
+    sent: ?*std.Io.Event = null,
 };
 
 const Request = struct {
@@ -193,17 +196,23 @@ pub const Server = struct {
             .echo => sendReply(zio, stream, reply.status, body_buffer[0..request.body_len]),
             .too_large => sendSized(zio, stream, reply.size),
             .chunked => sendChunked(zio, stream, reply.status, reply.body),
-            .hold => self.hold(stream),
+            .hold => {
+                if (reply.sent) |event| event.set(io_mod.getIo());
+                self.hold(stream);
+            },
             .cancel_then_hold => {
+                if (reply.sent) |event| event.set(io_mod.getIo());
                 if (reply.cancel) |flag| flag.store(true, .seq_cst);
                 self.hold(stream);
             },
             .lines_then_close => {
                 sendLines(zio, stream, reply.body, reply.gap_ms);
+                if (reply.sent) |event| event.set(io_mod.getIo());
                 stream.close(zio);
             },
             .lines_then_hold => {
                 sendLines(zio, stream, reply.body, reply.gap_ms);
+                if (reply.sent) |event| event.set(io_mod.getIo());
                 if (reply.cancel) |flag| flag.store(true, .seq_cst);
                 self.hold(stream);
             },
