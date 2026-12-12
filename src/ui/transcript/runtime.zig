@@ -6023,6 +6023,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "test_plant_busy_phase",
     "test_plant_kept",
     "test_tty",
+    "test_replays_ending_on_area_bottom",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "frame_presentation",
@@ -6157,6 +6158,10 @@ pub const TranscriptRuntime = struct {
     /// A busy terminal for tests (`transcript_io.TestTty`): the one tty
     /// writer writes to it instead of `stdout_file`.
     test_tty: if (@import("builtin").is_test) ?*transcript_io.TestTty else void = if (@import("builtin").is_test) null else {},
+    /// The reset replays whose flow's last row lands on the transcript area's
+    /// last row, with a line feed of its own after it, where the cursor stays
+    /// on that row (FXC-3766): tests check that their chains reach the case.
+    test_replays_ending_on_area_bottom: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     /// How the frames show the cells fx owns. The frame builder and the
@@ -13605,7 +13610,9 @@ pub const TranscriptRuntime = struct {
             alloc.free(document_append_bytes);
         };
         if (plan.reset_terminal and !self.installedFlowStartsUnwritten()) {
-            const replay_padding_rows = target_layout.terminal_rows -| target.cursor_row;
+            // The replay's last row lands where the frame paints the view's
+            // last row; the cursor may stay on that row (the area's last), so
+            // it does not say how far the replay moves down (FXC-3766).
             const replay = try transcript_painter.prepareResetReplayDocumentWithSkip(
                 self,
                 alloc,
@@ -13613,9 +13620,12 @@ pub const TranscriptRuntime = struct {
                 prepared.sourceVisibleLines(),
                 prepared.sourceVisualRows(),
                 prepared.transcript_ends_with_newline,
-                replay_padding_rows,
+                target_layout.terminal_rows -| target.selection.last_visible_row,
                 target_layout.terminal_rows,
             );
+            if (comptime @import("builtin").is_test) {
+                if (replay.ends_last_line and target.cursor_row == target.selection.last_visible_row) self.test_replays_ending_on_area_bottom += 1;
+            }
             document_append_bytes = replay.bytes;
             document_append = .{
                 .bytes = replay.document(),
