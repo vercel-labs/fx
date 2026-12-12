@@ -3498,7 +3498,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           return call("finder_sub", "subagent", { request: { action: "message", agent: "finder", profile: "finder", message: "TREE_FINDER_TASK" } });
         }
         return answerByLetter(body);
-      }, { args: "--tool-placement glob_files=toolbox", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
+      }, { args: "--tool-placement glob_files=on_demand", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
         writeProfile(home, "finder", { description: "Finds files", tools: ["glob_files"] });
         hold = holdChildAnswer(home);
         hold.mark();
@@ -3703,7 +3703,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // The profile is read before the flag places glob_files behind
         // toolbox, so main's tools must be decided again once it is.
         const bodies = await withHost(() => text("answer_placed", "HOST_PLACED_DONE"), {
-          args: "--profile finder --tool-placement glob_files=toolbox",
+          args: "--profile finder --tool-placement glob_files=on_demand",
           reuse: { home, workspace },
         }, async ({ session }) => {
           await session.sendText("HOST_PLACED_USER list the files");

@@ -4,6 +4,13 @@ const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
 const mod_registry = @import("../mods/registry.zig");
 
+/// The release that stops taking the older spellings that still work with a
+/// warning: `toolbox` and `direct` for `tool_placement` values typed on the
+/// command line, in `--tool-placement`, `fx config set`, and `fx ask
+/// --config`. A settings file keeps them forever (RULES.md R3.5).
+/// `scripts/check_cli_shape.py` fails once fx's version reaches it.
+pub const old_spelling_removal = "0.0.24";
+
 const Allocator = std.mem.Allocator;
 
 pub const TopLevelKind = enum {

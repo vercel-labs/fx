@@ -163,11 +163,11 @@ test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts 
   }
 }, TIMEOUT);
 
-test.skipIf(!tmuxAvailable())("tool_placement.monitor direct restores the direct monitor tool", async () => {
+test.skipIf(!tmuxAvailable())("tool_placement.monitor always restores the monitor tool to every request", async () => {
   const profile = new Profile("direct-override", FX_BIN);
   let passed = false;
   try {
-    profile.settings({ ...ON, tool_placement: { monitor: "direct" } });
+    profile.settings({ ...ON, tool_placement: { monitor: "always" } });
     profile.answer("Say hello.", "HELLO_DIRECT");
     const shell = await profile.launch({ env: TRACED });
     await shell.session.sendText("Say hello.");
