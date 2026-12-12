@@ -386,7 +386,12 @@ fn isCapturedCommandCall(
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const action = parsed.value.object.get("action") orelse return false;
-    return action == .string and std.mem.eql(u8, action.string, expected_action);
+    if (action != .string or !std.mem.eql(u8, action.string, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) {
+        const cmd = parsed.value.object.get("command") orelse return false;
+        return cmd == .string and std.mem.trim(u8, cmd.string, " \t\r\n").len > 0;
+    }
+    return true;
 }
 
 /// Reprojects a prepared registered ordinary candidate immediately before its
