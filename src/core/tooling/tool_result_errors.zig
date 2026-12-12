@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const error_words = @import("../shared/error_words.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 
@@ -423,6 +424,41 @@ pub fn formatToolExecutionErrorJson(
         .details = &details,
         .suggestion = executionErrorSuggestion(err),
     });
+}
+
+/// Why a tool call failed, as a sentence a person reads, for a failure whose
+/// model text names the error: never the error's own name
+/// (`error_words`). The caller owns the result.
+pub fn personText(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
+    const text = try alloc.print("{f}.", .{error_words.of(err)});
+    if (!std.mem.startsWith(u8, text, "fx ")) text[0] = std.ascii.toUpper(text[0]);
+    return text;
+}
+
+/// A failure that gives the model `model_text`, which names `err`, and a
+/// person `personText(err)`. Takes ownership of `model_text`.
+pub fn failureForError(ctx: tool_dispatch.DispatchContext, model_text: []u8, err: anyerror) Allocator.Error!tool_dispatch.ToolResult {
+    const person = personText(ctx.allocator, err) catch |text_err| {
+        ctx.allocator.free(model_text);
+        return text_err;
+    };
+    tool_dispatch.recordFailureDisplayOutput(ctx, person);
+    return .{ .failure = model_text };
+}
+
+test "a failure a person reads says why in words, and the model's text keeps the error's name" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.ResultHandleNotFound, error.SomethingNoOneNamed }) |err| {
+        const text = try personText(alloc, err);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, @errorName(err)) == null);
+    }
+    var display: ?[]u8 = null;
+    defer if (display) |text| alloc.free(text);
+    const result = try failureForError(.{ .allocator = alloc, .display_output_sink = &display }, try alloc.dupe(u8, "skill failed: FileNotFound"), error.FileNotFound);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("skill failed: FileNotFound", result.failure);
+    try std.testing.expectEqualStrings("The file was not found.", display.?);
 }
 
 pub fn executionErrorMessage(err: anyerror) ?[]const u8 {

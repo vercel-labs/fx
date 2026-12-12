@@ -3456,8 +3456,8 @@ test.skipIf(!tmuxAvailable())(
       `Denied ${deniedUrl}`,
       `Denied ${fragmentUrl}`,
       `Denied ${pathTokenUrl}`,
-      `Failed ${failedUrl}`,
-      `Failed ${unreadableUrl}`,
+      `Couldn't fetch ${failedUrl}`,
+      `Couldn't fetch ${unreadableUrl}`,
       `Denied ${nestedUrl}`,
       `Denied ${semicolonUrl}`,
       `Denied ${ampersandUrl}`,
@@ -3522,7 +3522,7 @@ test.skipIf(!tmuxAvailable())(
     // A toolbox run of web_fetch reads as a direct call of it (`toolbox.shownBuiltinRun`).
     const expectFull = (screen: string) => {
       if (screen.includes("[redacted")) throw new Error(`the screen masks a nested URL:\n${screen}`);
-      expect(screen).toContain(`Failed ${url}`);
+      expect(screen).toContain(`Couldn't fetch ${url}`);
       for (const marker of ["tok_test_E1", "tok_test_E2", "tok_test_E4"]) expect(screen).toContain(marker);
       // The escaped one, its own and a toolbox run's.
       expect(screen.split("https://user:pw@host:tok_test_E3/x").length - 1).toBe(2);

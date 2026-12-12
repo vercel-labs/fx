@@ -122,6 +122,43 @@ jobs:
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
 
+  # fx and every unit test binary, compiled for each macOS target and run on
+  # none (build.zig `test-compile`), so a macOS compile error fails the pull
+  # request here even when scripts/detect-macos-need.sh skips the macOS run.
+  # Nothing links, so this does not replace the macOS arm64 check's build.
+  macos-compile:
+    name: macOS compile (${{ matrix.target }})
+    if: ${{ !inputs.dev_gate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-macos, x86_64-macos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-macos-compile-${{ matrix.target }}
+
+      - name: Compile fx and its unit tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # The list of every test file, as the unit test shards write it.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
   # Checks, script tests, and model checks that need no fx binary, in four jobs
   # that run side by side. They run beside the unit tests, and Build & Test
   # requires each of them.
@@ -251,8 +288,14 @@ jobs:
       - name: Check that every required check runs in the merge queue
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
+      # One module per line in scripts/tests/ci_modules.txt, so two changes
+      # that each add a module do not touch the same line.
+      # scripts/tests/test_ci_modules.py checks the list.
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_green_main scripts.tests.test_pgso_concurrency scripts.tests.test_release_dry_run scripts.tests.test_macos_e2e scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_e2e_shard_weights scripts.tests.test_check_test_sleeps scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_process_state scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes scripts.tests.test_version_file
+        run: |
+          mapfile -t modules < scripts/tests/ci_modules.txt
+          test "${#modules[@]}" -gt 0
+          python3 -m unittest "${modules[@]}"
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
@@ -457,6 +500,9 @@ jobs:
       - name: Walk the TUI's close paths along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
 
+      - name: Walk the TUI's paced reveal along its trace model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts
+
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
 
@@ -465,7 +511,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
+    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -474,7 +520,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 21 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 22 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -1937,6 +1983,7 @@ jobs:
             scripts/check-unused-imports.sh
             scripts/check-worker-wait-boundary.sh
             scripts/ci-diff-base.sh
+            scripts/delete-older-caches.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh

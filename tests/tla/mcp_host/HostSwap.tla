@@ -9,11 +9,12 @@
 \*   - src/core/mcp_host/host.zig: Host.retire, Host.stop (retire, then destroy on a
 \*     thread of its own) and Host.destroy.
 \*   - src/core/mcp_host/runtime.zig: Runtime.retire counts the host in the program's
-\*     retired runtimes, Host.destroy ends the count (retireEnded) once the servers are
-\*     gone and the host is freed, and a request that could start a server on a runtime
-\*     that is not retired waits while any retired runtime is counted
+\*     retired runtimes, Runtime.teardown ends the count (retiredServersGone) once the
+\*     owner stopped the servers and ended, before it awaits the host's mod store
+\*     cleanups and before Host.destroy frees the host, and a request that could start a
+\*     server on a runtime that is not retired waits while any retired runtime is counted
 \*     (Runtime.waitsForRetired). Destroyed(h) is that end of the count; the model has no
-\*     memory, so the free before it is not a step.
+\*     memory or store, so the cleanup and the free after it are not steps.
 \*
 \* HostLifecycle.tla has one host, because a reload keeps its host. A new host comes
 \* only when there was none or the last server went (src/builtins/mcp.zig loadHost:
