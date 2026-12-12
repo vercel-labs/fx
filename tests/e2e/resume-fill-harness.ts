@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
+import { NONBLOCKING_TTY, owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { bunSpawnFx } from "./fx-spawn";
 import { replayGrids } from "./info-panel";
 import { readTapeFrames, type TapeFrame } from "./render-lab/tape";
@@ -338,9 +338,6 @@ function cpuSeconds(pid: number): number {
     return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
   }
 }
-
-/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx.
-const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
 
 /// Frames a busy terminal could not take in one write, from fx's trace.
 export function partialFrames(trace: string) {

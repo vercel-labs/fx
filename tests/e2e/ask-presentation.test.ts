@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -15,6 +16,7 @@ import {
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
+import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
@@ -3820,4 +3822,255 @@ describe("fx ask web_fetch URLs", () => {
       }
     }
   }, TIMEOUT * 2);
+});
+
+// fx ask on a terminal that stops reading for a while, such as a stopped tmux
+// or a slow terminal, on a TTY whose writes do not wait (`O_NONBLOCK`, as a
+// program that shares the terminal can leave it). fx ask keeps what the
+// terminal did not take and sends it once the terminal takes bytes again,
+// with the TUI's one writer (`src/ui/transcript/io.zig` OwedBytes;
+// `tests/tla/flow_ledger/OwedQueue.tla` OwedDrains), instead of ending with
+// "frame commit failed" (FXC-3846).
+describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () => {
+  const ROWS = 4000;
+  const ROW = /busy-row-(\d{5}) x{40}/;
+  const SCOPES = "terminal,frame_commit,ask";
+  /// The job-control shell's prompt, without the space that tmux trims.
+  const PROMPT = "STOP_SHELL>";
+  requireTerminalScope(SCOPES);
+  const busyRow = (n: number) => `busy-row-${String(n).padStart(5, "0")} ${"x".repeat(40)}`;
+
+  /// tmux servers a test stopped. A failed test may leave one stopped, and
+  /// a stopped server would hang the session's kill, so each continues.
+  const stoppedServers: number[] = [];
+  afterEach(() => {
+    for (const pid of stoppedServers.splice(0)) {
+      try {
+        process.kill(pid, "SIGCONT");
+      } catch {
+        // It ended.
+      }
+    }
+  });
+  const stopServer = (pid: number) => {
+    stoppedServers.push(pid);
+    process.kill(pid, "SIGSTOP");
+  };
+
+  /// Starts fx ask on a non-blocking terminal in tmux, once `go` exists, with
+  /// a reply of `ROWS` numbered rows in chunks of 20. fx's pid and exit
+  /// status go to files, so a test reads them while the terminal is stopped.
+  /// The reply in chunks of 20 rows, from row `from` up to `to`.
+  function rowChunks(from: number, to: number): string[] {
+    const chunks: string[] = [];
+    for (let first = from; first <= to; first += 20) {
+      const lines: string[] = [];
+      for (let n = first; n < first + 20 && n <= to; n += 1) lines.push(busyRow(n));
+      chunks.push(lines.join("\n") + "\n");
+    }
+    return chunks;
+  }
+
+  /// A reply the test streams itself: `send` writes text as it comes, and
+  /// `end` ends the reply, so a test acts between chunks.
+  function heldReply() {
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream<Uint8Array>({ start(c) { controller = c; } }), {
+      headers: { "content-type": "text/event-stream" },
+    });
+    const event = (value: object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+    return {
+      response,
+      send: (text: string) => event({ type: "text-delta", id: "answer_1", delta: text }),
+      end: () => {
+        event({ type: "finish", finishReason: { unified: "stop", raw: "stop" } });
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    };
+  }
+
+  async function startBusyAsk(options: { jobControl?: boolean; held?: boolean } = {}) {
+    const { root, home, workspace } = createShortRoot();
+    const held = options.held ? heldReply() : null;
+    const deltas: object[] = rowChunks(1, ROWS).map((delta) => ({ type: "text-delta", id: "answer_1", delta }));
+    deltas.push({ type: "finish", finishReason: { unified: "stop", raw: "stop" } });
+    const gateway = startFakeGateway([held ? held.response : fakeGatewaySse(deltas)]);
+    gateways.push(gateway);
+    const files = {
+      trace: join(root, "trace.log"),
+      stderr: join(root, "stderr.log"),
+      exit: join(root, "exit"),
+      pid: join(root, "fx.pid"),
+      go: join(root, "go"),
+    };
+    const ask = `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} ${shellQuote(FX_BIN)} ask --no-save "say many lines"`;
+    // `exec` keeps the pid that the shell writes: perl and then fx run in it.
+    const fx = `/bin/sh -c ${shellQuote(`echo $$ > ${shellQuote(files.pid)}; exec ${ask}`)} 2>${shellQuote(files.stderr)}`;
+    const wait = `while [ ! -f ${shellQuote(files.go)} ]; do sleep 0.05; done`;
+    const script = `${wait}; ${fx}; code=$?; echo "$code" > ${shellQuote(files.exit)}; printf '\\n__FX_EXIT_%s__\\n' "$code"`;
+    const session = await TmuxSession.create({
+      width: 80,
+      height: 20,
+      cwd: workspace,
+      isolated: true,
+      remainOnExit: true,
+      // Every reply row must stay in the scrollback for the check.
+      minimumHistoryLines: ROWS + 200,
+      env: { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_TRACE_LOG: files.trace, FX_TRACE_SCOPES: SCOPES, ...(options.jobControl ? { PS1: `${PROMPT} ` } : {}) },
+      // Under a shell's job control, Ctrl+Z stops fx ask's job; the test
+      // types the command once the prompt shows.
+      cmd: options.jobControl ? "/bin/sh -i" : `/bin/sh -c ${shellQuote(script)}`,
+    });
+    sessions.push(session);
+    if (options.jobControl) {
+      await session.waitForText(PROMPT, TIMEOUT);
+      // A shell drops the rest of a list whose job stopped, so the exit
+      // status comes after `fg`.
+      await session.sendText(`${wait}; ${fx}`);
+    }
+    const serverPid = Number(session.run(["display-message", "-p", "#{pid}"], { encoding: "utf8" }).trim());
+    const trace = () => (existsSync(files.trace) ? readFileSync(files.trace, "utf8") : "");
+    const fxPid = async () => {
+      const state = await waitForFileState(files.pid, (value) => value !== null && value.trim() !== "", { timeoutMs: TIMEOUT, describe: "fx ask's pid" });
+      return Number(state!.trim());
+    };
+    return { session, serverPid, files, trace, fxPid, held };
+  }
+
+  /// What `ps` says of `pid`: its state letters, or "" once it is gone.
+  function processState(pid: number): string {
+    try {
+      return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+    } catch {
+      return "";
+    }
+  }
+
+  /// Whether `pid` ended: gone, or a zombie its parent has yet to reap.
+  const ended = (pid: number) => {
+    const state = processState(pid);
+    return state === "" || state.startsWith("Z");
+  };
+
+  /// Starts fx ask with its terminal stopped for good, and returns once
+  /// fx ask's end waits for the terminal to take what it owes.
+  async function waitingOnStoppedTerminal() {
+    const ask = await startBusyAsk();
+    stopServer(ask.serverPid);
+    writeFileSync(ask.files.go, "");
+    expect(await waitForCondition(() => ask.trace().includes("[ask] waiting for the terminal owed="), TIMEOUT)).toBe(true);
+    return { ...ask, pid: await ask.fxPid() };
+  }
+
+  /// The reply rows in `scrollback`, by number, in the order they show.
+  function rowsShown(scrollback: string): number[] {
+    const seen: number[] = [];
+    for (const line of scrollback.split("\n")) {
+      const match = ROW.exec(line);
+      if (match) seen.push(Number(match[1]));
+    }
+    return seen;
+  }
+
+  /// The most bytes fx owed the terminal in a `terminal_state` line traced
+  /// from `from` on, or 0 when none says it owed any.
+  function mostOwedSince(trace: string, from: number): number {
+    let most = 0;
+    for (const match of trace.slice(from).matchAll(/terminal_state owed_bytes=(\d+)/g)) most = Math.max(most, Number(match[1]));
+    return most;
+  }
+
+  test("rows the stopped terminal did not take all land once and in order after it reads again, and fx ask exits 0", async () => {
+    const ask = await startBusyAsk({ held: true });
+    const reply = ask.held!;
+    let stopped = false;
+    try {
+      // fx ask starts on a terminal that reads, so its startup probe gets
+      // its answers before the stop. An answer that comes only after the
+      // probe gave up is echoed into fx's output (FXC-4035), which this test
+      // does not cover.
+      writeFileSync(ask.files.go, "");
+      reply.send(rowChunks(1, 20)[0]!);
+      expect(await waitForCondition(() => /\[frame_commit\] wire_frame /.test(ask.trace()), TIMEOUT)).toBe(true);
+      stoppedServers.push(ask.serverPid);
+      const { stoppedAt } = await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+      stopped = true;
+      for (const chunk of rowChunks(21, ROWS)) reply.send(chunk);
+      reply.end();
+      // The stopped terminal cut a frame: fx owes it bytes.
+      expect(await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, TIMEOUT)).toBe(true);
+      process.kill(ask.serverPid, "SIGCONT");
+      stopped = false;
+      const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
+        timeoutMs: TIMEOUT * 2,
+        describe: "fx ask's exit status",
+      });
+      expect(exit?.trim()).toBe("0");
+      expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
+      // The shell writes the marker after fx's last byte, through the same
+      // terminal, so tmux has every row once it shows.
+      await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: ROWS }, (_, i) => i + 1));
+    } finally {
+      if (stopped) process.kill(ask.serverPid, "SIGCONT");
+    }
+  }, TIMEOUT * 4);
+
+  test("Ctrl+C while fx ask waits for a terminal that never reads again ends fx ask at once", async () => {
+    const ask = await waitingOnStoppedTerminal();
+    try {
+      // The terminal driver sends a Ctrl+C as SIGINT; the stopped terminal
+      // cannot read the key itself.
+      process.kill(ask.pid, "SIGINT");
+      expect(await waitForCondition(() => ended(ask.pid), 5_000)).toBe(true);
+      const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", { timeoutMs: 5_000, describe: "fx ask's exit status" });
+      expect(exit?.trim()).toBe("130");
+      expect(ask.trace()).toContain("[ask] wait for the terminal ended by a cancel");
+    } finally {
+      process.kill(ask.serverPid, "SIGCONT");
+    }
+  }, TIMEOUT * 2);
+
+  test("a terminal that hangs up while fx ask waits for it ends fx ask at once", async () => {
+    const ask = await waitingOnStoppedTerminal();
+    // The terminal's reader dies: its pty goes away, as a closed window's does.
+    process.kill(ask.serverPid, "SIGKILL");
+    expect(await waitForCondition(() => ended(ask.pid), 5_000)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("Ctrl+Z while fx ask owes a stopped terminal bytes stops fx ask at once, and fg ends the reply", async () => {
+    const ask = await startBusyAsk({ jobControl: true, held: true });
+    const reply = ask.held!;
+    let stopped = false;
+    try {
+      // fx ask starts on a terminal that reads, so its startup probe gets
+      // its answers before the stop.
+      writeFileSync(ask.files.go, "");
+      reply.send(rowChunks(1, 20)[0]!);
+      expect(await waitForCondition(() => /\[frame_commit\] wire_frame /.test(ask.trace()), TIMEOUT)).toBe(true);
+      stoppedServers.push(ask.serverPid);
+      await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+      stopped = true;
+      for (const chunk of rowChunks(21, ROWS)) reply.send(chunk);
+      expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+      const pid = await ask.fxPid();
+      // The terminal driver sends a Ctrl+Z as SIGTSTP to the foreground job.
+      process.kill(pid, "SIGTSTP");
+      expect(await waitForCondition(() => processState(pid).startsWith("T"), 5_000)).toBe(true);
+      process.kill(ask.serverPid, "SIGCONT");
+      stopped = false;
+      reply.end();
+      // The shell took its job back when fx ask stopped. Its prompt can be
+      // lost, since the terminal it shares with fx ask does not wait
+      // (O_NONBLOCK) and was full; the typed line waits in the terminal
+      // until the shell reads it, and the stopped fx ask reads nothing.
+      await ask.session.sendText(`fg; echo "__FX_EXIT_$?__"`);
+      await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT * 2);
+      expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
+    } finally {
+      if (stopped) process.kill(ask.serverPid, "SIGCONT");
+    }
+  }, TIMEOUT * 4);
 });
