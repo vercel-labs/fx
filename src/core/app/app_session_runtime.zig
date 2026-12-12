@@ -8215,11 +8215,13 @@ pub fn Runtime(comptime App: type) type {
             // environment value, such as `FX_ULTRAFAST`, win here for this
             // launch only.
             const effective_effort = agent.session_persistence.process_effort_override orelse preferences.effort;
-            const effective_fast_mode = agent.session_persistence.process_fast_override orelse preferences.fast_mode;
-            const effective_ultrafast_mode = resolveUltrafastMode(
-                preferences.ultrafast_mode,
+            // Fast and ultrafast never run together (`restoredSpeeds`).
+            const speeds = preferences.restoredSpeeds(
+                agent.session_persistence.process_fast_override,
                 agent.session_persistence.process_ultrafast_override,
             );
+            const effective_fast_mode = speeds.fast_mode;
+            const effective_ultrafast_mode = speeds.ultrafast_mode;
             agent.effort = effective_effort;
             app.fast_mode = effective_fast_mode;
             agent.session_persistence.fast_mode_model_bound = if (agent.session_persistence.process_fast_override != null)
@@ -8413,10 +8415,6 @@ fn takeLaunchChoices(alloc: Allocator, preferences: *session_codec.DurableSessio
         preferences.* = next;
         preferences.model = owned;
     } else preferences.* = next;
-}
-
-fn resolveUltrafastMode(preference: bool, process_override: ?bool) bool {
-    return process_override orelse preference;
 }
 
 fn restoredFastModeModelBound(

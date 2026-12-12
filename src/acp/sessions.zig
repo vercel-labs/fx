@@ -523,7 +523,7 @@ fn startV2Session(
         .provider = state.seed_provider,
         .model = pair.seed_model.?,
         .effort = state.turn_settings.effort,
-        .fast_mode = pair.speeds.fast_mode,
+        .fast_mode = pair.saved_fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
         .provider = .{ .value = pair.provider, .source = run_sources.provider },
@@ -1029,6 +1029,9 @@ fn handleRestoreSession(
     defer if (client_system_prompt) |text| state.alloc.free(text);
     // The session's downloads are its blobs (D44).
     session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
+    // A load keeps its saved fast mode over `--fast`, and never runs fast and
+    // ultrafast together (`restoredSpeeds`).
+    const speeds = durable.preferences.restoredSpeeds(null, state.process_ultrafast_override);
     server.cancelAndReapActivePrompt(state);
     activateSession(state, .{
         .session_id = sid_copy,
@@ -1037,8 +1040,8 @@ fn handleRestoreSession(
         .model = model_copy,
         .provider = effective_provider,
         .credential = if (staged_credential) |*credential| credential else null,
-        .fast_mode = durable.preferences.fast_mode,
-        .ultrafast_mode = restoredUltrafastMode(state, durable.preferences.ultrafast_mode),
+        .fast_mode = speeds.fast_mode,
+        .ultrafast_mode = speeds.ultrafast_mode,
         .effort = durable.preferences.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
@@ -1451,23 +1454,15 @@ fn freshAcpState(
     };
 }
 
-fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
-    return state.process_ultrafast_override orelse preference;
-}
-
 /// A loaded wasm session's effort, Fast, and Ultrafast: the environment's
 /// where the process has one, else what the session saved. Fast and
 /// Ultrafast exclude each other, so the one the environment set wins over a
 /// saved one.
 fn restoredRunSettings(state: *const server.ServerState, saved: session_codec.DurableSessionPreferences) SavedTurnSettings {
-    var fast = state.process_fast_override orelse saved.fast_mode;
-    var ultrafast = restoredUltrafastMode(state, saved.ultrafast_mode);
-    if (fast and ultrafast) {
-        if (state.process_fast_override == null) fast = false else if (state.process_ultrafast_override == null) ultrafast = false;
-    }
+    const speeds = saved.restoredSpeeds(state.process_fast_override, state.process_ultrafast_override);
     return .{
-        .fast_mode = fast,
-        .ultrafast_mode = ultrafast,
+        .fast_mode = speeds.fast_mode,
+        .ultrafast_mode = speeds.ultrafast_mode,
         .effort = state.process_effort_override orelse saved.effort,
     };
 }
