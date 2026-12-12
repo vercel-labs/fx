@@ -761,6 +761,45 @@ test "full transcript shows a notice link as its label and URL" {
     try std.testing.expect(std.mem.find(u8, source, "\x1b") == null);
 }
 
+test "full transcript writes a notice topic as plain text, as it writes the body" {
+    // From #5558's review (FXC-3996): the topic went into the line as it
+    // was, so a link or another escape in it reached the terminal.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example/t\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const Case = struct { topic: []const u8, line: []const u8 };
+    const cases = [_]Case{
+        .{ .topic = link ++ "topic" ++ close, .line = "topic (https://a.example/t): hello" },
+        .{ .topic = link ++ "topic", .line = "topic: hello" },
+        .{ .topic = "\x1b[31mred\x1b[0m", .line = "\\x1b[31mred\\x1b[0m: hello" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("topic {f}\n", .{std.zig.fmtString(case.topic)});
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .semantic_notice = .{
+            .id = 1,
+            .topic = case.topic,
+            .tone = .warning,
+            .body = "hello",
+            .visibility = .compact_and_full,
+        } }};
+        var projection = try buildProjection(
+            alloc,
+            &entries,
+            &.{},
+            &.{},
+            .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" },
+            80,
+            null,
+        );
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+        errdefer std.debug.print("source {f}\n", .{std.zig.fmtString(source)});
+        try std.testing.expect(std.mem.find(u8, source, case.line) != null);
+        try std.testing.expect(std.mem.find(u8, source, "\x1b") == null);
+    }
+}
+
 test "full projection matches file details to full diffs by marker and lifecycle" {
     const alloc = std.testing.allocator;
     const compact_first = try @import("../core/output/diff.zig").wrapWithMarkers(
@@ -6909,6 +6948,11 @@ const ProjectionComposeContext = struct {
         out: *std.Io.Writer.Allocating,
         notice: transcript_blocks.TranscriptEntry.SemanticNoticeEntry,
     ) !bool {
+        // The topic is notice text too, so it goes through the same
+        // conversion as the body and the detail.
+        const shows_topic = notice.topic.len > 0 and !std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic);
+        const topic = try transcript_blocks.noticeLinksAsText(self.alloc, if (shows_topic) notice.topic else "");
+        defer self.alloc.free(topic);
         const body = try transcript_blocks.noticeLinksAsText(self.alloc, notice.body);
         defer self.alloc.free(body);
         const detail = try transcript_blocks.noticeLinksAsText(self.alloc, notice.detail);
@@ -6916,6 +6960,10 @@ const ProjectionComposeContext = struct {
         var safe: std.Io.Writer.Allocating = .init(self.alloc);
         defer safe.deinit();
         var encoder = TerminalSafeIndentedWriter{ .prefix = "" };
+        if (shows_topic) {
+            try encoder.append(&safe.writer, topic);
+            try encoder.append(&safe.writer, ": ");
+        }
         try encoder.append(&safe.writer, body);
         if (detail.len > 0) {
             try encoder.append(&safe.writer, "\n");
@@ -6931,9 +6979,6 @@ const ProjectionComposeContext = struct {
         var clock_buf: [32]u8 = undefined;
         if (full_transcript_metadata.formatLineTime(&clock_buf, notice.created_at_ms, self.previousTimeMs())) |clock| {
             try head.writer.print("{s} · ", .{clock});
-        }
-        if (!std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic) and notice.topic.len > 0) {
-            try head.writer.print("{s}: ", .{notice.topic});
         }
         try head.writer.writeAll(lines.first());
         try self.appendGrayRows(out, head.written());

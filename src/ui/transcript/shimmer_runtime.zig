@@ -64,7 +64,7 @@ const ActivityLabelPreview = struct {
 
 fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const row = activityRowLabel(label);
-    if (display_width.visibleWidthIgnoringAnsi(row) <= cols) {
+    if (fitsColumns(row, cols)) {
         if (!link_rows.rowTextLeavesOut(row)) return .{ .bytes = row };
         // A close with no link open closes nothing, and a link that opens
         // after the row's last cell, such as right before the line break
@@ -143,11 +143,20 @@ fn widestUnitWidth(text: []const u8) usize {
 
 /// Whether `width` columns of `cols` leave room for the widest character of
 /// `row`, at least one column. That character's width decides it only when
-/// exactly one column is left, so it reads `row` only then.
+/// fewer columns are left than the widest any can be, so it reads `row`
+/// only then.
 fn leavesRoomForWidest(row: []const u8, width: usize, cols: usize) bool {
     if (width + display_width.max_cell_width <= cols) return true;
     if (width + 1 > cols) return false;
-    return widestUnitWidth(row) < display_width.max_cell_width;
+    return width + widestUnitWidth(row) <= cols;
+}
+
+/// Whether `row` fits in `cols` columns. It reads `row` only up to its first
+/// character past `cols` columns, so a long label costs a frame no more than
+/// a short one (FXC-3984). At no columns, only a row that draws no cell fits.
+fn fitsColumns(row: []const u8, cols: u16) bool {
+    if (cols == 0) return firstUnitWidth(row) == 0;
+    return display_width.prefixByWidthIgnoringAnsi(row, cols).len == row.len;
 }
 
 /// The columns of the first character of `text` that draws a cell, after
@@ -269,7 +278,7 @@ const StaticLabelRows = struct {
     /// Whether `row` is wider than `cols`, so it wraps, or is cut in one row.
     /// It reads `row` only up to its first character past `cols` columns.
     fn wraps(row: []const u8, cols: u16) bool {
-        return cols > 0 and display_width.prefixByWidthIgnoringAnsi(row, cols).len < row.len;
+        return cols > 0 and !fitsColumns(row, cols);
     }
 
     fn init(row: []const u8, cols: u16, max_rows: u16) StaticLabelRows {
@@ -279,14 +288,22 @@ const StaticLabelRows = struct {
         // wraps as plain text, with no indent once even one column would
         // leave no room.
         var prefix_end = display_width.statusPrefixEnd(row);
-        if (!leavesRoomForWidest(row, display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]), cols)) prefix_end = 0;
-        const prefix_width = display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]);
-        const indent_width = @max(prefix_width, 1);
+        var prefix_width = display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]);
+        if (!leavesRoomForWidest(row, prefix_width, cols)) {
+            prefix_end = 0;
+            prefix_width = 0;
+        }
+        // The indent under a kept marker takes the marker's columns, which
+        // the check above found room beside, so only a one-column indent
+        // needs a check of its own (FXC-3984).
+        const continuation_indent_width: usize = if (prefix_width > 0)
+            prefix_width
+        else if (leavesRoomForWidest(row, 1, cols)) 1 else 0;
         return .{
             .row = row,
             .prefix = row[0..prefix_end],
             .prefix_width = prefix_width,
-            .continuation_indent_width = if (leavesRoomForWidest(row, indent_width, cols)) indent_width else 0,
+            .continuation_indent_width = continuation_indent_width,
             .cols = cols,
             .max_rows = max_rows,
             .remaining = row[prefix_end..],
@@ -1153,6 +1170,49 @@ test "the activity band count of a long label reads only the rows the band holds
         errdefer std.debug.print("columns {any}: {d} reads for 60 words, {d} for 600\n", .{ case.cols, reads[0], reads[1] });
         try std.testing.expectEqual(reads[0], reads[1]);
     }
+}
+
+// From #5559's deep review (FXC-3984): a one-row activity label measured its
+// whole text on every frame to learn whether it fits, so a long label took
+// longer to draw than a short one.
+test "a one-row activity label reads its text only up to the columns of its row" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{2022} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const before = display_width.unitReadsForTest();
+        const preview = try previewActivityRowLabel(alloc, label.items, 40);
+        defer preview.deinit(alloc);
+        reads[index] = display_width.unitReadsForTest() - before;
+        try std.testing.expect(std.mem.endsWith(u8, preview.bytes, omissionMarker(40)));
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    try std.testing.expectEqual(reads[0], reads[1]);
+}
+
+// From #5559's deep review (FXC-3984): with one column left after the marker,
+// the wrap read the label for its widest character to keep the marker, and
+// then read it again to keep the indent under it, which takes the same room.
+test "a static label with one column left after its marker reads the label once for its widest character" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    const counts = [_]usize{ 60, 600 };
+    for (counts, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{26a0} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const before = display_width.unitReadsForTest();
+        const rows = StaticLabelRows.init(label.items, 3, 3);
+        reads[index] = display_width.unitReadsForTest() - before;
+        try std.testing.expectEqual(@as(usize, 2), rows.continuation_indent_width);
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    // No character of the label is wide, so the check reads each one: once.
+    try std.testing.expectEqual("word ".len * (counts[1] - counts[0]), reads[1] - reads[0]);
 }
 
 const LeftOn = enum { link, link_and_styles };
