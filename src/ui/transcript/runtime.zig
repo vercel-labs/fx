@@ -18487,19 +18487,10 @@ fn initStableHistoryReplayForTest(runtime: *TranscriptRuntime, alloc: Allocator)
     try paintFlowIntoShadowForTest(runtime, history_replay_committed_flow, runtime.committed_frame_layout.transcript_area);
 }
 
-test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
-    // The anchor's publication defers its invalidation, so the anchor stays
-    // and owes its history: a frame with no reset replays it from there. A
-    // frame that resets the terminal writes the whole flow itself, so it
-    // gets no base from the anchor, as from a receipt.
-    const alloc = std.testing.allocator;
-    var runtime: TranscriptRuntime = undefined;
-    try initStableHistoryReplayForTest(&runtime, alloc);
-    defer runtime.deinit(alloc);
-    runtime.transcript_commit_state.stable.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
-    runtime.invalidateTranscriptAnchor("test");
-    try std.testing.expectEqual(.stable, runtime.transcriptCommitDiagnostic().state);
-
+/// A frame with no reset replays the history the commit state owes, and a
+/// frame that resets the terminal writes the whole flow itself, so it gets
+/// no base at all.
+fn expectResetGetsNoAppendBase(runtime: *TranscriptRuntime, alloc: Allocator) !void {
     var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, history_replay_target_flow));
     defer source.deinit(alloc);
     var metrics: Metrics = .{};
@@ -18521,6 +18512,53 @@ test "a frame that resets the terminal gets no append base from a stable anchor 
             try std.testing.expect(replay.history_replay != null);
         }
     }
+}
+
+test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
+    // The anchor's publication defers its invalidation, so the anchor stays
+    // and owes its history.
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = undefined;
+    try initStableHistoryReplayForTest(&runtime, alloc);
+    defer runtime.deinit(alloc);
+    runtime.transcript_commit_state.stable.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+    runtime.invalidateTranscriptAnchor("test");
+    try std.testing.expectEqual(.stable, runtime.transcriptCommitDiagnostic().state);
+    try expectResetGetsNoAppendBase(&runtime, alloc);
+}
+
+test "a frame that resets the terminal gets no append base from a recovery receipt that holds a publication and owes history" {
+    // The receipt's publication lets it replay its history on a screen of
+    // the size it committed at; only the reset rule at the top of
+    // `resolveTransitionAppendBase` keeps a reset frame from that replay.
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = undefined;
+    try initStableHistoryReplayForTest(&runtime, alloc);
+    defer runtime.deinit(alloc);
+    runtime.transcript_commit_state.deinit(alloc);
+    runtime.transcript_commit_state = .{ .recovering = .{
+        .accepted_visual_offset = 0,
+        .accepted_history_visual_offset = 0,
+        .attempt_total_visual_rows = 4,
+        .materialized_visual_offset = 0,
+        .materialized_visual_rows = 4,
+        .materialized_flow_len = history_replay_committed_flow.len,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .attempt_cols = 40,
+        .projection_rebase_pending = false,
+        .tracks_semantic_progress = true,
+        .flow = try alloc.dupe(u8, history_replay_committed_flow),
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = true,
+        .history_behind_live_view = false,
+    } };
+    runtime.transcript_commit_state.recovering.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+    try std.testing.expectEqual(.recovering, runtime.transcriptCommitDiagnostic().state);
+    try expectResetGetsNoAppendBase(&runtime, alloc);
 }
 
 test "history replay starts at committed source top and follows resize eligibility" {
