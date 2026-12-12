@@ -182,6 +182,7 @@ test {
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
+    _ = @import("core/cli/ask_tool_call_json.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
     _ = @import("core/cli/cli_flags.zig");

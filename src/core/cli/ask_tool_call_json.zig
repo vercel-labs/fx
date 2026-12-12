@@ -228,3 +228,57 @@ test "writeTimes writes ISO 8601 UTC times and a duration that is never negative
     try writeTimes(&out.writer, .{ .started_ms = -1, .ended_ms = -1 });
     try std.testing.expectEqualStrings(",\"started_at\":null,\"ended_at\":null,\"duration_ms\":0", out.written());
 }
+
+/// The most bytes of a call's arguments or result the `ask_tool_call_json`
+/// fuzz target reads: past the cut, so a round reaches it.
+const fuzz_input_bytes = text_max_bytes + 512;
+/// Room for the `…[N more bytes]` a cut string ends with.
+const cut_marker_max_bytes = 64;
+
+fn expectStringsWithinCut(value: std.json.Value) !void {
+    switch (value) {
+        .string => |text| try std.testing.expect(text.len <= text_max_bytes + cut_marker_max_bytes),
+        .array => |array| for (array.items) |item| try expectStringsWithinCut(item),
+        .object => |object| for (object.values()) |item| try expectStringsWithinCut(item),
+        else => {},
+    }
+}
+
+/// Fuzzed bytes as a call's arguments and as its result: arguments show as
+/// null or as a JSON object whose strings are all within the cut, and a
+/// result shows as valid UTF-8 within the cut that counts every byte.
+fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [fuzz_input_bytes]u8 = undefined;
+    const input = input_buf[0..smith.slice(&input_buf)];
+    var storage: [512 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const alloc = fba.allocator();
+    if (maskArguments(alloc, "shell", input) catch return) |shown| {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, shown, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return,
+            else => return err,
+        };
+        try std.testing.expect(parsed == .object);
+        try expectStringsWithinCut(parsed);
+    }
+    const preview = previewResult(alloc, input) catch return;
+    try std.testing.expect(preview.text.len <= text_max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(preview.text));
+    try std.testing.expectEqual(input.len, preview.bytes);
+}
+
+test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzToolCallJson, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"action\":\"run\",\"command\":\"API_KEY=FAKEVALUE11111 make\",\"token\":\"secret-value-123456\"}",
+            "{\"path\":\"a.txt\",\"content\":\"" ++ text_utils.repeat("x", text_max_bytes + 1) ++ "\"}",
+            "{\"depth\":1,\"depth\":2}",
+            "{\"a\":[1,{\"b\":\"\xc3\xa9\xff\"}]}",
+            "<path>a.txt</path>\n<content>\n1\thello\n</content>",
+        }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
+    });
+}
+
+test "every saved input of the ask_tool_call_json fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").ask_tool_call_json, fuzz_input_bytes);
+}
