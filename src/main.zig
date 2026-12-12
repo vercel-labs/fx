@@ -81,6 +81,7 @@ const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
 const app_worker_runtime = @import("core/app/app_worker_runtime.zig");
 const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
+const monitor_mod = @import("core/monitor/monitor.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
@@ -816,6 +817,8 @@ const App = struct {
     /// monitor tool is not offered, the loop looks at no monitor, and no
     /// record or file of one is kept.
     monitor_enabled: bool = false,
+    /// Inline `/monitor` catalog menu state, owned by `app_monitor_runtime.zig`.
+    monitor_menu: monitor_mod.menu.State = .{},
     pacer: assistant_pacer.AssistantPacer = .{},
 
     terminal_client: terminal_client_runtime.Runtime = .{},
@@ -1646,6 +1649,7 @@ const App = struct {
         self.clipboard_read.deinit(self.alloc);
         ControlAppRuntime.deinit(self);
         self.model_cache.deinit();
+        self.monitor_menu.deinit(self.alloc);
         self.usage_dashboard.deinit();
         self.credits_lookup.deinit();
         self.token_pass_check.deinit();
