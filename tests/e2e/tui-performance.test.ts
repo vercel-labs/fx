@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
+import { writtenBytes } from "./tape-writes";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1329,6 +1330,41 @@ describe("tape helpers", () => {
         const outcome = await settledWithin(`readWholeTape of the ${name} tape`, readWholeTape(tapePath, limit), limit / 2);
         expect(outcome).toBeInstanceOf(Error);
         expect((outcome as Error).message).toContain(error);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("writtenBytes reads a tape whose header fx is still writing as no writes, and a bad tape as an error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const limit = TAPE_FRAME_WAIT_TIMEOUT_MS * 20;
+    try {
+      const version = Buffer.from("0.0.20");
+      const fixed = Buffer.concat([Buffer.from("FXTP\x01", "binary"), Buffer.alloc(2 + 2 + 8), Buffer.from([version.length])]);
+      const header = Buffer.concat([fixed, version]);
+      // fx creates the tape, then writes the fixed header, then the version,
+      // so a read can find the header cut at any of these bytes.
+      for (const cut of [0, 3, 5, 12, fixed.length - 1, fixed.length, header.length - 1]) {
+        const tapePath = join(dir, `header-cut-${cut}.fxtape`);
+        writeFileSync(tapePath, header.subarray(0, cut));
+        const outcome = await settledWithin(`writtenBytes of a header cut at byte ${cut}`, writtenBytes(tapePath, limit), limit / 2);
+        expect([cut, outcome]).toEqual([cut, Buffer.alloc(0)]);
+      }
+
+      const painted = join(dir, "painted.fxtape");
+      writeFileSync(painted, Buffer.concat([header, tapeFrameBytes(2, 0, "x"), tapeFrameBytes(1, 4, "paint")]));
+      expect((await writtenBytes(painted, limit)).toString()).toBe("paint");
+
+      for (const [name, bytes] of [
+        ["not-a-tape", Buffer.from("not a tape at all")],
+        ["short-not-a-tape", Buffer.from("FXQ")],
+      ] as const) {
+        const tapePath = join(dir, `${name}.fxtape`);
+        writeFileSync(tapePath, bytes);
+        const outcome = await settledWithin(`writtenBytes of the ${name} tape`, writtenBytes(tapePath, limit), limit / 2);
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toContain("invalid tape magic");
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

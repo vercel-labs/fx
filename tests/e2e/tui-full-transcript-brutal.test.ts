@@ -29,6 +29,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readWholeStdoutFrames } from "./render-lab/tape";
+import { writtenBytes } from "./tape-writes";
 import { logLines, savedSessionIds, storeRoot } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -1165,7 +1166,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       expect(profile).toContain("Call graph:");
     }
 
-    const altStats = alternateScreenStats(readFileSync(paths.tapePath));
+    const altStats = alternateScreenStats(await writtenBytes(paths.tapePath, TIMEOUT));
     expect(altStats.maximumDepth).toBe(1);
     expect(altStats.enters).toBeGreaterThanOrEqual(config.cycles);
     expect(altStats.leaves).toBe(altStats.enters);

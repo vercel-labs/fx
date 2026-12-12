@@ -29,6 +29,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { bunSpawnFx } from "./fx-spawn";
+import { writtenBytes } from "./tape-writes";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
@@ -1571,7 +1572,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(`${pasted}X`);
-    const written = readFileSync(tape);
+    const written = await writtenBytes(tape, TIMEOUT);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b", "\u0080"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
@@ -1595,7 +1596,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(typed);
-    const written = readFileSync(tape);
+    const written = await writtenBytes(tape, TIMEOUT);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
