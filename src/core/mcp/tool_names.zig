@@ -278,9 +278,10 @@ pub fn permissionNameOf(alloc: Allocator, server: []const u8, tool: []const u8) 
 pub const plainAliasOf = permissionNameOf;
 
 /// Whether a rule that names `name` names an MCP tool the way only an older
-/// fx did (`hasOlderFxAliasShape`), so it may cover no tool now: rules match
-/// a tool's whole permission name (`permissionNameOf`), never a name cut
-/// short or numbered. False when a tool in `known`, the permission names of
+/// fx did (`hasOlderFxAliasShape`). An allow of it may cover no tool now: an
+/// allow matches a tool's alias, never a name cut short or numbered. A deny
+/// or ask of it still holds each tool an older fx could have given it
+/// (`olderFxAliasOf`). False when a tool in `known`, the permission names of
 /// the tools fx has listed, has that name. A tool fx has not listed yet may
 /// have it too, so a caller says "if".
 pub fn ruleNamesOlderAlias(name: []const u8, known: []const []const u8) bool {
