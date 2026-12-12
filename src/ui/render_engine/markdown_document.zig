@@ -292,6 +292,39 @@ test "markdown quote and list rows hold no zero-width characters that start thei
     };
 }
 
+// FXC-4053: when a quote's rail or a list's marker is wider than the row, it
+// wraps, and its text starts on a later row at the gutter. The blanks and
+// marks that start the text were found from the column after the whole
+// marker, past the row, so they kept a row of only blanks and a mark. They
+// go now with the row break, as they do where the marker fits.
+test "markdown rows after a quote rail or a list marker that wraps hold no row of only blanks and marks" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, without: []const u8 };
+    for ([_]Case{
+        .{ .text = "> > \t \u{301}abc", .without = "> > abc" },
+        .{ .text = "> > \t\t \u{301}\u{302}abc", .without = "> > abc" },
+        .{ .text = "> > \t\u{200b} \u{301}abc", .without = "> > abc" },
+        .{ .text = "> \t \u{301}abc", .without = "> abc" },
+        .{ .text = "- \t \u{301}abc", .without = "- abc" },
+    }) |case| for (3..7) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
+        const rows = try renderRows(alloc, case.text, cols, .{});
+        defer alloc.free(rows);
+        const want = try renderRows(alloc, case.without, cols, .{});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, rows);
+    };
+    // A line of only a mark: at 3 and 5 columns the rail's last space ends
+    // its row, and the mark goes with that break, so no row draws it.
+    for ([_]u16{ 3, 5 }) |cols| {
+        const rows = try renderRows(alloc, "> > \u{301}", cols, .{});
+        defer alloc.free(rows);
+        errdefer std.debug.print("{d} columns: rows {f}\n", .{ cols, std.zig.fmtString(rows) });
+        try std.testing.expect(std.mem.find(u8, rows, "\u{301}") == null);
+    }
+}
+
 // From #5687's deep review (FXC-4045, B-1): a link whose text is only a
 // mark, after a space, opened again on the next row over the plain text
 // there, and no row closed it.

@@ -251,11 +251,14 @@ fn wrapAssistantTextWithBaseGutter(
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
+    // Where the text of a line whose marker wraps starts (`ProseLineStart`).
+    var marker_text_start: ?usize = null;
     var rest_scans: RestOfLineScans = .{};
     if (!literal_command) {
         const line = proseLineStart(text, 0, col, cols, content_cols, too_wide);
         continuation = line.continuation;
         drop_blank = line.drop;
+        marker_text_start = line.text_start;
     }
     var i: usize = 0;
     while (i < text.len) {
@@ -271,12 +274,20 @@ fn wrapAssistantTextWithBaseGutter(
                 // still go, so the mark draws on no blank cell and starts
                 // no row.
                 if (col == base_gutter + 1) {
-                    const marker_drop = lineStartBlankDrop(text, i, null, col, cols, content_cols, too_wide);
+                    const marker_drop = lineStartBlankDrop(text, .{ .index = i, .width = 0 }, col, cols, content_cols, too_wide);
                     if (marker_drop.until > marker_drop.from) drop_blank = marker_drop;
                 }
                 continue;
             }
         }
+        if (marker_text_start) |text_start| if (i >= text_start) {
+            marker_text_start = null;
+            // The marker wrapped, so its text starts here, at `col` on a
+            // later row, and the blanks that start it go when the row would
+            // hold only them and marks. A drop that the wrap's break set for
+            // these bytes stands (FXC-4053).
+            if (!drop_blank.holds(i)) drop_blank = lineStartBlankDrop(text, .{ .index = i, .width = 0 }, col, cols, content_cols, too_wide);
+        };
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
         const ch = text[i];
@@ -325,6 +336,7 @@ fn wrapAssistantTextWithBaseGutter(
                 const line = proseLineStart(text, i, col, cols, content_cols, too_wide);
                 continuation = line.continuation;
                 drop_blank = line.drop;
+                marker_text_start = line.text_start;
             }
             continue;
         }
@@ -1201,12 +1213,21 @@ const BlankDrop = struct {
 };
 
 /// How the prose line at `line_start` lays out: the indent of its rows after
-/// the first, and the blanks at its text's start that make no row.
-const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop };
+/// the first, and the blanks at its text's start that make no row. A marker
+/// wider than the row wraps, so its text starts at a column that only the
+/// wrap reaches: then `text_start` is where that text starts, and the wrap
+/// finds its blanks there (FXC-4053). A footnote or definition marker that
+/// does not fit is left out instead (`leftOutMarker`), and the loop finds
+/// them again where it ends.
+const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop, text_start: ?usize = null };
 
 fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, content_cols: u16, too_wide: TooWide) ProseLineStart {
     const continuation = assistantContinuation(text, line_start);
-    const drop = lineStartBlankDrop(text, line_start, continuation, col, cols, content_cols, too_wide);
+    const line_text = lineTextStart(text, line_start, continuation);
+    if (@as(usize, col) + line_text.width > @as(usize, cols) + 1 and leftOutMarker(text, line_start) == null) {
+        return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index };
+    }
+    const drop = lineStartBlankDrop(text, line_text, col, cols, content_cols, too_wide);
     // The drop takes the spaces that a prose indent counts, so the line's
     // text starts its first row, and the rows after it take no indent
     // either (FXC-3993).
@@ -1214,18 +1235,16 @@ fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, cont
     return .{ .continuation = if (drops_indent) null else continuation, .drop = drop };
 }
 
-/// The blanks that start the text of the line at `line_start`, after its
-/// marker, and make no row (`zeroWidthLineStartEnd`).
+/// The blanks that start a line's text, after its marker (`lineTextStart`),
+/// and make no row (`zeroWidthLineStartEnd`).
 fn lineStartBlankDrop(
     text: []const u8,
-    line_start: usize,
-    continuation: ?AssistantContinuation,
+    line_text: LineTextStart,
     col: u16,
     cols: u16,
     content_cols: u16,
     too_wide: TooWide,
 ) BlankDrop {
-    const line_text = lineTextStart(text, line_start, continuation);
     const text_col = col +| @as(u16, @intCast(@min(line_text.width, std.math.maxInt(u16))));
     const until = zeroWidthLineStartEnd(text, line_text.index, text_col, cols, content_cols, too_wide) orelse return .{};
     return .{ .from = line_text.index, .until = until };
@@ -1384,15 +1403,18 @@ fn firstVisibleWidth(text: []const u8) ?u16 {
     return null;
 }
 
+/// The footnote or definition marker at `start`. A row too narrow for it
+/// leaves it out (`infeasibleMarkerEnd`), so it never wraps.
+fn leftOutMarker(text: []const u8, start: usize) ?MarkerPrefix {
+    if (footnotePrefix(text, start)) |prefix| return prefix;
+    if (definitionPrefixEnd(text, start)) |end| return .{ .end = end, .indent = 2 };
+    return null;
+}
+
 /// Returns the end of a row-leading footnote or definition marker that cannot
 /// fit within `cols` together with the next visible rune.
 fn infeasibleMarkerEnd(text: []const u8, start: usize, base_gutter: u16, cols: u16) ?usize {
-    const marker: MarkerPrefix = if (footnotePrefix(text, start)) |prefix|
-        prefix
-    else if (definitionPrefixEnd(text, start)) |end|
-        .{ .end = end, .indent = 2 }
-    else
-        return null;
+    const marker = leftOutMarker(text, start) orelse return null;
     const next_width = firstVisibleWidth(text[marker.end..]) orelse 1;
     if (@as(usize, base_gutter) + marker.indent + next_width <= cols) return null;
     return marker.end;
