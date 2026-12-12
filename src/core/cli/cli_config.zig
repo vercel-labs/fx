@@ -183,10 +183,14 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
     if (shortcutKeyOf(key)) |chord_key| return shortcutChange(options, chord_key, problem);
     if (config_runtime.tool_placement.toolOfKey(key)) |tool| {
         if (options.action == .unset) return .{ .patch = .{ .remove = key }, .value = null };
-        const placement = config_runtime.tool_placement.Placement.parse(options.value.?) orelse return invalid(problem, "always or on_demand");
+        const placement = config_runtime.tool_placement.read(options.value.?) orelse return invalid(problem, "always or on_demand");
+        // An older word is saved as an older word, so that an older fx,
+        // which refuses the new words and with them the whole file, still
+        // reads it. `olderWordOf` warns about it.
+        const word = if (placement.older) placement.placement.olderWord() else @tagName(placement.placement);
         return .{
-            .patch = .{ .tool_placement = .{ .tool = @tagName(tool), .placement = @tagName(placement) } },
-            .value = .{ .string = @tagName(placement) },
+            .patch = .{ .tool_placement = .{ .tool = @tagName(tool), .placement = word } },
+            .value = .{ .string = word },
         };
     }
     if (secretExperiment(key)) |experiment| return secretChange(options, experiment, problem);
@@ -554,7 +558,8 @@ fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
 }
 
 /// The older word `set` was given for a `tool_placement` key, such as
-/// `toolbox`, which it saves as the new word with a warning.
+/// `toolbox`, which it saves as written, with a warning that names the new
+/// word.
 pub fn olderWordOf(key: []const u8, value: ?[]const u8) config_runtime.tool_placement.OlderWords {
     var words: config_runtime.tool_placement.OlderWords = .{};
     if (config_runtime.tool_placement.toolOfKey(key) == null) return words;
@@ -1119,15 +1124,17 @@ test "config set turns each value into the patch the save path writes" {
     try std.testing.expect(unset_hook.value == null);
 }
 
-test "tool_placement set saves always or on_demand for the new and the older words, and get shows the new word" {
+test "tool_placement set saves the word it was given, new or older, and get shows the new word" {
     var problem: WriteProblem = .none;
     const on_demand = try changeForTest(&.{ "set", "tool_placement.web_search", "On_Demand" }, &problem);
     try std.testing.expectEqualStrings("on_demand", on_demand.patch.tool_placement.?.placement);
     try std.testing.expectEqualStrings("on_demand", on_demand.value.?.string);
     try std.testing.expectEqual(@as(usize, 0), olderWordOf("tool_placement.web_search", "On_Demand").count());
-    const older = try changeForTest(&.{ "set", "tool_placement.shell", "direct" }, &problem);
-    try std.testing.expectEqualStrings("always", older.patch.tool_placement.?.placement);
-    try std.testing.expectEqualStrings("always", older.value.?.string);
+    // An older word stays an older word in the file, so an older fx still
+    // reads it, and it is spelled in lower case.
+    const older = try changeForTest(&.{ "set", "tool_placement.shell", "Direct" }, &problem);
+    try std.testing.expectEqualStrings("direct", older.patch.tool_placement.?.placement);
+    try std.testing.expectEqualStrings("direct", older.value.?.string);
     try std.testing.expectEqual(@as(usize, 1), olderWordOf("tool_placement.shell", "direct").count());
     try std.testing.expectEqual(@as(usize, 0), olderWordOf("theme", "direct").count());
     try std.testing.expectEqual(@as(usize, 0), olderWordOf("tool_placement.shell", null).count());
