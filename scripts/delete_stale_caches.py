@@ -68,6 +68,14 @@ def parse_time(text: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(stamp).astimezone(datetime.timezone.utc)
 
 
+def show(text: str) -> str:
+    """`text` made safe to print in a workflow log: display() escapes control
+    characters, such as a newline that would start a line read as a workflow
+    command, and each lone surrogate that display() keeps is written as
+    \\uNNNN, so print never fails on it."""
+    return "".join(f"\\u{ord(ch):04x}" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in display(text))
+
+
 def describe(error: BaseException) -> str:
     """An exception's type and message, cut to 200 characters."""
     return f"{type(error).__name__}: {error}"[:200]
@@ -170,7 +178,7 @@ def main(argv: list[str]) -> int:
     try:
         prune(options.prefix, options.keep_suffix)
     except Exception as error:  # noqa: BLE001 - pruning must never fail the run
-        print(f"::warning::pruning {display(options.prefix)} stopped, so the entries not yet deleted stay: {display(repr(error))}")
+        print(f"::warning::pruning {show(options.prefix)} stopped, so the entries not yet deleted stay: {show(repr(error))}")
     return 0
 
 
@@ -187,11 +195,11 @@ def prune(prefix: str, keep_suffix: str) -> None:
         ".actions_caches[]",
     )
     if listed.returncode != 0:
-        print(f"::warning::could not list the cache entries under {display(prefix)}, so every one stays: {display(listed.stderr.strip())}")
+        print(f"::warning::could not list the cache entries under {show(prefix)}, so every one stays: {show(listed.stderr.strip())}")
         return
     entries, skipped = parse_entries(listed.stdout)
     for line, why in skipped:
-        print(f"::warning::skipped a listed item under {display(prefix)}, because {why}, so it stays: {display(line[:200])}")
+        print(f"::warning::skipped a listed item under {show(prefix)}, because {show(why)}, so it stays: {show(line[:200])}")
 
     now = datetime.datetime.now(datetime.timezone.utc)
     stale = stale_entries(entries, prefix, keep_suffix, now)
@@ -200,12 +208,12 @@ def prune(prefix: str, keep_suffix: str) -> None:
         hours = (now - entry.last_accessed).total_seconds() / 3600
         result = gh("api", "-X", "DELETE", f"repos/{repo}/actions/caches/{entry.id}")
         if result.returncode != 0:
-            print(f"::warning::could not delete {display(entry.key)}, last read {hours:.1f} h ago, so it stays: {display(result.stderr.strip())}")
+            print(f"::warning::could not delete {show(entry.key)}, last read {hours:.1f} h ago, so it stays: {show(result.stderr.strip())}")
             failed += 1
             continue
-        print(f"deleted {display(entry.key)}, last read {hours:.1f} h ago")
+        print(f"deleted {show(entry.key)}, last read {hours:.1f} h ago")
         deleted += 1
-    print(f"{display(prefix)}: {len(entries)} entries, {deleted} deleted, {failed} not deleted, {len(entries) - deleted} kept, {len(skipped)} items skipped")
+    print(f"{show(prefix)}: {len(entries)} entries, {deleted} deleted, {failed} not deleted, {len(entries) - deleted} kept, {len(skipped)} items skipped")
 
 
 if __name__ == "__main__":

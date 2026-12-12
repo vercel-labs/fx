@@ -10,7 +10,9 @@ answers only the first 100 entries unless the call asks for every page with
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -124,9 +126,8 @@ class RuleTests(unittest.TestCase):
             )
 
     def test_any_exception_while_reading_a_line_skips_only_that_line(self) -> None:
-        # The gate of #5776: OverflowError from a time outside years 1 to 9999
-        # was not caught and stopped the whole target. Any exception, of any
-        # type, while reading one line now only skips that line.
+        # Any exception, of any type, while reading one line only skips that
+        # line, such as OverflowError from a time outside years 1 to 9999.
         class Planted(Exception):
             pass
 
@@ -318,6 +319,46 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("stopped", result.stdout)
         self.assertEqual(["1", "2"], self.deleted())
         self.assertIn(f"{PREFIX}: 2 entries, 2 deleted, 0 not deleted, 0 kept, 1 items skipped", result.stdout)
+
+    def test_an_exception_message_with_a_newline_prints_one_line(self) -> None:
+        # A newline in an exception message, printed raw, would start a line
+        # that GitHub reads as a workflow command.
+        class Planted(Exception):
+            pass
+
+        marked = json.loads(api_line(3, key("x86_64-linux", "3" * 40), hours(20)))
+        lines = [api_line(1, key("x86_64-linux", "1" * 40), hours(20)), json.dumps(marked) + "\n"]
+        (self.tmp / "entries").write_text("".join(lines))
+        real_loads = json.loads
+
+        def loads(text: str) -> object:
+            if '"id": 3,' in text:
+                raise Planted("boom\n::error::x")
+            return real_loads(text)
+
+        env = {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_DIR": str(self.tmp), "GITHUB_REPOSITORY": "vercel-labs/fx"}
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(stale.json, "loads", side_effect=loads), contextlib.redirect_stdout(output):
+            self.assertEqual(0, stale.main(["--prefix", PREFIX, f"--keep-suffix={KEEP}"]))
+        printed = output.getvalue().splitlines()
+        self.assertEqual([], [line for line in printed if line.startswith("::error::")], printed)
+        skips = [line for line in printed if line.startswith("::warning::skipped a listed item")]
+        self.assertEqual(1, len(skips), printed)
+        self.assertIn("because reading it raised Planted: boom\\x0a::error::x, so it stays", skips[0])
+        self.assertEqual(["1"], self.deleted())
+
+    def test_a_key_with_a_lone_surrogate_prints_escaped_and_the_prune_goes_on(self) -> None:
+        # JSON can hold a lone surrogate, which a UTF-8 print refuses.
+        odd = PREFIX + "0.17.1-\ud800" + "1" * 40
+        lines = [
+            json.dumps({**json.loads(api_line(1, key("x86_64-linux", "0" * 40), hours(20))), "key": odd}) + "\n",
+            api_line(2, key("x86_64-linux", "2" * 40), hours(20)),
+        ]
+        result = self.run_script(lines)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("stopped", result.stdout)
+        self.assertEqual(["1", "2"], self.deleted())
+        self.assertIn(f"deleted {PREFIX}0.17.1-\\ud800{'1' * 40}, last read 20.0 h ago", result.stdout)
 
     def test_any_other_error_only_warns_and_passes(self) -> None:
         env_less = {key: value for key, value in os.environ.items() if key != "GITHUB_REPOSITORY"}
