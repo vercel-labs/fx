@@ -9203,6 +9203,36 @@ test "a deferred switch writes one held and one released trace line for its two 
     try std.testing.expectEqual(@as(usize, 1), released.with_detail);
 }
 
+test "a /resume that fails before it stops the subagents lets main and both held subagents go on, each prompt once" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const children = [2]*app_agents_runtime.ChildAgent{ try addTestChildAgent(&app, "alpha"), try addTestChildAgent(&app, "beta") };
+    for (children) |child| try giveTestQueuedPrompts(&child.agent, 1, false);
+
+    // Every allocation fails while the resume prepares, so the first error that reaches it is the one in
+    // `stopSubagentsForSwitch` before it stops anything; the ones before it are caught where they happen.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0, .resize_fail_index = 0 });
+    app.alloc = failing.allocator();
+    const prepared = app_session_runtime.Runtime(App).prepareLiveSessionResume(&app, &app.main_agent);
+    app.alloc = alloc;
+    try std.testing.expectError(error.OutOfMemory, prepared);
+
+    // The switch's own release let go of main and of both subagents, which the failed switch kept.
+    try std.testing.expect(!app.main_agent.worker.session_transition_held);
+    try std.testing.expectEqual(@as(usize, 2), app.child_agents.items.len);
+    const c_alloc = std.heap.c_allocator;
+    for (children) |child| {
+        try std.testing.expect(!child.agent.worker.parent_switch_held);
+        const job = (try child.agent.worker.tryTakeNextWork(c_alloc)) orelse return error.TestExpectedPrompt;
+        try std.testing.expect(job == .prompt);
+        worker_runtime.freeWorkItem(c_alloc, job);
+        try std.testing.expect((try child.agent.worker.tryTakeNextWork(c_alloc)) == null);
+    }
+}
+
 test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
