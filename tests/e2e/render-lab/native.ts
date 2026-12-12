@@ -21,6 +21,7 @@ import {
   waitForStableProbe,
   writeRuntimeEvidence,
 } from "./evidence";
+import { freshFxExitPath, fxExitWritten } from "./fx-exit";
 import { writeReport } from "./report";
 import type {
   RenderLabFailure,
@@ -372,14 +373,23 @@ async function launchFx(
   controller: NativeController,
   label: string,
 ): Promise<void> {
-  const exitPath = join(context.manifest.artifactDir, `fx-exit-${label}.txt`);
-  context.fxExitPath = exitPath;
-  await controller.sendText(
-    `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}; echo "$?" > ${shellQuote(exitPath)}`,
-  );
+  await controller.sendText(nativeFxLaunchLine(context, label));
   await capture(context, controller, `${label}-fx-launch-requested`);
   await waitForText(controller, "Run /help for commands", 30_000);
   await capture(context, controller, `${label}-fx-prompt-visible`);
+}
+
+/// The line `launchFx` types to start fx under `label` in a native terminal,
+/// after which the shell writes fx's exit status to the file `waitForFxExit`
+/// reads. It deletes the status an earlier launch under the same label left
+/// there first (`freshFxExitPath`).
+export function nativeFxLaunchLine(
+  context: { manifest: Pick<RenderLabManifest, "artifactDir" | "tapePath">; fxExitPath: string | null },
+  label: string,
+): string {
+  const exitPath = freshFxExitPath(context.manifest.artifactDir, label);
+  context.fxExitPath = exitPath;
+  return `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}; echo "$?" > ${shellQuote(exitPath)}`;
 }
 
 async function submitSlashCommand(
@@ -409,7 +419,7 @@ async function waitForFxExit(context: NativeContext): Promise<void> {
   const exitPath = context.fxExitPath;
   if (exitPath === null) return;
   const deadline = Date.now() + FX_EXIT_TIMEOUT_MS;
-  while (!existsSync(exitPath) || readFileSync(exitPath, "utf8").trim() === "") {
+  while (!fxExitWritten(exitPath)) {
     if (Date.now() >= deadline) {
       throw new Error(
         `fx did not exit within ${FX_EXIT_TIMEOUT_MS} ms: the shell never wrote its exit status to ${exitPath}, so its tape and trace may be cut short`,

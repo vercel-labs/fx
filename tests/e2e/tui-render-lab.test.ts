@@ -6,9 +6,12 @@ import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import {
   analyzeRun,
+  OBSERVABILITY_TOOL_MARKER,
   readQuiescence,
 } from "./render-lab/analyzer";
-import { renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
+import { fxExitWritten } from "./render-lab/fx-exit";
+import { fxLaunchLine, PANE_FX_VARIABLE, PANE_RUN_VARIABLE, renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
+import { nativeFxLaunchLine } from "./render-lab/native";
 import type { RenderLabFrame, RenderLabManifest } from "./render-lab/types";
 import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmux, tmuxAvailable, tmuxShellCommand } from "./tmux-helpers";
 
@@ -188,6 +191,44 @@ test("a render-lab pane starts without the names TmuxSession clears and keeps it
   expect(paneEnv.filter((row) => row.includes("=stale-")).sort()).toEqual(["TMUX=stale-tmux", "TMUX_PANE=stale-tmux_pane"]);
   expect(paneEnv).toContain("FX_PERMISSION_MODE=render-lab-own");
   expect(paneEnv).toContain(`HOME=${outDir}`);
+});
+
+test("a render-lab launch under a label used before waits for its own fx's exit status", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-render-lab-exit-test-"));
+  outDir = dir;
+  // A stand-in for fx that exits with status 7, run by the line itself.
+  const fx = join(dir, "fx");
+  writeFileSync(fx, "#!/bin/sh\nexit 7\n", { mode: 0o755 });
+  const runLine = (line: string) => execFileSync("/bin/sh", ["-c", line], {
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", [PANE_RUN_VARIABLE]: dir, [PANE_FX_VARIABLE]: fx },
+  });
+  const context = { manifest: { artifactDir: dir, tapePath: join(dir, "render.fxtape") }, fxExitPath: null as string | null };
+
+  runLine(fxLaunchLine(context, "relaunch"));
+  const exitPath = context.fxExitPath!;
+  expect(readFileSync(exitPath, "utf8")).toBe("7\n");
+
+  // Until the second fx ends, the wait finds no status in the file.
+  const line = fxLaunchLine(context, "relaunch");
+  expect(context.fxExitPath).toBe(exitPath);
+  expect(fxExitWritten(exitPath)).toBe(false);
+  runLine(line);
+  expect(fxExitWritten(exitPath)).toBe(true);
+});
+
+test("a native render-lab launch under a label used before deletes the earlier fx's exit status", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-render-lab-native-exit-test-"));
+  outDir = dir;
+  const context = { manifest: { artifactDir: dir, tapePath: join(dir, "render.fxtape") }, fxExitPath: null as string | null };
+  nativeFxLaunchLine(context, "native-first");
+  const exitPath = context.fxExitPath!;
+  // The first fx under the label has exited, and the shell wrote its status.
+  writeFileSync(exitPath, "0\n");
+
+  const line = nativeFxLaunchLine(context, "native-first");
+  expect(context.fxExitPath).toBe(exitPath);
+  expect(fxExitWritten(exitPath)).toBe(false);
+  expect(line.endsWith(`; echo "$?" > '${exitPath}'`)).toBe(true);
 });
 
 // A pane starts from the tmux server's environment, not from the client that
@@ -609,7 +650,7 @@ test("render-lab analyzer rejects duplicate permission UI", () => {
   }
 });
 
-test("render-lab analyzer rejects reordered observability scrollback", () => {
+test("render-lab analyzer rejects reordered or missing observability scrollback", () => {
   outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-analyzer-test-"));
   const markers = ["OBSERVABILITY_PROMPT_HEAD", "OBSERVABILITY_PROMPT_TAIL"];
   for (const [name, transcript, rejected] of [
@@ -623,11 +664,16 @@ test("render-lab analyzer rejects reordered observability scrollback", () => {
       ["OBSERVABILITY_TRANSCRIPT_TAIL", "OBSERVABILITY_TRANSCRIPT_HEAD"],
       true,
     ],
+    [
+      "missing",
+      ["OBSERVABILITY_TRANSCRIPT_HEAD"],
+      true,
+    ],
   ] as const) {
     const scrollback = [
       ...markers,
       ...transcript,
-      "OBSERVABILITY_TOOL_OUTPUT",
+      `● ${OBSERVABILITY_TOOL_MARKER} ✓`,
       "OBSERVABILITY_FINAL_RESPONSE",
     ].join("\n");
     const manifest = writeAnalyzerFixture(

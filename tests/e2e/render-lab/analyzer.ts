@@ -19,6 +19,9 @@ export const EXPANDED_TERMINAL_TOOL_MARKER = "Ran sleep 1; i=1";
 const ACTIVE_TOOL_FINAL_MARKER = "RENDER_LAB_LOCAL_GATEWAY_OK";
 const OBSERVABILITY_PERMISSION_PROMPT = "Would you like to run the following command?";
 const OBSERVABILITY_PERMISSION_REVIEW = "Permission needed";
+// fx folds the gauntlet's approved command into this row when it ends; the
+// command's output shows only in Ctrl+O's full transcript.
+export const OBSERVABILITY_TOOL_MARKER = "Ran printf, touch";
 // The shell prompt the scenarios print before each fx launch.
 export const PROMPT_TEXT = "FX_RENDER_LAB%";
 
@@ -841,7 +844,7 @@ function assertTuiObservabilityFrame(
         "OBSERVABILITY_TRANSCRIPT_HEAD",
         "OBSERVABILITY_TRANSCRIPT_TAIL",
         ...(frame.event === "observability-tool-completed"
-          ? ["OBSERVABILITY_TOOL_OUTPUT"]
+          ? [OBSERVABILITY_TOOL_MARKER]
           : []),
       ],
     );
@@ -863,7 +866,7 @@ function assertTuiObservabilityFrame(
       ...manifest.markers.submitted,
       "OBSERVABILITY_TRANSCRIPT_HEAD",
       "OBSERVABILITY_TRANSCRIPT_TAIL",
-      "OBSERVABILITY_TOOL_OUTPUT",
+      OBSERVABILITY_TOOL_MARKER,
       "OBSERVABILITY_FINAL_RESPONSE",
     ];
     assertObservabilityScrollbackMarkers(failures, frame, orderedMarkers);
@@ -897,7 +900,15 @@ function assertObservabilityMarkerOrder(
   let previous = -1;
   for (const marker of markers) {
     const index = frame.scrollback.indexOf(marker);
-    if (index < 0) return;
+    if (index < 0) {
+      push(
+        failures,
+        "observability-scrollback-order",
+        frame,
+        `marker ${JSON.stringify(marker)} is missing, so its transcript order cannot be checked`,
+      );
+      return;
+    }
     if (index <= previous) {
       push(
         failures,
