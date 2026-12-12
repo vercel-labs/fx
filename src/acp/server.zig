@@ -368,6 +368,8 @@ const ActivePrompt = struct {
     mode: []const u8,
     permission_mode: types.PermissionMode,
     accepts_steering: bool = true,
+    /// The fx command the prompt runs instead of a turn, if any.
+    command: ?prompt_handler.PromptCommand = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -3208,7 +3210,9 @@ fn startPromptWithInputId(
         else => return err,
     };
     const session = if (state.active_session) |*active| active else unreachable;
-    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -3218,6 +3222,7 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
+        .command = command,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -3328,7 +3333,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         active.v2_input_id,
-        !active.accepts_steering,
+        if (active.command) |command| .{ .command = command } else .turn,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,

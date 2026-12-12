@@ -5423,7 +5423,7 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
     defer native_out.deinit();
     try writeAvailableCommandsArray(&native_out.writer, &state);
     try std.testing.expectEqualStrings(
-        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]",
+        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}]",
         native_out.writer.buffered(),
     );
 
