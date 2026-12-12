@@ -6,8 +6,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const display_width = @import("../../core/shared/display_width.zig");
-const vt_emulator = @import("../../core/terminal/engine.zig");
+const display_width = @import("display_width.zig");
+const vt_emulator = @import("../terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
 

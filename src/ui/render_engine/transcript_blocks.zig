@@ -21,7 +21,7 @@ const code_highlight = @import("../../core/agent/presentation/code_highlight.zig
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
 const table_layout = @import("table_layout.zig");
-const link_rows = @import("link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1205,32 +1205,46 @@ fn appendDiffContinuation(
 /// frame fails (FXC-3620). Its marks go with it, and escape sequences stay.
 /// The caller owns the result.
 pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.Error!?[]u8 {
+    return markUnfitCharactersInterruptible(alloc, text, cols, null) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+    };
+}
+
+/// `markUnfitCharacters`, with the bytes that each step reads counted as work
+/// for `checkpoint`, the marks that a `?` drops with its character too, so a
+/// long text still polls for input (R2.1, FXC-4023).
+fn markUnfitCharactersInterruptible(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) (Allocator.Error || error{InputPending})!?[]u8 {
     if (cols == 0 or cols >= display_width.max_cell_width) return null;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var copied: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
-        if (text[index] == 0x1b) {
-            index = display_width.ansiSequenceEnd(text, index);
-            continue;
-        }
-        if (text[index] >= 0x20 and text[index] <= 0x7e) {
-            const run_end = transcript_measure.asciiRunEnd(text, index);
-            if (run_end > index) {
-                index = run_end;
-                continue;
+        const step_start = index;
+        index = step: {
+            if (text[index] == 0x1b) break :step display_width.ansiSequenceEnd(text, index);
+            if (text[index] >= 0x20 and text[index] <= 0x7e) {
+                const run_end = transcript_measure.asciiRunEnd(text, index);
+                if (run_end > index) break :step run_end;
             }
-        }
-        const unit = display_width.displayUnitAt(text, index);
-        if (unit.byte_len == 0) break;
-        const drawn = unitOnRow(text, index, unit, cols);
-        if (drawn.replaced) {
-            try out.appendSlice(alloc, text[copied..index]);
-            try out.appendSlice(alloc, drawn.bytes);
-            copied = drawn.end;
-        }
-        index = drawn.end;
+            const unit = display_width.displayUnitAt(text, index);
+            if (unit.byte_len == 0) break;
+            const drawn = unitOnRow(text, index, unit, cols);
+            if (drawn.replaced) {
+                try out.appendSlice(alloc, text[copied..index]);
+                try out.appendSlice(alloc, drawn.bytes);
+                copied = drawn.end;
+            }
+            break :step drawn.end;
+        };
+        try build_checkpoint.consume(checkpoint, index - step_start);
     }
     if (copied == 0) return null;
     try out.appendSlice(alloc, text[copied..]);
@@ -1279,6 +1293,16 @@ test "a row draws a character wider than it as ? and keeps every character at 0 
 /// Reflows logical diff rows for the current terminal width. The caller owns
 /// the returned bytes.
 pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
+    return reflowDiffBlockInterruptible(alloc, text, cols, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+        else => |other| other,
+    };
+}
+
+/// `reflowDiffBlock`, with the bytes that its pass for the characters no row
+/// holds reads counted as work for `checkpoint` (FXC-4023).
+fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (cols == 0 or text.len == 0) return alloc.dupe(u8, text);
 
     var out: std.ArrayList(u8) = .empty;
@@ -1305,7 +1329,7 @@ pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
         } else break;
     }
     // A row whose prefix leaves no room goes out as it came.
-    if (try markUnfitCharacters(alloc, out.items, cols)) |marked| {
+    if (try markUnfitCharactersInterruptible(alloc, out.items, cols, checkpoint)) |marked| {
         out.deinit(alloc);
         return marked;
     }
@@ -1727,14 +1751,17 @@ pub fn renderCodeBlockForTranscript(
     block: assistant_presentation.CodeBlockPayload,
     cols: u16,
 ) ![]u8 {
-    return renderCodeBlockForTranscriptWithTheme(alloc, block, cols, .dark);
+    return renderCodeBlockForTranscriptWithTheme(alloc, block, cols, .dark, null);
 }
 
+/// `checkpoint` counts the bytes of the code's rows as work, so a long code
+/// line still polls for input (R2.1, FXC-4023).
 fn renderCodeBlockForTranscriptWithTheme(
     alloc: Allocator,
     block: assistant_presentation.CodeBlockPayload,
     cols: u16,
     theme: CodeHighlightTheme,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(alloc);
@@ -1762,7 +1789,7 @@ fn renderCodeBlockForTranscriptWithTheme(
 
     const max_code_width = maxCodeLineWidth(block.code);
     if (cols <= 5) {
-        try renderUnboxedCode(alloc, code, cols, &rendered);
+        try renderUnboxedCode(alloc, code, cols, &rendered, checkpoint);
         return rendered.toOwnedSlice(alloc);
     }
 
@@ -1777,12 +1804,12 @@ fn renderCodeBlockForTranscriptWithTheme(
     var emitted_line = false;
     while (start < code.len) {
         const end = std.mem.findScalarPos(u8, code, start, '\n') orelse code.len;
-        try appendCodePanelLine(alloc, &rendered, code[start..end], panel_width);
+        try appendCodePanelLine(alloc, &rendered, code[start..end], panel_width, checkpoint);
         emitted_line = true;
         if (end == code.len) break;
         start = end + 1;
     }
-    if (!emitted_line) try appendCodePanelLine(alloc, &rendered, "", panel_width);
+    if (!emitted_line) try appendCodePanelLine(alloc, &rendered, "", panel_width, checkpoint);
     try appendCodePanelRule(alloc, &rendered, panel_width);
     return rendered.toOwnedSlice(alloc);
 }
@@ -1899,6 +1926,7 @@ fn appendCodePanelLine(
     out: *std.ArrayList(u8),
     line: []const u8,
     panel_width: usize,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
     const indent = leadingCodeIndent(line);
     const indent_width = display_width.visibleWidth(indent);
@@ -1923,8 +1951,11 @@ fn appendCodePanelLine(
                 fallback_style.apply(remaining[0..rune.start]);
                 try appendCodeRow(alloc, out, continuation_indent, fallback_style, "?", fallback_style);
                 style = fallback_style;
-                // The `?` takes the character's marks with it (`unitOnRow`).
-                remaining = remaining[display_width.marksRunEnd(remaining, rune.start + rune.len)..];
+                // The `?` takes the character's marks with it (`unitOnRow`),
+                // and the bytes it drops count as work too.
+                const next = display_width.marksRunEnd(remaining, rune.start + rune.len);
+                try build_checkpoint.consume(checkpoint, next);
+                remaining = remaining[next..];
                 continuation = true;
                 continue;
             }
@@ -1933,6 +1964,7 @@ fn appendCodePanelLine(
         const row_style = style;
         style.apply(prefix);
         try appendCodeRow(alloc, out, continuation_indent, row_style, prefix, style);
+        try build_checkpoint.consume(checkpoint, prefix.len);
         remaining = remaining[prefix.len..];
         continuation = true;
     }
@@ -1964,6 +1996,7 @@ fn renderUnboxedCode(
     code: []const u8,
     cols: u16,
     out: *std.ArrayList(u8),
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
     var start: usize = 0;
     while (start < code.len) {
@@ -1993,8 +2026,11 @@ fn renderUnboxedCode(
                     try out.append(alloc, '?');
                     if (fallback_style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
                     style = fallback_style;
-                    // The `?` takes the character's marks with it (`unitOnRow`).
-                    remaining = remaining[display_width.marksRunEnd(remaining, rune.start + rune.len)..];
+                    // The `?` takes the character's marks with it (`unitOnRow`),
+                    // and the bytes it drops count as work too.
+                    const next = display_width.marksRunEnd(remaining, rune.start + rune.len);
+                    try build_checkpoint.consume(checkpoint, next);
+                    remaining = remaining[next..];
                     try out.append(alloc, '\n');
                     continuation = true;
                     continue;
@@ -2008,6 +2044,7 @@ fn renderUnboxedCode(
             try out.appendSlice(alloc, prefix);
             if (style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
             try out.append(alloc, '\n');
+            try build_checkpoint.consume(checkpoint, prefix.len);
             remaining = remaining[prefix.len..];
             continuation = true;
         }
@@ -2340,7 +2377,7 @@ fn skipTableCellBreak(text: []const u8, style: *assistant_pacer.SgrState, hyperl
 
 /// Returns whether `text` sets SGR state. Lines that do are reset before the
 /// border even when the tracker cannot restore the style they set.
-fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: *?[]const u8) bool {
+fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: ?*?[]const u8) bool {
     var styled = false;
     var index: usize = 0;
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
@@ -2348,7 +2385,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
         const sequence = text[start..end];
         if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
         style.apply(sequence);
-        link_rows.updateLink(sequence, hyperlink);
+        if (hyperlink) |link| link_rows.updateLink(sequence, link);
         index = end;
     }
     return styled;
@@ -2502,8 +2539,7 @@ fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, wi
     // only open a link or a style for the closes below.
     const prefix = display_width.cutPrefixIgnoringAnsi(text, width);
     var style: assistant_pacer.SgrState = .{};
-    var hyperlink: ?[]const u8 = null;
-    const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
+    const styled = trackTableCellEscapes(prefix, &style, null);
     // The line leaves out each close that closes nothing and each opener
     // after its last cell, so it closes only a link it holds (`link_rows`).
     var held: ?[]const u8 = null;
@@ -3100,9 +3136,9 @@ fn renderEntryToBlockForPresentationInterruptible(
             const preview = try formatToolStatusPreview(alloc, e.bytes, cols);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, preview);
         } else if (e.class == .diff_block and presentation == .compact) blk: {
-            const compact = try reflowDiffBlock(alloc, e.bytes, cols);
+            const compact = try reflowDiffBlockInterruptible(alloc, e.bytes, cols, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
-        } else if (try markUnfitCharacters(alloc, e.bytes, cols)) |marked|
+        } else if (try markUnfitCharactersInterruptible(alloc, e.bytes, cols, checkpoint)) |marked|
             try normalizeOwnedRenderedBlock(alloc, kind, marked)
         else
             try normalizeRenderedBlockTail(alloc, kind, e.bytes),
@@ -3149,6 +3185,7 @@ fn renderEntryToBlockForPresentationInterruptible(
                 e.block,
                 cols -| gutter,
                 styles.code_highlight_theme,
+                checkpoint,
             );
             defer alloc.free(rendered);
             const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter);
@@ -4218,6 +4255,52 @@ test "interruptible compact preparation checks inside one oversized assistant en
     );
 }
 
+// From #5705's builder (FXC-4023): the raw rows, a diff, and a code block
+// that draw a character as `?` drop its marks, with the tabs before them, in
+// one step, and none of them took the checkpoint, so a key pressed while they
+// read a long run stopped nothing (R2.1), as the reply wrap counts that run
+// (FXC-3886).
+test "a pending key stops the raw rows, a diff, and a code block while they drop the marks after a ?" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More marks than the checkpoint's work between two polls.
+    var marks: std.ArrayList(u8) = .empty;
+    defer marks.deinit(alloc);
+    for (0..2 * 4096) |_| try marks.appendSlice(alloc, "\t\u{301}");
+    const text = try std.mem.concat(alloc, u8, &.{ "\u{65e5}", marks.items, "x" });
+    defer alloc.free(text);
+    const diff = try std.mem.concat(alloc, u8, &.{ "  │ 1 + \u{65e5}", marks.items, "x" });
+    defer alloc.free(diff);
+    // A panel six columns wide whose rows after the first keep the line's
+    // five-column indent, so they have one column for the character.
+    const indented = try std.mem.concat(alloc, u8, &.{ "     a\u{65e5}", marks.items, "x" });
+    defer alloc.free(indented);
+    const Case = struct { name: []const u8, entry: TranscriptEntry, cols: u16 };
+    for ([_]Case{
+        .{ .name = "raw", .entry = .{ .raw_bytes = .{ .id = 1, .bytes = text, .class = .command_output } }, .cols = 1 },
+        .{ .name = "diff", .entry = .{ .raw_bytes = .{ .id = 2, .bytes = diff, .class = .diff_block } }, .cols = 1 },
+        .{ .name = "code rows", .entry = .{ .assistant_code_block = .{ .id = 3, .block = .{ .language = "", .code = text } } }, .cols = 3 },
+        .{ .name = "code panel", .entry = .{ .assistant_code_block = .{ .id = 4, .block = .{ .language = "", .code = indented } } }, .cols = 8 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, case.entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
 const BoundarySplit = struct {
     content_len: usize,
     blank_rows: u16,
@@ -4978,7 +5061,9 @@ test "a notice row that breaks at a space leaves an opener before it to the next
 /// The plain notice styles and the TUI's, which each notice-link test renders its notice in.
 const notice_link_test_styles = [_]Styles{
     .{},
-    .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
+    // A label style of its own, as the TUI's (`shellStyles`), so a style the
+    // label writes where it should not shows.
+    .{ .system_notice_text_style = "\x1b[38;5;250m", .notice_information_style = "\x1b[36m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
 };
 
 /// Renders a warning notice of `body` in `styles` at 20 columns and checks
@@ -6810,6 +6895,7 @@ test "a notice keeps a style that opens right before a line break for the text a
         var grid = try vt_emulator.Grid.init(alloc, cols, 12);
         defer grid.deinit();
         try grid.feed(fed);
+        _ = try expectPlainContinuationIndent(rendered, &grid);
 
         var drawn: std.ArrayList(vt_emulator.Cell) = .empty;
         defer drawn.deinit(alloc);
@@ -6861,6 +6947,7 @@ test "a notice row opens again the styles its text carries in" {
         var grid = try vt_emulator.Grid.init(alloc, case.cols, 6);
         defer grid.deinit();
         try grid.feed(fed);
+        _ = try expectPlainContinuationIndent(rendered, &grid);
 
         // `after` is the text the last row draws.
         var drawn: std.ArrayList(vt_emulator.Cell) = .empty;
