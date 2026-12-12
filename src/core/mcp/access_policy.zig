@@ -6,20 +6,40 @@ const Allocator = std.mem.Allocator;
 pub const ToolIdentity = struct {
     name: []u8,
     server_name: []u8,
+    /// The name the permission rules match for the tool
+    /// (`src/core/mcp/tool_names.zig` `permissionNameOf`); null when the
+    /// host that made the view did not say, and then `name` stands for it.
+    permission_name: ?[]u8 = null,
+    /// `{server byte length}:{server}{tool}`, the exact identity an MCP
+    /// session grant names; null when the host that made the view did not say.
+    identity: ?[]u8 = null,
 
     pub fn deinit(self: *ToolIdentity, alloc: Allocator) void {
         alloc.free(self.name);
         alloc.free(self.server_name);
+        if (self.permission_name) |permission| alloc.free(permission);
+        if (self.identity) |identity| alloc.free(identity);
         self.* = undefined;
     }
 
     fn clone(self: ToolIdentity, alloc: Allocator) !ToolIdentity {
         const name = try alloc.dupe(u8, self.name);
         errdefer alloc.free(name);
+        const server_name = try alloc.dupe(u8, self.server_name);
+        errdefer alloc.free(server_name);
+        const permission_name = if (self.permission_name) |permission| try alloc.dupe(u8, permission) else null;
+        errdefer if (permission_name) |permission| alloc.free(permission);
         return .{
             .name = name,
-            .server_name = try alloc.dupe(u8, self.server_name),
+            .server_name = server_name,
+            .permission_name = permission_name,
+            .identity = if (self.identity) |identity| try alloc.dupe(u8, identity) else null,
         };
+    }
+
+    /// The name the permission rules match for this tool.
+    pub fn permissionName(self: ToolIdentity) []const u8 {
+        return self.permission_name orelse self.name;
     }
 };
 

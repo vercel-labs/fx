@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
+const sort_utils = @import("../../core/shared/sort_utils.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
 const types = @import("../../core/shared/types.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -88,6 +89,23 @@ const reveal_drain_window_ns: i128 = 100 * std.time.ns_per_ms;
 const reveal_rate_window_ns: i128 = 100 * std.time.ns_per_ms;
 const reveal_finish_window_ns: i128 = 100 * std.time.ns_per_ms;
 const max_rate_samples: usize = 64;
+/// The frames that start inside the drain window: W in
+/// `tests/tla/assistant_stream/StreamTail.tla`, whose trace check sets it
+/// the same way.
+const reveal_window_frames: i128 = @divCeil(reveal_drain_window_ns, reveal_frame_ns);
+/// How long a queued step, a tail slot or a word with none, waits before
+/// it shows. StreamTail.tla shows a step that waited W - 1 reveals on the
+/// next one (`ExpiredPrefixLen`, `BoundedStall`), and a tick reveals at most
+/// once a frame, so such a step waited at least this long; at one reveal a
+/// frame it is that same reveal.
+const reveal_age_cap_ns: i128 = (reveal_window_frames - 1) * reveal_frame_ns;
+const max_word_arrivals: usize = 64;
+
+/// Words of the backlog with no tail slot that arrived on one tick.
+const WordArrival = struct {
+    words: usize,
+    at_ns: i128,
+};
 
 const RateSample = struct {
     at_ns: i128,
@@ -207,7 +225,6 @@ pub const SgrState = struct {
         strike: bool = false,
     };
 
-    /// The attributes, by field name, with the code that turns each on.
     const attribute_opens = .{
         .{ "bold", "\x1b[1m" },
         .{ "dim", "\x1b[2m" },
@@ -219,9 +236,7 @@ pub const SgrState = struct {
         .{ "strike", "\x1b[9m" },
     };
 
-    /// The most bytes `writeOpens` writes: every attribute's open, then a
-    /// foreground and a background open of at most
-    /// `shared_theme.max_restorable_open_bytes` each.
+    /// The most bytes `writeOpens` writes.
     pub const max_opens_bytes: usize = blk: {
         var total: usize = 2 * shared_theme.max_restorable_open_bytes;
         for (attribute_opens) |attribute| total += attribute[1].len;
@@ -229,10 +244,9 @@ pub const SgrState = struct {
     };
 
     /// A color the text set: the open of its own parameters, which a restore
-    /// writes, so an attribute the same SGR set never comes back with it;
-    /// and the SGR that set it, kept when it is no longer than a theme slot
-    /// can be, which a live theme flip looks up in the flip's map as the
-    /// transcript looks up the text already shown (`retint`).
+    /// writes so that an attribute the same SGR set never comes back with
+    /// it, and that SGR when it fits a theme slot, which a live flip looks
+    /// up in its map (`retint`).
     const Color = struct {
         open_buf: [shared_theme.max_restorable_open_bytes]u8 = undefined,
         open_len: u8 = 0,
@@ -251,10 +265,9 @@ pub const SgrState = struct {
             return self.escape_buf[0..self.escape_len];
         }
 
-        /// Keeps the color that `parameters`, its own parameters in
-        /// `sequence`, set. False, and no color, when it has none or its
-        /// open is too long to restore, so a row never opens a color its
-        /// text did not set.
+        /// False, and no color, when `parameters` is empty or its open is
+        /// too long to restore, so a row never opens a color its text did
+        /// not set.
         fn set(self: *Color, parameters: []const u8, sequence: []const u8) bool {
             self.* = .{};
             if (parameters.len == 0) return false;
@@ -280,23 +293,20 @@ pub const SgrState = struct {
     /// The foreground when it is `other`.
     fg_color: Color = .{},
     bg: Color = .{},
-    /// Whether the text opened the tracked slot with the slot's whole
-    /// escape, so the slot's own attributes are the text's too and restore
-    /// with it (`writeSlotOpens`). A text that opened only the slot's color
-    /// restores only the color.
+    /// Whether the text opened the tracked slot with its whole escape, so
+    /// the slot's attributes restore with its color (`writeSlotOpens`).
     slot_whole: bool = false,
     /// The attributes the text turned off after its foreground opened, so
     /// a theme slot's restore leaves them off (`writeSlotOpens`).
     ended_since_foreground: Attributes = .{},
-    /// The attributes that are on because an SGR that set no color turned
-    /// them on, such as a heading's own `ESC[1m` before its slot's escape.
-    /// A restore writes them apart from a whole escape that sets them too
-    /// (`writeRestore`), so after a live flip into a style without them
-    /// they stay on, as they do in the text. An off code ends that.
+    /// The attributes an SGR that set no color turned on, such as a
+    /// heading's own `ESC[1m` before its slot's escape. A restore writes
+    /// them apart from the escapes, so after a live flip into a style
+    /// without them they stay on, as they do in the text.
     set_apart: Attributes = .{},
-    /// Whether the text set the background with an escape after its
-    /// foreground's, so a restore can write both whole in that order.
-    bg_after_fg: bool = false,
+    /// The order of the escapes that set the colors, which a restore that
+    /// writes both whole keeps.
+    color_order: enum { background_first, foreground_first } = .background_first,
 
     pub fn isActive(self: SgrState) bool {
         inline for (attribute_opens) |attribute| {
@@ -305,9 +315,7 @@ pub const SgrState = struct {
         return self.fg != .none or self.bg.isSet();
     }
 
-    /// Update based on a complete ANSI sequence (including `\x1b[` prefix and
-    /// terminator). Unrecognized sequences are ignored, so non-SGR escapes
-    /// (cursor moves, erasures, etc.) do not confuse the tracker.
+    /// Applies `seq`, a whole escape. Any escape but an SGR changes nothing.
     pub fn apply(self: *SgrState, seq: []const u8) void {
         const body = sgrBody(seq) orelse return;
         const changes = self.applyParameters(body);
@@ -324,14 +332,14 @@ pub const SgrState = struct {
             .kept, .ended => {},
             .set => |parameters| {
                 self.setForeground(parameters, seq);
-                self.bg_after_fg = false;
+                self.color_order = .background_first;
             },
         }
         switch (changes.background) {
             .kept, .ended => {},
             .set => |parameters| {
                 _ = self.bg.set(parameters, seq);
-                self.bg_after_fg = changes.foreground != .set;
+                self.color_order = if (changes.foreground == .set) .background_first else .foreground_first;
             },
         }
     }
@@ -363,16 +371,11 @@ pub const SgrState = struct {
         attributes_on: Attributes = .{},
     };
 
-    /// Applies `body`, an SGR's parameters, to the attributes, ends the
-    /// colors it ends, and returns what it did to the foreground and the
-    /// background, whose new colors the caller tracks.
+    /// Applies `body`, an SGR's parameters, to the attributes and returns
+    /// what it did to the colors, whose new values the caller tracks.
     fn applyParameters(self: *SgrState, body: []const u8) ColorChanges {
-        // Each parameter in order, by its value, as a terminal reads it: 0
-        // or an empty one resets, so `ESC[00m` and `ESC[;m` do, and an off
-        // code turns its style off in a multi-parameter SGR too, such as the
-        // 22 of `ESC[22;39m`. A color's parameters are not attributes, and
-        // a color keeps only its own, so restoring it never turns on an
-        // attribute the same SGR set and a later one ended.
+        // A color keeps only its own parameters, so restoring it never turns
+        // on an attribute the same SGR set and a later one ended.
         var changes: ColorChanges = .{};
         var params = std.mem.splitScalar(u8, body, ';');
         while (params.next()) |param| {
@@ -462,9 +465,7 @@ pub const SgrState = struct {
         @field(self.set_apart, name) = false;
     }
 
-    /// Records that the color `introducer` names, 38 for the foreground and
-    /// 48 for the background, takes `parameters`. A 58 underline color is
-    /// not tracked, only noted as unmodeled.
+    /// A 58 underline color is not tracked, only noted as unmodeled.
     fn setColor(self: *SgrState, introducer: u32, parameters: []const u8, changes: *ColorChanges) void {
         switch (introducer) {
             38 => {
@@ -476,17 +477,12 @@ pub const SgrState = struct {
         }
     }
 
-    /// Tracks the foreground that `parameters`, the color parameters of
-    /// `sequence`, open: inline code or the link when `sequence` is that
-    /// slot's own escape; else, when `sequence` sets only a color and is no
-    /// other slot's whole escape, the slot whose color it is; or else their
-    /// own bytes. So a style that shares inline code's or the link's color
-    /// but is another slot or sets more, such as a heading's
-    /// `ESC[1;38;5;141m`, keeps its own escape: a collapsed restore log
-    /// writes it whole (`writeRestore`), and a theme change retints it as
-    /// itself (`theme_retint.tokens`). Two slots with one color tell apart by
-    /// their whole escapes first. One too long to keep leaves no foreground,
-    /// so a row never opens a color its text did not set.
+    /// Tracks `sequence` as inline code or the link when it is that slot's
+    /// escape, or when it sets only that slot's color and is no other slot's
+    /// escape. A style that shares the color but sets more, such as a
+    /// heading's `ESC[1;38;5;141m`, keeps its own escape, so a collapsed
+    /// restore log writes it whole and a flip retints it as itself
+    /// (`theme_retint.tokens`).
     fn setForeground(self: *SgrState, parameters: []const u8, sequence: []const u8) void {
         const theme = shared_theme.current();
         self.slot_whole = true;
@@ -520,10 +516,10 @@ pub const SgrState = struct {
         return read.foreground.len > 0 and !read.attributes.isActive() and read.background.len == 0 and !read.unmodeled;
     }
 
-    /// Serialize open codes for the currently-active attributes into `buf`.
-    /// Returns the number of bytes written. The caller sizes `buf` with
-    /// `max_opens_bytes`; an open that does not fit is left out rather than
-    /// cut, so the frame never holds a partial escape.
+    /// Writes the opens of the active styles into `buf`, sized with
+    /// `max_opens_bytes`, and returns the bytes written. An open that does
+    /// not fit is left out rather than cut, so a frame never holds a partial
+    /// escape.
     pub fn writeOpens(self: SgrState, buf: []u8) usize {
         var n: usize = 0;
         inline for (attribute_opens) |attribute| {
@@ -550,25 +546,14 @@ pub const SgrState = struct {
         .{ "\x1b[29m", .{"strike"} },
     };
 
-    /// Writes into `buf` a short text that leaves this state on a reset
-    /// row, in place of the text it came from (`RestoreLog.collapse`): the
-    /// attributes that the colors' escapes do not set, or that the text set
-    /// apart from any color, opened first, as the text opens an outer style
-    /// before an inner one; each color's whole escape, the background's
-    /// before the foreground's unless the text set it after; then the off
-    /// codes of what those escapes set and the state has not, and the opens
-    /// of what those off codes ended that the state still has. The
-    /// transcript's retint maps a theme slot's whole escape
-    /// (`theme_retint.rewrite`), so a live flip retints this text as it
-    /// retints the text the state came from: the rest of a span takes the
-    /// new open's colors and attributes alike, and the off codes, which no
-    /// theme owns, still end what the text ended
-    /// (`tests/tla/assistant_stream/RestoreReplay.tla` `Collapse`). A color
-    /// whose escape the tracker did not keep, or that sets a parameter the
-    /// tracker does not keep, writes its open. When that text does not
-    /// leave this state, as the tracker reads it, or does not fit in `buf`,
-    /// this writes the opens alone (`writeOpens`). Returns the bytes
-    /// written.
+    /// Writes into `buf` a short text that leaves this state on a reset row,
+    /// in place of the text it came from (`RestoreLog.collapse`), and
+    /// returns the bytes written. It writes each color's whole escape, so a
+    /// live flip retints it as it retints that text, and off codes, which no
+    /// theme owns, for what the escapes set and the state has not
+    /// (`tests/tla/assistant_stream/RestoreReplay.tla` `Collapse`). When that
+    /// text leaves another state or does not fit, it writes the opens alone
+    /// (`writeOpens`).
     fn writeRestore(self: *const SgrState, buf: []u8) usize {
         var out: std.Io.Writer = .fixed(buf);
         self.writeWholeRestore(&out) catch {
@@ -583,16 +568,18 @@ pub const SgrState = struct {
         return written.len;
     }
 
+    /// The attributes come before the escapes, as the text opens an outer
+    /// style before an inner one.
     fn writeWholeRestore(self: *const SgrState, out: *std.Io.Writer) std.Io.Writer.Error!void {
         var open_bufs: [2][max_opens_bytes]u8 = undefined;
         const foreground = self.colorEscape(.foreground, &open_bufs[0]);
         const background = self.colorEscape(.background, &open_bufs[1]);
         const escapes: [2][]const u8 = if (std.mem.eql(u8, foreground, background))
             .{ foreground, "" }
-        else if (self.bg_after_fg)
-            .{ foreground, background }
-        else
-            .{ background, foreground };
+        else switch (self.color_order) {
+            .foreground_first => .{ foreground, background },
+            .background_first => .{ background, foreground },
+        };
         var set_by_escapes: Attributes = .{};
         for (escapes) |escape| {
             const slot = readSlot(escape);
@@ -657,14 +644,11 @@ pub const SgrState = struct {
         return self.isActive() == other.isActive() and std.mem.eql(u8, mine[0..self.writeOpens(&mine)], theirs[0..other.writeOpens(&theirs)]);
     }
 
-    /// Writes the active theme's `style` for the tracked slot: when the text
-    /// opened the slot's whole escape, the attributes it sets that are not
-    /// open already and that the text did not turn off after the slot
-    /// opened, then its color; when the text opened only the slot's color,
-    /// the color alone. So an attribute-only slot still restores, an
-    /// attribute that the slot sets and the text ended stays off, and one
-    /// that the text never set stays off too. The slot's background restores
-    /// as the text's own (`bg`).
+    /// Writes the active theme's `style` for the tracked slot: its color,
+    /// and first, when the text opened the slot's whole escape, the
+    /// attributes it sets that are not open and that the text did not end
+    /// since. So an attribute-only slot still restores, and an attribute the
+    /// text ended stays off. The background restores as the text's own (`bg`).
     fn writeSlotOpens(self: SgrState, style: []const u8, buf: []u8) usize {
         const slot = readSlot(style);
         var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
@@ -856,6 +840,11 @@ pub const AssistantPacer = struct {
     /// with them, so they show again at once, never typed twice.
     tail_words_shown: usize = 0,
     prev_word_backlog: usize = 0,
+    /// When the word backlog's words arrived, oldest first, while no tail
+    /// slot paces the reply, so a word waits no longer than a slot does
+    /// (`reveal_age_cap_ns`).
+    word_arrivals: [max_word_arrivals]WordArrival = undefined,
+    word_arrival_count: usize = 0,
 
     pub fn deinit(self: *AssistantPacer, alloc: Allocator) void {
         self.pending.deinit(alloc);
@@ -1129,7 +1118,7 @@ pub const AssistantPacer = struct {
         var count: usize = 0;
         for (self.tail_slots.items) |slot| {
             const arrived_ns = slot.arrived_ns orelse break;
-            if (now_ns - arrived_ns >= reveal_drain_window_ns) {
+            if (now_ns - arrived_ns >= reveal_age_cap_ns) {
                 count += 1;
             } else {
                 break;
@@ -1138,7 +1127,54 @@ pub const AssistantPacer = struct {
         return count;
     }
 
+    /// Makes `word_arrivals` hold `backlog` words: words that left the
+    /// backlog by another way than a reveal leave from its front, and words
+    /// that came arrived now. A word that finds the list full joins the
+    /// newest arrival, whose older time makes it show sooner, never later.
+    fn noteWordBacklog(self: *AssistantPacer, backlog: usize, now_ns: i128) void {
+        var held: usize = 0;
+        for (self.word_arrivals[0..self.word_arrival_count]) |arrival| held += arrival.words;
+        if (held > backlog) {
+            self.dropOldestWords(held - backlog);
+        } else if (backlog > held) {
+            if (self.word_arrival_count == max_word_arrivals) {
+                self.word_arrivals[max_word_arrivals - 1].words += backlog - held;
+            } else {
+                self.word_arrivals[self.word_arrival_count] = .{ .words = backlog - held, .at_ns = now_ns };
+                self.word_arrival_count += 1;
+            }
+        }
+    }
+
+    fn dropOldestWords(self: *AssistantPacer, count: usize) void {
+        var left = count;
+        var dropped: usize = 0;
+        while (left > 0 and dropped < self.word_arrival_count) {
+            const arrival = &self.word_arrivals[dropped];
+            if (arrival.words > left) {
+                arrival.words -= left;
+                break;
+            }
+            left -= arrival.words;
+            dropped += 1;
+        }
+        const kept = self.word_arrival_count - dropped;
+        @memmove(self.word_arrivals[0..kept], self.word_arrivals[dropped..self.word_arrival_count]);
+        self.word_arrival_count = kept;
+    }
+
+    fn expiredWordCount(self: *const AssistantPacer, now_ns: i128) usize {
+        var count: usize = 0;
+        for (self.word_arrivals[0..self.word_arrival_count]) |arrival| {
+            if (now_ns - arrival.at_ns < reveal_age_cap_ns) break;
+            count += arrival.words;
+        }
+        return count;
+    }
+
     pub fn dropTail(self: *AssistantPacer) void {
+        // The screen lets the tail go, so none of its words show.
+        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1147,7 +1183,6 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
-        self.tail_words_shown = 0;
     }
 
     /// The screen cleared the live tail, so none of its words show.
@@ -1229,6 +1264,7 @@ pub const AssistantPacer = struct {
         self.rate_samples.clearRetainingCapacity();
         self.arrived_tail_steps = 0;
         self.prev_word_backlog = 0;
+        self.word_arrival_count = 0;
     }
 
     fn pruneRateSamples(self: *AssistantPacer, now_ns: i128) void {
@@ -1313,6 +1349,7 @@ pub const AssistantPacer = struct {
         defer self.last_tick_ns = now_ns;
 
         self.stampUnstampedTailSlots(now_ns);
+        try self.showShownWordsAtOnce(cb);
         const tail_count = self.tail_slots.items.len;
         const emittable_len_at_entry = if (tail_count == 0 and self.pending.items.len > 0)
             self.emittablePrefixLen()
@@ -1334,7 +1371,12 @@ pub const AssistantPacer = struct {
 
         const rate_for_reveal = self.currentWindowRate(now_ns);
         try self.recordRateSample(alloc, now_ns, arrived);
-        if (tail_count == 0) self.traceWordsQueued(arrived);
+        if (tail_count == 0) {
+            self.traceWordsQueued(arrived);
+            self.noteWordBacklog(word_backlog_at_entry, now_ns);
+        } else {
+            self.word_arrival_count = 0;
+        }
 
         if (self.pending.items.len == 0 and tail_count == 0) {
             self.prev_word_backlog = 0;
@@ -1410,7 +1452,7 @@ pub const AssistantPacer = struct {
                 );
             }
         } else {
-            const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, 0);
+            const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, self.expiredWordCount(now_ns));
             const k = @min(word_backlog_at_entry, plan.steps);
             if (k == 0) {
                 self.prev_word_backlog = word_backlog_at_entry;
@@ -1419,9 +1461,12 @@ pub const AssistantPacer = struct {
 
             const emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
             if (emit_len > 0) {
+                // Only words that went out leave the backlog, so a failed
+                // emit leaves them queued with their arrival times.
+                try self.emitLen(cb, emit_len);
                 self.last_reveal_ns = now_ns;
                 self.prev_word_backlog = word_backlog_at_entry - k;
-                try self.emitLen(cb, emit_len);
+                self.dropOldestWords(k);
                 debug_trace.logf(
                     "pacer",
                     "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
@@ -1472,6 +1517,21 @@ pub const AssistantPacer = struct {
         self.writeHeldModelCalls(alloc, cb);
         self.fireDeferredFinish(now_ns, cb);
         self.resetRevealRate();
+    }
+
+    /// Committed text with no step after it, whose first words the shown tail
+    /// already showed, shows those words at once, as a chunk's text does
+    /// (`appendChunk`), so a line never types itself twice. It counts the
+    /// words and does not compare them: the worker commits the line the tail
+    /// showed, closed, so its first words are the tail's.
+    fn showShownWordsAtOnce(self: *AssistantPacer, cb: TickCallbacks) !void {
+        if (self.tail_slots.items.len > 0 or self.tail_words_shown == 0) return;
+        const emittable = self.pending.items[0..self.emittablePrefixLen()];
+        const shown_words = @min(self.tail_words_shown, countPendingWords(emittable));
+        const len = prefixBytesForWords(emittable, shown_words);
+        if (len == 0) return;
+        try self.emitLen(cb, len);
+        self.prev_word_backlog -|= shown_words;
     }
 
     /// Shows the due step's tail: cut while its chunk still reveals, whole at
@@ -1625,6 +1685,9 @@ pub const AssistantPacer = struct {
         }
 
         try cb.emit_fn(cb.emit_ctx, self.pending.items[0..len]);
+        // Committed text replaces the screen's tail (`store.zig`
+        // `streamAssistantChunk`), so no tail word shows until a step does.
+        self.tail_words_shown = 0;
         self.updateSgrFromEmitted(self.pending.items[0..len]);
         self.consume(len);
     }
@@ -1736,6 +1799,8 @@ pub const AssistantPacer = struct {
 
     /// A tail shows the text before it, so it goes with that text.
     fn dropTailWithText(self: *AssistantPacer, reason: []const u8) void {
+        // The screen lets the tail go, so none of its words show.
+        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1744,7 +1809,6 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, reason, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
-        self.tail_words_shown = 0;
     }
 
     fn consume(self: *AssistantPacer, byte_count: usize) void {
@@ -1938,6 +2002,52 @@ test "a chunk of many words after a shown tail queues at most 32 steps" {
     try std.testing.expectEqualStrings(text.items, cap.emitted.items);
 }
 
+test "a tail that the screen let go of leaves no words shown for the next chunk" {
+    // From #5423's deep review: after a tail showed whole, a block, a cancel,
+    // or committed text cleared it from the screen, but the pacer still
+    // counted its words as shown, so the next tail showed in one frame.
+    const alloc = std.testing.allocator;
+    const tail_words = 12;
+    for ([_]enum { drop_tail, clear, discard, committed_text }{ .drop_tail, .clear, .discard, .committed_text }) |release| {
+        errdefer std.debug.print("release {t}\n", .{release});
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.setTailAt(alloc, 1, 0, .{ .words = tail_words });
+        const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+        switch (release) {
+            .drop_tail => pacer.dropTail(),
+            .clear => pacer.clear(alloc),
+            .discard => pacer.discardPendingText(),
+            .committed_text => {
+                try pacer.enqueue(alloc, "done\n");
+                _ = try drainPacerWithFrameTicks(&pacer, alloc, end_ns, cap.callbacks());
+            },
+        }
+        try pacer.setTailAt(alloc, 2, 0, .{ .words = tail_words });
+        try std.testing.expectEqual(@as(usize, tail_words), pacer.tail_slots.items.len);
+    }
+}
+
+test "committed text whose words the tail showed shows at once when no step follows it" {
+    // From #5423's deep review: a block, such as a rule, holds the next
+    // tail until this text shows, and typing the shown words again cost a
+    // frame for each, so the held tail aged past its window and showed whole.
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 12 });
+    const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+    const line = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12";
+    try pacer.enqueue(alloc, line ++ "\n");
+    try pacer.tick(alloc, end_ns, cap.callbacks());
+    try std.testing.expect(std.mem.startsWith(u8, cap.emitted.items, line));
+}
+
 test "a tail of 8 KB or more shows whole in one step" {
     // The worker's per-word split, which this replaced, did not split an
     // open line this long, since each cut copies the line.
@@ -2052,23 +2162,26 @@ test "a boundary waits only for a step that arrived within the reveal window" {
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
     const now_ns: i128 = 10 * std.time.ns_per_s;
+    // The spec's 100 ms window, not the constant, so a change to the window
+    // fails here (FXC-4020).
+    const window_ns: i128 = 100 * std.time.ns_per_ms;
 
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "text with no step ");
     try std.testing.expect(pacer.boundaryWaits(now_ns));
 
-    try pacer.setTailAt(alloc, 1, now_ns - reveal_drain_window_ns, .{ .words = 1 });
+    try pacer.setTailAt(alloc, 1, now_ns - window_ns, .{ .words = 1 });
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "\x1b[0m\n\n");
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "text after the step ");
     try std.testing.expect(pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns, .{ .words = 1 });
+    try pacer.setTailAt(alloc, 2, now_ns - window_ns, .{ .words = 1 });
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     // A step that adds no word keeps the age of the step it joins.
     try pacer.setTailAt(alloc, 3, now_ns, .{ .words = 1 });
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 4, now_ns - reveal_drain_window_ns + 1, .{ .words = 2 });
+    try pacer.setTailAt(alloc, 4, now_ns - window_ns + 1, .{ .words = 2 });
     try std.testing.expect(pacer.boundaryWaits(now_ns));
 }
 
@@ -2212,6 +2325,116 @@ test "presentation boundary preserves callback errors and pending bytes" {
         pacer.flushPresentationAtBoundary(alloc, 0, callbacks),
     );
     try std.testing.expectEqualStrings("\x1b[1", pacer.pending.items);
+}
+
+// FXC-3986, from #5553's deep review: a reveal of words with no tail slot
+// dropped their arrival times, moved the backlog on, and noted the reveal
+// before its emit. When the emit failed, the retry took the words for new
+// ones and waited a frame for a reveal that had not happened.
+test "a word reveal whose emit fails leaves the words as they were, so the retry shows them at once" {
+    const alloc = std.testing.allocator;
+    const Flaky = struct {
+        cap: TestCapture = .{},
+        fail: bool = false,
+
+        fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return error.InjectedEmitFailure;
+            try TestCapture.emit(&self.cap, text);
+        }
+    };
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var flaky = Flaky{};
+    defer flaky.cap.deinit();
+    const callbacks: TickCallbacks = .{ .emit_ctx = &flaky, .emit_fn = Flaky.emit, .finish_ctx = &flaky.cap, .finish_fn = TestCapture.finish };
+    try pacer.enqueue(alloc, "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n");
+    try pacer.tick(alloc, 0, callbacks);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+
+    // The ten words left waited the age cap, so this tick shows them all,
+    // but its emit fails.
+    flaky.fail = true;
+    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, reveal_age_cap_ns, callbacks));
+    try std.testing.expectEqualSlices(WordArrival, &.{.{ .words = 10, .at_ns = 0 }}, pacer.word_arrivals[0..pacer.word_arrival_count]);
+    try std.testing.expectEqual(@as(usize, 10), pacer.prev_word_backlog);
+    try std.testing.expectEqual(@as(?i128, 0), pacer.last_reveal_ns);
+
+    // Less than a frame later, the retry shows them.
+    flaky.fail = false;
+    try pacer.tick(alloc, reveal_age_cap_ns + 4 * std.time.ns_per_ms, callbacks);
+    try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+}
+
+// FXC-3986: the edge cases of the arrival times kept for words with no tail
+// slot.
+test "word arrivals past the list's size join the newest, whose older time shows them sooner, never later" {
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(std.testing.allocator);
+    // One word arrives each millisecond, 70 in all.
+    for (0..70) |index| pacer.noteWordBacklog(index + 1, @as(i128, @intCast(index)) * std.time.ns_per_ms);
+    try std.testing.expectEqual(max_word_arrivals, pacer.word_arrival_count);
+    try std.testing.expectEqual(WordArrival{ .words = 7, .at_ns = 63 * std.time.ns_per_ms }, pacer.word_arrivals[max_word_arrivals - 1]);
+    try std.testing.expectEqual(@as(usize, 63), pacer.expiredWordCount(62 * std.time.ns_per_ms + reveal_age_cap_ns));
+    try std.testing.expectEqual(@as(usize, 70), pacer.expiredWordCount(63 * std.time.ns_per_ms + reveal_age_cap_ns));
+}
+
+test "words that leave the backlog without a reveal leave the arrival list from its front" {
+    const ms = std.time.ns_per_ms;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(std.testing.allocator);
+    pacer.noteWordBacklog(3, 0);
+    pacer.noteWordBacklog(7, 10 * ms);
+    pacer.noteWordBacklog(12, 20 * ms);
+    // Six of the twelve leave: the first arrival's three and three of the
+    // second's four.
+    pacer.noteWordBacklog(6, 30 * ms);
+    try std.testing.expectEqualSlices(WordArrival, &.{ .{ .words = 1, .at_ns = 10 * ms }, .{ .words = 5, .at_ns = 20 * ms } }, pacer.word_arrivals[0..pacer.word_arrival_count]);
+    // The same backlog notes nothing, and a larger one adds the new words.
+    pacer.noteWordBacklog(6, 40 * ms);
+    pacer.noteWordBacklog(8, 50 * ms);
+    try std.testing.expectEqualSlices(WordArrival, &.{ .{ .words = 1, .at_ns = 10 * ms }, .{ .words = 5, .at_ns = 20 * ms }, .{ .words = 2, .at_ns = 50 * ms } }, pacer.word_arrivals[0..pacer.word_arrival_count]);
+}
+
+test "a reveal drops its words from the front of the arrival list, across arrivals and past its end" {
+    const ms = std.time.ns_per_ms;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(std.testing.allocator);
+    pacer.noteWordBacklog(2, 0);
+    pacer.noteWordBacklog(5, 5 * ms);
+    pacer.noteWordBacklog(9, 10 * ms);
+    pacer.dropOldestWords(0);
+    try std.testing.expectEqual(@as(usize, 3), pacer.word_arrival_count);
+    // Two whole arrivals and one word of the third.
+    pacer.dropOldestWords(6);
+    try std.testing.expectEqualSlices(WordArrival, &.{.{ .words = 3, .at_ns = 10 * ms }}, pacer.word_arrivals[0..pacer.word_arrival_count]);
+    pacer.dropOldestWords(10);
+    try std.testing.expectEqual(@as(usize, 0), pacer.word_arrival_count);
+}
+
+// An arrival time kept past them would make the next words show early.
+test "clear, discardPendingText, and a tick with a tail slot forget the word arrivals" {
+    const alloc = std.testing.allocator;
+    for ([_]enum { clear, discard_pending_text, tail_slot }{ .clear, .discard_pending_text, .tail_slot }) |reset| {
+        errdefer std.debug.print("reset {t}\n", .{reset});
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, "pa01 pa02 pa03 pa04 pa05 pa06 ");
+        try pacer.tick(alloc, 0, cap.callbacks());
+        try std.testing.expectEqual(@as(usize, 1), pacer.word_arrival_count);
+        switch (reset) {
+            .clear => pacer.clear(alloc),
+            .discard_pending_text => pacer.discardPendingText(),
+            .tail_slot => {
+                try pacer.setTailAt(alloc, 1, reveal_frame_ns, .{ .words = 1 });
+                try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+                pacer.dropTail();
+            },
+        }
+        try std.testing.expectEqual(@as(usize, 0), pacer.word_arrival_count);
+    }
 }
 
 test "deferred presentation failure clears deferred_presentation, traces, and does not fail tick" {
@@ -4846,6 +5069,223 @@ test "without tail slots, tick releases whole words at revealSteps pace" {
     try std.testing.expectEqual(expected_len, cap.emitted.items.len);
 }
 
+/// Each queued step's age in reveals, oldest first, as the trace check of
+/// `tests/tla/assistant_stream/StreamTailTrace.tla` reads a run. Test helper.
+const RevealAges = struct {
+    ages: [64]usize = undefined,
+    len: usize = 0,
+
+    fn queue(self: *RevealAges, count: usize) void {
+        for (0..count) |_| {
+            self.ages[self.len] = 0;
+            self.len += 1;
+        }
+    }
+
+    /// Fails unless a reveal of `k` queued steps keeps `RevealInBounds`: at
+    /// least ceil(backlog / W), at least the steps that waited W - 1
+    /// reveals, and at most the backlog. Then the rest wait one reveal more.
+    fn reveal(self: *RevealAges, k: usize) !void {
+        // The spec's W, as the paced-trace driver's `StreamTailTrace.cfg`
+        // sets it, not the constant, so the check does not move with the
+        // pacer (FXC-4020).
+        const w: usize = 7;
+        var expired: usize = 0;
+        for (self.ages[0..self.len]) |age| {
+            if (age < w - 1) break;
+            expired += 1;
+        }
+        try std.testing.expect(k <= self.len);
+        try std.testing.expect(k >= @divCeil(self.len, w));
+        try std.testing.expect(k >= expired);
+        @memmove(self.ages[0 .. self.len - k], self.ages[k..self.len]);
+        self.len -= k;
+        for (self.ages[0..self.len]) |*age| age.* += 1;
+    }
+};
+
+test "words with no tail slot show by their seventh reveal, as StreamTail.tla's age cap says, also when the frame timer fires just short of a frame" {
+    // FXC-3823: paced-trace fixture (b) broke `RevealInBounds` under load. A
+    // frame tick that came 15.9 ms after a reveal waited for the next wake,
+    // the burst's rate left its 100 ms window, and words with no tail slot
+    // had no age cap, so the last two waited eight reveals.
+    const alloc = std.testing.allocator;
+    const burst = "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n";
+    const Reveal = struct { at_us: i128, k: usize };
+    var regular: [14]i128 = undefined;
+    for (&regular, 0..) |*at, index| at.* = @as(i128, @intCast(index)) * 16_000;
+    var short_frames: [24]i128 = undefined;
+    for (0..12) |index| {
+        const reveal_us = @as(i128, @intCast(index)) * (15_900 + 13_000);
+        short_frames[2 * index] = reveal_us;
+        short_frames[2 * index + 1] = reveal_us + 15_900;
+    }
+    const Schedule = struct { name: []const u8, ticks_us: []const i128, reveals: []const Reveal };
+    for ([_]Schedule{
+        // One tick a frame: the same reveals as before the age cap.
+        .{ .name = "one tick a frame", .ticks_us = &regular, .reveals = &.{
+            .{ .at_us = 0, .k = 2 },      .{ .at_us = 16_000, .k = 2 }, .{ .at_us = 32_000, .k = 2 },
+            .{ .at_us = 48_000, .k = 2 }, .{ .at_us = 64_000, .k = 2 }, .{ .at_us = 80_000, .k = 2 },
+        } },
+        // The frame timer fires 15.9 ms after each reveal, and the next wake
+        // comes 13 ms later: the words that waited 96 ms show at once.
+        .{ .name = "timer short of a frame", .ticks_us = &short_frames, .reveals = &.{
+            .{ .at_us = 0, .k = 2 },      .{ .at_us = 28_900, .k = 2 },  .{ .at_us = 57_800, .k = 2 },
+            .{ .at_us = 86_700, .k = 2 }, .{ .at_us = 115_600, .k = 4 },
+        } },
+    }) |schedule| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, burst);
+        var ages = RevealAges{};
+        ages.queue(12);
+        var reveals: [12]Reveal = undefined;
+        var reveal_count: usize = 0;
+        var shown: usize = 0;
+        errdefer std.debug.print("{s}: reveal {d}\n", .{ schedule.name, reveal_count + 1 });
+        for (schedule.ticks_us) |at_us| {
+            try pacer.tick(alloc, at_us * std.time.ns_per_us, cap.callbacks());
+            const now_shown = std.mem.count(u8, cap.emitted.items, "pb");
+            if (now_shown == shown) continue;
+            try ages.reveal(now_shown - shown);
+            reveals[reveal_count] = .{ .at_us = at_us, .k = now_shown - shown };
+            reveal_count += 1;
+            shown = now_shown;
+        }
+        try std.testing.expectEqual(@as(usize, 12), shown);
+        try std.testing.expectEqualSlices(Reveal, schedule.reveals, reveals[0..reveal_count]);
+    }
+}
+
+test "a tail slot that waited six frames shows on this reveal, as StreamTail.tla's age cap says" {
+    // FXC-3823: the cap was the 100 ms drain window, a frame past W - 1
+    // reveals, so at one reveal a frame a slot that waited six reveals,
+    // 96 ms, could stay hidden on its seventh.
+    const alloc = std.testing.allocator;
+    const now_ns: i128 = 10 * std.time.ns_per_s;
+    // The spec's numbers, not the constants, so a change to the cap fails
+    // here (FXC-3861).
+    for ([_]struct { waited_ns: i128, shown: u64 }{
+        .{ .waited_ns = 96 * std.time.ns_per_ms, .shown = 3 },
+        .{ .waited_ns = 80 * std.time.ns_per_ms, .shown = 1 },
+    }) |case| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = StepJumpCapture{};
+        // A tail that grows by a word each time, so each is a step of its own.
+        for (1..4) |id| try pacer.setTailAt(alloc, id, now_ns - case.waited_ns, .{ .words = id });
+        try pacer.tick(alloc, now_ns, cap.callbacks());
+        try std.testing.expectEqual(case.shown, cap.last_tail_id);
+    }
+}
+
+test "every reveal of words with no tail slot stays inside the window, rate, and cap terms" {
+    // FXC-3861, from #5553's gate: words left in the arrival list after a
+    // reveal, or every word stamped with the first arrival, passed every
+    // other test and showed more words than any term allows.
+    const alloc = std.testing.allocator;
+    var reply: [100 * 5]u8 = undefined;
+    for (0..100) |index| _ = try std.mem.print(reply[index * 5 ..][0..5], "w{d:0>3} ", .{index});
+    for ([_]RevealClock{ .frame, .short, .random }) |clock| {
+        const seeds: u64 = if (clock == .random) 20 else 1;
+        for (1..seeds + 1) |seed| {
+            var prng = std.Random.DefaultPrng.init(seed);
+            for ([_]usize{ 6, 12, 24, 48, 64, 100 }) |words| {
+                for (1..6) |parts| {
+                    if (words == 6 and parts > 1) continue;
+                    try expectRevealsInTerms(alloc, &reply, words, parts, clock, prng.random());
+                }
+            }
+        }
+    }
+}
+
+/// When a test ticks the pacer: once a frame; 15.9 ms after a reveal and
+/// 13 ms after any other tick, as a frame timer that fires just short of a
+/// frame; or 5 to 60 ms apart. Test helper.
+const RevealClock = enum { frame, short, random };
+
+/// Sends `words` of `reply`, five-byte words, in `parts` parts, ticks the
+/// pacer by `clock`, and fails on a reveal outside StreamTail.tla's terms,
+/// with its numbers: 16 ms frames, a 100 ms window, and a 96 ms cap,
+/// counted from the tick that first saw a word. A reveal shows at least the
+/// window term and the words that waited the cap, and at most the largest
+/// of the window, rate, and cap terms. Test helper.
+fn expectRevealsInTerms(alloc: Allocator, reply: []const u8, words: usize, parts: usize, clock: RevealClock, random: std.Random) !void {
+    const ms = std.time.ns_per_ms;
+    const frame_ns: i128 = 16 * ms;
+    const window_ns: i128 = 100 * ms;
+    const cap_ns: i128 = 96 * ms;
+    var part_at: [5]i128 = undefined;
+    for (part_at[0..parts], 0..) |*at, index| at.* = if (parts == 1)
+        0
+    else if (clock == .random)
+        @as(i128, random.intRangeAtMost(u8, 0, 150)) * ms
+    else
+        @as(i128, @intCast(index)) * 25 * ms;
+    sort_utils.sort(i128, part_at[0..parts], {}, std.sort.asc(i128));
+
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    var seen_ns: [100]i128 = undefined;
+    var sent: usize = 0;
+    var next_part: usize = 0;
+    var shown: usize = 0;
+    var now_ns: i128 = 0;
+    var last_tick_ns: ?i128 = null;
+    var last_reveal_ns: ?i128 = null;
+    while (shown < words) {
+        try std.testing.expect(now_ns < 10 * std.time.ns_per_s);
+        while (next_part < parts and part_at[next_part] <= now_ns) : (next_part += 1) {
+            const end = if (next_part + 1 == parts) words else (next_part + 1) * (words / parts);
+            try pacer.enqueue(alloc, reply[sent * 5 .. end * 5]);
+            for (seen_ns[sent..end]) |*at| at.* = now_ns;
+            sent = end;
+        }
+
+        const backlog = sent - shown;
+        const elapsed_ns = std.math.clamp(if (last_tick_ns) |at| now_ns - at else frame_ns, frame_ns, std.time.ns_per_s);
+        var recent: usize = 0;
+        var waited: usize = 0;
+        for (seen_ns[0..sent], 0..) |at, index| {
+            if (at < now_ns and at > now_ns - window_ns) recent += 1;
+            if (index >= shown and now_ns - at >= cap_ns) waited += 1;
+        }
+        const window_term: usize = @intCast(@min(@as(i128, @intCast(backlog)), @divCeil(@as(i128, @intCast(backlog)) * elapsed_ns, window_ns)));
+        const ns_per_s: f64 = @floatFromInt(std.time.ns_per_s);
+        const rate_per_s = @as(f64, @floatFromInt(recent)) / (@as(f64, @floatFromInt(window_ns)) / ns_per_s);
+        const rate_term: usize = @intFromFloat(@min(@as(f64, @floatFromInt(backlog)), @ceil(rate_per_s * (@as(f64, @floatFromInt(elapsed_ns)) / ns_per_s))));
+        const cap_term = @min(backlog, waited);
+        const may_reveal = if (last_reveal_ns) |at| now_ns - at >= frame_ns else true;
+
+        try pacer.tick(alloc, now_ns, cap.callbacks());
+        const k = std.mem.count(u8, cap.emitted.items, "w") - shown;
+        errdefer std.debug.print(
+            "{t} {d} words in {d} parts, tick at {d} us: showed {d} of {d}; window {d}, rate {d}, cap {d}\n",
+            .{ clock, words, parts, @divFloor(now_ns, std.time.ns_per_us), k, backlog, window_term, rate_term, cap_term },
+        );
+        if (backlog == 0 or !may_reveal) {
+            try std.testing.expectEqual(@as(usize, 0), k);
+        } else {
+            try std.testing.expect(k >= @max(window_term, cap_term));
+            try std.testing.expect(k <= @max(@max(window_term, rate_term), cap_term));
+        }
+
+        shown += k;
+        if (k > 0) last_reveal_ns = now_ns;
+        last_tick_ns = now_ns;
+        now_ns += switch (clock) {
+            .frame => frame_ns,
+            .short => if (k > 0) 15_900 * std.time.ns_per_us else 13 * ms,
+            .random => @as(i128, random.intRangeAtMost(u32, 5_000, 60_000)) * std.time.ns_per_us,
+        };
+    }
+}
+
 const StepJumpCapture = struct {
     reveals: usize = 0,
     last_tail_id: u64 = 0,
@@ -5104,7 +5544,7 @@ test "1s ticks with a 65-step backlog drain within 2 ticks" {
     try std.testing.expectEqual(@as(u64, 65), cap.last_tail_id);
 }
 
-test "a 24-step burst with 16ms frame gate reveals every slot within reveal_drain_window_ns plus one frame" {
+test "a 24-step burst with 16ms frame gate reveals every slot within the 100 ms window plus one frame" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
@@ -5120,8 +5560,10 @@ test "a 24-step burst with 16ms frame gate reveals every slot within reveal_drai
         try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
     }
     try std.testing.expectEqual(@as(u64, 24), cap.last_tail_id);
-    // Final reveal time `t_ms - 10` must be within reveal_drain_window_ns + 16ms.
-    try std.testing.expect((t_ms - 10) * std.time.ns_per_ms <= reveal_drain_window_ns + reveal_frame_ns);
+    // The final reveal, at `t_ms - 10`, comes within the spec's 100 ms window
+    // and one 16 ms frame, not the constants, so a longer window fails here
+    // (FXC-4020).
+    try std.testing.expect(t_ms - 10 <= 116);
 }
 
 test "multi-byte UTF-8 sequence straddling a tail slot released_target drains cleanly without splitting" {
@@ -5258,6 +5700,15 @@ test "the SGR tracker's opens restore what it read from fuzzed text and fit thei
             // Twenty closed spans collapse the log, then a slot opens.
             sgr_fuzz_closed_spans ++ sgr_flip_theme_c.heading_open ++ "head",
             sgr_fuzz_closed_spans ++ sgr_flip_theme_a.link_style ++ "link",
+            // A line end between the open and its close, on a collapsed
+            // log, ends the span for the retint.
+            sgr_fuzz_closed_spans ++ sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
+            // The same on a log that did not collapse (FXC-3844).
+            sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
+            // A foreground and a background, then bold on and off past the
+            // log's bound: the collapsed log holds each color as an escape
+            // of its own, and the restore writes both (FXC-3844).
+            "\x1b[38;5;1m\x1b[48;5;2m" ++ @import("../../core/shared/text_utils.zig").repeat("\x1b[1m\x1b[22m", 40) ++ "x",
         }) ++ @import("fuzz_corpus").sgr_state.*),
     });
 }
@@ -5284,15 +5735,17 @@ fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
         reader.updateSgrFromEmitted(text);
         try expectOpensRestoreSgrState(reader.sgr);
         try expectStateReadsLog(&reader);
-        // What the transcript holds of the last restore before the flip.
+        // The log before the flip, line ends kept, as the retint reads it:
+        // a line end ends every span for the retint's close pairing.
         var before: [RestoreLog.max_bytes]u8 = undefined;
-        const restore_before = before[0..reader.restore_log.writeRestore(&before)];
+        const log_before = before[0..reader.restore_log.len];
+        @memcpy(log_before, reader.restore_log.bytes[0..reader.restore_log.len]);
         const collapsed = reader.restore_log.collapsed;
         shared_theme.activate(flip.to);
         try reader.retintForTheme(std.testing.allocator, flip.from, flip.to);
         var opens: [SgrState.max_opens_bytes]u8 = undefined;
         _ = try expectWholeOpensWithin(reader.sgr, &opens);
-        try expectRestoreDrawsRetint(&reader, if (collapsed) restore_before else text, flip.from, flip.to);
+        try expectRestoreDrawsRetint(&reader, if (collapsed) log_before else text, flip.from, flip.to);
     }
 }
 
@@ -5312,9 +5765,10 @@ fn expectStateReadsLog(reader: *const AssistantPacer) !void {
 /// and the pacer writes no restore, leaves the state that
 /// `theme_retint.rewrite` of `text` leaves, both read under the active theme
 /// (`tests/tla/assistant_stream/RestoreReplay.tla` `RestoreMatchesRetint`).
-/// For a log that collapsed before the flip, `text` is its last restore,
-/// which the transcript holds and retints: the rest of the span draws what
-/// that retint draws.
+/// `text` is the shown text, which the transcript retints, so a log that
+/// lost part of it fails here. For a log that collapsed before the flip,
+/// whose restore stands for the text before it, `text` is the log before
+/// the flip, line ends kept, as `retintForTheme` reads it.
 fn expectRestoreDrawsRetint(reader: *const AssistantPacer, text: []const u8, from: shared_theme.Theme, to: shared_theme.Theme) !void {
     const alloc = std.testing.allocator;
     var buf: [RestoreLog.max_bytes]u8 = undefined;

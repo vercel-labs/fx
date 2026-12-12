@@ -1,7 +1,7 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
-const link_rows = @import("../render_engine/link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
@@ -311,7 +311,11 @@ fn hardCutEnd(text: []const u8, prefix_len: usize) usize {
         index += display_width.displayUnitAt(text, index).byte_len;
     }
     var end = sequences_start orelse return prefix_len;
-    while (std.mem.startsWith(u8, text[end..prefix_len], osc8_close)) end += osc8_close.len;
+    while (end < prefix_len) {
+        const sequence_end = display_width.ansiSequenceEnd(text, end);
+        if (sequence_end <= end or sequence_end > prefix_len or !link_rows.isLinkClose(text[end..sequence_end])) break;
+        end = sequence_end;
+    }
     return end;
 }
 
@@ -763,6 +767,9 @@ fn collectLogicalLinesWithFirstPrefix(
             const used = if (line_has_tab) tabs.lineBytesFor(c.skip_bytes) else c.skip_bytes;
             try build_checkpoint.consume(checkpoint, @max(c.keep_bytes, used));
             if (c.keep_bytes == 0) {
+                // An indentation wider than the row draws no row, but a link
+                // it opens or closes still counts.
+                try followLink(alloc, row_text[0..c.skip_bytes], &active_hyperlink, &opener_copy);
                 remaining = remaining[used..];
                 continue;
             }
@@ -900,7 +907,7 @@ test "current presentation removes the card background and accents only the rail
     const card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(card);
 
-    try std.testing.expect(std.mem.startsWith(u8, card, "\x1b[38;5;255m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
     try std.testing.expect(std.mem.endsWith(u8, card, "\x1b[0m\n"));
     try std.testing.expect(std.mem.find(u8, card, "\x1b[48;") == null);
     try std.testing.expect(std.mem.find(u8, card, "\x1b[K") == null);
@@ -915,8 +922,8 @@ test "current presentation uses a connected rail on every prompt row" {
     defer alloc.free(card);
 
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;255m┃\x1b[0m \x1b[1mline one\x1b[0m\n" ++
-            "\x1b[38;5;255m┃\x1b[0m \x1b[1mline two\x1b[0m\n",
+        shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mline one\x1b[0m\n" ++
+            shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mline two\x1b[0m\n",
         card,
     );
     try std.testing.expect(std.mem.find(u8, card, "❯") == null);
@@ -929,12 +936,12 @@ test "current presentation uses a theme-aware prompt rail" {
     setStyle(false, null);
     const dark_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(dark_card);
-    try std.testing.expect(std.mem.startsWith(u8, dark_card, "\x1b[38;5;255m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, dark_card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 
     setStyle(true, null);
     const light_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(light_card);
-    try std.testing.expect(std.mem.startsWith(u8, light_card, "\x1b[38;5;235m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, light_card, shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 }
 
 test "current presentation restores bold prompt text after skill tokens" {
@@ -957,7 +964,7 @@ test "current presentation restores bold prompt text after skill tokens" {
     );
     defer alloc.free(card);
 
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[1m now") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[1m now") != null);
     try std.testing.expect(std.mem.endsWith(u8, card, "\x1b[0m\n"));
 }
 
@@ -983,7 +990,7 @@ test "a prompt's control bytes show as escapes and never reach the terminal" {
     try std.testing.expect(std.mem.find(u8, card, "\x1b[31m") == null);
     try std.testing.expect(std.mem.find(u8, card, "\xc2\x9b") == null);
     try std.testing.expect(std.mem.find(u8, card, "task \\x1b]2;pwned\\x07 ") != null);
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[1m \\x1b[31mred\\u{009b}2J") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[1m \\x1b[31mred\\u{009b}2J") != null);
     try std.testing.expect(std.mem.find(u8, card, "line two") != null);
     try std.testing.expectEqual(@as(usize, 2), countRows(card));
 }
@@ -1423,7 +1430,7 @@ test "the message background starts off and a card draws its rail only" {
     const cols: u16 = 20;
     const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, cols, &.{});
     defer alloc.free(card);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m \x1b[1mhello\x1b[0m\n", card);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectUnfilledRow(&grid, 1);
@@ -1437,7 +1444,7 @@ test "with the message background on, the fill starts in the column after the ra
     const cols: u16 = 20;
     const card = try buildUserPromptCard(alloc, "hello", &.{}, cols);
     defer alloc.free(card);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectFilledCardRow(&grid, 1, .{ .indexed = 255 }, dark_fill_256);
@@ -1702,6 +1709,12 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
     // opens no link only to close it.
     const linked = opener ++ "abcd" ++ osc8_close;
     try std.testing.expectEqual(WrapCut{ .keep_bytes = linked.len, .skip_bytes = linked.len }, wrapCut(linked ++ accent ++ "efgh", 4));
+    // From #5491's deep review (FXC-3834): so does a close that ends in BEL
+    // or has parameters, which the cut left to the next row.
+    inline for (.{ "\x1b]8;;\x07", "\x1b]8;id=k1;" ++ osc8_terminator }) |close| {
+        const closed = opener ++ "abcd" ++ close;
+        try std.testing.expectEqual(WrapCut{ .keep_bytes = closed.len, .skip_bytes = closed.len }, wrapCut(closed ++ accent ++ "efgh", 4));
+    }
     // A zero-width mark after the sequences marks the character before them,
     // so they stay on the row.
     const marked = "abcd\x1b[1m\u{0301}";
@@ -2405,8 +2418,8 @@ test "a theme change never tears the fill of a card built on another thread" {
     };
 
     const rows = [_][]const u8{
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[32X\x1b[0m\n",
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[32X\x1b[0m\n",
+        shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[32X\x1b[0m\n",
+        shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[32X\x1b[0m\n",
     };
     var torn: usize = 0;
     for (0..20_000) |_| {
@@ -2434,7 +2447,7 @@ test "user card fill continues after a skill name" {
     const cols: u16 = 30;
     const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, cols, &tokens);
     defer alloc.free(card);
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[48;5;236m\x1b[1m now") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[48;5;236m\x1b[1m now") != null);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectFilledCardRow(&grid, 1, .{ .indexed = 255 }, dark_fill_256);

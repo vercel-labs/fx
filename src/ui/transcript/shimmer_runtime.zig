@@ -64,7 +64,7 @@ const ActivityLabelPreview = struct {
 
 fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const row = activityRowLabel(label);
-    if (display_width.visibleWidthIgnoringAnsi(row) <= cols) {
+    if (fitsColumns(row, cols)) {
         if (!link_rows.rowTextLeavesOut(row)) return .{ .bytes = row };
         // A close with no link open closes nothing, and a link that opens
         // after the row's last cell, such as right before the line break
@@ -124,11 +124,12 @@ fn appendSgrs(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u
     }
 }
 
-/// The columns of the widest character in `text`, outside its sequences.
+/// The columns of the widest character in `text`, outside its sequences. It
+/// stops at the first character as wide as any can be.
 fn widestUnitWidth(text: []const u8) usize {
     var widest: usize = 0;
     var index: usize = 0;
-    while (index < text.len) {
+    while (index < text.len and widest < display_width.max_cell_width) {
         if (text[index] == 0x1b) {
             index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
             continue;
@@ -138,6 +139,24 @@ fn widestUnitWidth(text: []const u8) usize {
         index += @max(unit.byte_len, 1);
     }
     return widest;
+}
+
+/// Whether `width` columns of `cols` leave room for the widest character of
+/// `row`, at least one column. That character's width decides it only when
+/// fewer columns are left than the widest any can be, so it reads `row`
+/// only then.
+fn leavesRoomForWidest(row: []const u8, width: usize, cols: usize) bool {
+    if (width + display_width.max_cell_width <= cols) return true;
+    if (width + 1 > cols) return false;
+    return width + widestUnitWidth(row) <= cols;
+}
+
+/// Whether `row` fits in `cols` columns. It reads `row` only up to its first
+/// character past `cols` columns, so a long label costs a frame no more than
+/// a short one (FXC-3984). At no columns, only a row that draws no cell fits.
+fn fitsColumns(row: []const u8, cols: u16) bool {
+    if (cols == 0) return firstUnitWidth(row) == 0;
+    return display_width.prefixByWidthIgnoringAnsi(row, cols).len == row.len;
 }
 
 /// The columns of the first character of `text` that draws a cell, after
@@ -257,8 +276,9 @@ const StaticLabelRows = struct {
     count: u16 = 0,
 
     /// Whether `row` is wider than `cols`, so it wraps, or is cut in one row.
+    /// It reads `row` only up to its first character past `cols` columns.
     fn wraps(row: []const u8, cols: u16) bool {
-        return cols > 0 and display_width.visibleWidthIgnoringAnsi(row) > cols;
+        return cols > 0 and !fitsColumns(row, cols);
     }
 
     fn init(row: []const u8, cols: u16, max_rows: u16) StaticLabelRows {
@@ -267,15 +287,23 @@ const StaticLabelRows = struct {
         // for the label's widest character; at narrower widths the label
         // wraps as plain text, with no indent once even one column would
         // leave no room.
-        const room = @max(widestUnitWidth(row), 1);
         var prefix_end = display_width.statusPrefixEnd(row);
-        if (display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]) + room > cols) prefix_end = 0;
-        const prefix_width = display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]);
+        var prefix_width = display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]);
+        if (!leavesRoomForWidest(row, prefix_width, cols)) {
+            prefix_end = 0;
+            prefix_width = 0;
+        }
+        // The indent under a kept marker takes the marker's columns, which
+        // the check above found room beside, so only a one-column indent
+        // needs a check of its own (FXC-3984).
+        const continuation_indent_width: usize = if (prefix_width > 0)
+            prefix_width
+        else if (leavesRoomForWidest(row, 1, cols)) 1 else 0;
         return .{
             .row = row,
             .prefix = row[0..prefix_end],
             .prefix_width = prefix_width,
-            .continuation_indent_width = if (@max(prefix_width, 1) + room <= cols) @max(prefix_width, 1) else 0,
+            .continuation_indent_width = continuation_indent_width,
             .cols = cols,
             .max_rows = max_rows,
             .remaining = row[prefix_end..],
@@ -1114,6 +1142,79 @@ test "the activity band holds as many rows as a static status label paints, at e
     };
 }
 
+// From #5520's gate (FXC-3826): the band count measured the whole label, and
+// read it again for its widest character, on every frame, so a label of 3 KB
+// took about 3 times as long to count as before #5520.
+test "the activity band count of a long label reads only the rows the band holds" {
+    const alloc = std.testing.allocator;
+    const Case = struct { lead: []const u8, cols: []const u16 };
+    for ([_]Case{
+        .{ .lead = "", .cols = &.{ 20, 40 } },
+        // From #5559's gate (FXC-3863): with one column left after the
+        // marker, the label's widest character decides whether the marker
+        // hangs, so the count reads the label up to its first character as
+        // wide as any can be, here the one right after the marker.
+        .{ .lead = "\u{65e5} ", .cols = &.{3} },
+    }) |case| {
+        var reads: [2]usize = undefined;
+        for ([_]usize{ 60, 600 }, 0..) |words, index| {
+            var label: std.ArrayList(u8) = .empty;
+            defer label.deinit(alloc);
+            try label.appendSlice(alloc, "\u{26a0} ");
+            try label.appendSlice(alloc, case.lead);
+            for (0..words) |_| try label.appendSlice(alloc, "word ");
+            const before = display_width.unitReadsForTest();
+            for (case.cols) |cols| try std.testing.expectEqual(@as(u16, 3), staticActivityLabelRows(label.items, cols, 3));
+            reads[index] = display_width.unitReadsForTest() - before;
+        }
+        errdefer std.debug.print("columns {any}: {d} reads for 60 words, {d} for 600\n", .{ case.cols, reads[0], reads[1] });
+        try std.testing.expectEqual(reads[0], reads[1]);
+    }
+}
+
+// From #5559's deep review (FXC-3984): a one-row activity label measured its
+// whole text on every frame to learn whether it fits, so a long label took
+// longer to draw than a short one.
+test "a one-row activity label reads its text only up to the columns of its row" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{2022} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const before = display_width.unitReadsForTest();
+        const preview = try previewActivityRowLabel(alloc, label.items, 40);
+        defer preview.deinit(alloc);
+        reads[index] = display_width.unitReadsForTest() - before;
+        try std.testing.expect(std.mem.endsWith(u8, preview.bytes, omissionMarker(40)));
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    try std.testing.expectEqual(reads[0], reads[1]);
+}
+
+// From #5559's deep review (FXC-3984): with one column left after the marker,
+// the wrap read the label for its widest character to keep the marker, and
+// then read it again to keep the indent under it, which takes the same room.
+test "a static label with one column left after its marker reads the label once for its widest character" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    const counts = [_]usize{ 60, 600 };
+    for (counts, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{26a0} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const before = display_width.unitReadsForTest();
+        const rows = StaticLabelRows.init(label.items, 3, 3);
+        reads[index] = display_width.unitReadsForTest() - before;
+        try std.testing.expectEqual(@as(usize, 2), rows.continuation_indent_width);
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    // No character of the label is wide, so the check reads each one: once.
+    try std.testing.expectEqual("word ".len * (counts[1] - counts[0]), reads[1] - reads[0]);
+}
+
 const LeftOn = enum { link, link_and_styles };
 
 // Found with FXC-3797: the band gave a label that is wider than its rows
@@ -1126,6 +1227,9 @@ test "a static status label wider than its rows only by the spaces at its end dr
         .{ .label = "\u{26a0} Error ", .cols = 7, .max_rows = 1, .want = "\u{26a0} Error" },
         .{ .label = "\u{26a0} Error \u{0301}", .cols = 7, .max_rows = 1, .want = "\u{26a0} Error" },
         .{ .label = "\u{26a0} aaaa bbbbb  ", .cols = 7, .max_rows = 2, .want = "\u{26a0} aaaa\n  bbbbb" },
+        // `wrapStaticActivityRow` in `tests/e2e/tmux-helpers.test.ts` checks
+        // this label too.
+        .{ .label = "\u{26a0} aaaa bbbbb ccccc  ", .cols = 7, .max_rows = 3, .want = "\u{26a0} aaaa\n  bbbbb\n  ccccc" },
         // One more character that draws still takes the cut.
         .{ .label = "\u{26a0} Error x", .cols = 7, .max_rows = 1, .want = "\u{26a0} Er..." },
         .{ .label = "\u{26a0} aaaa bbbbb x", .cols = 7, .max_rows = 2, .want = "\u{26a0} aaaa\n  bb..." },
@@ -1139,7 +1243,8 @@ test "a static status label wider than its rows only by the spaces at its end dr
 
 /// Feeds `bytes`, rows that end with a line feed, into a grid of `cols`,
 /// and then a `Z` at the start of the next row, and checks that the `Z`
-/// takes no link from them, and with `.link_and_styles` no style either.
+/// takes no link from them, and with `.link_and_styles` no style either. A
+/// failed check prints nothing, as its own test expects it to fail.
 fn expectNothingLeftOn(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, check: LeftOn) !void {
     const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
     defer alloc.free(fed);
@@ -1149,8 +1254,8 @@ fn expectNothingLeftOn(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, c
     try grid.feed(fed);
     try grid.feed("\r\nZ");
     const cell = grid.cellAt(rows, 1).?;
-    try std.testing.expectEqual(@as(u21, 'Z'), cell.codepoint);
-    try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+    try std.testing.expect(cell.codepoint == 'Z');
+    try std.testing.expect(cell.style.hyperlink_id == 0);
     if (check == .link_and_styles) try std.testing.expect(cell.style.eql(.{}));
 }
 
@@ -1195,12 +1300,57 @@ test "an activity label ends the styles it ends and closes its link on its last 
     };
 }
 
+// From #5520's gate (FXC-3826): a label that opens a link at its end, with no
+// cell after the opener, wrote the opener and then a close, a link with no
+// cell in it. No row writes an opener after its last cell
+// (`link_rows.appendRowText`), so such a label writes neither.
+test "an activity label that ends in a link opener writes neither the opener nor a close" {
+    const alloc = std.testing.allocator;
+    const openers = [_][]const u8{ "\x1b]8;;https://a.example\x1b\\", "\x1b]8;;https://a.example\x07", "\x1b]8;id=k1;https://a.example\x1b\\" };
+    const heads = [_][]const u8{ "abc", "abc def ghi", "\u{25cf} Waiting abc", "\x1b[1mab\x1b[22mc", "\u{65e5}\u{672c}" };
+    for (heads) |head| for (openers) |opener| for (1..25) |cols_usize| {
+        const label = try std.mem.concat(alloc, u8, &.{ head, opener });
+        defer alloc.free(label);
+        const cols: u16 = @intCast(cols_usize);
+        for ([_]u16{ 1, 3, 16 }) |max_rows| for ([_]bool{ false, true }) |keeps_end| {
+            const wrapped = try wrappedStaticActivityLabel(alloc, label, cols, max_rows, keeps_end);
+            defer wrapped.deinit(alloc);
+            errdefer std.debug.print("label {f} at {d} columns, {d} rows, keeps end {}: {f}\n", .{
+                std.zig.fmtString(label), cols, max_rows, keeps_end, std.zig.fmtString(wrapped.bytes),
+            });
+            try expectNoLinkInLabel(alloc, wrapped.bytes, cols);
+        };
+        const preview = try activityRowPreview(alloc, label, cols);
+        defer preview.deinit(alloc);
+        errdefer std.debug.print("preview of {f} at {d} columns: {f}\n", .{ std.zig.fmtString(label), cols, std.zig.fmtString(preview.bytes) });
+        try expectNoLinkInLabel(alloc, preview.bytes, cols);
+    };
+}
+
+/// Checks that `bytes`, a label's rows, write no OSC 8 sequence, and that in
+/// the terminal no cell of theirs, nor one written after them, is in a link.
+fn expectNoLinkInLabel(alloc: std.mem.Allocator, bytes: []const u8, cols: u16) !void {
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b]8;") == null);
+    const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
+    defer alloc.free(fed);
+    const rows: u16 = @intCast(std.mem.count(u8, bytes, "\n") + 2);
+    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer grid.deinit();
+    try grid.feed(fed);
+    try grid.feed("\r\nZ");
+    var row: u16 = 1;
+    while (row <= rows) : (row += 1) {
+        var col: u16 = 1;
+        while (col <= cols) : (col += 1) try std.testing.expectEqual(@as(u32, 0), grid.cellAt(row, col).?.style.hyperlink_id);
+    }
+}
+
 test "expectNothingLeftOn fails for a style or a link left on" {
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://a.example\x1b\\";
     try expectNothingLeftOn(alloc, "ab\x1b[1mc\x1b[22m", 4, .link_and_styles);
     try expectNothingLeftOn(alloc, "ab\x1b[1mc", 4, .link);
-    try std.testing.expectError(error.TestExpectedEqual, expectNothingLeftOn(alloc, "ab" ++ link ++ "c", 4, .link));
+    try std.testing.expectError(error.TestUnexpectedResult, expectNothingLeftOn(alloc, "ab" ++ link ++ "c", 4, .link));
     for ([_][]const u8{ "ab\x1b[1mc", "ab\x1b[4mc" }) |bytes| {
         errdefer std.debug.print("bytes {f}\n", .{std.zig.fmtString(bytes)});
         try std.testing.expectError(error.TestUnexpectedResult, expectNothingLeftOn(alloc, bytes, 4, .link_and_styles));

@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -1876,6 +1876,85 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expectOrderedMarkersWithoutBlankHole(scrollback, markers);
       const grid = await waitForSettledFooter(session);
       expect(findFooterBlocks(grid)).toHaveLength(1);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    LARGE_SKILL_TIMEOUT,
+  );
+
+  // From #5572's deep review (FXC-3994): the wrap's tests read its bytes, so
+  // this one reads what tmux draws. tmux joins a zero-width character to the
+  // cell before it, so one that a break leaves alone shows on the gutter, or
+  // on a row of only blanks.
+  test(
+    "a reply's zero-width characters at its breaks show on no gutter and on no row of their own after a resize",
+    async () => {
+      const root = realpathSync(
+        mkdtempSync(join(tmpdir(), "fx-resize-zero-width-")),
+      );
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const response = [
+        "abc \u200b def \u0301 ghi",
+        "ab \u0301 c",
+        "  \u0301def",
+        "  \u200b   abcdef",
+        "See[^1]",
+        "[^1]: \u200b  abc",
+        "ZERO_WIDTH_DONE",
+      ].join("\n\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(response)]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-zero-width-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "frame_schedule,frame_diff,frame_commit,scroll,resize",
+          NO_COLOR: "1",
+        },
+        width: 80,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+        minimumHistoryLines: MINIMUM_RESIZE_HISTORY_LINES,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("show the zero-width breaks");
+      await waitForLiveScrollbackText(session, "ZERO_WIDTH_DONE", 30_000);
+
+      const mark = /[\u0300-\u036f\u200b-\u200d]/;
+      for (const width of [5, 4, 3]) {
+        const beforeResize = readTraceLines(tracePath).length - 1;
+        await session.resizeWindow(width, 30, 500);
+        await waitForCommittedTraceAttempt(
+          tracePath,
+          beforeResize,
+          (candidate) => attemptHasReason(candidate, "resize"),
+        );
+        const rows = (await session.captureFullScrollback()).split("\n");
+        // The gutter is two columns at these widths. A mark on a space of the
+        // line's own, after it, marks that space and stays.
+        const onGutter = rows.filter((row) => /^ {0,2}[\u0300-\u036f\u200b-\u200d]/.test(row));
+        const ofMarks = rows.filter(
+          (row) => mark.test(row) && row.replace(/[\s\u0300-\u036f\u200b-\u200d]/g, "") === "",
+        );
+        expect({ width, onGutter, ofMarks }).toEqual({ width, onGutter: [], ofMarks: [] });
+      }
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },
@@ -5174,8 +5253,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const lightReplayStart = stdoutAfterLightTheme.lastIndexOf("\x1b[3J");
       expect(lightReplayStart).toBeGreaterThanOrEqual(0);
       const lightReplayAndTail = stdoutAfterLightTheme.slice(lightReplayStart);
-      expect(lightReplayAndTail).toContain(`\x1b[38;5;235m${inlineMarker}`);
-      expect(lightReplayAndTail).not.toContain(`\x1b[38;5;255m${inlineMarker}`);
+      // A builtin slot can draw its color with leading zeros, so that each
+      // slot has bytes of its own.
+      expect(lightReplayAndTail).toMatch(new RegExp(`\x1b\\[38;5;0*235m${inlineMarker}`));
+      expect(lightReplayAndTail).not.toMatch(new RegExp(`\x1b\\[38;5;0*255m${inlineMarker}`));
       const resetCountAfter = countOccurrences(
         Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",
@@ -5924,6 +6005,32 @@ describe.skipIf(SKIP)("tui: a terminal larger than fx draws", () => {
       await active.sendText("fg");
       await waitForTraceAfter(active, root.tracePath, resumed, COMMITTED_FRAME, "a frame after the resume");
       await active.waitForText("draft-across-stop", TIMEOUT);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
+  );
+
+  // From #5419's review: a tape of a session resized while fx was stopped
+  // replayed the frames after `fg` at the old size.
+  test(
+    "fx continued after Ctrl+Z in a terminal resized while it was stopped records the new size on its tape",
+    async () => {
+      const base = pastCapRoot("resume-tape");
+      const tapePath = join(dirname(base.tracePath), "resume.fxtape");
+      const root = { ...base, env: { ...base.env, FX_RECORD: tapePath } };
+      const active = await launchUnderJobControl(root);
+      const tty = paneTtyOf(active);
+      await active.sendKeys("C-z");
+      await active.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+      setTtySize(tty, 100, 40);
+      const resumed = traceLength(root.tracePath);
+      await active.sendText("fg");
+      await waitForTraceAfter(active, root.tracePath, resumed, COMMITTED_FRAME, "a frame after the resume");
+      const sizes = (await readWholeTape(tapePath, TIMEOUT))
+        .filter((frame) => frame.kind === 3)
+        .map((frame) => [frame.payload.readUInt16LE(0), frame.payload.readUInt16LE(2)]);
+      expect(sizes.at(-1)).toEqual([100, 40]);
       expect(readFileSync(root.stderrPath, "utf8")).toBe("");
       expect(root.crashReport()).toBe(false);
     },

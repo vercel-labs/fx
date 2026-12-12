@@ -27,6 +27,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1610,24 +1611,24 @@ pub fn Runtime(comptime App: type) type {
         fn noteSwitchDroppedPrompts(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
-            forgetSwitchInputIds(agent);
+            forgetSwitchInputIds(app, agent);
             notice.back = root.recorded;
             notice.unsaved = root.unrecorded;
             writePromptsNotice(app, notice);
         }
 
         /// The input ids a switch kept for a withdrawal it did not need, which it then forgets.
-        fn forgetSwitchInputIds(agent: *AppAgent) void {
+        fn forgetSwitchInputIds(app: *App, agent: *AppAgent) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids"))
             {
                 return;
             }
-            agent.session_persistence.switch_recorded_input_ids.clearAndFree(std.heap.c_allocator);
+            agent.session_persistence.switch_recorded_input_ids.clearAndFree(app.alloc);
             agent.session_persistence.switch_recorded_session = .{};
         }
 
-        /// Where a switch that failed left the person, relative to the session whose log holds the recorded
+        /// Where a switch that failed left the person, relative to the saved session it began in, whose log holds the recorded
         /// prompts it cleared from the queue, and how many of them it withdrew there.
         const FailedSwitchInputs = struct {
             /// The person is still in that session. Otherwise the switch closed it, and its log keeps the
@@ -1640,7 +1641,7 @@ pub fn Runtime(comptime App: type) type {
         /// holds their ids, so a later reopen does not give them back, but only while the person is still in
         /// that session: a switch that closed it, or opened another, leaves them pending there and writes
         /// nothing into another session's log. Forgets the ids either way.
-        fn settleFailedSwitchInputs(agent: *AppAgent) FailedSwitchInputs {
+        fn settleFailedSwitchInputs(app: *App, agent: *AppAgent) FailedSwitchInputs {
             if (comptime !runtime_profile.allows(App, .durable_sessions) or
                 !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids") or
@@ -1649,8 +1650,8 @@ pub fn Runtime(comptime App: type) type {
                 return .{ .stayed = true };
             }
             const persistence = &agent.session_persistence;
-            defer forgetSwitchInputIds(agent);
-            // No recorded prompt, so nothing to withdraw and no log that keeps one.
+            defer forgetSwitchInputIds(app, agent);
+            // The switch began in no saved session, so it closed none.
             if (!persistence.switch_recorded_session.kept()) return .{ .stayed = true };
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer persistence.write_mutex.unlock(io_mod.getIo());
@@ -1696,7 +1697,7 @@ pub fn Runtime(comptime App: type) type {
         fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
-            const settled = settleFailedSwitchInputs(agent);
+            const settled = settleFailedSwitchInputs(app, agent);
             if (settled.stayed) {
                 const withdrawn = @min(settled.withdrawn, root.recorded);
                 notice.here = root.recorded - withdrawn;
@@ -1740,7 +1741,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn tracePromptsNoticeLost(notice: PromptsNotice, err: anyerror) void {
-            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} back_queued={d} gone_queued={d} unsaved_queued={d} subagent_queued={d} queued={d} err={s}", .{ notice.unsent, notice.back, notice.gone, notice.unsaved, notice.subagent, notice.dropped, @errorName(err) });
+            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} back_queued={d} here_queued={d} gone_queued={d} unsaved_queued={d} subagent_queued={d} queued={d} err={s}", .{ notice.unsent, notice.back, notice.here, notice.gone, notice.unsaved, notice.subagent, notice.dropped, @errorName(err) });
         }
 
         fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !@import("app_agents_runtime.zig").SwitchStop {
@@ -1833,6 +1834,11 @@ pub fn Runtime(comptime App: type) type {
             background_policy: BackgroundSessionPolicy,
             preserve_scrollback: bool,
         ) !void {
+            // No queued prompt starts from the cancel below until the worker is idle, so the count, the ids, and
+            // the cleared queue in `beginLiveSessionCancellation` are all of the same prompts. `/new` holds it
+            // already; `/resume` and `/fork` take it here.
+            const took_hold = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
+            defer if (took_hold) agent.worker.releaseSessionTransitionHold();
             if (preserve_scrollback) {
                 agent.worker.requestCancel();
             } else {
@@ -1845,32 +1851,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn beginLiveSessionCancellation(app: *App, agent: *AppAgent) void {
             agent.worker.requestCancel();
-            // Counted before the queue is cleared below: the prompts the session log keeps come back with the
-            // session, and the rest are dropped for good. Added, since a second begin finds the queue empty.
-            if (comptime agents.hasAgentField(App, "session_persistence") and
-                @hasField(@TypeOf(agent.session_persistence), "switch_unsaved_queued_prompts") and
-                @hasDecl(@TypeOf(agent.worker), "countPendingUserPrompts"))
-            {
-                const queued = agent.worker.countPendingUserPrompts();
-                if (comptime runtime_profile.allows(App, .durable_sessions) and
-                    @hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts"))
-                {
-                    agent.session_persistence.switch_kept_queued_prompts += queued.recorded;
-                    agent.session_persistence.switch_unsaved_queued_prompts += queued.unrecorded;
-                    // Their ids, and the session whose log holds them, for the withdrawal a switch that fails
-                    // needs. Without the ids such a prompt stays in the log, and the notice says it comes back.
-                    if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids")) {
-                        if (queued.recorded > 0) {
-                            if (agent.session_persistence.v2) |v2| agent.session_persistence.switch_recorded_session.keep(v2.id());
-                        }
-                        agent.worker.appendPendingRecordedInputIds(std.heap.c_allocator, &agent.session_persistence.switch_recorded_input_ids) catch |err| {
-                            debug_trace.logf("session", "event=switch_input_ids_unkept err={s}", .{@errorName(err)});
-                        };
-                    }
-                } else {
-                    agent.session_persistence.switch_unsaved_queued_prompts += queued.total();
-                }
-            }
+            countSwitchRootQueued(app, agent);
             if (comptime agents.hasAgentField(App, "session_persistence") and
                 @hasField(@TypeOf(agent.session_persistence), "switch_deferred_save_failure"))
             {
@@ -1902,6 +1883,37 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Counts the root agent's queued prompts before a switch clears the queue: the prompts the session log
+        /// keeps come back with the session, and the rest are dropped for good. Added, since a second begin
+        /// finds the queue empty. The caller holds the session transition, so no counted prompt starts.
+        fn countSwitchRootQueued(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_unsaved_queued_prompts") or
+                !@hasDecl(@TypeOf(agent.worker), "countPendingUserPrompts"))
+            {
+                return;
+            }
+            const persistence = &agent.session_persistence;
+            const queued = agent.worker.countPendingUserPrompts();
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts"))
+            {
+                persistence.switch_unsaved_queued_prompts += queued.total();
+                return;
+            }
+            persistence.switch_kept_queued_prompts += queued.recorded;
+            persistence.switch_unsaved_queued_prompts += queued.unrecorded;
+            if (comptime !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids")) return;
+            // The saved session the switch began in, so a switch that fails after it closed that session says so
+            // even when no prompt has a record there, and the recorded prompts' ids, for the withdrawal a switch
+            // that fails while the person is still in it writes. Without the ids such a prompt stays in the log,
+            // and the notice says it comes back.
+            if (persistence.v2) |v2| persistence.switch_recorded_session.keep(v2.id());
+            agent.worker.appendPendingRecordedInputIds(app.alloc, &persistence.switch_recorded_input_ids) catch |err| {
+                debug_trace.logf("session", "event=switch_input_ids_unkept err={s}", .{@errorName(err)});
+            };
+        }
+
         fn retireLiveSessionCompaction(agent: *AppAgent) void {
             // Called after the worker is idle, before installing the next session.
             const observed = agent.worker.compactionActivitySnapshot();
@@ -1926,7 +1938,14 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
-                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
+                // The handoff's frame keeps the terminal's background while a
+                // read of it waits to ask, as every frame does
+                // (`tests/tla/theme/ThemeReads.tla` FrameBg).
+                const keep_terminal_background = if (comptime @hasDecl(App, "keepsTerminalBackground"))
+                    app.keepsTerminalBackground()
+                else
+                    false;
+                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics, keep_terminal_background);
                 beginLiveSessionCancellation(app, agent);
             }
             // The switch goes ahead now: a `/model <name>` still waiting for
@@ -3060,6 +3079,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (resumeHandoffPending(app)) return;
+            // While a key field takes keys, its line holds the composer:
+            // prompts added to it would end the field mid-key and leave with
+            // the line. They wait in the log until the field closes.
+            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return;
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
@@ -7550,7 +7573,10 @@ pub fn Runtime(comptime App: type) type {
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
                     const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
-                    if (app.user_hooks) |*rt| rt.endSession(v2.id(), if (exiting) "exit" else "other");
+                    if (app.user_hooks) |*rt| {
+                        const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+                        rt.endSession(v2.id(), if (exiting) "exit" else "other", mode.label());
+                    }
                 }
             }
         }
@@ -10658,6 +10684,7 @@ test "a resume shows each saved fx mcp call row right after its shell call's row
 }
 
 test "a resumed MCP call names the server and tool its session recorded, and a failed one keeps its reason" {
+    const shared_theme = @import("../shared/theme.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10719,7 +10746,7 @@ test "a resumed MCP call names the server and tool its session recorded, and a f
         else => {},
     };
     errdefer std.debug.print("lines:\n{s}\n", .{lines.items});
-    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m \x1b[38;5;245mMy_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
+    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "My_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
     try std.testing.expect(std.mem.find(u8, lines.items, "Team notes to echo · safety caution") != null);
     try std.testing.expect(std.mem.find(u8, lines.items, "mcp_") == null);
 
@@ -18241,6 +18268,59 @@ fn countTranscriptSaveFailureNotices(shell: *const transcript_runtime.Transcript
     return count;
 }
 
+test "/resume and /fork hold the session transition from their cancel on, so no queued prompt they count starts" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+    const c_alloc = std.heap.c_allocator;
+    try app.agent().worker.admitInteractivePrompt(c_alloc, .{
+        .turn_id = 10,
+        .author = .user,
+        .prompt = try c_alloc.dupe(u8, "queued"),
+        .images = &.{},
+        .model = try c_alloc.dupe(u8, "test-model"),
+        .api_key = try c_alloc.dupe(u8, "test-key"),
+        .permission_mode = .auto,
+        .history = try c_alloc.alloc(types.HistoryTurn, 0),
+        .grants = try c_alloc.alloc(types.PermissionGrant, 0),
+    });
+    // A worker the switch's cancel wakes starts its next queued prompt unless a stop or the transition holds it.
+    const Seen = struct {
+        var held_at_cancel: ?bool = null;
+        fn observe(worker: *worker_runtime.WorkerRuntime) void {
+            held_at_cancel = worker.session_transition_held or worker.worker_stop_requested;
+        }
+    };
+    Seen.held_at_cancel = null;
+    app.agent().worker.test_cancel_observer = Seen.observe;
+
+    // `/resume` and `/fork` both begin with this step.
+    try Runtime(SwitchSaveNoticeApp).prepareLiveSessionResume(&app, app.agent());
+
+    try std.testing.expectEqual(@as(?bool, true), Seen.held_at_cancel);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
+    // The open session's log recorded it, so the switch counted it as one that comes back, with its id.
+    try std.testing.expectEqual(@as(usize, 1), app.agent().session_persistence.switch_kept_queued_prompts);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().session_persistence.switch_recorded_input_ids.items.len);
+    // The hold ends with the step that took it.
+    try std.testing.expect(!app.agent().worker.session_transition_held);
+    Runtime(SwitchSaveNoticeApp).noteSwitchDroppedPrompts(&app, app.agent());
+}
+
 test "session switch keeps deferred save-failure notice on screen once after clear" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -18732,20 +18812,46 @@ fn QueuedNoticeApp(comptime profile: runtime_profile.Profile) type {
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         notices: std.ArrayList([]u8) = .empty,
+        fail_notices: bool = false,
 
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
 
         pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            if (self.fail_notices) return error.InjectedNoticeFailure;
             try self.notices.append(std.testing.allocator, try std.testing.allocator.dupe(u8, notice.body));
         }
     };
 }
 
+test "a prompts notice that cannot be written traces every group, the ones that come back with this session too" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "notice.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "session");
+
+    const App = QueuedNoticeApp(runtime_profile.native);
+    var app: App = .{ .fail_notices = true };
+    Runtime(App).writePromptsNotice(&app, .{ .unsent = 1, .here = 2, .gone = 3 });
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "unstarted prompt notice dropped kind=semantic_notice size=1 prompts=1 back_queued=0 here_queued=2 gone_queued=3 unsaved_queued=0 subagent_queued=0 queued=0 err=InjectedNoticeFailure") != null);
+}
+
 /// Queues a prompt the session log keeps and one it does not, runs the switch's cancellation, which clears the
 /// queue, then ends the switch as it opened a session or as it failed, and checks its one notice.
-fn expectSwitchQueuedNotice(comptime profile: runtime_profile.Profile, comptime failed: bool, expected: []const u8) !void {
+fn expectSwitchQueuedNotice(comptime profile: runtime_profile.Profile, expected: []const u8) !void {
     const App = QueuedNoticeApp(profile);
     const alloc = std.heap.c_allocator;
     var app: App = .{};
@@ -18772,7 +18878,7 @@ fn expectSwitchQueuedNotice(comptime profile: runtime_profile.Profile, comptime 
 
     Runtime(App).beginLiveSessionCancellation(&app, app.agent());
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
-    if (failed) Runtime(App).noteSwitchLosses(&app, app.agent()) else Runtime(App).noteSwitchDroppedPrompts(&app, app.agent());
+    Runtime(App).noteSwitchDroppedPrompts(&app, app.agent());
 
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
     try std.testing.expectEqualStrings(expected, app.notices.items[0]);
@@ -18781,9 +18887,9 @@ fn expectSwitchQueuedNotice(comptime profile: runtime_profile.Profile, comptime 
 }
 
 test "a switch promises back only the queued prompts its session log keeps, and on a host with no saved sessions none" {
-    try expectSwitchQueuedNotice(runtime_profile.native, false, "1 queued prompt was not sent. It comes back when you reopen the session you left. 1 more queued prompt was not sent. It was not saved, so it cannot come back.");
+    try expectSwitchQueuedNotice(runtime_profile.native, "1 queued prompt was not sent. It comes back when you reopen the session you left. 1 more queued prompt was not sent. It was not saved, so it cannot come back.");
     // As fx-term.wasm, which keeps no session.
-    try expectSwitchQueuedNotice(runtime_profile.wasm, false, "2 queued prompts were not sent. They were not saved, so they cannot come back.");
+    try expectSwitchQueuedNotice(runtime_profile.wasm, "2 queued prompts were not sent. They were not saved, so they cannot come back.");
 }
 
 /// Opens a real session for `app`, records two accepted inputs, queues them in the root agent's worker as the
@@ -18982,7 +19088,7 @@ test "a switch that fails before it left the session and cannot withdraw the pro
     const sid = try alloc.dupe(u8, v2.id());
     defer alloc.free(sid);
     // As when appendPendingRecordedInputIds fails: its catch keeps no ids, so no withdrawal can be written.
-    app.agent().session_persistence.switch_recorded_input_ids.clearAndFree(std.heap.c_allocator);
+    app.agent().session_persistence.switch_recorded_input_ids.clearAndFree(app.alloc);
     // The switch fails in stopSubagentsForSwitch, before it closed this session: the person stays here.
     Runtime(TestApp).noteSwitchLosses(&app, app.agent());
     try std.testing.expectEqualStrings(sid, app.agent().session_persistence.v2.?.id());
