@@ -8395,9 +8395,28 @@ fn appendPermissionFeedbackAfterToolResult(
         const event = worker_runtime.WorkerEvent{
             .append_user_feedback = try std.heap.c_allocator.dupe(u8, text),
         };
-        errdefer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        // push_event takes the event, so it frees the text when it fails.
         try deps.push_event(deps.ctx, event);
     }
+}
+
+test "a feedback event that push_event refuses is freed once" {
+    // From #5275's deep review: push_event frees the event when it fails,
+    // and an errdefer here freed it again.
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    fake.push_event_error = error.OutOfMemory;
+    const deps = fake.deps();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var batch: runtime_tool_batch.StepBatchState = .{};
+    // Text past the malloc caches, so the C allocator stops at a second free.
+    const feedback: [4096]u8 = @splat('x');
+    try std.testing.expectError(
+        error.OutOfMemory,
+        appendPermissionFeedbackAfterToolResult(&deps, arena_state.allocator(), &batch, "call_1", &.{&feedback}),
+    );
 }
 
 /// A model that takes effort changes as messages needs its listed efforts at
