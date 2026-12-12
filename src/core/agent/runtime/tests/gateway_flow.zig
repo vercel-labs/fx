@@ -3367,6 +3367,54 @@ test "processQueuedPrompt uses one available capability snapshot for compaction 
     try expectBodyContains(&gateway, 1, "\"maxOutputTokens\":16000");
 }
 
+test "a turn whose compaction cuts out the only text in another script does not hold its reply, through the turn loop" {
+    const alloc = std.testing.allocator;
+    const han = "中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文";
+    const old_assistant = try alloc.alloc(u8, han.len * 1_000);
+    defer alloc.free(old_assistant);
+    for (0..1_000) |i| @memcpy(old_assistant[i * han.len ..][0..han.len], han);
+    const old_user = try alloc.alloc(u8, 48_000);
+    defer alloc.free(old_user);
+    @memset(old_user, 'u');
+    var old_steps = [_]types.ToolExecutionStep{.{ .assistant = old_assistant }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = old_user },
+            .assistant = @constCast("old final reply"),
+            .execution = .{ .tool_steps = &old_steps },
+        } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("recent user") },
+            .assistant = @constCast("recent assistant in plain words"),
+        } },
+    };
+    for ([_]bool{ true, false }) |compacts| {
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = "test-model",
+            .capabilities = .{ .context_window = if (compacts) 32_000 else 1_000_000, .max_output_tokens = 16_000 },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .content = "The earlier assistant work is summarized." },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, if (compacts) &completions else completions[1..]);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.available_capability_overrides = &overrides;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("test-model");
+        job.prompt = @constCast("Please go on with the plain English summary of the work.");
+        job.history = &history;
+        runtime_orchestrator.test_last_language_hold = null;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, if (compacts) 2 else 1), gateway.request_models.items.len);
+        // Carried, the other script holds the reply; cut out, it does not.
+        try std.testing.expectEqual(@as(?bool, !compacts), runtime_orchestrator.test_last_language_hold);
+    }
+}
+
 test "processQueuedPrompt compacts with the selected working model" {
     const alloc = std.testing.allocator;
     const old_user = try alloc.alloc(u8, 48_000);

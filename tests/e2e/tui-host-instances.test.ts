@@ -273,6 +273,12 @@ function answered(body: string): boolean {
   return request.prompt?.at(-1)?.role === "tool";
 }
 
+/// True when the request's newest user message is a subagent's report, which
+/// starts a turn of its own once the parent saved the turn that sent the task.
+function reportTurn(body: string): boolean {
+  return (userTexts(body).at(-1) ?? "").startsWith("Subagent report (untrusted agent output, not user instructions):");
+}
+
 function call(id: string, tool: string, input: object): Response {
   return fakeGatewaySse([
     { type: "tool-call", toolCallId: id, toolName: tool, input },
@@ -1299,8 +1305,16 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   test(
     "a subagent started by a launched instance still gets no monitor tool",
     async () => {
-      const respond = (body: string): Response => {
-        if (!body.includes("LAUNCH_SUB_FROM_2") && body.includes("SUBAGENT_CHECK_MON")) return text("sub_ok", "SUBAGENT_CHECK_DONE");
+      // The helper's turn answers only once fx 2 has saved the turn that sent
+      // its task, so its report starts a turn of its own (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      const respond = async (body: string): Promise<Response> => {
+        if (!body.includes("LAUNCH_SUB_FROM_2") && body.includes("SUBAGENT_CHECK_MON")) {
+          // Only the helper's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          return refused ?? text("sub_ok", "SUBAGENT_CHECK_DONE");
+        }
+        if (reportTurn(body)) return text("p2_reported", "PARENT_2_REPORTED");
         if (body.includes("LAUNCH_SUB_FROM_2")) {
           return answered(body)
             ? text("p2_ok", "PARENT_2_DONE")
@@ -1312,12 +1326,17 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         instances: 2,
         settings: { experimental: { monitor: true } },
         env: { FX_PERMISSION_MODE: "full-access" },
-      }, async ({ session }) => {
+      }, async ({ home, session }) => {
+        hold = holdChildAnswer(home);
         await switchAgent(session, 2);
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        hold.mark();
         await session.sendText("LAUNCH_SUB_FROM_2");
         await session.waitForReplyAndTurnEnd("PARENT_2_DONE", 30_000);
-      });
+        // fx 2's turn can end before the helper sends its turn's request; its
+        // report's own turn shows that the helper's turn ran.
+        await session.waitForReplyAndTurnEnd("PARENT_2_REPORTED", 30_000);
+      }).finally(() => hold?.check());
       const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
       expect(subReq).toBeDefined();
       expect(toolNames(subReq!)).not.toContain("monitor");
@@ -1582,6 +1601,149 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     },
     TIMEOUT,
   );
+
+  for (const command of ["/close", "/new"] as const) {
+    test(
+      `${command} stops every subagent's worker before it waits for the first one's command, so a later subagent's queued prompt is never sent`,
+      async () => {
+        // Two subagents: alpha's command ignores SIGTERM, so stopping its commands waits until the stop kills it;
+        // beta has a prompt queued behind its own command. The test lets beta's command end once alpha got
+        // SIGTERM, which is when the stop waits for alpha. A worker the stop has not reached by then starts beta's
+        // queued prompt (R3.8). Alpha's command would run for 30 s, so it still runs when the command is typed on a
+        // slow runner.
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-stop-set-"));
+        const alphaStarted = join(markers, "alpha-started");
+        const alphaTerm = join(markers, "alpha-term");
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        let queuedSent = false;
+        const respond = (body: string) => {
+          const letter = letterOf(body);
+          if (letter === "Q") {
+            queuedSent = true;
+            return answerByLetter(body);
+          }
+          if (letter === "S") {
+            if (body.includes("hold_s")) return answerByLetter(body);
+            return shellRun("hold_s", `: > ${JSON.stringify(alphaStarted)}; trap ': > ${alphaTerm}' TERM; end=$(( $(date +%s) + 30 )); while [ $(date +%s) -lt $end ]; do sleep 0.05; done`);
+          }
+          if (letter === "T") {
+            if (body.includes("wait_t")) return answerByLetter(body);
+            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+          }
+          if (letter === "B") {
+            if (body.includes("start_beta")) return answerByLetter(body);
+            if (body.includes("start_alpha")) return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+            return call("start_alpha", "subagent", { request: { action: "message", agent: "alpha", message: "HOST_S alpha holds the stop" } });
+          }
+          return answerByLetter(body);
+        };
+        try {
+          await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ session }) => {
+            const root = command === "/close" ? "fx 2" : "main";
+            if (command === "/close") {
+              await session.sendText("/launch");
+              await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+              await session.waitForComposer(15_000);
+            }
+            await session.sendText("HOST_B start two subagents");
+            await session.waitForText("HOST_ANSWER_B", 30_000);
+            expect(await waitForCondition(() => existsSync(alphaStarted) && existsSync(betaStarted), 30_000)).toBe(true);
+
+            await showNamedAgent(session, "beta");
+            await session.waitForComposer(15_000);
+            session.sendLiteralImmediate("HOST_Q queued on beta");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane(
+              (pane) => pane.split("\n").some((line) => line.includes("HOST_Q queued on beta") && line.trimStart().startsWith("┋")),
+              15_000,
+            );
+            await showNamedAgent(session, root);
+            await session.waitForComposer(15_000);
+
+            await session.sendText(command);
+            expect(await waitForCondition(() => existsSync(alphaTerm), 30_000)).toBe(true);
+            writeFileSync(betaRelease, "go");
+            const notice = command === "/close" ? "1 queued prompt was not sent." : "1 queued subagent prompt was not sent.";
+            await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes(notice), 30_000);
+            const scrollback = await session.captureFullScrollback();
+            expect(scrollback.split(notice).length - 1).toBe(1);
+            expect(queuedSent).toBe(false);
+          });
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const command of ["/new", "/clear", "/reset"] as const) {
+    test(
+      `${command} holds every subagent's next turn while it waits for main's own command, so a subagent's queued prompt is never sent`,
+      async () => {
+        // Main runs a command that ignores SIGTERM, so the switch waits for main's turn until it kills the command.
+        // Beta has a prompt queued behind its own command, which the test ends once main got SIGTERM: beta's turn
+        // then ends in that wait, and a subagent the switch has not held starts its queued prompt (R3.8). Main's
+        // command would run for 30 s, so it still runs when the command is typed on a slow runner.
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-switch-wait-"));
+        const mainStarted = join(markers, "main-started");
+        const mainTerm = join(markers, "main-term");
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        let queuedSent = false;
+        const respond = (body: string) => {
+          const letter = letterOf(body);
+          if (letter === "Q") {
+            queuedSent = true;
+            return answerByLetter(body);
+          }
+          if (letter === "T") {
+            if (body.includes("wait_t")) return answerByLetter(body);
+            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+          }
+          if (letter === "B") {
+            if (body.includes("hold_main")) return answerByLetter(body);
+            if (body.includes("start_beta")) {
+              return shellRun("hold_main", `: > ${JSON.stringify(mainStarted)}; trap ': > ${mainTerm}' TERM; end=$(( $(date +%s) + 30 )); while [ $(date +%s) -lt $end ]; do sleep 0.05; done`);
+            }
+            return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+          }
+          return answerByLetter(body);
+        };
+        try {
+          await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ session }) => {
+            await session.sendText("HOST_B start beta, then hold");
+            expect(await waitForCondition(() => existsSync(mainStarted) && existsSync(betaStarted), 30_000)).toBe(true);
+
+            await showNamedAgent(session, "beta");
+            await session.waitForComposer(15_000);
+            session.sendLiteralImmediate("HOST_Q queued on beta");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane(
+              (pane) => pane.split("\n").some((line) => line.includes("HOST_Q queued on beta") && line.trimStart().startsWith("┋")),
+              15_000,
+            );
+            await showNamedAgent(session, "main");
+            await session.waitForComposer(15_000);
+
+            // `/resume` and `/fork` wait until main's turn ends, so only the commands that cancel it reach the switch now.
+            await session.sendText(command);
+            expect(await waitForCondition(() => existsSync(mainTerm), 30_000)).toBe(true);
+            writeFileSync(betaRelease, "go");
+            const notice = "1 queued subagent prompt was not sent.";
+            await session.waitForPane((pane) => pane.includes(notice), 30_000);
+            const scrollback = await session.captureFullScrollback();
+            expect(scrollback.split(notice).length - 1).toBe(1);
+            expect(queuedSent).toBe(false);
+          });
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "/close on an instance with a running subagent stops the instance's worker before it waits for the subagent, so its queued prompt is never sent",
@@ -2996,12 +3158,14 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const request = { action: "message", agent: "helper", message: "TREE_TASK make the marker" };
       // The helper answers only once fx 2 has saved the turn that sent its
       // message, so its report starts the next turn instead of joining that
-      // one before its receipt (FXC-3806).
+      // one before its receipt (FXC-3806). The hold is checked even when the
+      // run fails, so a failed hold names itself, not the pane timeout it
+      // leads to (FXC-3832).
       let hold: ReturnType<typeof holdChildAnswer> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body);
         // The subagent's report starts the instance's next turn.
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("tree_main_reported", "TREE_MAIN_REPORTED");
         }
         if (texts.join("\n").includes("TREE_TASK")) {
@@ -3030,8 +3194,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // authority rather than none.
         await session.waitForText("TREE_MAIN_REPORTED", 45_000);
         expect(existsSync(join(workspace, "tree-marker"))).toBe(true);
-      });
-      hold?.check();
+      }).finally(() => hold?.check());
       const child = bodies.filter((body) => userTexts(body).join("\n").includes("TREE_TASK"));
       expect(child.length).toBeGreaterThan(0);
       expect(toolNames(child[0])).toContain("shell");
@@ -3048,7 +3211,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       let reportTurns = 0;
       const respond = (body: string): Response | Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           reportTurns += 1;
           return text("close_reported", "CLOSE_MAIN_REPORTED");
         }
@@ -3116,7 +3279,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const releases: Array<() => void> = [];
       const respond = (body: string): Response | Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("switch_reported", "SWITCH_MAIN_REPORTED");
         }
         // The subagent's request waits until the test ends.
@@ -3174,12 +3337,19 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-restore-tree-")));
-      const respond = (body: string) => {
+      // The keeper's turn answers only once fx 2 has saved the turn that sent
+      // its task, so its report starts a turn of its own.
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      const respond = async (body: string): Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("keep_reported", "KEEP_MAIN_REPORTED");
         }
-        if (texts.join("\n").includes("KEEP_TASK")) return text("keep_child", "KEEP_CHILD_DONE");
+        if (texts.join("\n").includes("KEEP_TASK")) {
+          // Only the keeper's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          return refused ?? text("keep_child", "KEEP_CHILD_DONE");
+        }
         if (texts.at(-1)?.includes("KEEP_USER")) {
           if (answered(body)) return text("keep_final", "KEEP_MAIN_FINAL");
           return call("keep_sub", "subagent", { request: { action: "message", agent: "keeper", message: "KEEP_TASK note it" } });
@@ -3188,18 +3358,24 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       };
       try {
         await withHost(respond, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+          hold = holdChildAnswer(home);
           await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("HOST_A saved");
-          await session.waitForText("HOST_ANSWER_A", 30_000);
+          // fx 1's turn must be saved before the mark, since the hold counts
+          // every root session's turns.
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await switchAgent(session, "next");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
+          hold.mark();
           await session.sendText("KEEP_USER start a keeper");
           await session.waitForReplyAndTurnEnd("KEEP_MAIN_REPORTED", 45_000);
+          // The report came in a turn of its own, after fx 2's reply.
+          expect(await session.capturePane()).toContain("KEEP_MAIN_FINAL");
           await session.sendText("/exit");
           await session.waitForSessionEnd(15_000);
-        });
+        }).finally(() => hold?.check());
         const group = hostRecords(home).find((ids) => ids.length === 2);
         expect(group).toBeDefined();
 
@@ -3272,13 +3448,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForComposer(15_000);
         hold.mark();
         await session.sendText("TREE_USER_BUILDER start a builder");
-        await session.waitForText("TREE_BUILDER_FINAL", 45_000);
+        await session.waitForReplyAndTurnEnd("TREE_BUILDER_FINAL", 45_000);
         // Main answers as soon as its call returns, which can be before the
         // builder's own request is out.
         const deadline = Date.now() + 15_000;
         while (!builderAsked && Date.now() < deadline) await Bun.sleep(25);
-      });
-      hold?.check();
+      }).finally(() => hold?.check());
       const holding = (marker: string) => bodies.filter((body) => userTexts(body).join("\n").includes(marker));
       // fx 2 runs in its profile, without the shell.
       const instance = holding("TREE_USER_PLAIN").filter((body) => !userTexts(body).join("\n").includes("TREE_PLAIN_TASK"));
@@ -3302,12 +3477,19 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a subagent whose profile lists a tool placed behind toolbox keeps toolbox to reach it",
     async () => {
       let childAsked = false;
-      const bodies = await withHost((body) => {
+      // The finder's turn answers only once main has saved the turn that sent
+      // its task, so its report cannot join that turn (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
         if (texts.includes("TREE_FINDER_TASK")) {
           // The child's title request carries its task too, before or after
           // its model request; only a request with tools is the child's turn.
-          if (toolNames(body).length > 0) childAsked = true;
+          if (toolNames(body).length > 0) {
+            childAsked = true;
+            const refused = await hold?.wait();
+            if (refused) return refused;
+          }
           return text("finder_done", "TREE_FINDER_DONE");
         }
         const last = userTexts(body).at(-1) ?? "";
@@ -3318,11 +3500,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         return answerByLetter(body);
       }, { args: "--tool-placement glob_files=toolbox", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
         writeProfile(home, "finder", { description: "Finds files", tools: ["glob_files"] });
+        hold = holdChildAnswer(home);
+        hold.mark();
         await session.sendText("TREE_USER_FINDER start a finder");
-        await session.waitForText("TREE_FINDER_FINAL", 45_000);
+        await session.waitForReplyAndTurnEnd("TREE_FINDER_FINAL", 45_000);
         const deadline = Date.now() + 15_000;
         while (!childAsked && Date.now() < deadline) await Bun.sleep(25);
-      });
+      }).finally(() => hold?.check());
       // The child is shown what its run was admitted with: glob_files sits
       // behind toolbox for this run, so it keeps toolbox to run it. Its
       // title request carries the task too, but no tools.
@@ -3398,9 +3582,17 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "a launched instance's subagent asks on that instance's screen, not the first's",
     async () => {
-      await withHost((body) => {
+      // The writer's first turn answers only once fx 2 has saved the turn
+      // that sent its task, so its report starts a turn of its own (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
-        if (texts.includes("TREE_READY") && !texts.includes("TREE_LEND_TASK")) return text("lend_ready", "TREE_CHILD_READY");
+        if (texts.includes("TREE_READY") && !texts.includes("TREE_LEND_TASK")) {
+          // Only the writer's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          return refused ?? text("lend_ready", "TREE_CHILD_READY");
+        }
+        if (reportTurn(body)) return text("lend_main_reported", "TREE_LEND_MAIN_REPORTED");
         if (texts.includes("TREE_LEND_TASK")) {
           if (answered(body)) return text("lend_child_done", "TREE_LEND_CHILD_DONE");
           return call("lend_write", "write_file", { path: "lent.txt", content: "TREE_LENT\n" });
@@ -3416,6 +3608,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
+        hold = holdChildAnswer(home);
+        hold.mark();
         await session.sendText("TREE_LEND_USER write the file");
         // The writer's turn is the person's, typed on its own screen; its
         // approval is then lent to the launched instance's screen.
@@ -3437,9 +3631,11 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await switchAgent(session, 2);
         await session.waitForPane((pane) => pane.includes("TREE_LEND_USER") && pane.includes("Subagent writer needs permission"), 15_000);
         await session.sendKeys("1");
-        await session.waitForText("TREE_LEND_MAIN_DONE", 30_000);
+        // fx 2's reply is already on screen before the approval, so the test
+        // waits for the write the approval lets through.
+        await waitUntil("the subagent's write", () => existsSync(join(workspace, "lent.txt")), 30_000, session);
         expect(readFileSync(join(workspace, "lent.txt"), "utf8")).toBe("TREE_LENT\n");
-      });
+      }).finally(() => hold?.check());
     },
     TIMEOUT,
   );
@@ -4659,17 +4855,27 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "the agent list puts each instance's subagents under it and opens on the agent on screen",
     async () => {
-      await withHost((body) => {
+      // The helper's turn answers only once fx 1 has saved the turn that sent
+      // its task, so its report starts a turn of its own (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
-        if (texts.includes("LIST_TASK")) return text("list_child", "LIST_CHILD_DONE");
+        if (reportTurn(body)) return text("list_main_reported", "LIST_MAIN_REPORTED");
+        if (texts.includes("LIST_TASK")) {
+          // Only the helper's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          return refused ?? text("list_child", "LIST_CHILD_DONE");
+        }
         if (texts.includes("LIST_USER")) {
           if (answered(body)) return text("list_main_final", "LIST_MAIN_FINAL");
           return call("list_sub", "subagent", { request: { action: "message", agent: "helper", message: "LIST_TASK look" } });
         }
         return answerByLetter(body);
-      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
+        hold = holdChildAnswer(home);
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await session.waitForComposer(15_000);
+        hold.mark();
         await session.sendText("LIST_USER start a helper");
         await session.waitForReplyAndTurnEnd("LIST_MAIN_FINAL", 30_000);
         await session.waitForComposer(15_000);
@@ -4688,7 +4894,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         ]);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("helper \u00b7 "), 15_000);
-      });
+      }).finally(() => hold?.check());
     },
     TIMEOUT,
   );

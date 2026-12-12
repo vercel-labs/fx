@@ -9,6 +9,7 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.test_ci_modules import ci_runs_module
 from scripts.tests.workflow_text import comment_out, has_line, top_level_block
 
 
@@ -495,7 +496,7 @@ class CiDevGateTests(unittest.TestCase):
         self.assertIn("!inputs.dev_gate", cancel)
 
     def test_unit_job_runs_this_test(self) -> None:
-        self.assertTrue("scripts.tests.test_dev_release" in self.workflow, "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_dev_release"), "ci.yml must run this test")
 
 
 class DevReleaseStepTests(unittest.TestCase):
