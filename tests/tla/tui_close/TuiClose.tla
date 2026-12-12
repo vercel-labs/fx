@@ -1109,7 +1109,9 @@ ChildrenStopped == (phase = "ended" /\ (exitOn \/ inExit)) => kids # "running"
 LastWords == (phase = "ended" /\ exitOn /\ inExit) => said = "full"
 
 \* The stopping line is never written after the last words, and no end
-\* leaves it on the screen.
+\* leaves it on the screen. The line needs no width here: fx writes only a
+\* form narrower than the terminal, or none, so it never wraps, and one
+\* erase of its row always clears it (`ui_render.stoppingLineForm`).
 LineClean == /\ line # "late"
              /\ (phase = "ended" => line # "shown")
 =============================================================================

@@ -1817,6 +1817,36 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// The stopping line's short form, which a pane narrower than the full line gets (`ui_render.stopping_line_forms`).
+const STOPPING_LINE_SHORT = "Stopping fx";
+
+for (const width of [20, 30, 35]) {
+  test.skipIf(!tmuxAvailable())(
+    `in a pane ${width} columns wide the stopping line never wraps, and nothing of it stays after the exit`,
+    async () => {
+      const run = await startExitShell(true);
+      await run.session.resizeWindow(width, 40);
+      await run.session.sendText("/quit");
+      await run.session.waitForText(STOPPING_LINE_SHORT, TIMEOUT);
+      // The line fits one row: the short form alone, and no part of the full line on any row.
+      const rows = (await run.session.capturePane()).split("\n");
+      const lineRows = rows.filter((row) => row.includes(STOPPING_LINE_SHORT));
+      expect(lineRows.map((row) => row.trim())).toEqual([STOPPING_LINE_SHORT]);
+      expect(rows.filter((row) => /ctrl\+c to|waiting/.test(row))).toEqual([]);
+      await expectShellPromptBack(run.session, `after the slow /quit at ${width} columns`);
+      // A wide pane again, so tmux joins the rows the resume line wrapped into, and keeps any row the line left.
+      await run.session.resizeWindow(120, 40);
+      const scrollback = await scrollbackAfterExit(run, `after the resize back from ${width} columns`);
+      expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
+      expect(scrollback).not.toContain("Stopping fx");
+      expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
+      expect(readFileSync(run.tracePath, "utf8")).toContain("event=exit_stopping_line_shown");
+      expect(readFileSync(run.stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
+    },
+    TEST_TIMEOUT,
+  );
+}
+
 for (const cut of ["a third Ctrl+C", "SIGTERM"] as const) {
   test.skipIf(!tmuxAvailable())(
     `${cut} while the stopping line shows cuts the exit: the line is gone, the terminal is cooked, and the resume line shows once`,
