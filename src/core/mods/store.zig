@@ -1494,11 +1494,11 @@ pub const testing_cancel = if (builtin.is_test) struct {
     const Answer = enum { pass, cancel, fail };
 
     fn answer(call: Call, path: []const u8) Answer {
-        if (!plan.canceled and call == plan.cancel and std.mem.indexOf(u8, path, plan.cancel_path) != null) {
+        if (!plan.canceled and call == plan.cancel and std.mem.find(u8, path, plan.cancel_path) != null) {
             plan.canceled = true;
             return .cancel;
         }
-        if (!plan.failed and plan.fail == call and std.mem.indexOf(u8, path, plan.fail_path) != null) {
+        if (!plan.failed and plan.fail == call and std.mem.find(u8, path, plan.fail_path) != null) {
             plan.failed = true;
             return .fail;
         }
