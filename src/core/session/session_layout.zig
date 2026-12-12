@@ -18,8 +18,11 @@ pub fn sessionDirPath(alloc: Allocator, sessions_dir: []const u8, session_id: []
 /// so every scan of the v1 folder skips it and no v1 path reaches it.
 pub const sessions_v2_dir = "v2";
 
+/// The longest session id, in bytes.
+pub const max_session_id_bytes = 255;
+
 pub fn validateSessionId(session_id: []const u8) !void {
-    if (session_id.len == 0 or session_id.len > 255 or
+    if (session_id.len == 0 or session_id.len > max_session_id_bytes or
         std.mem.eql(u8, session_id, ".") or std.mem.eql(u8, session_id, "..") or
         std.ascii.eqlIgnoreCase(session_id, sessions_v2_dir))
     {

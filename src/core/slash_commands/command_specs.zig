@@ -4,6 +4,13 @@ const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
 const mod_registry = @import("../mods/registry.zig");
 
+/// The release that stops taking the older spellings that still work with a
+/// warning: `toolbox` and `direct` for `tool_placement` values typed on the
+/// command line, in `--tool-placement`, `fx config set`, and `fx ask
+/// --config`. A settings file keeps them forever (RULES.md R3.5).
+/// `scripts/check_cli_shape.py` fails once fx's version reaches it.
+pub const old_spelling_removal = "0.0.24";
+
 const Allocator = std.mem.Allocator;
 
 pub const TopLevelKind = enum {
@@ -82,6 +89,7 @@ pub const SlashKind = enum {
     workspace,
     shell,
     sandbox,
+    monitor,
     version,
 };
 
@@ -895,6 +903,7 @@ pub const SlashRegistry = struct {
     blob: []const u8 = "",
     commands: []const PackedSlashSpec = &.{},
     exclude_mods: bool = false,
+    hide_monitor: bool = false,
     /// Argument completions the app supplies at run time, one group per
     /// command, such as `/mcp`'s and `/launch`'s. An empty group is unused.
     argument_groups: [max_argument_groups][]const mod_registry.ArgumentCompletion = @splat(&.{}),
@@ -939,8 +948,21 @@ pub const SlashRegistry = struct {
         return copy;
     }
 
+    pub fn withoutMonitorInMenu(self: SlashRegistry) SlashRegistry {
+        var copy = self;
+        copy.hide_monitor = true;
+        return copy;
+    }
+
     pub fn skips(self: SlashRegistry, spec: PackedSlashSpec) bool {
         return self.exclude_mods and spec.kind == .mods;
+    }
+
+    /// Commands omitted from discovery (`/help`, slash menu, completion) while
+    /// still remaining routable when typed directly (such as `/monitor` when
+    /// `experimental.monitor` is off, which prints the enable hint).
+    pub fn hidesFromMenu(self: SlashRegistry, spec: PackedSlashSpec) bool {
+        return self.skips(spec) or (self.hide_monitor and spec.kind == .monitor);
     }
 
     pub fn commandText(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
@@ -1319,7 +1341,7 @@ const HelpCatalogMatches = struct {
 
     pub fn matchAt(self: HelpCatalogMatches, position: usize) ?fuzzy_match.Match {
         const spec = self.registry.commands[position % self.registry.commands.len];
-        if (self.registry.skips(spec)) return null;
+        if (self.registry.hidesFromMenu(spec)) return null;
         const category = help_categories[position / self.registry.commands.len];
         if (spec.presentation_category != category) return null;
         if (self.category) |shown| {
@@ -1367,7 +1389,7 @@ pub fn topLevelUsage(registry: TopLevelRegistry, kind: TopLevelKind) []const u8 
 pub fn firstSlashCompletion(registry: SlashRegistry, prefix: []const u8) ?[]const u8 {
     if (prefix.len == 0 or prefix[0] != '/') return null;
     for (registry.commands) |spec| {
-        if (registry.skips(spec)) continue;
+        if (registry.hidesFromMenu(spec)) continue;
         if (spec.help_entry.isNull()) continue;
         const command = registry.commandText(spec);
         if (std.mem.startsWith(u8, command, prefix) and command.len > prefix.len) {
@@ -1419,7 +1441,7 @@ const SlashCommandMatches = struct {
 
     pub fn matchAt(self: SlashCommandMatches, position: usize) ?fuzzy_match.Match {
         const spec = self.registry.commands[position];
-        if (self.registry.skips(spec)) return null;
+        if (self.registry.hidesFromMenu(spec)) return null;
         if (spec.help_entry.isNull()) return null;
         var buf: [completion_field_limit]fuzzy_match.Field = undefined;
         return fuzzy_match.match(self.prefix, completionFields(self.registry, spec, &buf));
@@ -1574,7 +1596,7 @@ pub fn slashCompletionHasArgs(registry: SlashRegistry, command: []const u8) bool
     if (std.mem.eql(u8, command, "/workspace add") or
         std.mem.eql(u8, command, "/workspace remove")) return true;
     for (registry.commands) |spec| {
-        if (registry.skips(spec)) continue;
+        if (registry.hidesFromMenu(spec)) continue;
         if (std.mem.eql(u8, registry.commandText(spec), command)) return spec.has_args;
         var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
         while (aliases.next()) |alias| {
@@ -2194,7 +2216,7 @@ fn renderSlashEntries(alloc: Allocator, registry: SlashRegistry, welcome_only: b
 
     var first = true;
     for (registry.commands) |spec| {
-        if (registry.skips(spec)) continue;
+        if (registry.hidesFromMenu(spec)) continue;
         if (welcome_only) {
             if (!spec.show_in_welcome) continue;
             if (!first) try out.writer.writeAll("  ");
@@ -2794,11 +2816,28 @@ test "/theme completes the app's theme list with its descriptions" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 46), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
     try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
     try std.testing.expectEqualStrings("/paste", registry.commandText(helpCatalogSpecAt(registry, "clipboard", 0).?.*));
+}
+
+test "withoutMonitorInMenu hides /monitor from /help and completion while still routing /monitor" {
+    const full = testSlashRegistry();
+    const hidden = full.withoutMonitorInMenu();
+
+    try std.testing.expectEqual(@as(usize, 1), helpCatalogCount(full, "monitor"));
+    try std.testing.expectEqual(@as(usize, 0), helpCatalogCount(hidden, "monitor"));
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(hidden, "/mon"));
+    try std.testing.expect(firstSlashCompletion(hidden, "/mon") == null);
+    try std.testing.expect(!slashCompletionHasArgs(hidden, "/monitor"));
+
+    // Direct typing still matches so /monitor can print the enable hint.
+    const exact = hidden.matchExact("/monitor") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.monitor, exact.command.kind);
+    try std.testing.expect(matchedSlashPrefix(hidden, "/monitor stop mon-1", .monitor) != null);
 }
 
 test "a help menu move starts from the rows a short terminal draws" {
@@ -3121,7 +3160,8 @@ test "slash completion labels strip argument prefixes" {
 }
 
 test "slash completion descriptions follow completion matches" {
-    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/mo"));
+    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(testSlashRegistry(), "/mo"));
+    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry().withoutMonitorInMenu(), "/mo"));
     try std.testing.expectEqualStrings("/model", nthSlashCompletion(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("choose what model and reasoning effort to use", nthSlashCompletionDescription(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("start a fresh conversation while keeping managed processes", nthSlashCompletionDescription(testSlashRegistry(), "/cl", 0).?);

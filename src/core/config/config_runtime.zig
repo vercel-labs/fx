@@ -5,6 +5,7 @@ const auto_compact_percent = @import("auto_compact_percent.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -272,6 +273,9 @@ pub const ConfigDiagnosticCause = enum {
     retired_skill_match_fuzzy,
     invalid_context_limits,
     invalid_tool_placement,
+    /// The profile keeps a `tool_placement` value in an older word, such as
+    /// `toolbox`. fx reads it as the new word forever; `message` is the note.
+    older_tool_placement_words,
     invalid_shortcuts,
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
@@ -299,6 +303,41 @@ pub const ConfigDiagnostic = struct {
 
     pub fn reportAtStartup(self: ConfigDiagnostic) bool {
         return self.cause != .legacy_workspace_preferences and self.note() == null;
+    }
+
+    /// Whether startup ignores the whole settings file for this cause.
+    pub fn ignoresFile(self: ConfigDiagnostic) bool {
+        return switch (self.cause) {
+            .malformed_settings,
+            .settings_too_large,
+            .durable_path_unsafe,
+            .private_state_permissions_unsupported,
+            .invalid_model_id,
+            .retired_skill_match_fuzzy,
+            .invalid_context_limits,
+            .invalid_tool_placement,
+            .invalid_skill_symlink_authorities,
+            => true,
+            .invalid_additional_directories,
+            .invalid_shortcuts,
+            .older_tool_placement_words,
+            .ignored_project_user_only_setting,
+            .legacy_workspace_preferences,
+            .manual_backup_available,
+            .private_state_permissions_tightened,
+            .reserved_provider_id,
+            .mod_provider_problem,
+            .unsupported_proxy,
+            .refused_gateway_base_url,
+            .invalid_ultrafast_mode_override,
+            .invalid_provider_order_override,
+            .invalid_provider_strict_override,
+            .invalid_review_model_override,
+            .invalid_permission_mode_override,
+            .invalid_max_agent_steps_override,
+            .invalid_auto_compact_percent_override,
+            => false,
+        };
     }
 
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
@@ -342,39 +381,69 @@ fn refusedCause(override: types.RefusedEnvOverride) ConfigDiagnosticCause {
     };
 }
 
-pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
-    if (diagnostic.cause == .reserved_provider_id) {
-        if (diagnostic.setting_key) |warning| try writer.print("; {s}", .{warning});
-        return;
+/// The settings file a diagnostic of `layer` is about, as a person writes it.
+pub fn diagnosticFile(layer: ConfigLayer) []const u8 {
+    return switch (layer) {
+        .user => profile_paths.displayText("~/.fx/settings.json"),
+        .project => ".fx.json",
+    };
+}
+
+/// One line that says in words what is wrong, and with which file or
+/// variable, as every surface shows a configuration problem.
+pub fn writeDiagnosticLine(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
+    if (diagnostic.refusedEnvOverride()) |override| {
+        return writer.print("{s} has a value fx can't use; it accepts {s}", .{ override.variable(), override.accepts() });
     }
-    if (diagnostic.setting_key) |key| try writer.print("; key={s}", .{key});
-    if (diagnostic.recovery_path) |path| try writer.print("; recovery={s}", .{path});
-    if (diagnostic.message) |msg| try writer.print("; {s}", .{msg});
-    if (diagnostic.cause == .retired_skill_match_fuzzy) {
-        try writer.writeAll("; remove skill_match_fuzzy; skills now load only through explicit invocation or toolbox open");
-    }
-    if (diagnostic.cause == .invalid_context_limits) {
-        try writer.writeAll("; context_limits keys must be documented limit names with a non-negative integer or \"off\" value");
-    }
-    if (diagnostic.cause == .invalid_tool_placement) {
-        try writer.writeAll("; tool_placement keys must be built-in tools that can move (" ++ tool_placement.movable_list ++ ") with the value \"toolbox\" or \"direct\"");
-    }
-    if (diagnostic.cause == .invalid_shortcuts) {
-        try writer.print("; the shortcuts map is ignored; other settings still load; bind each key to a command or a model preset (see fx config schema); at most {d} shortcuts", .{shortcut_rules.max_entries});
-    }
-    if (diagnostic.cause == .invalid_additional_directories) {
-        try writer.print(
-            "; additional_directories must be an array of at most {d} unique absolute directory paths for the current primary workspace",
+    const file = diagnosticFile(diagnostic.layer);
+    try writer.print("{s}{s}: ", .{ file, if (diagnostic.ignoresFile()) " is ignored" else "" });
+    try writeDiagnosticProblem(writer, diagnostic);
+}
+
+fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
+    const key = text_utils.terminalSafe(diagnostic.setting_key orelse "");
+    switch (diagnostic.cause) {
+        .malformed_settings => try writer.writeAll("fx can't read it as settings"),
+        .settings_too_large => try writer.writeAll("it is too large to read"),
+        .durable_path_unsafe => try writer.writeAll("it is not a regular file"),
+        .private_state_permissions_unsupported => try writer.writeAll("fx can't keep it private to you on this file system"),
+        .private_state_permissions_tightened => try writer.writeAll(profile_paths.displayText("other users could write to ~/.fx, so fx took that access away")),
+        .invalid_model_id => try writer.writeAll("its model is not a model id fx can use"),
+        .ignored_project_user_only_setting => try writer.print("{f} is ignored, since only {s} can set it", .{ key, diagnosticFile(.user) }),
+        .legacy_workspace_preferences => try writer.writeAll("some preferences are under workspaces, where fx no longer reads them"),
+        .manual_backup_available => try writer.print("a backup you can restore is at {f}", .{text_utils.terminalSafe(diagnostic.recovery_path orelse "")}),
+        .retired_skill_match_fuzzy => try writer.writeAll("it sets skill_match_fuzzy, which fx no longer reads; remove it, since fx now loads a skill only when it is asked for by name"),
+        .invalid_context_limits => try writer.writeAll("each context_limits key must be one of " ++ context_limits.name_list ++ ", with a whole number of bytes or \"off\""),
+        .invalid_tool_placement => try writer.writeAll("each tool_placement key must be a built-in tool that can move (" ++ tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\""),
+        // Its message is the startup note, which says the same with the file's name.
+        .older_tool_placement_words => return writeOlderToolPlacementProblem(writer, key),
+        .invalid_shortcuts => {
+            try writer.writeAll("the shortcuts map is ignored, and other settings still load; ");
+            // The key names the problem, unless it names only the map.
+            if (diagnostic.setting_key) |problem| if (!std.mem.eql(u8, problem, "shortcuts")) try writer.print("{f}; ", .{key});
+            try writer.print("bind each key to a command or a model preset (see fx config schema), at most {d} shortcuts", .{shortcut_rules.max_entries});
+        },
+        .invalid_additional_directories => try writer.print(
+            "additional_directories is ignored: it must be a list of at most {d} different absolute folder paths for this workspace",
             .{workspace_access.max_additional_directories},
-        );
-    }
-    if (diagnostic.cause == .invalid_skill_symlink_authorities) {
-        try writer.print(
-            "; skill_symlink_authorities must be an array of at most {d} absolute directory paths without .. components",
+        ),
+        .invalid_skill_symlink_authorities => try writer.print(
+            "skill_symlink_authorities must be a list of at most {d} absolute folder paths with no .. parts",
             .{max_skill_symlink_authorities},
-        );
+        ),
+        .reserved_provider_id => try writer.print("{f}", .{key}),
+        // Their message is the whole problem.
+        .mod_provider_problem, .unsupported_proxy, .refused_gateway_base_url => return writer.writeAll(diagnostic.message orelse ""),
+        .invalid_ultrafast_mode_override,
+        .invalid_provider_order_override,
+        .invalid_provider_strict_override,
+        .invalid_review_model_override,
+        .invalid_permission_mode_override,
+        .invalid_max_agent_steps_override,
+        .invalid_auto_compact_percent_override,
+        => try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()),
     }
-    if (diagnostic.refusedEnvOverride()) |override| try writer.print("; {s}", .{override.rule()});
+    if (diagnostic.message) |message| try writer.print("; {s}", .{message});
 }
 
 /// Upper bound on profile `skill_symlink_authorities` entries.
@@ -548,6 +617,14 @@ fn resolve_provider_selection(settings: *Settings, default_provider: DefaultProv
 }
 
 /// Reads profile-global and enabled-mod connection definitions. Caller owns the registry.
+/// The profile `settings.json` as it is on disk, or null when there is none.
+/// The caller owns the bytes.
+pub fn readProfileSettings(alloc: Allocator) !?[]u8 {
+    var paths = try discoverPaths(alloc, ".");
+    defer paths.deinit(alloc);
+    return readOptionalUserSettingsFile(alloc, paths);
+}
+
 pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
     var paths = try discoverPaths(alloc, ".");
     defer paths.deinit(alloc);
@@ -624,7 +701,7 @@ fn mergeProfileAndModProviders(
                 fresh_arena = null;
             }
             if (diagnostics) |diag_list| {
-                try appendModDiagnostic(alloc, diag_list, try alloc.print("mods folder could not be read: {s}.", .{@errorName(err)}));
+                try appendModDiagnostic(alloc, diag_list, try alloc.print("mods folder could not be read: {f}.", .{error_words.of(err)}));
             }
             return settings_reg;
         },
@@ -1244,6 +1321,8 @@ pub fn loadMergedSettingsDetailedFor(
         }
     }
 
+    if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &diagnostics, parsed.value, workspace_root);
+
     if (comptime !build_options.libfx) {
         const mods_root = if (home_dir) |home| try profile_paths.modsDir(alloc, home) else null;
         defer if (mods_root) |path| alloc.free(path);
@@ -1651,6 +1730,48 @@ fn mergeDetailedSettingsLayer(
             .cause = diagnosticCauseForParseError(err),
         });
     }
+}
+
+/// One note for the profile's `tool_placement` values in an older word, at
+/// its top level and in this folder's entry, unless startup ignores the file
+/// and says why.
+fn appendOlderToolPlacementNote(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    root: std.json.Value,
+    workspace_root: []const u8,
+) Allocator.Error!void {
+    for (diagnostics.items) |diagnostic| {
+        if (diagnostic.layer == .user and diagnostic.ignoresFile()) return;
+    }
+    var entries: tool_placement.OlderEntries = .{};
+    if (root.object.get("tool_placement")) |value| entries.collect(value, false);
+    if (root.object.get("workspaces")) |workspaces| if (workspaces == .object) {
+        if (workspaces.object.get(workspace_root)) |folder| if (folder == .object) {
+            if (folder.object.get("tool_placement")) |value| entries.collect(value, true);
+        };
+    };
+    if (entries.len == 0) return;
+    const listed = try alloc.print("{f}", .{&entries});
+    errdefer alloc.free(listed);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    errdefer note.deinit();
+    note.writer.print("In {s}, ", .{diagnosticFile(.user)}) catch return error.OutOfMemory;
+    writeOlderToolPlacementProblem(&note.writer, text_utils.terminalSafe(listed)) catch return error.OutOfMemory;
+    const message = try note.toOwnedSlice();
+    errdefer alloc.free(message);
+    try diagnostics.append(alloc, .{
+        .layer = .user,
+        .cause = .older_tool_placement_words,
+        .setting_key = listed,
+        .message = message,
+    });
+}
+
+/// "tool_placement uses older words: web_search is toolbox, now called
+/// on_demand. ...", as startup's note and `fx doctor` say it.
+fn writeOlderToolPlacementProblem(writer: *std.Io.Writer, entries: anytype) std.Io.Writer.Error!void {
+    try writer.print("tool_placement uses older words: {f}. They work the same, and keep working", .{entries});
 }
 
 fn appendProviderWarnings(
@@ -2836,7 +2957,7 @@ fn shortcutProblemKey(alloc: Allocator, problem: shortcut_rules.Problem) ![]u8 {
     if (chord.len == 0) return alloc.dupe(u8, "shortcuts");
     var reason_buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
     if (shortcut_rules.problemReason(problem, &reason_buffer)) |reason| {
-        return alloc.print("shortcuts.{s}; {s}", .{ chord, reason });
+        return alloc.print("shortcuts.{s}: {s}", .{ chord, reason });
     }
     if (field.len == 0) return alloc.print("shortcuts.{s}", .{chord});
     return alloc.print("shortcuts.{s}.{s}", .{ chord, field });
@@ -3721,8 +3842,8 @@ test "invalid skill_symlink_authorities reports a specific diagnostic" {
         found = true;
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try writeDiagnosticMetadata(&writer, diagnostic);
-        try std.testing.expect(std.mem.find(u8, writer.buffered(), "skill_symlink_authorities must be an array") != null);
+        try writeDiagnosticLine(&writer, diagnostic);
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), "skill_symlink_authorities must be a list of at most 32 absolute folder paths") != null);
     }
     try std.testing.expect(found);
 }
@@ -3759,7 +3880,7 @@ test "late reserved custom connection keeps loading sibling connections with a w
         found = true;
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try writeDiagnosticMetadata(&writer, diagnostic);
+        try writeDiagnosticLine(&writer, diagnostic);
         try std.testing.expect(std.mem.find(
             u8,
             writer.buffered(),
@@ -3892,6 +4013,61 @@ test "review_model parses, merges, and yields to FX_REVIEW_MODEL" {
     var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("process/review", result.settings.review_model.?);
+}
+
+test "a profile with older tool_placement words loads them as the new words, with one note that names each entry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+    const home = try TestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    const text = try std.testing.allocator.print(
+        "{{\"tool_placement\":{{\"web_search\":\"toolbox\",\"monitor\":\"always\"}},\"workspaces\":{{\"{s}\":{{\"tool_placement\":{{\"shell\":\"direct\"}}}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(text);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+    var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tool_placement.Placement.on_demand, result.settings.tool_placement.get(.web_search).?);
+    try std.testing.expectEqual(tool_placement.Placement.always, result.settings.tool_placement.get(.shell).?);
+    try std.testing.expectEqual(@as(usize, 1), result.diagnostics.len);
+    const note = result.diagnostics[0];
+    try std.testing.expectEqual(ConfigDiagnosticCause.older_tool_placement_words, note.cause);
+    try std.testing.expect(!note.ignoresFile() and !note.reportAtStartup());
+    try std.testing.expectEqualStrings(
+        "In ~/.fx/settings.json, tool_placement uses older words: web_search is toolbox, now called on_demand; " ++
+            "shell in this folder's entry is direct, now called always. They work the same, and keep working",
+        note.note().?,
+    );
+    var line: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer line.deinit();
+    try writeDiagnosticLine(&line.writer, note);
+    try std.testing.expectEqualStrings(
+        "~/.fx/settings.json: tool_placement uses older words: web_search is toolbox, now called on_demand; " ++
+            "shell in this folder's entry is direct, now called always. They work the same, and keep working",
+        line.written(),
+    );
+
+    // The new words say nothing, and a file fx ignores says only why.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"tool_placement\":{\"web_search\":\"on_demand\",\"shell\":\"always\"}}\n");
+    var current = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), current.diagnostics.len);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"tool_placement\":{\"web_search\":\"toolbox\",\"shell\":\"hidden\"}}\n");
+    var refused = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer refused.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), refused.diagnostics.len);
+    try std.testing.expectEqual(ConfigDiagnosticCause.invalid_tool_placement, refused.diagnostics[0].cause);
+    line.clearRetainingCapacity();
+    try writeDiagnosticLine(&line.writer, refused.diagnostics[0]);
+    try std.testing.expect(std.mem.endsWith(u8, line.written(), "with the value \"always\" or \"on_demand\""));
 }
 
 test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Vercel name" {
@@ -6323,8 +6499,8 @@ test "a refused FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL never a
 
     var detail: std.Io.Writer.Allocating = .init(alloc);
     defer detail.deinit();
-    try writeDiagnosticMetadata(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
-    try std.testing.expectEqualStrings("; " ++ comptime types.RefusedEnvOverride.provider_order.rule(), detail.written());
+    try writeDiagnosticLine(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
+    try std.testing.expectEqualStrings("FX_PROVIDER_ORDER has a value fx can't use; it accepts " ++ comptime types.RefusedEnvOverride.provider_order.accepts(), detail.written());
 }
 
 test "FX_REVIEW_MODEL takes a model id with spaces around it, and its rule does not say spaces are refused" {
@@ -6379,6 +6555,13 @@ test "the settings list gives the types, values, and bounds the settings parser 
         // shortcut tests check that, so the whole-file refusal below doesn't apply.
         if (key.kind == .shortcuts) continue;
         const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
+        // A bad `gateway_endpoint` fails only itself: the Gateway credential
+        // says why, and the rest of the profile still loads.
+        if (std.mem.eql(u8, key.name, "gateway_endpoint")) {
+            try expectSettingForTest(layer, key.name, "\"wrong\"", true);
+            try expectSettingForTest(layer, key.name, "{}", true);
+            continue;
+        }
         const wrong = switch (key.kind) {
             .string, .string_or_null => try alloc.dupe(u8, "5"),
             .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children()[0]}),
@@ -6463,8 +6646,13 @@ test "the settings list names every value the settings enums accept" {
     for (std.meta.tags(types.CredentialSource)) |source| {
         if (types.parseCredentialSource(@tagName(source)) != null) try std.testing.expect(listed.has("credential_source", @tagName(source)));
     }
-    for (std.meta.tags(tool_placement.Placement)) |placement| try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
-    try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
+    // Each placement is listed in its new word and its older one, which a
+    // settings file may keep forever.
+    for (std.meta.tags(tool_placement.Placement)) |placement| {
+        try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
+        try std.testing.expect(listed.has("tool_placement", placement.olderWord()));
+    }
+    try std.testing.expectEqual(2 * std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
 }
 
 test "experimental.monitor is read from the profile only and stays off by default" {
@@ -6645,7 +6833,7 @@ test "a reserved shortcut names its reason, and only the map is dropped" {
     try std.testing.expectEqualStrings("light", settings.theme.?);
     try std.testing.expect(settings.shortcuts == null);
     try std.testing.expectEqualStrings(
-        "shortcuts.ctrl+c; ctrl+c is reserved for fx: interrupts a running turn and exits",
+        "shortcuts.ctrl+c: ctrl+c is reserved for fx: interrupts a running turn and exits",
         settings.shortcut_problem.?,
     );
 }
@@ -6659,7 +6847,7 @@ test "a hand-written refused command is named at load, and only the map is dropp
     try std.testing.expectEqualStrings("light", settings.theme.?);
     try std.testing.expect(settings.shortcuts == null);
     try std.testing.expectEqualStrings(
-        "shortcuts.ctrl+u; /permissions ask is not available from shortcuts",
+        "shortcuts.ctrl+u: /permissions ask is not available from shortcuts",
         settings.shortcut_problem.?,
     );
 }
@@ -6996,4 +7184,21 @@ test "too many settings connections name the providers setting with no trailing 
 test "sessionConnectionNotice includes installed mods for removed connections" {
     const notice = sessionConnectionNotice(error.ConfiguredProviderRemoved).?;
     try std.testing.expect(std.mem.find(u8, notice, "settings.json or an installed mod") != null);
+}
+
+test "a mods folder fx can't read says why in words, not by its error's name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, "mods", "not a folder\n");
+    const mods_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "mods");
+    defer std.testing.allocator.free(mods_root);
+    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(std.testing.allocator);
+        diagnostics.deinit(std.testing.allocator);
+    }
+    var registry = try mergeProfileAndModProviders(std.testing.allocator, null, mods_root, &diagnostics);
+    defer if (registry) |*reg| reg.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.items.len);
+    try std.testing.expectEqualStrings("mods folder could not be read: a part of the path is not a folder.", diagnostics.items[0].message.?);
 }

@@ -4817,6 +4817,70 @@ test("ACP lists more than a page of sessions with a cursor, newest first, each o
   }
 }, TIMEOUT * 4);
 
+test("every surface reads back its own cursor when a page ends on a v1 session from before 1970", async () => {
+  const fixture = createFixture("fx-v2-negative-cursor-");
+  const gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("ACP_PAGE"));
+  let client: AcpRpc | undefined;
+  try {
+    // 99 readable v1 sessions, then two unreadable v1 roots whose folders
+    // date from 1969: 101 sessions, one more than ACP's page. The first
+    // page ends on the newer unreadable root, so its cursor holds a time
+    // below zero.
+    const [template] = copyV1Fixture(fixture.home, "plain", 1, fixture.workspace) as [string];
+    const sessions = join(fixture.home, ".fx", "sessions");
+    const readable = [template];
+    for (let index = 1; index < 99; index += 1) readable.push(`readable${String(index).padStart(2, "0")}`);
+    const base = JSON.parse(readFileSync(join(sessions, template, "session.json"), "utf8")).updated_at_ms;
+    readable.forEach((id, index) => {
+      const folder = join(sessions, id);
+      if (id !== template) cpSync(join(sessions, template), folder, { recursive: true });
+      const updated = base - index * 1000;
+      const metadata = JSON.parse(readFileSync(join(folder, "session.json"), "utf8"));
+      writeFileSync(join(folder, "session.json"), JSON.stringify({ ...metadata, id, created_at_ms: updated, updated_at_ms: updated }), { mode: 0o600 });
+      utimesSync(join(folder, "events.jsonl"), updated / 1000, updated / 1000);
+    });
+    const unreadable = [["unreadable1", -1000], ["unreadable2", -2000]] as const;
+    for (const [id, seconds] of unreadable) {
+      const folder = join(sessions, id);
+      mkdirSync(folder, { mode: 0o700 });
+      writeFileSync(join(folder, "session.json"), "{", { mode: 0o600 });
+      // A Date, since utimesSync takes a number below zero as now.
+      utimesSync(folder, new Date(seconds * 1000), new Date(seconds * 1000));
+    }
+
+    client = await AcpRpc.start(fixture, gateway);
+    const first = await client.ok("session/list", {});
+    expect(first.nextCursor).toBe("v1:-1000000:unreadable1");
+    // ACP leaves out a session whose workspace is unknown.
+    expect(first.sessions.map((s: any) => s.sessionId)).toEqual(readable);
+    const second = await client.ok("session/list", { cursor: first.nextCursor });
+    expect(second).toEqual({ sessions: [] });
+    expect(await client.close()).toBe(0);
+    client = undefined;
+
+    // fx sessions shows the unreadable roots too, oldest last.
+    const seen: string[] = [];
+    const cursors: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const args = ["sessions", "--all", "--limit", "50", "--json", ...(cursor ? ["--cursor", cursor] : [])];
+      const page = await command(fixture, gateway, args);
+      expect(page.code).toBe(0);
+      expect(page.stderr).toBe("");
+      const result = JSON.parse(page.stdout);
+      seen.push(...result.sessions.map((summary: any) => summary.id));
+      cursor = result.next_cursor ?? undefined;
+      if (cursor) cursors.push(cursor);
+    } while (cursor);
+    expect(seen).toEqual([...readable, "unreadable1", "unreadable2"]);
+    expect(cursors).toEqual([`v1:${base - 49_000}:${readable[49]}`, "v1:-1000000:unreadable1"]);
+  } finally {
+    if (client) await client.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 /// A catalog whose model can see images, so fx sends them to it as they are.
 const VISION_MODEL: FakeGatewayOptions = {
   models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }],
@@ -6145,6 +6209,12 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   // The child answers only once main has saved the turn that sent its
   // message, so its report starts main's next turn instead of joining that one.
   const hold = holdChildAnswer(fixture.home);
+  // Main's saved turns when it sent the message, and when the child answered it.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // Main's turn that sent the message ends only once the child has asked
+  // about it, as in the test above.
+  const childAsked = Promise.withResolvers<void>();
   const gateway = startDynamicFakeGateway(async (body) => {
     // The model that can see answers the vision tool's request, which lists
     // the images it is given (`vision_executor.zig` writeUserPrompt).
@@ -6154,8 +6224,10 @@ test("fx ask: a turn a subagent's report started can look at the session's image
     // The first turn has main look at the image its model can't see.
     if (body.includes('"toolChoice":{"type":"required"}')) return fakeGatewayToolCall("first_look", "vision", { image_ids: [1], focus: "first" });
     if (isChildRequest(body)) {
+      childAsked.resolve();
       const refused = await hold.wait();
       if (refused) return refused;
+      committedAtAnswer.push(committedRootTurns(fixture.home));
       return fakeGatewayFinalText("QV_CHILD_REPORT");
     }
     // The child's report starts main's next turn, which looks at the image.
@@ -6170,8 +6242,11 @@ test("fx ask: a turn a subagent's report started can look at the session's image
       return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
     }
     if (!body.includes('"delegate"')) {
+      committedAtMessage.push(committedRootTurns(fixture.home));
+      hold.mark();
       return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QV_TASK" } });
     }
+    await childAsked.promise;
     return fakeGatewayFinalText("QV_PARENT_OK");
   }, {
     models: [
@@ -6183,11 +6258,15 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   try {
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
-    hold.mark();
     const result = await ask(fixture, gateway, ["--image", image, "Delegate, then look at [Image #1] later."], { FX_MODEL: MAIN_MODEL });
     hold.check();
     expect(result.code).toBe(0);
     expect(looked).toBe(true);
+    // The answer went out only after main had saved the turn that sent the
+    // message.
+    expect(committedAtMessage.length).toBe(1);
+    expect(committedAtAnswer.length).toBe(1);
+    expect(committedAtAnswer[0]).toBeGreaterThan(committedAtMessage[0]!);
     // The report started a turn of its own: main had saved its first turn
     // when the report's request came (see the test above).
     expect(committedAtReport).toBeGreaterThanOrEqual(1);

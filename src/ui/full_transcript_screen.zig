@@ -1701,27 +1701,60 @@ test "a character drawn as ? takes the marks after its tab, in one piece or past
     // FXC-3789: at one column a tab moves no column, so the terminal joins a
     // mark after it to the `?`. A page edge can fall before the tab, after
     // it, or between two marks.
+    // From #5540's deep review (FXC-3989): a tab that ended a piece after the
+    // `?` was written before the next piece showed whether a mark followed
+    // it, so the split wrote the tab that one piece drops with the mark, and
+    // the next character drew on the `?`'s cell. Each split now gives the
+    // text's rows in one piece: the same bytes, the same count, and the same
+    // rows in each window, and fx's terminal engine draws them on that count.
     const alloc = std.testing.allocator;
-    const Case = struct { pieces: []const []const u8, rows: []const u8 };
+    const Case = struct { pieces: []const []const u8, rows: []const u8, total_rows: u32 };
     const cases = [_]Case{
-        .{ .pieces = &.{"日\t\u{301}\t\u{302}x"}, .rows = "?x" },
-        .{ .pieces = &.{ "日", "\t\u{301}x" }, .rows = "?x" },
-        .{ .pieces = &.{ "日", "\t", "\u{301}x" }, .rows = "?\tx" },
-        .{ .pieces = &.{ "日\t", "\t", "", "\u{301}x" }, .rows = "?\t\tx" },
-        .{ .pieces = &.{ "日\t\u{301}", "\t\u{302}x" }, .rows = "?x" },
-        // A tab that something other than a mark follows ends the marks.
-        .{ .pieces = &.{ "日\t", "x\u{301}" }, .rows = "?\tx\u{301}" },
-        .{ .pieces = &.{ "日\tx", "\t\u{301}" }, .rows = "?\tx\t\u{301}" },
+        // `?` takes the one column, and what draws next starts a row.
+        .{ .pieces = &.{"日\t\u{301}\t\u{302}x"}, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日", "\t\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日", "\t", "\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日\t", "\t", "", "\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日\t\u{301}", "\t\u{302}x" }, .rows = "?x", .total_rows = 2 },
+        // A tab that something other than a mark follows ends the marks. At
+        // the full row it stays on the row's last column, so what comes next
+        // draws there, on the `?`'s row.
+        .{ .pieces = &.{ "日\t", "x\u{301}" }, .rows = "?\tx\u{301}", .total_rows = 1 },
+        .{ .pieces = &.{ "日", "\t", "x\u{301}" }, .rows = "?\tx\u{301}", .total_rows = 1 },
+        .{ .pieces = &.{ "日\tx", "\t\u{301}" }, .rows = "?\tx\t\u{301}", .total_rows = 1 },
     };
     for (cases) |case| {
         errdefer std.debug.print("pieces {any}\n", .{case.pieces});
-        var walker = ProjectionRowWalker.initWindow(alloc, 1, 0, std.math.maxInt(u16), null);
-        defer walker.deinit();
-        walker.beginText();
-        for (case.pieces) |piece| _ = try walker.appendTextPiece(piece, "");
-        const rows = try walker.toOwnedSlice();
-        defer alloc.free(rows);
-        try std.testing.expectEqualStrings(case.rows, rows);
+        const whole = try std.mem.concat(alloc, u8, case.pieces);
+        defer alloc.free(whole);
+        const total_rows = case.total_rows;
+        var row: u32 = 0;
+        while (row <= total_rows) : (row += 1) {
+            const start, const visible: u16 = if (row == total_rows) .{ 0, std.math.maxInt(u16) } else .{ row, 1 };
+            var walker = ProjectionRowWalker.initWindow(alloc, 1, start, visible, null);
+            defer walker.deinit();
+            walker.beginText();
+            for (case.pieces) |piece| _ = try walker.appendTextPiece(piece, "");
+            const rows = try walker.toOwnedSlice();
+            defer alloc.free(rows);
+            var one = ProjectionRowWalker.initWindow(alloc, 1, start, visible, null);
+            defer one.deinit();
+            _ = try one.appendWithSoftWrapPrefix(whole, "");
+            const one_rows = try one.toOwnedSlice();
+            defer alloc.free(one_rows);
+            errdefer std.debug.print("window from row {d}: {f}, one piece {f}\n", .{ start, std.zig.fmtString(rows), std.zig.fmtString(one_rows) });
+            try std.testing.expectEqualStrings(one_rows, rows);
+            if (row == total_rows) {
+                try std.testing.expectEqualStrings(case.rows, rows);
+                try std.testing.expectEqual(total_rows, walker.totalRows());
+                try std.testing.expectEqual(total_rows, one.totalRows());
+                var grid = try vt_emulator.Grid.init(alloc, 1, @intCast(total_rows + 2));
+                defer grid.deinit();
+                var stats: vt_emulator.FeedStats = .{};
+                try grid.feedWithStats(rows, &stats);
+                try std.testing.expectEqual(total_rows, @max(stats.max_row_touched, 1));
+            }
+        }
     }
 }
 
@@ -4446,6 +4479,11 @@ const ProjectionRowWalker = struct {
     /// next piece, after any tabs, are that character's, and go with it, as
     /// in one piece (FXC-3696, FXC-3789).
     drops_marks: bool = false,
+    /// The tabs after such a `?` that a mark in the next piece can still
+    /// follow. They go with that mark, as in one piece, or draw as tabs once
+    /// something else comes. Held at a text's end, they draw nothing: the
+    /// `?` filled its one-column row (FXC-3989).
+    held_tabs: usize = 0,
     window: ?Window = null,
     build_checkpoint: ?*BuildCheckpoint = null,
     max_output_bytes: usize = std.math.maxInt(usize),
@@ -4641,6 +4679,16 @@ const ProjectionRowWalker = struct {
     /// Starts a text that comes in pieces (`appendTextPiece`).
     fn beginText(self: *ProjectionRowWalker) void {
         self.drops_marks = false;
+        self.held_tabs = 0;
+    }
+
+    /// Writes a tab, which moves to the next stop. At a full row it stays on
+    /// the row's last column, where the next character draws, as fx's
+    /// terminal engine and xterm draw it.
+    fn appendTab(self: *ProjectionRowWalker) !void {
+        try self.emit("\t");
+        self.col = display_width.nextTabStopColumn(self.col, self.cols);
+        self.row_has_bytes = true;
     }
 
     /// Appends `bytes`, the next piece of the text the walker is in, cut
@@ -4654,6 +4702,9 @@ const ProjectionRowWalker = struct {
         var index: usize = 0;
         if (self.drops_marks) {
             index = display_width.marksRunEnd(bytes, 0);
+            // A mark at this piece's start follows the held tabs, so they go
+            // with it.
+            if (index > 0) self.held_tabs = 0;
             // The marks go on into the next piece only when they, and the
             // tabs that a mark can still follow, fill this one.
             self.drops_marks = display_width.marksRunGoesOn(bytes, index);
@@ -4661,6 +4712,14 @@ const ProjectionRowWalker = struct {
             // still polls for input (R2.1).
             try build_checkpoint.consume(self.build_checkpoint, index);
         }
+        if (self.drops_marks) {
+            try self.holdTabs(bytes.len - index);
+            return !self.windowFilled();
+        }
+        // What comes now is no mark of the `?`, so the tabs held for one
+        // draw as tabs.
+        if (self.windowFilled()) return false;
+        while (self.held_tabs > 0) : (self.held_tabs -= 1) try self.appendTab();
         while (index < bytes.len) {
             try build_checkpoint.tick(self.build_checkpoint);
             if (self.windowFilled()) return false;
@@ -4688,9 +4747,7 @@ const ProjectionRowWalker = struct {
                 continue;
             }
             if (ch == '\t') {
-                try self.emit(bytes[index .. index + 1]);
-                self.col = display_width.nextTabStopColumn(self.col, self.cols);
-                self.row_has_bytes = true;
+                try self.appendTab();
                 index += 1;
                 continue;
             }
@@ -4727,8 +4784,20 @@ const ProjectionRowWalker = struct {
             if (width > 0) self.col +|= @intCast(width);
             index = drawn.end;
             self.drops_marks = drawn.replaced and display_width.marksRunGoesOn(bytes, drawn.end);
+            if (self.drops_marks) {
+                try self.holdTabs(bytes.len - index);
+                break;
+            }
         }
         return !self.windowFilled();
+    }
+
+    /// Holds the `count` tabs that end a piece after a `?`, until the next
+    /// piece shows whether a mark follows them. Their bytes count as work,
+    /// so a page of them still polls for input (R2.1).
+    fn holdTabs(self: *ProjectionRowWalker, count: usize) !void {
+        self.held_tabs += count;
+        try build_checkpoint.consume(self.build_checkpoint, count);
     }
 
     fn toOwnedSlice(self: *ProjectionRowWalker) ![]u8 {

@@ -83,9 +83,10 @@ scenario("the panel shows the mode, each configured rule, and how to change them
 
 // A rule names an MCP tool by its permission name, mcp_<server>_<tool> in
 // full, whatever the tool's alias is. An older fx cut a long name short or
-// ended one with a number, so a rule that names a tool that way may cover it
-// no more. The panel says so under the rules, and a rule for a plain name
-// gets no warning, though a_b overlaps a and a's tools have hashed aliases.
+// ended one with a number. A deny that names a tool that way still holds
+// each tool an older fx could have given that name. The panel says so under
+// the rules, and a rule for a plain name gets no warning, though a_b overlaps a
+// and a's tools have hashed aliases.
 scenario("only a rule that names an MCP tool the way an older fx did shows a warning under the configured rules", async (profile) => {
   const older = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
   const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
@@ -106,7 +107,7 @@ scenario("only a rule that names an MCP tool the way an older fx did shows a war
   expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
   expect(report!.items["Configured rules"]).toEqual([`deny ${older} → *`, "deny mcp_a_b_c → *", "deny mcp_fixture_echo → *"]);
   expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
-    `The rule deny ${older} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.`,
+    `The rule deny ${older} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule still denies each tool an older fx could have given that name. To deny only the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.`,
   );
 });
 

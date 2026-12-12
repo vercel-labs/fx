@@ -5,7 +5,6 @@ export type Category =
   | "frame_commit"
   | "interactive_terminal_owner"
   | "initialization_teardown"
-  | "terminal_reset"
   | "crash_recovery"
   | "terminal_probe"
   | "noninteractive_output"
@@ -26,12 +25,11 @@ export type AllowRule = {
 export const allowlist: AllowRule[] = [
   rule("src/ui/transcript/io.zig", "writeFrameBytes", /stdio_write/, "frame_commit", "normal interactive frame delivery"),
   rule("src/ui/transcript/runtime.zig", "<top-level>", /stdio_acquisition/, "interactive_terminal_owner", "stored interactive stdout handle"),
-  rule("src/ui/shell_runtime.zig", "clearTmuxScreenAndHistory", /stdio_(?:acquisition|write)/, "terminal_reset", "tmux pane reset before history cleanup"),
   rule("src/ui/shell_runtime.zig", "enableThemeNotifications", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal theme notification control"),
   rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
   rule("src/ui/shell_runtime.zig", "disablePasteEvents", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal paste events session disable"),
   rule("src/core/app/app_lifecycle.zig", "abnormalExitHandlerWithRestore", /(?:fixed_descriptor|raw_fd_write)/, "crash_recovery", "async-signal-safe terminal restoration"),
-  rule("src/core/app/app_lifecycle.zig", "(?:exitCutFinish|writeExitLines)", /fixed_fd_write/, "crash_recovery", "async-signal-safe terminal give-back and last words when the closer cuts the exit"),
+  rule("src/core/app/app_lifecycle.zig", "writeExitScreen", /fixed_fd_write/, "crash_recovery", "the exit screen's one async-signal-safe writer: the stopping line and its erase, and a cut's terminal give-back and last words"),
   rule("src/core/hosts/wasm_panic.zig", "panicToStderr", /debug_print/, "crash_recovery", "WASM panic message before trap"),
   rule("src/ui/shell_runtime.zig", "ensureInteractive", /fixed_descriptor/, "terminal_probe", "TTY capability probe"),
   rule("src/ui/shell_runtime.zig", "(?:query|requestResize)CursorPosition", /stdio_(?:acquisition|write)/, "terminal_probe", "cursor-position query"),
@@ -56,6 +54,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/cli/cli_ask.zig", "(?:writeRealStdout|writeRealStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "workflow CLI output"),
   rule("src/core/cli/cli_ask.zig", "realStdoutIsTty", /stdio_acquisition/, "terminal_probe", "ask presentation TTY capability probe"),
   rule("src/core/cli/cli_ask.zig", "realStderrIsTty", /stdio_acquisition/, "terminal_probe", "notification fallback TTY capability probe"),
+  rule("src/core/cli/cli_ask.zig", "realStdoutHungUp", /fixed_descriptor/, "terminal_probe", "fx ask hang-up probe of stdout before it writes an HTTP error line"),
   rule("src/core/mcp_host/mcp_call_client.zig", "stdoutIsTerminal", /stdio_acquisition/, "terminal_probe", "fx mcp call result summary TTY probe"),
   rule("src/core/cli/cli_replay.zig", "(?:writeStdout|writeStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "replay process output"),
   rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write|fixed_descriptor)/, "noninteractive_output", "top-level CLI output"),
@@ -77,6 +76,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/auth/google_oauth.zig", "runLoginWithOptions", /fixed_descriptor/, "terminal_probe", "Google login hang-up probe of stdout, and of stdin once it reached end of file"),
   rule("src/core/auth/grok_oauth.zig", "runLogin", /fixed_descriptor/, "terminal_probe", "Grok login hang-up probe of stdout, and of stdin once it reached end of file"),
   rule("src/core/auth/google_oauth.zig", "(?:point|restore)", /fixed_descriptor/, "tests", "test helper that points stdout at a pipe or closed PTY"),
+  rule("src/core/app/app_lifecycle.zig", "(?:pointStdoutForTest|restoreStdoutForTest)", /fixed_descriptor/, "tests", "test helper that points stdout at a pipe or PTY, a compile error outside tests"),
   rule("src/core/slack/install.zig", "writeProgress", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Slack CLI installation authorization prompt on stderr, and its hang-up and closed-reader classification"),
   rule("src/core/slack/install.zig", "failIfTerminalsHungUp", /fixed_descriptor/, "terminal_probe", "Slack install hang-up probe of stdin, stdout, and stderr"),
   rule("src/core/mcp_host/verbs.zig", "(?:waitForLogin|login|signInAfterAdd)", /fixed_descriptor/, "terminal_probe", "fx mcp login and add hang-up probe of stdin and stdout"),
@@ -102,6 +102,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/workspace/turn_capture.zig", "runGit", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/trace_report.zig", "(?:parse|nth|fieldProblem|expectStartsWith|expectEndsWith|expectNotIn)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/shared/self_exe.zig", "requireInstalledForTest", /debug_print/, "tests", "test diagnostics: the build message runs only in test builds"),
+  rule("src/main.zig", "expectSignInPickerClosesFooterPanel", /debug_print/, "tests", "test diagnostics: names the panel and opener that failed, called only from test blocks"),
   rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
   rule("src/tools/shell/shell.zig", "(?:traceLineWith|decodeOrFail|expectSuccessText|startSteeredTty|expectState|caseFailsAfterStart)", /debug_print/, "tests", "test diagnostics: test helpers and test fixture methods, called only from test blocks"),
@@ -123,6 +124,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameCells|expectSameCellsOnRows|expectRestoreDrawsRetint|expectRevealsInTerms)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text, the restore bytes, the first cell that differs, or the reveal that breaks the pacing terms, called only from test blocks"),
   rule("src/core/agent/presentation/block_render.zig", "expectSameCellsOnRows", /debug_print/, "tests", "test diagnostics: names the first cell that differs, called only from test blocks"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectNoticeLinksAtoF", /debug_print/, "tests", "test diagnostics: names the rendered notice rows, called only from test blocks"),
+  rule("src/core/tooling/command_output_content.zig", "expectPresentationSafe", /debug_print/, "tests", "test diagnostics: names the record that holds a control byte, called only from test blocks"),
 ];
 
 /**

@@ -789,7 +789,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--tool-placement <spec>",
-        .description = "Move a built-in tool: tool=toolbox or tool=direct; repeatable",
+        .description = "Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable",
     },
     .{
         .usage = "--provider <name>",
@@ -1031,6 +1031,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
+    .{ .kind = .monitor, .command = "/monitor", .help_entry = "/monitor [list|stop <id>]", .completion_description = "list or stop running monitors", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
@@ -1164,6 +1165,7 @@ test "built-in slash commands register exact active order" {
         "/workspace",
         "/shell",
         "/sandbox",
+        "/monitor",
         "/trust",
         "/version",
         "/quit",
@@ -1428,4 +1430,14 @@ test "packed command registries match source tables entry by entry" {
             try std.testing.expectEqual(src.kind, (slash_registry.lookup(alias) orelse return error.TestExpectedEqual).kind);
         }
     }
+}
+
+test "--tool-placement help says always and on_demand, not the older words" {
+    for (top_level_flags_src) |flag| {
+        if (!std.mem.eql(u8, flag.usage, "--tool-placement <spec>")) continue;
+        try std.testing.expectEqualStrings("Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable", flag.description);
+        try std.testing.expect(std.mem.find(u8, flag.description, "toolbox") == null);
+        return;
+    }
+    return error.TestExpectedEqual;
 }

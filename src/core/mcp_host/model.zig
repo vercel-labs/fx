@@ -229,15 +229,18 @@ pub const Catalog = struct {
 
     fn releaseCatalog(_: *Catalog, _: *Catalog) void {}
 
-    pub fn hasTool(c: *Catalog, name: []const u8, access: Access) bool {
+    /// Whether `access` may use the tool `name` names, after its list loads. A cancel stops that read, and a tool
+    /// fx could not find counts as missing, so nothing runs; the caller reads the cancel flag for why.
+    pub fn hasTool(c: *Catalog, name: []const u8, access: Access, cancel: Cancel) bool {
         if (!c.mayAllow(access)) return false;
-        c.ensure(name, null) catch return false;
+        // A list that failed or a cancel leaves the tool missing, which no caller lets run.
+        c.ensure(name, cancel) catch return false;
         return c.allows(access, name);
     }
 
-    pub fn validateTool(c: *Catalog, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access) !tool_mcp_runtime.ValidationResult {
+    pub fn validateTool(c: *Catalog, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access, cancel: Cancel) !tool_mcp_runtime.ValidationResult {
         if (!c.mayAllow(access)) return .not_available;
-        try c.ensure(name, null);
+        try c.ensure(name, cancel);
         if (!c.allows(access, name)) return .not_available;
         tools_feature.validateArguments(arena, arguments_json, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1243,11 +1246,11 @@ const signInStep = login_words.signInStep;
 /// The operations `wire` installs, for contexts whose `mcp_ctx` is a `Source`.
 fn Operations(comptime Source: type) type {
     return struct {
-        fn hasTool(raw: *anyopaque, name: []const u8, access: Access) bool {
+        fn hasTool(raw: *anyopaque, name: []const u8, access: Access, cancel: Cancel) bool {
             const source = sourceOf(raw);
             const c = source.acquireCatalog() orelse return false;
             defer source.releaseCatalog(c);
-            return c.hasTool(name, access);
+            return c.hasTool(name, access, cancel);
         }
 
         fn toolName(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
@@ -1273,11 +1276,11 @@ fn Operations(comptime Source: type) type {
             return c.accessChanged(access);
         }
 
-        fn validateTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access) anyerror!tool_mcp_runtime.ValidationResult {
+        fn validateTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.ValidationResult {
             const source = sourceOf(raw);
             const c = source.acquireCatalog() orelse return .not_available;
             defer source.releaseCatalog(c);
-            return c.validateTool(arena, name, arguments_json, access);
+            return c.validateTool(arena, name, arguments_json, access, cancel);
         }
 
         fn callTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, max_bytes: usize, options: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
@@ -1347,8 +1350,8 @@ test "a subagent made before its parent's server starts may use the server's too
     try testing.expectEqualStrings("fake", view.servers[0].name);
     try testing.expectEqual(@as(usize, 0), view.tools.len);
     const child: Access = .{ .scoped = .{ .captured = &view } };
-    try testing.expect(c.hasTool("mcp_fake_echo", child));
-    try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", child)).valid);
+    try testing.expect(c.hasTool("mcp_fake_echo", child, null));
+    try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", child, null)).valid);
     const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = child })).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
 
@@ -1357,7 +1360,7 @@ test "a subagent made before its parent's server starts may use the server's too
     defer other.deinit(testing.allocator);
     other.runtime_generation +%= 1;
     const stale: Access = .{ .scoped = .{ .captured = &other } };
-    try testing.expect(!c.hasTool("mcp_fake_echo", stale));
+    try testing.expect(!c.hasTool("mcp_fake_echo", stale, null));
     try testing.expectError(error.McpAccessDenied, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = stale }));
 }
 
@@ -1386,12 +1389,12 @@ test "an instance's server filter allows the tools of its servers and refuses th
     const other_name: []const u8 = "other";
     const allowed: Access = .{ .servers = .{ .context = @ptrCast(&fake_name), .allows_fn = Named.allows } };
     const refused: Access = .{ .servers = .{ .context = @ptrCast(&other_name), .allows_fn = Named.allows } };
-    try testing.expect(c.hasTool("mcp_fake_echo", allowed));
+    try testing.expect(c.hasTool("mcp_fake_echo", allowed, null));
     const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = allowed })).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
 
     // A server the filter leaves out is neither found nor called.
-    try testing.expect(!c.hasTool("mcp_fake_echo", refused));
+    try testing.expect(!c.hasTool("mcp_fake_echo", refused, null));
     try testing.expectError(error.McpAccessDenied, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .access = refused }));
     const query = try lexical_relevance.prepare("echo");
     const found = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, .{}, refused, null);
@@ -1446,7 +1449,7 @@ test "a call that names no reader gets the model's envelope, not a command's dat
     defer arena.deinit();
     const a = arena.allocator();
 
-    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted));
+    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted, null));
     const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{})).?;
     try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
     try testing.expect(std.mem.startsWith(u8, result.model_output, "{\"server\":\"fake\","));
@@ -1468,9 +1471,9 @@ test "an MCP server's tools reach the model under fx's names" {
     const a = arena.allocator();
 
     // Asking for a tool by its fx name starts its server and loads the list.
-    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted));
-    try testing.expect(!c.hasTool("mcp_fake_nope", .unrestricted));
-    try testing.expect(!c.hasTool("mcp_fake_echo", .disabled));
+    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted, null));
+    try testing.expect(!c.hasTool("mcp_fake_nope", .unrestricted, null));
+    try testing.expect(!c.hasTool("mcp_fake_echo", .disabled, null));
     const identity = (try c.toolIdentity(a, "mcp_fake_echo")).?;
     try testing.expectEqualStrings("fake", identity.server);
     try testing.expectEqualStrings("echo", identity.tool);
@@ -1488,8 +1491,8 @@ test "an MCP server's tools reach the model under fx's names" {
     try testing.expect(std.mem.find(u8, schema.selected.model_output, "mcp_fake_echo") != null);
     try testing.expect((try c.snapshotToolDefinition(a, "mcp_fake_echo", binding, .{}, .{}, .unrestricted)) == .current);
 
-    try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", .unrestricted)).valid);
-    try testing.expect((try c.validateTool(a, "mcp_fake_echo", "[", .unrestricted)) == .invalid);
+    try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", .unrestricted, null)).valid);
+    try testing.expect((try c.validateTool(a, "mcp_fake_echo", "[", .unrestricted, null)) == .invalid);
 
     var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "mcp-call" };
     var observer = capture.observer();
@@ -1509,7 +1512,7 @@ test "an MCP server's tools reach the model under fx's names" {
     var view = try c.snapshotAccessView(testing.allocator, "child", "parent");
     defer view.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), view.tools.len);
-    try testing.expect(c.hasTool("mcp_fake_echo", .{ .scoped = .{ .captured = &view } }));
+    try testing.expect(c.hasTool("mcp_fake_echo", .{ .scoped = .{ .captured = &view } }, null));
     const names = try c.serverNames(testing.allocator);
     defer {
         for (names) |name| testing.allocator.free(name);
@@ -1536,7 +1539,7 @@ test "a reload keeps a kept server's list and the bindings made from it, until a
     defer arena.deinit();
     const a = arena.allocator();
     const binding = (try c.toolSchema(a, "mcp_fake_echo", .{}, .{}, .unrestricted, null)).?.selected.mcp_binding.?;
-    try testing.expect(c.hasTool("mcp_gone_echo", .unrestricted));
+    try testing.expect(c.hasTool("mcp_gone_echo", .unrestricted, null));
     const generation = c.currentGeneration();
 
     // Adding a server keeps what the model was shown, and the lists loaded.
@@ -1554,7 +1557,7 @@ test "a reload keeps a kept server's list and the bindings made from it, until a
     try testing.expect((try c.callTool(a, "mcp_gone_echo", "{}", 4096, .{})) == null);
     // The kept server's list stays without asking it again.
     try testing.expectEqual(@as(usize, 1), (try c.snapshotToolNames(a)).len);
-    try testing.expect(c.hasTool("mcp_late_echo", .unrestricted));
+    try testing.expect(c.hasTool("mcp_late_echo", .unrestricted, null));
 }
 
 const ReadsPast = struct { reads: *const std.atomic.Value(usize), above: usize };

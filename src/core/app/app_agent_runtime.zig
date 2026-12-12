@@ -2353,12 +2353,34 @@ fn formatWebSearchAction(arena: Allocator, call: ToolCall, state: ToolActionStat
     return formatToolActionValue(arena, label, try tool_presentation.formatWebSearchActionDetail(arena, args));
 }
 
+/// The row of a call no spec describes. Live, such a call is one fx doesn't
+/// have. A completed one did run, through a route the registry doesn't
+/// list, such as an MCP server that no longer names its tool or a tool of an
+/// older fx in a saved session, so it reads as used.
 fn formatMissingSpecToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8, name: []const u8) ![]const u8 {
+    const shown = try arena.print("{f}", .{text_utils.terminalSafe(name)});
     return switch (state) {
-        .active => formatToolActionValue(arena, "Working", name),
-        .completed => formatToolActionValue(arena, "Completed", name),
-        .denied => formatToolActionValue(arena, denied_label.?, name),
+        .active => formatToolActionValue(arena, tool_presentation.unknown_tool_active_label, shown),
+        .completed => formatToolActionValue(arena, "Used", shown),
+        .denied => formatToolActionValue(arena, denied_label.?, shown),
     };
+}
+
+test "a tool fx doesn't have says so in words, with its name terminal-safe" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const active = try formatMissingSpecToolAction(arena, .active, null, "frob\x1b[2Jnicate");
+    try std.testing.expect(std.mem.find(u8, active, "Trying a tool fx doesn't have:") != null);
+    try std.testing.expect(std.mem.find(u8, active, "frob\\x1b[2Jnicate") != null);
+    try std.testing.expect(std.mem.find(u8, active, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.find(u8, active, "Working") == null);
+
+    // A completed call ran, so it is not one fx doesn't have.
+    const completed = try formatMissingSpecToolAction(arena, .completed, null, "frob\x1b[2Jnicate");
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "frob\\x1b[2Jnicate\x1b[0m", completed);
+    const failed = try formatMissingSpecToolAction(arena, .denied, "Couldn't run", "frob\x1b[2Jnicate");
+    try std.testing.expectEqualStrings("● Couldn't run\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "frob\\x1b[2Jnicate\x1b[0m", failed);
 }
 
 fn formatInvalidArgsToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8) ![]const u8 {
@@ -2744,7 +2766,7 @@ const FakeApp = struct {
         return if (std.mem.eql(u8, name, self.mcp_name)) self.mcp_tool_name else null;
     }
 
-    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access) bool {
+    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
         self.mcp_has_tool_calls += 1;
         return std.mem.eql(u8, name, self.mcp_name);
@@ -2752,7 +2774,7 @@ const FakeApp = struct {
 
     fn fakeCallTool(raw: *anyopaque, arena: Allocator, name: []const u8, _: []const u8, _: usize, _: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
-        if (!fakeHasTool(raw, name, .unrestricted)) return null;
+        if (!fakeHasTool(raw, name, .unrestricted, null)) return null;
         return .{ .model_output = try arena.dupe(u8, self.mcp_result) };
     }
 
@@ -3145,7 +3167,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expectEqual(&app.agent().change_tracker, ctx.tracker.?);
     const child_ctx = Runtime(FakeApp).childToolContext(ctx);
     try std.testing.expect(child_ctx.tracker == null);
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted));
+    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted, null));
 
     const result = try ctx.mcp_call_tool.?(
         ctx.mcp_ctx.?,
@@ -3511,7 +3533,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
         .arguments_json = "{\"action\":\"list\"}",
     };
     const historical_memory_completed = try app.describeToolActionCompleted(app.agent(), arena, historical_memory);
-    try std.testing.expect(std.mem.find(u8, historical_memory_completed, "memory") != null);
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "memory\x1b[0m", historical_memory_completed);
 
     // An MCP tool's line names it in words, by the names its catalog gives,
     // whatever its alias spells, and in every state.
@@ -3535,7 +3557,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     const unsure: ToolCall = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" };
     try std.testing.expectEqualStrings("● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "an MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
     const mcp_action = try app.describeToolActionCompleted(app.agent(), arena, mcp_call);
-    try std.testing.expectEqualStrings("● Completed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "mcp_lookup\x1b[0m", mcp_action);
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "mcp_lookup\x1b[0m", mcp_action);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
