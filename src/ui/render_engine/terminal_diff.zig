@@ -3837,8 +3837,7 @@ test "a reset frame that a busy terminal owes or cuts says in its trace that it 
         defer surface.deinit();
         var sink: OwingSink = .{ .take = case.take, .owes = case.owes };
         var metrics: Metrics = .{};
-        // A cut reset with nothing owed ends fx; only its trace matters here.
-        _ = flushFrame(.{
+        const flushed = flushFrame(.{
             .previous = &previous,
             .surface = &surface,
             .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
@@ -3846,7 +3845,9 @@ test "a reset frame that a busy terminal owes or cuts says in its trace that it 
             .scroll_plan = testScrollPlan(0),
             .sink = sink.frameSink(),
             .metrics = &metrics,
-        }) catch {};
+        });
+        // An owed redraw lands whole later; a cut one that nothing owes ends fx.
+        if (case.owes) _ = try flushed else try std.testing.expectError(error.TerminalRedrawCut, flushed);
         debug_trace.shutdown();
 
         const trace = try tmp.dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .limited(1 << 20));
