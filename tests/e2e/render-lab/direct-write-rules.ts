@@ -40,9 +40,8 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/terminal/theme_detection.zig", "queryTerminalBackground", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal background query"),
   rule("src/ui/ask_presentation.zig", "init", /fixed_descriptor/, "terminal_probe", "ask stdout geometry probe"),
   rule("src/ui/ask_presentation.zig", "init", /stdio_acquisition/, "interactive_terminal_owner", "stored ask presenter stdout handle"),
-  rule("src/ui/ask_presentation.zig", "writeTerminalBytes", /stdio_write/, "initialization_teardown", "ask terminal prepare and restore control"),
   rule("src/ui/ask_presentation.zig", "giveBackTerminal", /fixed_fd_write/, "crash_recovery", "async-signal-safe ask terminal give-back on a close signal or a suspend"),
-  rule("src/ui/ask_presentation.zig", "(?:initBare|publishColors|restoreTerminal)", /fixed_descriptor/, "initialization_teardown", "ask presenter arms and disarms the signal give-back only when its stdout is fd 1"),
+  rule("src/ui/ask_presentation.zig", "(?:initBare|initConfigured|publishColors|restoreTerminal)", /fixed_descriptor/, "initialization_teardown", "ask presenter arms and disarms the signal give-back only when its stdout is fd 1"),
   rule("src/acp/jsonrpc.zig", ".+", /stdio_(?:acquisition|write)/, "acp_protocol_transport", "ACP JSON-RPC transport"),
   rule("src/core/execution/command_runner.zig", "(?:runForegroundSessionBootstrap|writeForegroundSessionReplaceFailure)", /stdio_acquisition_write/, "subprocess_protocol_transport", "foreground command bootstrap protocol"),
   rule("src/core/terminal/native_session.zig", "(?:acceptMarker|runLauncher)", /fixed_descriptor/, "subprocess_protocol_transport", "private native launcher PTY and control descriptors"),
@@ -54,6 +53,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/cli/cli_ask.zig", "(?:writeRealStdout|writeRealStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "workflow CLI output"),
   rule("src/core/cli/cli_ask.zig", "realStdoutIsTty", /stdio_acquisition/, "terminal_probe", "ask presentation TTY capability probe"),
   rule("src/core/cli/cli_ask.zig", "realStderrIsTty", /stdio_acquisition/, "terminal_probe", "notification fallback TTY capability probe"),
+  rule("src/core/cli/cli_ask.zig", "realStdoutHungUp", /fixed_descriptor/, "terminal_probe", "fx ask hang-up probe of stdout before it writes an HTTP error line"),
   rule("src/core/mcp_host/mcp_call_client.zig", "stdoutIsTerminal", /stdio_acquisition/, "terminal_probe", "fx mcp call result summary TTY probe"),
   rule("src/core/cli/cli_replay.zig", "(?:writeStdout|writeStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "replay process output"),
   rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write|fixed_descriptor)/, "noninteractive_output", "top-level CLI output"),
@@ -101,6 +101,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/workspace/turn_capture.zig", "runGit", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/trace_report.zig", "(?:parse|nth|fieldProblem|expectStartsWith|expectEndsWith|expectNotIn)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/shared/self_exe.zig", "requireInstalledForTest", /debug_print/, "tests", "test diagnostics: the build message runs only in test builds"),
+  rule("src/main.zig", "expectSignInPickerClosesFooterPanel", /debug_print/, "tests", "test diagnostics: names the panel and opener that failed, called only from test blocks"),
   rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
   rule("src/tools/shell/shell.zig", "(?:traceLineWith|decodeOrFail|expectSuccessText|startSteeredTty|expectState|caseFailsAfterStart)", /debug_print/, "tests", "test diagnostics: test helpers and test fixture methods, called only from test blocks"),
@@ -122,6 +123,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameCells|expectSameCellsOnRows|expectRestoreDrawsRetint|expectRevealsInTerms)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text, the restore bytes, the first cell that differs, or the reveal that breaks the pacing terms, called only from test blocks"),
   rule("src/core/agent/presentation/block_render.zig", "expectSameCellsOnRows", /debug_print/, "tests", "test diagnostics: names the first cell that differs, called only from test blocks"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectNoticeLinksAtoF", /debug_print/, "tests", "test diagnostics: names the rendered notice rows, called only from test blocks"),
+  rule("src/core/tooling/command_output_content.zig", "expectPresentationSafe", /debug_print/, "tests", "test diagnostics: names the record that holds a control byte, called only from test blocks"),
 ];
 
 /**

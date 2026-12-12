@@ -13,7 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
+import { firstFrameCommitEnd, frameIndexAt, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import {
   assertPaneContains,
   assertSingleFooter,
@@ -222,15 +223,7 @@ describe("tui: render record/replay", () => {
         );
         expect(output_index).toBeGreaterThan(input_index);
         if (next_input_index >= 0) expect(output_index).toBeLessThan(next_input_index);
-        const payload = frames[output_index]!.payload.toString("binary");
-        const sync_begin = payload.indexOf("\x1b[?2026h");
-        const cursor_hide = payload.indexOf("\x1b[?25l");
-        const sync_end = payload.indexOf("\x1b[?2026l");
-        const cursor_show = payload.indexOf("\x1b[?25h");
-        expect(sync_begin).toBeGreaterThanOrEqual(0);
-        expect(cursor_hide).toBeGreaterThan(sync_begin);
-        expect(sync_end).toBeGreaterThan(cursor_hide);
-        expect(cursor_show).toBeGreaterThan(sync_end);
+        expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, input_index));
       }
 
       const scrollback = await session.captureFullScrollback();
@@ -623,9 +616,14 @@ function assertNoFooterlessCapturedRepaintSplit(path: string, failures: string[]
 
 function assertResizeResetFrames(path: string, failures: string[]): void {
   const frames = readTapeFrames(path);
+  // Read over the joined writes, so a frame commit that two writes split
+  // still counts (FXC-4005).
+  const commitEnd = firstFrameCommitEnd(joinStdout(frames));
+  let written = 0;
   let seenFrameCommit = false;
   const pendingResizeFrames: number[] = [];
   for (const frame of frames) {
+    if (frame.kind === 1) written += frame.payload.length;
     if (frame.kind === 3 && seenFrameCommit) {
       pendingResizeFrames.push(frame.index);
       continue;
@@ -643,7 +641,7 @@ function assertResizeResetFrames(path: string, failures: string[]): void {
     if (reset) {
       pendingResizeFrames.length = 0;
     }
-    if (text.includes("\x1b[?2026h\x1b[?25l")) seenFrameCommit = true;
+    if (written >= commitEnd) seenFrameCommit = true;
   }
   if (pendingResizeFrames.length > 0) {
     failures.push(
@@ -653,26 +651,110 @@ function assertResizeResetFrames(path: string, failures: string[]): void {
 }
 
 function assertNoPostFrameNestedSync(path: string, failures: string[]): void {
-  const frames = readTapeFrames(path);
-  let seenFrameCommit = false;
+  // Read over the joined writes, so a marker that two writes split counts
+  // once (FXC-4005). The check starts with the write after the one that ends
+  // the first frame commit.
+  const stdout = joinStdout(readTapeFrames(path));
+  const commitEnd = firstFrameCommitEnd(stdout);
   let depth = 0;
-  for (const frame of frames) {
-    if (frame.kind !== 1) continue;
-    const text = frame.payload.toString("binary");
-    const tokens = [...text.matchAll(/\x1b\[\?2026[hl]/g)];
-    for (const token of tokens) {
-      const seq = token[0];
-      if (seq === "\x1b[?2026h") {
-        if (seenFrameCommit && depth > 0) {
-          failures.push(`post-frame nested synchronized update at tape frame ${frame.index}`);
-        }
-        depth += 1;
-      } else if (seq === "\x1b[?2026l") {
-        if (depth > 0) depth -= 1;
+  for (const token of stdout.text.matchAll(/\x1b\[\?2026[hl]/g)) {
+    const at = frameIndexAt(stdout, token.index);
+    if (token[0] === "\x1b[?2026h") {
+      const seenFrameCommit = stdout.starts[at]! >= commitEnd;
+      if (seenFrameCommit && depth > 0) {
+        failures.push(`post-frame nested synchronized update at tape frame ${stdout.frames[at]!.index}`);
       }
-    }
-    if (text.includes("\x1b[?2026h\x1b[?25l")) {
-      seenFrameCommit = true;
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
     }
   }
 }
+
+/// What fx wrote after the input frame at `inputIndex` and before the next
+/// input frame, joined, so a paint that the terminal took in two writes reads
+/// whole.
+function stdoutAfterInput(frames: TapeFrame[], inputIndex: number): string {
+  const nextInput = frames.findIndex((frame, index) => index > inputIndex && frame.kind === 2);
+  return joinStdout(frames.slice(inputIndex + 1, nextInput >= 0 ? nextInput : undefined)).text;
+}
+
+/// `payload` opens a synchronized update, hides the cursor, ends the update,
+/// and shows the cursor again, in that order.
+function expectCursorShownAfterSyncEnd(payload: string): void {
+  const sync_begin = payload.indexOf("\x1b[?2026h");
+  const cursor_hide = payload.indexOf("\x1b[?25l");
+  const sync_end = payload.indexOf("\x1b[?2026l");
+  const cursor_show = payload.indexOf("\x1b[?25h");
+  expect(sync_begin).toBeGreaterThanOrEqual(0);
+  expect(cursor_hide).toBeGreaterThan(sync_begin);
+  expect(sync_end).toBeGreaterThan(cursor_hide);
+  expect(cursor_show).toBeGreaterThan(sync_end);
+}
+
+// FXC-4005: these checks read the 2026 markers in each write on its own, so a
+// marker that the terminal took in two writes went unseen.
+describe("tui: render tape checks over the joined writes", () => {
+  const COMMIT = "\x1b[?2026h\x1b[?25l";
+  const END = "\x1b[?2026l";
+  let dir: string | null = null;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = null;
+  });
+  const tapeOf = (frames: { kind: number; payload: string }[]): string => {
+    dir ??= mkdtempSync(join(tmpdir(), "fx-render-replay-joined-"));
+    const path = join(dir, `tape-${readdirSync(dir).length}.fxtape`);
+    writeFileSync(path, tapeBytes(frames));
+    return path;
+  };
+  // Every way to cut `text` into two stdout writes.
+  const cutsOf = (text: string): { kind: number; payload: string }[][] =>
+    Array.from({ length: text.length - 1 }, (_, at) => [
+      { kind: 1, payload: text.slice(0, at + 1) },
+      { kind: 1, payload: text.slice(at + 1) },
+    ]);
+
+  test("the composer cursor check reads a paint that the terminal took in two writes", () => {
+    const paint = `${COMMIT}w${END}\x1b[?25h`;
+    for (const writes of cutsOf(paint)) {
+      const frames = readTapeFrames(tapeOf([{ kind: 2, payload: "w" }, ...writes, { kind: 2, payload: "h" }]));
+      expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, 0));
+    }
+  });
+
+  test("a nested synchronized update after the first frame commit is found wherever a write cut it", () => {
+    // The check starts with the write after the one that ends the first frame
+    // commit, so the first paint and the nested update are cut apart.
+    const first = `${COMMIT}a${END}`;
+    const nested = `${COMMIT}b\x1b[?2026hc${END}${END}`;
+    for (const [where, frames] of [
+      ...cutsOf(nested).map((writes) => [`nested at ${writes[0]!.payload.length}`, [{ kind: 1, payload: first }, ...writes]] as const),
+      ...cutsOf(first).map((writes) => [`first commit at ${writes[0]!.payload.length}`, [...writes, { kind: 1, payload: nested }]] as const),
+    ]) {
+      const failures: string[] = [];
+      assertNoPostFrameNestedSync(tapeOf([...frames]), failures);
+      expect({ where, failures: failures.length }).toEqual({ where, failures: 1 });
+    }
+  });
+
+  test("an end marker that a write cut still ends its update", () => {
+    for (const writes of cutsOf(`${COMMIT}a${END}${COMMIT}b${END}`)) {
+      const failures: string[] = [];
+      assertNoPostFrameNestedSync(tapeOf(writes), failures);
+      expect({ cut: writes[0]!.payload.length, failures }).toEqual({ cut: writes[0]!.payload.length, failures: [] });
+    }
+  });
+
+  test("a resize after a frame commit that two writes split needs a terminal reset", () => {
+    const reset = "\x1b[0m\x1b[2J\x1b[3J\x1b[H";
+    for (const writes of cutsOf(`${COMMIT}a${END}`)) {
+      const missing: string[] = [];
+      assertResizeResetFrames(tapeOf([...writes, { kind: 3, payload: "" }]), missing);
+      expect(missing.some((failure) => failure.includes("did not commit a terminal reset"))).toBe(true);
+      const kept: string[] = [];
+      assertResizeResetFrames(tapeOf([...writes, { kind: 3, payload: "" }, { kind: 1, payload: `${COMMIT}${reset}${END}` }]), kept);
+      expect(kept).toEqual([]);
+    }
+  });
+});

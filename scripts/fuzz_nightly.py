@@ -372,12 +372,18 @@ def fuzz_target(
         status = STATUS_BUILD_ERROR
     log.append(f"=== build: {status} ===\n{outcome.output}")
     print(f"{target.name}: build: {status}", flush=True)
+    # Each round's seconds show next to its status, so a round that nears the
+    # round limit shows in the log before it reaches it.
+    round_started = clock()
     while status == STATUS_OK:
         status, outcome = fuzz_run(target, root, target.iterations, round_timeout, runner)
         rounds += 1
-        log.append(f"=== round {rounds}: {status} ===\n{outcome.output}")
-        print(f"{target.name}: round {rounds}: {status}", flush=True)
-        if clock() >= deadline:
+        now = clock()
+        line = f"round {rounds}: {status} ({now - round_started:.1f} s)"
+        round_started = now
+        log.append(f"=== {line} ===\n{outcome.output}")
+        print(f"{target.name}: {line}", flush=True)
+        if now >= deadline:
             break
     (out_dir / "fuzz.log").write_text("\n".join(log))
 
