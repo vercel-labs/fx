@@ -14,7 +14,8 @@ from unittest import mock
 
 from scripts import unit_test_shards as shards
 from scripts import zig_facts, zig_text
-from scripts.tests.workflow_text import workflow_files
+from scripts.tests.test_ci_modules import LIST, runs_module
+from scripts.tests.workflow_text import workflow_files, workflow_job
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -118,6 +119,26 @@ def with_line_commented(ci: str, needle: str) -> str:
     return ci.replace(lines[0], "# " + lines[0])
 
 
+def unit_job_span(ci: str) -> tuple[int, int]:
+    """Where the unit test job, zig_mode, starts and ends in `ci`: from its
+    header up to the next job's header or the end. Other jobs, such as the
+    macOS compile, write the imports file too."""
+    start = re.search(r"(?m)^  zig_mode:\n", ci).start()
+    found = re.search(r"(?m)^  [A-Za-z0-9_-]+:[ \t]*$", ci[start + 1 :])
+    return start, (start + 1 + found.start() if found else len(ci))
+
+
+def with_unit_job_line_commented(ci: str, needle: str) -> str:
+    """`ci` with the one line of the unit test job that holds `needle`
+    commented out."""
+    start, end = unit_job_span(ci)
+    job = ci[start:end]
+    lines = [line for line in job.splitlines(keepends=True) if needle in line]
+    if len(lines) != 1:
+        raise AssertionError(f"expected one line with {needle!r} in zig_mode, found {len(lines)}")
+    return ci[:start] + job.replace(lines[0], "# " + lines[0]) + ci[end:]
+
+
 def without_yaml_comments(ci: str) -> str:
     """`ci` with `#` comments removed, and the spaces they leave at a line's end too."""
     return re.sub(r"[ \t]+$", "", shards._without_comments(ci, shards._YAML_COMMENT), flags=re.M)
@@ -134,19 +155,21 @@ def write_and_build_offsets(ci: str) -> tuple[int, int]:
     """The offsets of the imports write and the shard build in the Test step, with
     `#` comments removed; -1 for one that is missing."""
     ci = without_yaml_comments(ci)
-    test_step = ci[ci.index("  zig_mode:\n") :]
+    start, end = unit_job_span(ci)
+    test_step = ci[start:end]
     test_step = test_step[test_step.index("      - name: Test\n") :]
     build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD), test_step)
     return test_step.find(IMPORTS_WRITE), (build.start() if build else -1)
 
 
-def shard_run_problems(ci: str) -> list[str]:
-    """What the CI workflow lacks to run every unit shard and the check, with `#`
-    comments removed. An empty list means it has all of them."""
-    ci = without_yaml_comments(ci)
+def shard_run_problems(ci: str, listed: str) -> list[str]:
+    """What the CI workflow `ci` lacks to run every unit shard and the check,
+    with `#` comments removed, when it runs the test modules in the list
+    `listed`. An empty list means it has all of them."""
     found = []
-    if "scripts.tests.test_unit_test_shards" not in ci:
+    if not runs_module(ci, listed, "scripts.tests.test_unit_test_shards"):
         found.append("does not run scripts.tests.test_unit_test_shards")
+    ci = without_yaml_comments(ci)
     if SHARD_CHECK not in ci:
         found.append(f"does not run {SHARD_CHECK!r}")
     count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
@@ -161,21 +184,13 @@ def shard_run_problems(ci: str) -> list[str]:
 
 MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
 MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
+MACOS_SHARD_FILTERS = '"${filters[@]}"'
 MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
-
-
-def workflow_job(workflow: str, job_id: str) -> str:
-    """The text of job `job_id` in `workflow`, with `#` comments removed, up
-    to the next job."""
-    text = without_yaml_comments(workflow)
-    start = text.index(f"\n  {job_id}:\n")
-    following = re.search(r"\n  [A-Za-z0-9_-]+:\n", text[start + 1 :])
-    return text[start : start + 1 + following.start()] if following else text[start:]
 
 
 def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
     """Each (index, label) of the macOS unit job's matrix, in order."""
-    job = workflow_job(workflow, "unit")
+    job = workflow_job(without_yaml_comments(workflow), "unit")
     return [(int(index), label) for index, label in re.findall(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$', job)]
 
 
@@ -183,7 +198,7 @@ def macos_unit_problems(workflow: str) -> list[str]:
     """What the macOS workflow lacks to run fx's unit tests in shards by the
     rules Linux follows, with `#` comments removed. An empty list means it has
     all of them."""
-    job = workflow_job(workflow, "unit")
+    job = workflow_job(without_yaml_comments(workflow), "unit")
     found = []
     entries = macos_unit_shards(workflow)
     count = len(entries)
@@ -196,10 +211,12 @@ def macos_unit_problems(workflow: str) -> list[str]:
     if MACOS_FILTERS not in job:
         found.append(f"does not run {MACOS_FILTERS!r}")
     run = job[job.index("      - name: Run unit tests\n") :] if "      - name: Run unit tests\n" in job else ""
-    build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD), run)
+    build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD) + r"[^\n]*", run)
     write = run.find(IMPORTS_WRITE)
     if write == -1 or build is None or write > build.start():
         found.append("does not write the imports file before the shard build")
+    if build is None or MACOS_SHARD_FILTERS not in build.group(0).split():
+        found.append(f"does not pass {MACOS_SHARD_FILTERS} to the shard build")
     # The same proof Linux's shard 0 gives: only `zig build test` runs the
     # session manager, fuzz seed, flight recorder lab, and benchmark tests.
     if shards.outside_problems(ci_yml_text=run):
@@ -509,8 +526,16 @@ class UnitTestShardTests(unittest.TestCase):
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for line in (IMPORTS_WRITE, SHARD_BUILD):
             with self.subTest(line=line):
-                write, build = write_and_build_offsets(with_line_commented(ci, line))
+                write, build = write_and_build_offsets(with_unit_job_line_commented(ci, line))
                 self.assertEqual(-1, write if line == IMPORTS_WRITE else build)
+
+    def test_another_job_that_writes_the_imports_file_does_not_count(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertGreater(ci.count(IMPORTS_WRITE), 1)
+        write, _ = write_and_build_offsets(with_unit_job_line_commented(ci, IMPORTS_WRITE))
+        self.assertEqual(-1, write)
+        later = f"  zig_mode:\n      - name: Test\n        run: {SHARD_BUILD}\n  other:\n        run: {IMPORTS_WRITE}\n"
+        self.assertEqual(-1, write_and_build_offsets(later)[0])
 
     def test_a_longer_name_before_the_shard_build_does_not_count(self) -> None:
         ci = f"  zig_mode:\n      - name: Test\n        run: {IMPORTS_WRITE}\n        run: my{SHARD_BUILD}\n"
@@ -621,17 +646,21 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_ci_runs_each_shard_and_the_check(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], shard_run_problems(ci))
+        self.assertEqual([], shard_run_problems(ci, LIST.read_text(encoding="utf-8")))
 
     def test_a_commented_out_ci_line_does_not_run_the_shards_or_the_check(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for needle in ("scripts.tests.test_unit_test_shards", SHARD_CHECK, "- shard: 1"):
+        listed = LIST.read_text(encoding="utf-8")
+        for needle in ("< scripts/tests/ci_modules.txt", SHARD_CHECK, "- shard: 1"):
             with self.subTest(needle=needle):
-                self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle)))
+                self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle), listed))
+        # This module's line in the list, commented out.
+        self.assertNotEqual([], shard_run_problems(ci, with_line_commented(listed, "scripts.tests.test_unit_test_shards")))
 
     def test_a_trailing_comment_on_a_shard_line_still_counts(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1)))
+        listed = LIST.read_text(encoding="utf-8")
+        self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1), listed))
 
     def test_macos_runs_the_unit_shards_by_the_linux_rules(self) -> None:
         self.assertEqual([], macos_unit_problems(MACOS_YML.read_text(encoding="utf-8")))
@@ -666,13 +695,17 @@ class UnitTestShardTests(unittest.TestCase):
         ):
             with self.subTest(needle=needle):
                 self.assertNotEqual([], macos_unit_problems(with_line_commented(workflow, needle)))
+        with self.subTest(dropped=MACOS_SHARD_FILTERS):
+            unfiltered = workflow.replace(f" {MACOS_SHARD_FILTERS}", "", 1)
+            self.assertNotEqual(workflow, unfiltered)
+            self.assertNotEqual([], macos_unit_problems(unfiltered))
         relabeled = workflow.replace('label: "2/4"', 'label: "2/3"', 1)
         self.assertNotEqual(workflow, relabeled)
         self.assertNotEqual([], macos_unit_problems(relabeled))
 
     def test_the_macos_check_requires_every_unit_shard(self) -> None:
         # A matrix job's result is success only when every shard succeeds.
-        summary = workflow_job(MACOS_YML.read_text(encoding="utf-8"), "macos")
+        summary = workflow_job(without_yaml_comments(MACOS_YML.read_text(encoding="utf-8")), "macos")
         needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", summary)
         self.assertIsNotNone(needs)
         assert needs is not None

@@ -2,7 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
-const link_rows = @import("../render_engine/link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 const types = @import("../../core/shared/types.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
@@ -1650,9 +1650,14 @@ const StoryTally = struct {
     last_command_row_failed: bool = false,
     /// toolbox calls that open a tool or search for one, which read no file.
     tool_opens: usize = 0,
+    tool_opens_running: usize = 0,
     toolbox_searches: usize = 0,
     /// toolbox calls that open a skill.
     skill_opens: usize = 0,
+    skill_opens_running: usize = 0,
+    /// toolbox opens still running whose name may be a skill's or a tool's:
+    /// only the result tells.
+    unknown_opens: usize = 0,
     subagent_calls: usize = 0,
     subagent_names: std.ArrayList([]const u8) = .empty,
     /// What the group's subagent rows say, set from the rows once they are
@@ -1764,12 +1769,17 @@ const StoryTally = struct {
                 if (std.mem.eql(u8, name, "read_file")) {
                     if (storyArgString(scratch, record, "path")) |path| try addDistinct(&self.read_paths, scratch, path) else self.unnamed_reads += 1;
                 } else if (toolbox.isCall(name)) {
+                    const running = record.outcome == null;
                     if (storyArgString(scratch, record, "open") == null) {
                         self.toolbox_searches += 1;
                     } else if (toolboxOpensSkill(scratch, record)) {
                         self.skill_opens += 1;
+                        if (running) self.skill_opens_running += 1;
+                    } else if (running and storyArgString(scratch, record, "kind") == null) {
+                        self.unknown_opens += 1;
                     } else {
                         self.tool_opens += 1;
+                        if (running) self.tool_opens_running += 1;
                     }
                 } else if (tooling_presentation.isWebSearchName(name)) {
                     self.web_searches += 1;
@@ -1896,6 +1906,58 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const tool = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(tool);
     try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a tool, and more", firstLineForTest(tool));
+}
+
+test "a toolbox open that still waits says it is opening, and names no kind it can't tell yet" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Failed a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Opening demo-review\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.txt\"}"), .outcome = .failed },
+        .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"demo-review\"}") },
+    };
+    const waiting = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(waiting);
+    try std.testing.expectEqualStrings("● Opening a skill or tool", firstLineForTest(waiting));
+
+    // A kind the model named is known while the open still waits.
+    details[1].arguments_json = @constCast("{\"open\":\"demo-review\",\"kind\":\"skill\"}");
+    const skill = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(skill);
+    try std.testing.expectEqualStrings("● Opening a skill", firstLineForTest(skill));
+
+    // Once it ends, its result names the kind.
+    details[1].arguments_json = @constCast("{\"open\":\"demo-review\"}");
+    details[1].outcome = .completed;
+    details[1].result = @constCast("<skill_content name=\"demo-review\" resource=\"SKILL.md\">\nbody\n</skill_content>");
+    const opened = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(opened);
+    try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(opened), "● Opened a skill"));
+}
+
+test "a failed row in Ctrl+O says what it tried, as its compact row does" {
+    const alloc = std.testing.allocator;
+    const Case = struct { status: []const u8, tool_name: []const u8, arguments_json: []const u8, row: []const u8 };
+    for ([_]Case{
+        .{ .status = "● Failed notes.md\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .row = "● Couldn't open notes.md" },
+        .{ .status = "● Failed a skill or tool\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"\"}", .row = "● Couldn't open a skill or tool" },
+        .{ .status = "● Failed skills and tools\n", .tool_name = "toolbox", .arguments_json = "{\"search\":\"\"}", .row = "● Couldn't search skills and tools" },
+        .{ .status = "● Failed notes.txt\n", .tool_name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}", .row = "● Couldn't read notes.txt" },
+    }) |case| {
+        const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } };
+        const detail = ToolDetailRecord{
+            .entry_id = 1,
+            .tool_name = @constCast(case.tool_name),
+            .activity_kind = .read,
+            .arguments_json = @constCast(case.arguments_json),
+            .outcome = .failed,
+        };
+        const row = try formatExpandedChild(alloc, entry, &detail);
+        defer alloc.free(row);
+        try std.testing.expectEqualStrings(case.row, row);
+    }
 }
 
 /// What a row of main's `subagent` calls says its latest call did, which
@@ -2296,6 +2358,7 @@ const WorkKind = enum {
     web_searches,
     tool_opens,
     skill_opens,
+    unknown_opens,
     toolbox_searches,
     reads,
     output_reads,
@@ -2330,6 +2393,7 @@ fn workAmount(tally: StoryTally, kind: WorkKind) usize {
         .web_searches => tally.web_searches,
         .tool_opens => tally.tool_opens,
         .skill_opens => tally.skill_opens,
+        .unknown_opens => tally.unknown_opens,
         .toolbox_searches => tally.toolbox_searches,
         .reads => tally.reads(),
         .output_reads => tally.output_reads,
@@ -2374,8 +2438,13 @@ fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]
         .mcp => if (one) "used an MCP tool" else "used MCP tools",
         .web_pages => if (one) "read a web page" else "read web pages",
         .web_searches => try webSearchWorkPhrase(scratch, tally),
-        .tool_opens => if (one) "opened a tool" else "opened tools",
-        .skill_opens => if (one) "opened a skill" else "opened skills",
+        .tool_opens => if (tally.tool_opens_running == tally.tool_opens)
+            (if (one) "opening a tool" else "opening tools")
+        else if (one) "opened a tool" else "opened tools",
+        .skill_opens => if (tally.skill_opens_running == tally.skill_opens)
+            (if (one) "opening a skill" else "opening skills")
+        else if (one) "opened a skill" else "opened skills",
+        .unknown_opens => if (one) "opening a skill or tool" else "opening skills or tools",
         .toolbox_searches => "searched skills and tools",
         .reads => if (one) "read a file" else "read files",
         .output_reads => "read more output",
@@ -4112,7 +4181,7 @@ fn savedReadRowPhrase(scratch: std.mem.Allocator, row: *const StoryRow) !?[]cons
 
 /// A call that reopens a record compaction saved, by its ID, a search of it,
 /// or a later page, and the record's ID, such as "T51".
-const ReopenedCall = struct { phrase: []const u8, id: []const u8 };
+const ReopenedCall = struct { phrase: []const u8 };
 
 /// A reopened record as its row names it while no saved call does.
 fn reopenedRecordNoun(kind: read_tool_result_presentation.OpenedRecordId.Kind) []const u8 {
@@ -4154,7 +4223,7 @@ fn reopenedFileWords(scratch: std.mem.Allocator, action: []const u8, path: []con
 /// words: "Reopened earlier read of client.rs" when core named the saved
 /// call, else "Reopened an earlier tool call", "an earlier turn", or "an
 /// earlier summary"; "Reopening …" while it runs, "Couldn't reopen …" when it
-/// failed, and "Cancelled reopening …". Only Ctrl+O names the record's ID.
+/// failed, and "Cancelled reopening …". No row names the record's ID.
 /// Null for any other call, and for one denied or held, whose row core words.
 fn reopenedCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?ReopenedCall {
     if (!std.mem.eql(u8, record.tool_name, "read_tool_result")) return null;
@@ -4172,7 +4241,7 @@ fn reopenedCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?R
         .cancelled => try std.mem.concat(scratch, u8, &.{ cancelled_label, " reopening ", noun }),
         else => return null,
     } else try std.mem.concat(scratch, u8, &.{ "Reopening ", noun });
-    return .{ .phrase = phrase, .id = opened.id };
+    return .{ .phrase = phrase };
 }
 
 /// A reopened record's row: its call's words (`reopenedCall`), or for reads
@@ -4915,11 +4984,11 @@ test "reads of saved calls next to each other share one row, and each names what
     defer alloc.free(text);
     try std.testing.expectEqualStrings("● Re-read 2 earlier results from before compaction", std.mem.trim(u8, text, "\n"));
 
-    // Ctrl+O names each call, then its record.
+    // Ctrl+O names each call in the same words, with no record ID.
     var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
     defer projection.deinit(alloc);
-    try std.testing.expectEqualStrings("● Reopened earlier read of client.rs (T2270)", projection.entry_actions.items[0].override.bytes);
-    try std.testing.expectEqualStrings("● Reopened earlier search for \"ws.ping\" (T2271)", projection.entry_actions.items[1].override.bytes);
+    try std.testing.expectEqualStrings("● Reopened earlier read of client.rs", projection.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Reopened earlier search for \"ws.ping\"", projection.entry_actions.items[1].override.bytes);
 
     // Each alone keeps a row that names its saved call.
     for (entries, details, [_][]const u8{ "● Reopened earlier read of client.rs", "● Reopened earlier search for \"ws.ping\"" }) |entry, detail, row| {
@@ -4972,7 +5041,7 @@ test "reads of saved calls apart keep their own rows, and a failed one keeps its
     try std.testing.expect(std.mem.find(u8, rows, "M3") == null);
 }
 
-test "a reopened record's row names its saved call in its own row's words, and Ctrl+O adds the record's ID" {
+test "a reopened record's row names its saved call in its own row's words, and Ctrl+O shows the same words with no record ID" {
     const alloc = std.testing.allocator;
     const Case = struct { arguments: []const u8, outcome: ?types.ToolOutcomeKind, saved: ?types.OpenedRecord = null, row: []const u8, id: []const u8 };
     const cases = [_]Case{
@@ -5009,9 +5078,8 @@ test "a reopened record's row names its saved call in its own row's words, and C
         try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
         var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
         defer projection.deinit(alloc);
-        const full = try std.mem.concat(alloc, u8, &.{ case.row, " (", case.id, ")" });
-        defer alloc.free(full);
-        try std.testing.expect(std.mem.endsWith(u8, projection.entry_actions.items[0].override.bytes, full));
+        try std.testing.expect(std.mem.endsWith(u8, projection.entry_actions.items[0].override.bytes, case.row));
+        try std.testing.expect(std.mem.find(u8, projection.entry_actions.items[0].override.bytes, case.id) == null);
     }
 }
 
@@ -6355,8 +6423,9 @@ test "MCP rows name the server and tool core named for the call, in every state"
         .{ .alias = "mcp___n___echo", .phrase = "● Used ünï to echo\n", .server = "ünï", .tool = "echo", .outcome = .completed, .row = "● Used ünï to echo" },
         // The tool's own name, not the alias's spelling of it.
         .{ .alias = "mcp_fixture_caf___list", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "café_list", .outcome = .completed, .row = "● Used Fixture to café list" },
-        // An alias cut at 64 bytes, and one with the "_2" of a name another
-        // tool had first.
+        // A hashed alias, and from an older fx, an alias cut at 64 bytes and
+        // one with the "_2" of a name another tool had first.
+        .{ .alias = "mcp_alias-cut-repro-server-name-that-is-longer-_9b9218b0a64d282f", .phrase = "● Used an MCP tool\n", .server = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx", .tool = "alpha", .outcome = .completed, .row = "● Used Alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx to alpha" },
         .{ .alias = "mcp_fixture_a_very_long_tool_name_that_goes_well_beyond_the_sixt", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", .outcome = .completed, .row = "● Used Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
         .{ .alias = "mcp_a_b_c_2", .phrase = "● Used an MCP tool\n", .server = "a", .tool = "b_c", .outcome = .completed, .row = "● Used A to b c" },
         // A name the terminal would act on shows escaped.
@@ -6773,13 +6842,8 @@ fn collectStoryRows(
     return rows;
 }
 
-/// A finished row that says the same as an earlier row of its group joins
-/// that row, which then counts the calls of both, so a repeat shows once and
-/// the other rows keep their order. A row still running or that failed keeps
-/// its own, and so does a row for a file, a saved output, a pattern, or a
-/// host, whose calls already share a row: two files with the same name stay
-/// two rows. A subagent's report keeps its own line, and so does a subagent
-/// wait or status, whose row tells what main did while its subagents worked.
+/// A repeat keeps the first row's place and counts every call. A command
+/// shows its running status there instead of adding a row until it finishes.
 fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
     // Where the first row with each key went among the kept rows.
     var firsts: std.StringHashMapUnmanaged(usize) = .empty;
@@ -6791,7 +6855,17 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
         if (try repeatKey(scratch, &row)) |key| {
             const first = try firsts.getOrPut(scratch, key);
             if (first.found_existing) {
-                rows.items[first.value_ptr.*].joined_calls += row.count;
+                const kept_row = &rows.items[first.value_ptr.*];
+                try kept_row.notices.appendSlice(scratch, row.notices.items);
+                if (row.detail.?.outcome == null) {
+                    const entry_id = kept_row.entry_id;
+                    const notices = kept_row.notices;
+                    const calls = rowCalls(kept_row);
+                    kept_row.* = row;
+                    kept_row.entry_id = entry_id;
+                    kept_row.notices = notices;
+                    kept_row.joined_calls = calls;
+                } else kept_row.joined_calls += row.count;
                 continue;
             }
             first.value_ptr.* = kept;
@@ -6805,8 +6879,8 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
 /// The widest row joinRepeatedRows compares, so no row's text is clipped.
 const repeat_key_cols = std.math.maxInt(u16);
 
-/// What a row says once its calls finished, which a later row must say too
-/// to join it. Null for a row that keeps its own.
+/// The unclipped phrase a successful call would show. Null for a row that
+/// keeps its own, including failures, retries and background sessions.
 fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
     if (record.activity_kind == .subagent and !isSubagentMessage(scratch, record)) return null;
@@ -6820,7 +6894,15 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
         .single => if (record.activity_kind == .command or joinsByArgument(record) or !storyHasArgs(record)) return null,
         else => {},
     }
-    if (record.outcome != .completed or record.streaming or row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
+    if (row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
+    if (record.outcome == null) {
+        if (row.identity.kind != .command and row.identity.kind != .commands) return null;
+        const body = (try storyRowText(scratch, row, .{}, repeat_key_cols)).body;
+        const running = "Running ";
+        if (!std.mem.startsWith(u8, body, running)) return null;
+        return try std.mem.concat(scratch, u8, &.{ "Ran ", body[running.len..] });
+    }
+    if (record.outcome != .completed or record.streaming) return null;
     // A web search's row says only its words (`webSearchRowText`), so its
     // key needs none of the rest of a row's work.
     if (row.web_search) |call| return (try webSearchRowText(scratch, call, .lone)).phrase;
@@ -9959,17 +10041,17 @@ pub fn formatExpandedChild(
         raw_phrase,
         detail,
     ) orelse raw_phrase;
-    // A reopened record keeps its row's words and adds the record's ID.
+    // A reopened record keeps its row's words, without the model's ID for it.
     const reopened = if (detail) |record| try reopenedCall(scratch, record) else null;
     // Expanded rows carry no ambient text style, so tokens highlight over the
     // terminal default foreground.
     const search = if (detail) |record| try webSearchCall(scratch, record) else null;
     const display_phrase = if (reopened) |call|
-        try std.mem.concat(scratch, u8, &.{ call.phrase, " (", call.id, ")" })
+        call.phrase
     else if (search) |call|
         (try webSearchRowText(scratch, call, .lone)).phrase
     else
-        try shownStatusPhrase(scratch, phrase, detail, "");
+        try expandedStatusPhrase(scratch, phrase, detail);
     const marker = statusMarker(entry);
     // A colored mark ends its color before the phrase.
     const marker_reset = if (findByte(marker, 0x1b) != null and
@@ -9984,6 +10066,16 @@ pub fn formatExpandedChild(
         child;
     const continuation = subagentStatusContinuation(entry, detail) orelse return alloc.dupe(u8, accented);
     return std.mem.concat(alloc, u8, &.{ accented, "\n    ", continuation });
+}
+
+/// A row's words in Ctrl+O. A failed call says what it tried, as its compact
+/// row does (`couldNotPhrase`); a command keeps core's label, such as
+/// "Exited 1".
+fn expandedStatusPhrase(scratch: std.mem.Allocator, phrase: []const u8, detail: ?*const ToolDetailRecord) ![]const u8 {
+    const shown = try shownStatusPhrase(scratch, phrase, detail, "");
+    const record = detail orelse return shown;
+    if (!storyCallFailed(detail) or isShellCommandCall(scratch, record)) return shown;
+    return couldNotPhrase(scratch, shown, record);
 }
 
 test "expanded subagent row preserves status continuation" {
@@ -10055,37 +10147,48 @@ fn sortedDetailForEntry(
         null;
 }
 
+fn inToolRun(entry: TranscriptEntry) bool {
+    return toolStatusEntryId(entry) != null or isAttachedEntry(entry) or isTransparentCompactEntry(entry);
+}
+
+/// The memo and the rebuilt suffix must never split a group. A reply can
+/// arrive between two streamed calls of one group, so the cut itself need
+/// not be a tool entry (`tests/tla/incremental_transcript/IncrementalTranscript.tla` ShownMatchesFull).
 pub fn incrementalRebuildStart(
+    alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,
     dirty_entry_index: usize,
-) ?usize {
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !?usize {
     if (dirty_entry_index >= entries.len) return null;
     var first = dirty_entry_index;
-    const dirty_entry_id = entries[first].id();
+    if (first == 0) return first;
 
-    const dirty_group = presentationGroupId(sortedDetailForEntry(details, dirty_entry_id));
-    if (dirty_group) |group_id| {
-        for (entries, 0..) |entry, index| {
-            const detail = sortedDetailForEntry(details, entry.id()) orelse continue;
-            const candidate = detail.presentation_group_id orelse continue;
-            if (candidate.turn_id != group_id.turn_id or
-                candidate.anchor_step_id != group_id.anchor_step_id) continue;
-            first = @min(first, index);
-        }
+    var end = first;
+    while (end < entries.len and !breaksPresentationGroup(entries[end])) : (end += 1) {
+        try build_checkpoint.tick(checkpoint);
     }
-
-    const first_entry = entries[first];
-    if (toolStatusEntryId(first_entry) == null and
-        !isAttachedEntry(first_entry) and
-        !isTransparentCompactEntry(first_entry)) return first;
-
-    while (first > 0) {
-        const previous = entries[first - 1];
-        if (toolStatusEntryId(previous) == null and
-            !isAttachedEntry(previous) and
-            !isTransparentCompactEntry(previous)) break;
-        first -= 1;
+    // Keep the last member, not the nearest: widening the cut for one
+    // group can put it inside another.
+    var last: std.AutoHashMapUnmanaged(types.ToolPresentationGroupId, usize) = .empty;
+    defer last.deinit(alloc);
+    var index = end;
+    while (index > 0) {
+        try build_checkpoint.tick(checkpoint);
+        index -= 1;
+        const entry = entries[index];
+        if (index + 1 == first and inToolRun(entries[first]) and inToolRun(entry)) first = index;
+        if (index < first and last.count() == 0) break;
+        if (breaksPresentationGroup(entry)) break;
+        const id = toolStatusEntryId(entry) orelse continue;
+        if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
+        const detail = sortedDetailForEntry(details, id) orelse continue;
+        const group = detail.presentation_group_id orelse continue;
+        if (statusNamesAsk(entry, detail)) continue;
+        const member = try last.getOrPut(alloc, group);
+        if (!member.found_existing) member.value_ptr.* = index;
+        if (member.value_ptr.* >= first) first = @min(first, index);
     }
     return first;
 }
@@ -11032,7 +11135,7 @@ test "group header says what the group did, and a failed call's row says it fail
         "● Ran a command, read a file ✓\n" ++
             "├ Read runtime.zig\n" ++
             "├ Edited main.zig\n" ++
-            "└ Ran \x1b[38;5;252mzig\x1b[39m build",
+            "└ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m build",
         projection.entry_actions.items[0].override.bytes,
     );
     try std.testing.expect(projection.entry_actions.items[1] == .hide);
@@ -11581,9 +11684,9 @@ test "grouped command lines shell-highlight verbs and numeric flags" {
     ui_render.diff_removed_marker_style = "[R]";
 
     const entries = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran\x1b[0m \x1b[38;5;245mcat log.txt | head -80\x1b[0m\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "● Wrote\x1b[0m \x1b[38;5;245mnote.txt\x1b[0m \x1b[38;2;48;164;108m+2\x1b[0m\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 3, .bytes = "● Wrote\x1b[0m \x1b[38;5;245mdetached.txt\x1b[0m \x1b[38;2;48;164;108m+7\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "cat log.txt | head -80\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Wrote\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "note.txt\x1b[0m \x1b[38;2;48;164;108m+2\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Wrote\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "detached.txt\x1b[0m \x1b[38;2;48;164;108m+7\x1b[0m\n", .class = .tool_status } },
     };
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed },
@@ -11597,7 +11700,7 @@ test "grouped command lines shell-highlight verbs and numeric flags" {
 
     try std.testing.expectEqualStrings(
         "● Wrote a file, ran a command ✓\n" ++
-            "├ Ran \x1b[38;5;252mcat\x1b[39m log.txt \x1b[38;5;252m|\x1b[39m \x1b[38;5;252mhead\x1b[39m \x1b[38;5;250m-80\x1b[39m\n" ++
+            "├ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "cat\x1b[39m log.txt " ++ shared_theme.fx_dark.syntax.operator_style ++ "|\x1b[39m " ++ shared_theme.fx_dark.syntax.function_style ++ "head\x1b[39m " ++ shared_theme.fx_dark.syntax.number_style ++ "-80\x1b[39m\n" ++
             "├ Wrote note.txt [G]+2\x1b[0m\n" ++
             "└ Wrote detached.txt +7",
         projection.entry_actions.items[0].override.bytes,
@@ -11748,7 +11851,7 @@ test "minimal tool groups keep instruction refresh neutral and denials visible" 
     // The hold for project instructions gets no row, so the denial is the
     // group's only row and its header.
     try std.testing.expectEqualStrings(
-        "● Denied by auto agent \x1b[38;5;252mzig\x1b[39m build",
+        "● Denied by auto agent " ++ shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m build",
         projection.entry_actions.items[0].override.bytes,
     );
 }
@@ -11794,9 +11897,9 @@ test "focused tool remains counted but is omitted from stable child rows" {
 test "minimal command details expose running completed and failed process states" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "● Running\x1b[0m \x1b[38;5;245mrg snapshot\x1b[0m\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran\x1b[0m \x1b[38;5;245mzig build\x1b[0m\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran\x1b[0m \x1b[38;5;245mzig build test\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Running\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "rg snapshot\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig build\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig build test\x1b[0m\n", .class = .tool_status } },
     };
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = null },
@@ -11809,9 +11912,9 @@ test "minimal command details expose running completed and failed process states
 
     try std.testing.expectEqualStrings(
         "● Ran commands ✗\n" ++
-            "├ Running \x1b[38;5;252mrg\x1b[39m snapshot\n" ++
-            "├ Ran \x1b[38;5;252mzig\x1b[39m build\n" ++
-            "└ Ran \x1b[38;5;252mzig\x1b[39m build test",
+            "├ Running " ++ shared_theme.fx_dark.syntax.function_style ++ "rg\x1b[39m snapshot\n" ++
+            "├ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m build\n" ++
+            "└ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m build test",
         projection.entry_actions.items[0].override.bytes,
     );
 }
@@ -11876,7 +11979,7 @@ test "a command still running when its call returned gets no check mark" {
     var single = try build(alloc, entries[1..], details[1..], 120);
     defer single.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● Still running \x1b[38;5;252msleep\x1b[39m, \x1b[38;5;252mprintf\x1b[39m",
+        "● Still running " ++ shared_theme.fx_dark.syntax.function_style ++ "sleep\x1b[39m, " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m",
         single.entry_actions.items[0].override.bytes,
     );
 }
@@ -12511,7 +12614,7 @@ test "completed command rows shell-highlight quoted strings without coloring the
     );
     defer alloc.free(arguments_json);
     const entries = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran\x1b[0m \x1b[38;5;245mprintf 'hello world'\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "printf 'hello world'\x1b[0m\n", .class = .tool_status } },
     };
     const details = [_]ToolDetailRecord{.{
         .entry_id = 1,
@@ -12531,9 +12634,9 @@ test "completed command rows shell-highlight quoted strings without coloring the
 
     // The header, connector, and action label stay uncolored; the command
     // verb and quoted string pick up the syntax palette and close again.
-    try std.testing.expect(std.mem.startsWith(u8, row, "● Ran \x1b[38;5;252mprintf\x1b[39m "));
+    try std.testing.expect(std.mem.startsWith(u8, row, "● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m "));
     try std.testing.expect(std.mem.endsWith(u8, row, " ✓"));
-    try std.testing.expect(std.mem.find(u8, row, "\x1b[38;5;250m'hello world'\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, row, shared_theme.fx_dark.syntax.string_style ++ "'hello world'\x1b[39m") != null);
 }
 
 test "completed command rows reproject stored commands, then show their short form" {
@@ -12547,7 +12650,7 @@ test "completed command rows reproject stored commands, then show their short fo
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{
             .id = 1,
-            .bytes = "● Ran\x1b[0m \x1b[38;5;245mprintf alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-...\x1b[0m\n",
+            .bytes = "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "printf alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-...\x1b[0m\n",
             .class = .tool_status,
         } },
     };
@@ -12569,11 +12672,11 @@ test "completed command rows reproject stored commands, then show their short fo
     // long shows in short form at every width.
     var narrow = try build(alloc, &entries, &details, 80);
     defer narrow.deinit(alloc);
-    try std.testing.expectEqualStrings("● Ran \x1b[38;5;252mprintf\x1b[39m ✓", narrow.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", narrow.entry_actions.items[0].override.bytes);
 
     var wide = try build(alloc, &entries, &details, 240);
     defer wide.deinit(alloc);
-    try std.testing.expectEqualStrings("● Ran \x1b[38;5;252mprintf\x1b[39m ✓", wide.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", wide.entry_actions.items[0].override.bytes);
 
     const legacy_details = [_]ToolDetailRecord{
         .{
@@ -12616,7 +12719,7 @@ test "completed command rows reproject stored commands, then show their short fo
     var relative = try build(alloc, &relative_entries, &relative_details, 240);
     defer relative.deinit(alloc);
     // The `cd` step drops out of the short form.
-    try std.testing.expectEqualStrings("● Ran \x1b[38;5;252mprintf\x1b[39m ✓", relative.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", relative.entry_actions.items[0].override.bytes);
 
     const compatibility_entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{
@@ -12638,7 +12741,7 @@ test "completed command rows reproject stored commands, then show their short fo
     }};
     var compatibility = try build(alloc, &compatibility_entries, &compatibility_details, 240);
     defer compatibility.deinit(alloc);
-    try std.testing.expectEqualStrings("● Installed skill \x1b[38;5;252mprintf\x1b[39m ✓", compatibility.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Installed skill " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", compatibility.entry_actions.items[0].override.bytes);
 }
 
 test "completed session and tty command rows reproject stored commands at the current width" {
@@ -12648,12 +12751,12 @@ test "completed session and tty command rows reproject stored commands at the cu
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{
             .id = 1,
-            .bytes = "● Ran\x1b[0m \x1b[38;5;245mbun run pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeli...\x1b[0m\n",
+            .bytes = "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "bun run pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeli...\x1b[0m\n",
             .class = .tool_status,
         } },
         .{ .raw_bytes = .{
             .id = 2,
-            .bytes = "● Observed\x1b[0m \x1b[38;5;245mnpm run dev-server-dev-server-dev-server-dev-server-dev-server-dev-server-dev-server-dev-server-dev-s...\x1b[0m\n",
+            .bytes = "● Observed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "npm run dev-server-dev-server-dev-server-dev-server-dev-server-dev-server-dev-server-dev-server-dev-s...\x1b[0m\n",
             .class = .tool_status,
         } },
     };
@@ -12688,10 +12791,10 @@ test "completed session and tty command rows reproject stored commands at the cu
     _ = narrow_lines.next(); // group header
     const narrow_tty = narrow_lines.next().?;
     const narrow_observe = narrow_lines.next().?;
-    try std.testing.expect(std.mem.startsWith(u8, narrow_tty, "├ Ran \x1b[38;5;252mbun\x1b[39m run pipeline-stage-"));
+    try std.testing.expect(std.mem.startsWith(u8, narrow_tty, "├ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "bun\x1b[39m run pipeline-stage-"));
     try std.testing.expect(std.mem.endsWith(u8, narrow_tty, "…\x1b[0m"));
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow_tty) <= 80);
-    try std.testing.expect(std.mem.startsWith(u8, narrow_observe, "└ Observed \x1b[38;5;252mnpm\x1b[39m run dev-server-"));
+    try std.testing.expect(std.mem.startsWith(u8, narrow_observe, "└ Observed " ++ shared_theme.fx_dark.syntax.function_style ++ "npm\x1b[39m run dev-server-"));
     try std.testing.expect(std.mem.endsWith(u8, narrow_observe, "…\x1b[0m"));
     // Reprojection replaces the frozen ASCII marker before reclipping.
     try std.testing.expect(std.mem.find(u8, narrow_rows, "...") == null);
@@ -12700,8 +12803,8 @@ test "completed session and tty command rows reproject stored commands at the cu
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Ran commands ✓\n" ++
-            "├ Ran \x1b[38;5;252mbun\x1b[39m run " ++ text_utils.repeat("pipeline-stage-", 10) ++ "\n" ++
-            "└ Observed \x1b[38;5;252mnpm\x1b[39m run " ++ text_utils.repeat("dev-server-", 12),
+            "├ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "bun\x1b[39m run " ++ text_utils.repeat("pipeline-stage-", 10) ++ "\n" ++
+            "└ Observed " ++ shared_theme.fx_dark.syntax.function_style ++ "npm\x1b[39m run " ++ text_utils.repeat("dev-server-", 12),
         wide.entry_actions.items[0].override.bytes,
     );
 }
@@ -12927,7 +13030,7 @@ test "expanded group children reproject stored commands at the current width" {
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{
             .id = 1,
-            .bytes = "● Ran\x1b[0m \x1b[38;5;245mbun run pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeli...\x1b[0m\n",
+            .bytes = "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "bun run pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeline-stage-pipeli...\x1b[0m\n",
             .class = .tool_status,
         } },
     };
@@ -12945,7 +13048,7 @@ test "expanded group children reproject stored commands at the current width" {
     var wide = try buildExpandedStyledInterruptible(alloc, &entries, &details, 400, null);
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● Ran \x1b[38;5;252mbun\x1b[39m run " ++ text_utils.repeat("pipeline-stage-", 10),
+        "● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "bun\x1b[39m run " ++ text_utils.repeat("pipeline-stage-", 10),
         wide.entry_actions.items[0].override.bytes,
     );
 
@@ -13076,7 +13179,7 @@ test "minimal command timeout uses its typed cause in the row and group" {
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
-        "● Timed out \x1b[38;5;252msleep\x1b[39m 5",
+        "● Timed out " ++ shared_theme.fx_dark.syntax.function_style ++ "sleep\x1b[39m 5",
         projection.entry_actions.items[0].override.bytes,
     );
 }
@@ -13096,15 +13199,15 @@ test "tool-heavy groups render every canonical action" {
         entry.* = .{ .raw_bytes = .{
             .id = entry_id,
             .bytes = if (is_failed_command)
-                @constCast("● Ran\x1b[0m \x1b[38;5;245mrg snapshot\x1b[0m\n")
+                @constCast("● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "rg snapshot\x1b[0m\n")
             else if (is_current_edit)
-                @constCast("● Editing\x1b[0m \x1b[38;5;245mruntime.zig\x1b[0m\n")
+                @constCast("● Editing\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "runtime.zig\x1b[0m\n")
             else if (is_command)
-                @constCast("● Ran\x1b[0m \x1b[38;5;245mzig build\x1b[0m\n")
+                @constCast("● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig build\x1b[0m\n")
             else if (is_edit)
-                @constCast("● Edited\x1b[0m \x1b[38;5;245mstore.zig\x1b[0m\n")
+                @constCast("● Edited\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "store.zig\x1b[0m\n")
             else
-                @constCast("● Read\x1b[0m \x1b[38;5;245mfile.zig\x1b[0m\n"),
+                @constCast("● Read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "file.zig\x1b[0m\n"),
             .class = .tool_status,
         } };
         detail.* = .{
@@ -13126,7 +13229,7 @@ test "tool-heavy groups render every canonical action" {
     // The header names the main event, the edits, in the tense of the one
     // still running, and the last command's failure.
     try std.testing.expect(std.mem.startsWith(u8, summary, "● Editing files, read files, ran commands ✗\n"));
-    try std.testing.expect(std.mem.find(u8, summary, "Ran \x1b[38;5;252mrg\x1b[39m snapshot") != null);
+    try std.testing.expect(std.mem.find(u8, summary, "Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "rg\x1b[39m snapshot") != null);
     try std.testing.expect(std.mem.find(u8, summary, "Editing runtime.zig") != null);
     try std.testing.expectEqual(@as(usize, tool_count), std.mem.count(u8, summary, "\n"));
     var lines = std.mem.splitScalar(u8, summary, '\n');
@@ -13134,7 +13237,7 @@ test "tool-heavy groups render every canonical action" {
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 100);
     }
 
-    entries[19].raw_bytes.bytes = @constCast("● Edited\x1b[0m \x1b[38;5;245mruntime.zig\x1b[0m\n");
+    entries[19].raw_bytes.bytes = @constCast("● Edited\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "runtime.zig\x1b[0m\n");
     details[19].outcome = .completed;
     var completed_projection = try build(alloc, &entries, &details, 100);
     defer completed_projection.deinit(alloc);
@@ -13159,7 +13262,7 @@ test "a cancelled call is its group's header above the cancellation block" {
     try std.testing.expect(projection.entry_actions.items[0] == .override);
     // The row names the command; the notice under it doesn't.
     try std.testing.expectEqualStrings(
-        "● Cancelled \x1b[38;5;252msleep\x1b[39m 30\n\n" ++
+        "● Cancelled " ++ shared_theme.fx_dark.syntax.function_style ++ "sleep\x1b[39m 30\n\n" ++
             "▪ Cancelled · What can fx do differently?",
         projection.entry_actions.items[0].override.bytes,
     );
@@ -13300,8 +13403,8 @@ test "cancelled actions remain inside the message-delimited block" {
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
-    try std.testing.expect(std.mem.find(u8, projection.entry_actions.items[0].override.bytes, "├ Cancelled \x1b[38;5;252mfirst\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, projection.entry_actions.items[0].override.bytes, "├ Cancelled \x1b[38;5;252msecond\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, projection.entry_actions.items[0].override.bytes, "├ Cancelled " ++ shared_theme.fx_dark.syntax.function_style ++ "first\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, projection.entry_actions.items[0].override.bytes, "├ Cancelled " ++ shared_theme.fx_dark.syntax.function_style ++ "second\x1b[39m") != null);
     try std.testing.expect(projection.entry_actions.items[1] == .hide);
     try std.testing.expect(projection.entry_actions.items[2] == .hide);
     try std.testing.expect(projection.entry_actions.items[3] == .hide);
@@ -13387,8 +13490,8 @@ test "one presentation group keeps sibling tools in creation order across assist
 
     try std.testing.expectEqualStrings(
         "● Running commands\n" ++
-            "├ Running \x1b[38;5;252mfirst\x1b[39m\n" ++
-            "└ Running \x1b[38;5;252msecond\x1b[39m",
+            "├ Running " ++ shared_theme.fx_dark.syntax.function_style ++ "first\x1b[39m\n" ++
+            "└ Running " ++ shared_theme.fx_dark.syntax.function_style ++ "second\x1b[39m",
         projection.entry_actions.items[0].override.bytes,
     );
     try std.testing.expect(projection.entry_actions.items[1] == .keep);
@@ -13464,7 +13567,7 @@ test "legacy lifecycle records without group identity respect transcript boundar
     );
     try std.testing.expect(projection.entry_actions.items[1] == .keep);
     try std.testing.expectEqualStrings(
-        "● Running \x1b[38;5;252msecond\x1b[39m",
+        "● Running " ++ shared_theme.fx_dark.syntax.function_style ++ "second\x1b[39m",
         projection.entry_actions.items[2].override.bytes,
     );
 }
@@ -13501,8 +13604,8 @@ fn checkPresentationGroupingAllocationFailures(alloc: std.mem.Allocator) !void {
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Running commands\n" ++
-            "├ Running \x1b[38;5;252mfirst\x1b[39m\n" ++
-            "└ Running \x1b[38;5;252msecond\x1b[39m",
+            "├ Running " ++ shared_theme.fx_dark.syntax.function_style ++ "first\x1b[39m\n" ++
+            "└ Running " ++ shared_theme.fx_dark.syntax.function_style ++ "second\x1b[39m",
         projection.entry_actions.items[0].override.bytes,
     );
 }
@@ -13784,7 +13887,7 @@ test "mixed group keeps its header before every action" {
             "├ Read three.zig\n" ++
             "├ Read four.zig\n" ++
             "├ Read five.zig\n" ++
-            "└ Ran \x1b[38;5;252mgit\x1b[39m \x1b[38;5;250m-C\x1b[39m /workspace status \x1b[38;5;250m--short\x1b[39m",
+            "└ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "git\x1b[39m " ++ shared_theme.fx_dark.syntax.number_style ++ "-C\x1b[39m /workspace status " ++ shared_theme.fx_dark.syntax.number_style ++ "--short\x1b[39m",
         projection.entry_actions.items[0].override.bytes,
     );
 }
@@ -13891,7 +13994,7 @@ test "ordinary append does not reopen a retained tool run" {
 
     try std.testing.expectEqual(
         retained_count,
-        incrementalRebuildStart(entries, &.{}, @intCast(retained_count)).?,
+        (try incrementalRebuildStart(alloc, entries, &.{}, retained_count, null)).?,
     );
 }
 
@@ -13904,7 +14007,7 @@ test "incremental rebuild uses transcript order after lifecycle reposition" {
 
     try std.testing.expectEqual(
         @as(usize, 2),
-        incrementalRebuildStart(&entries, &.{}, 2).?,
+        (try incrementalRebuildStart(std.testing.allocator, &entries, &.{}, 2, null)).?,
     );
 }
 
@@ -14021,9 +14124,9 @@ test "prose-prefixed command rows highlight only the trailing stored command" {
     defer arena_state.deinit();
     const phrase = "Reading project instructions before continuing: " ++ command;
     const highlighted = (try highlightCommandPhrase(arena_state.allocator(), phrase, &details[1], "")).?;
-    try std.testing.expect(std.mem.startsWith(u8, highlighted, "Reading project instructions before continuing: \x1b[38;5;252mcat\x1b[39m"));
-    try std.testing.expect(std.mem.find(u8, highlighted, "\x1b[38;5;252m&&\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, highlighted, "\x1b[38;5;252mprintf\x1b[39m") != null);
+    try std.testing.expect(std.mem.startsWith(u8, highlighted, "Reading project instructions before continuing: " ++ shared_theme.fx_dark.syntax.function_style ++ "cat\x1b[39m"));
+    try std.testing.expect(std.mem.find(u8, highlighted, shared_theme.fx_dark.syntax.operator_style ++ "&&\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, highlighted, shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m") != null);
 }
 
 test "subagent rows name the action and the subagent, not the message" {
@@ -14215,13 +14318,13 @@ test "commands one after the other share a row, and reads show the file by name"
     );
     // The passing commands before the failure share one row, each step once,
     // and count their calls. rg ran again after sed, so it is the newest step.
-    try std.testing.expectEqualStrings("├ Ran \x1b[38;5;252msed\x1b[39m, \x1b[38;5;252mrg\x1b[39m · 3 calls", rows.next().?);
+    try std.testing.expectEqualStrings("├ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "sed\x1b[39m, " ++ shared_theme.fx_dark.syntax.function_style ++ "rg\x1b[39m · 3 calls", rows.next().?);
     // The failure keeps its own row and reason line, and the command after it
     // starts a new row.
     try std.testing.expect(std.mem.startsWith(u8, rows.next().?, "├ Exited 1 "));
     const next = rows.next().?;
     const last = if (std.mem.startsWith(u8, next, "│ ")) rows.next().? else next;
-    try std.testing.expectEqualStrings("└ Ran \x1b[38;5;252mnl\x1b[39m \x1b[38;5;250m-ba\x1b[39m src/b.zig", last);
+    try std.testing.expectEqualStrings("└ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "nl\x1b[39m " ++ shared_theme.fx_dark.syntax.number_style ++ "-ba\x1b[39m src/b.zig", last);
     try std.testing.expect(rows.next() == null);
 
     // A clip inside the link closes it.
@@ -14359,7 +14462,7 @@ test "repeated runs of one command share a row that keeps the earlier failures" 
     var passed = try build(alloc, &passing, &passing_details, 120);
     defer passed.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● Ran \x1b[38;5;252msh\x1b[39m test.sh ×3 · passed on the 3rd run ✓",
+        "● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "sh\x1b[39m test.sh ×3 · passed on the 3rd run ✓",
         passed.entry_actions.items[0].override.bytes,
     );
     try std.testing.expect(passed.entry_actions.items[1] == .hide);
@@ -14376,7 +14479,7 @@ test "repeated runs of one command share a row that keeps the earlier failures" 
     // One line: the row, then why the latest run failed, then the mark. The
     // reason is the run's first line that names a failure.
     try std.testing.expect(std.mem.findScalar(u8, failed_bytes, '\n') == null);
-    try std.testing.expect(std.mem.startsWith(u8, failed_bytes, "● Ran \x1b[38;5;252msh\x1b[39m test.sh ×3"));
+    try std.testing.expect(std.mem.startsWith(u8, failed_bytes, "● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "sh\x1b[39m test.sh ×3"));
     try std.testing.expect(std.mem.find(u8, failed_bytes, " · FAIL quits on click") != null);
     try std.testing.expect(std.mem.endsWith(u8, failed_bytes, " ✗"));
     try std.testing.expect(std.mem.find(u8, failed_bytes, "exit 1") == null);
@@ -14404,7 +14507,7 @@ test "a command that starts with a comment line shows the steps after it" {
     var projection = try build(alloc, &entries, &details, 120);
     defer projection.deinit(alloc);
     const row = projection.entry_actions.items[0].override.bytes;
-    try std.testing.expect(std.mem.startsWith(u8, row, "● Ran \x1b[38;5;252mgit\x1b[39m status, \x1b[38;5;252mgit\x1b[39m diff ✓"));
+    try std.testing.expect(std.mem.startsWith(u8, row, "● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "git\x1b[39m status, " ++ shared_theme.fx_dark.syntax.function_style ++ "git\x1b[39m diff ✓"));
     try std.testing.expect(std.mem.find(u8, row, "check that") == null);
 }
 
@@ -14890,10 +14993,85 @@ test "a command run again after another joins its first row" {
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Ran commands ✓\n" ++
-            "├ Ran \x1b[38;5;252msh\x1b[39m build.sh · 2 calls\n" ++
-            "└ Ran \x1b[38;5;252msh\x1b[39m lint.sh",
+            "├ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "sh\x1b[39m build.sh · 2 calls\n" ++
+            "└ Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "sh\x1b[39m lint.sh",
         projection.entry_actions.items[0].override.bytes,
     );
+}
+
+fn childLinesForTest(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, "\n");
+    return std.mem.trimStart(u8, trimmed[firstLineForTest(trimmed).len..], "\n");
+}
+
+test "a repeat after a read updates the first command row while running and after it finishes" {
+    const alloc = std.testing.allocator;
+    const args = "{\"command\":\"sh check.sh\"}";
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran sh check.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Running sh check.sh\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{ storyCommandDetail(1, args, 0, null), storyReadDetailForTest(2, "a.txt"), storyCommandDetail(3, args, 0, null) };
+    details[0].command_display = @constCast("sh check.sh");
+    details[2].command_display = @constCast("sh check.sh");
+    details[2].command_process_presentation = null;
+    details[2].outcome = null;
+    for ([_]bool{ true, false }) |streaming| {
+        details[2].streaming = streaming;
+        const live = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(live);
+        try std.testing.expectEqualStrings("├ Running sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(live));
+        try std.testing.expect(std.mem.find(u8, live, "✓") == null);
+    }
+    entries[2].raw_bytes.bytes = "● Ran sh check.sh\n";
+    details[2].outcome = .completed;
+    details[2].command_process_presentation = .{ .exit_code = 0 };
+    const done = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("├ Ran sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(done));
+
+    entries[2].raw_bytes.bytes = "● Exited 1 sh check.sh\n";
+    details[2].command_process_presentation = .{ .exit_code = 1 };
+    details[2].result = @constCast("Error: missing file");
+    const failed = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(failed);
+    try std.testing.expect(std.mem.find(u8, failed, "├ Ran sh check.sh\n├ Read a.txt\n└ Exited 1 sh check.sh") != null);
+    try std.testing.expect(std.mem.find(u8, failed, "missing file") != null);
+}
+
+test "a running pair of git grep calls stays on the earlier git grep row" {
+    const alloc = std.testing.allocator;
+    const first = "git grep -n first -- src/ui/transcript/tool_group_projection.zig";
+    const second = "git grep -n second";
+    const third = "git grep -n third";
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran " ++ first ++ "\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran " ++ second ++ "\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "● Running " ++ third ++ "\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"command\":\"" ++ first ++ "\"}", 0, null),
+        storyReadDetailForTest(2, "a.txt"),
+        storyCommandDetail(3, "{\"command\":\"" ++ second ++ "\"}", 0, null),
+        storyCommandDetail(4, "{\"command\":\"" ++ third ++ "\"}", 0, null),
+    };
+    details[0].command_display = @constCast(first);
+    details[2].command_display = @constCast(second);
+    details[3].command_display = @constCast(third);
+    details[3].outcome = null;
+    details[3].command_process_presentation = null;
+    const live = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("├ Running git grep · 3 calls\n└ Read a.txt", childLinesForTest(live));
+
+    entries[3].raw_bytes.bytes = "● Ran " ++ third ++ "\n";
+    details[3].outcome = .completed;
+    details[3].command_process_presentation = .{ .exit_code = 0 };
+    const done = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("├ Ran git grep · 3 calls\n└ Read a.txt", childLinesForTest(done));
 }
 
 test "a row said again in its group joins the first and counts its calls" {
@@ -14919,6 +15097,17 @@ test "a row said again in its group joins the first and counts its calls" {
         storyCommandDetail(6, "{\"command\":\"sed -n 3p d.ts; grep -c z d.ts\"}", 1, null),
     };
     for ([_]usize{ 0, 1, 2, 4, 5 }, commands) |index, command| details[index].command_display = @constCast(command);
+    // The three-call row and the single call have the same short form.
+    // The first row keeps its place while the other call runs.
+    var running = entries;
+    running[4].raw_bytes.bytes = "● Running sed -n 2p c.ts; grep -c z c.ts\n";
+    var live_details = details;
+    live_details[4].outcome = null;
+    live_details[4].command_process_presentation = null;
+    const live = try groupTextForTest(alloc, running[0..5], live_details[0..5]);
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("├ Running sed, grep · 4 calls\n└ Read b.ts", childLinesForTest(live));
+
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("group:\n{s}\n", .{text});

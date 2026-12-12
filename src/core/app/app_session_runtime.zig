@@ -27,6 +27,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -863,6 +864,49 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// What `source`'s run, apart from its session, holds of the provider,
+        /// model, effort, and fast modes: the launch's flags and process
+        /// overrides, the person's pair choice, and the workspace defaults. An
+        /// in-place fork keeps them, since its agent stays, and
+        /// `restoreResumedAgentState` lays them over the fork's saved
+        /// preferences. A fork that opens in an instance of its own takes them
+        /// here first, in place of the launch's, so both forks run the same
+        /// provider, model, effort, and fast modes (`forkBeforeSelectedPrompt`).
+        pub fn carryForkRunChoices(app: *App, source: *AppAgent, fork: *AppAgent) !void {
+            const from = &source.session_persistence;
+            const to = &fork.session_persistence;
+            if (from.workspace_preferences) |preferences| try replacePreferences(app.alloc, &to.workspace_preferences, preferences);
+            const model = if (from.process_model_override) |value| try app.alloc.dupe(u8, value) else null;
+            errdefer if (model) |value| app.alloc.free(value);
+            const launch_pair = try dupeProviderModel(app.alloc, from.launch_choices.pair);
+            errdefer if (launch_pair) |pair| app.alloc.free(pair.model);
+            const pending_pair = try dupeProviderModel(app.alloc, from.launch_pair_choice);
+
+            if (to.process_model_override) |old| app.alloc.free(old);
+            to.process_model_override = model;
+            to.process_provider_override = from.process_provider_override;
+            to.process_effort_override = from.process_effort_override;
+            to.process_fast_override = from.process_fast_override;
+            to.process_ultrafast_override = from.process_ultrafast_override;
+            to.fast_mode_model_bound = from.fast_mode_model_bound;
+            if (to.launch_choices.pair) |old| app.alloc.free(old.model);
+            to.launch_choices = from.launch_choices;
+            to.launch_choices.pair = launch_pair;
+            // The startup notes borrow the flags' text and are shown once, as
+            // in `adoptLaunchChoices`.
+            to.launch_choices.provider_not_kept = null;
+            to.launch_choices.model_not_kept = null;
+            if (to.launch_pair_choice) |old| app.alloc.free(old.model);
+            to.launch_pair_choice = pending_pair;
+            to.launch_effort_choice = from.launch_effort_choice;
+            to.chose_pair = from.chose_pair;
+        }
+
+        fn dupeProviderModel(alloc: Allocator, value: ?session_codec.ProviderModel) !?session_codec.ProviderModel {
+            const pair = value orelse return null;
+            return .{ .provider = pair.provider, .model = try alloc.dupe(u8, pair.model) };
+        }
+
         /// Gives an instance launched after the first, at launch and after each
         /// `/new`, the model the launch chose with `--model`, `--provider`, or
         /// `FX_MODEL`, which the first instance takes through the app's
@@ -1350,14 +1394,23 @@ pub fn Runtime(comptime App: type) type {
             try resetSessionWithBackgroundPolicy(app, agent, .stop_forget);
         }
 
+        /// Resuming or replacing a session is a choice of conversation: a key
+        /// save started before it only stores its key, so it never moves the
+        /// new conversation to another provider, even one on the same
+        /// provider and credential (`vercel-labs/fx/100`).
+        fn noteConversationChoice(app: *App) void {
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
+        }
+
         fn resetSessionWithBackgroundPolicy(
             app: *App,
             agent: *AppAgent,
             background_policy: BackgroundSessionPolicy,
         ) !void {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "holdSessionTransition")) {
-                agent.worker.holdSessionTransition();
-            }
+            noteConversationChoice(app);
+            // A busy agent's switch waits for its turn, blocked in `prepareLiveSessionTransition` or deferred, and
+            // its subagents wait with it.
+            _ = takeSwitchHolds(app, agent);
             errdefer {
                 agent.session_persistence.pending_live_session_wait = null;
                 releaseLiveSessionTransitionHold(app, agent);
@@ -1748,6 +1801,18 @@ pub fn Runtime(comptime App: type) type {
             return @import("app_agents_runtime.zig").Runtime(App).stopSubagentsForSwitch(app, agent);
         }
 
+        /// Holds the subagents of `agent`'s tree with `agent`'s own switch hold, so none sends a queued prompt
+        /// while the switch waits for `agent`'s turn (R3.8).
+        fn holdSubagentsForSwitch(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            @import("app_agents_runtime.zig").Runtime(App).holdSubagentsForSwitch(app, agent);
+        }
+
+        fn releaseSubagentsForSwitch(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            @import("app_agents_runtime.zig").Runtime(App).releaseSubagentsForSwitch(app, agent);
+        }
+
         /// Says, in the session a switch opened, how many subagent tasks the
         /// switch stopped; the subagents stay in the session it left (D97).
         fn noteStoppedSubagentTasks(app: *App, agent: *AppAgent) !void {
@@ -1807,9 +1872,23 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) {
-                agent.worker.releaseSessionTransitionHold();
-            }
+            releaseSwitchHolds(app, agent);
+        }
+
+        /// Takes `agent`'s session switch hold and holds the subagents of its tree with it. Returns whether this
+        /// call took `agent`'s hold, which was not held before. Every hold a switch takes goes through here and
+        /// every release through `releaseSwitchHolds`, so no path lets go of `agent` and keeps its subagents
+        /// held (R3.8).
+        fn takeSwitchHolds(app: *App, agent: *AppAgent) bool {
+            const took = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
+            holdSubagentsForSwitch(app, agent);
+            return took;
+        }
+
+        /// Lets go of `agent`'s session switch hold and of its subagents' (`takeSwitchHolds`).
+        fn releaseSwitchHolds(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) agent.worker.releaseSessionTransitionHold();
+            releaseSubagentsForSwitch(app, agent);
         }
 
         pub fn finishDeferredSessionInputReplay(app: *App, agent: *AppAgent) void {
@@ -1836,8 +1915,10 @@ pub fn Runtime(comptime App: type) type {
             // No queued prompt starts from the cancel below until the worker is idle, so the count, the ids, and
             // the cleared queue in `beginLiveSessionCancellation` are all of the same prompts. `/new` holds it
             // already; `/resume` and `/fork` take it here.
-            const took_hold = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
-            defer if (took_hold) agent.worker.releaseSessionTransitionHold();
+            // Nor does a subagent's while the wait below holds for this agent's turn; `stopSubagentsForSwitch`
+            // stops them after it.
+            const took_hold = takeSwitchHolds(app, agent);
+            defer if (took_hold) releaseSwitchHolds(app, agent);
             if (preserve_scrollback) {
                 agent.worker.requestCancel();
             } else {
@@ -1937,7 +2018,14 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
-                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
+                // The handoff's frame keeps the terminal's background while a
+                // read of it waits to ask, as every frame does
+                // (`tests/tla/theme/ThemeReads.tla` FrameBg).
+                const keep_terminal_background = if (comptime @hasDecl(App, "keepsTerminalBackground"))
+                    app.keepsTerminalBackground()
+                else
+                    false;
+                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics, keep_terminal_background);
                 beginLiveSessionCancellation(app, agent);
             }
             // The switch goes ahead now: a `/model <name>` still waiting for
@@ -2933,8 +3021,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// Forks the session before the fork menu's selected prompt, with
         /// `copies` of its subagents (D97), and switches to the fork, which
-        /// opens before the source closes (D58). Returns that prompt's text
-        /// for the composer; caller owns it.
+        /// opens before the source closes (D58), or, while the source's turn
+        /// waits for a sign-in, shows it in an instance of its own and keeps
+        /// the source and that turn (`opensForksInInstances`). Returns
+        /// that prompt's text for the composer; caller owns it.
         fn forkBeforeSelectedPrompt(app: *App, agent: *AppAgent, copies: []const session_adapter.Session.ChildCopy) ![]u8 {
             const menu = &agent.session_persistence.fork_menu;
             const points = menu.points;
@@ -2968,6 +3058,19 @@ pub fn Runtime(comptime App: type) type {
             });
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
+            if (comptime opensForksInInstances()) {
+                if (app.agentWaitsForSignIn(agent)) {
+                    if (comptime turn_capture.supported) {
+                        if (agent.session_persistence.workspace_capture) agent.session_persistence.startForkCaptureCopy(app.alloc, fork.store.home, source_id, fork, copies);
+                    }
+                    const fork_id = try app.alloc.dupe(u8, fork.id());
+                    defer app.alloc.free(fork_id);
+                    fork_owned = false;
+                    fork.close();
+                    try app.openForkInInstance(agent, fork_id, source_id);
+                    return prompt;
+                }
+            }
             try app.prepareLiveSessionResume(agent);
             errdefer noteSwitchLosses(app, agent);
             fork_owned = false;
@@ -2984,6 +3087,25 @@ pub fn Runtime(comptime App: type) type {
             noteSwitchDroppedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
             return prompt;
+        }
+
+        /// A `/fork` while `agent`'s turn waits for a sign-in leaves that turn
+        /// to go on in its own session, which the sign-in continues
+        /// (`continueRequestsWaitingForSignIn` in `app_auth_runtime.zig`):
+        /// the fork opens in an instance of its own, on screen. Every other
+        /// fork switches `agent` to it in place. An app that opens no
+        /// instances, such as a test app, always forks in place.
+        fn opensForksInInstances() bool {
+            return @hasDecl(App, "openForkInInstance") and @hasDecl(App, "agentWaitsForSignIn");
+        }
+
+        /// Opens fork `fork_id` of `source_id` in `agent`, a new instance's,
+        /// with the fork's notice, as an in-place fork shows it.
+        pub fn resumeForkById(app: *App, agent: *AppAgent, fork_id: []const u8, source_id: []const u8) !void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return error.SessionPersistenceUnavailable;
+            const v2_store = agent.session_persistence.v2_store orelse return error.SessionPersistenceUnavailable;
+            const v2 = try session_adapter.Session.resumeSession(app.alloc, v2_store, .{ .id = fork_id }, app.workspace_root, .app);
+            try installResumedV2Session(app, agent, v2, .{ .fork = source_id });
         }
 
         /// Makes `v2` the open session, taking ownership, and restores the app
@@ -3071,6 +3193,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (resumeHandoffPending(app)) return;
+            // While a key field takes keys, its line holds the composer:
+            // prompts added to it would end the field mid-key and leave with
+            // the line. They wait in the log until the field closes.
+            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return;
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
@@ -3596,6 +3722,7 @@ pub fn Runtime(comptime App: type) type {
         /// `resume_model` is the model a session that saved none runs with
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
+            noteConversationChoice(app);
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
@@ -10672,6 +10799,7 @@ test "a resume shows each saved fx mcp call row right after its shell call's row
 }
 
 test "a resumed MCP call names the server and tool its session recorded, and a failed one keeps its reason" {
+    const shared_theme = @import("../shared/theme.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10733,7 +10861,7 @@ test "a resumed MCP call names the server and tool its session recorded, and a f
         else => {},
     };
     errdefer std.debug.print("lines:\n{s}\n", .{lines.items});
-    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m \x1b[38;5;245mMy_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
+    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "My_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
     try std.testing.expect(std.mem.find(u8, lines.items, "Team notes to echo · safety caution") != null);
     try std.testing.expect(std.mem.find(u8, lines.items, "mcp_") == null);
 
@@ -19031,6 +19159,39 @@ test "a /new that fails after its new session opened leaves the prompts pending 
     try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, old_id));
     try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, fresh_id));
     try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, old_id));
+}
+
+test "a switch that fails after it closed a saved session says its only queued prompt, which had no record, was not saved" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    // A saved session whose one queued prompt has no record, as after a failed write of its accepted input.
+    app.agent().worker.queued_unrecorded = 1;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
+
+    // The switch closed the session and opened none, then failed.
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 queued prompt was not sent. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
 }
 
 test "a switch that fails after it closed the session and opened none leaves the prompts pending there, and says they come back with it" {

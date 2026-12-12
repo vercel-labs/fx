@@ -523,6 +523,30 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  test("a context limit that cuts the skill list says so in words, with no tag or key=value", async () => {
+    const root = createRoot();
+    for (let index = 0; index < 8; index += 1) {
+      const dir = join(root.home, ".fx", "skills", `demo-${index}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: demo-${index}\ndescription: Skill ${index} does a long job described in many words to fill the list.\n---\n\nBody ${index}.\n`);
+    }
+    const gateway = startFakeGateway([fakeGatewayFinalText("Answered.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["--context-limit", "skill_catalog_bytes=300", "--context-limit", "skill_description_bytes=10", "ask", "--no-save", "--no-color", "Say hello."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    const notices = result.stderr.split("\n").filter((line) => line.startsWith("[notice] "));
+    expect(notices).toEqual([
+      "[notice] 8 skill descriptions were cut to the skill_description_bytes limit set on the command line",
+      "[notice] The list of skills and tools for the model was cut to fit 300 bytes, the skill_catalog_bytes limit set on the command line",
+    ]);
+    for (const code of ["[context]", "effective=", "source=", "toolbox"]) expect(result.stderr).not.toContain(code);
+  }, TIMEOUT);
+
   test("an ignored proxy variable warns on stderr as a warning and the ask still answers", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -1305,6 +1329,47 @@ describe("fx ask presentation", () => {
       // The missing action and the profile and shell conflict, each once.
       expect(pane).toMatch(/^● Couldn't run ls, printf · 2 invalid fields ✗$/m);
       expect(pane).toContain("I could not list the folder.");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "NO_COLOR fx ask on a TTY writes a reply taller than the screen once and exits 0",
+    async () => {
+      // A neutral frame shows fx's cells with no style, so the screen proof
+      // compares the shadow with neutral rows too; a recovery then starts its
+      // append on the screen even when every row is proven.
+      const root = createRoot();
+      const rows = (from: number, count: number) =>
+        Array.from({ length: count }, (_, i) => `plain-row-${String(from + i).padStart(2, "0")}`).join("\n") + "\n";
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "answer_1", delta: rows(1, 25) },
+          { type: "text-delta", id: "answer_1", delta: rows(26, 5) },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+      ]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "say 30 lines"]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: "1" },
+        width: 64,
+        height: 12,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("__FX_EXIT_0__");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      for (let row = 1; row <= 30; row += 1) {
+        const name = `plain-row-${String(row).padStart(2, "0")}`;
+        expect(scrollback.split(name).length - 1, name).toBe(1);
+      }
     },
     TIMEOUT,
   );
@@ -2870,7 +2935,7 @@ describe("fx ask presentation", () => {
   const ASK_QUESTION = { questions: [{ question: "Choose next step?", options: [{ label: "Run tests" }, { label: "Stop" }] }] };
   for (const [placement, settings, call] of [
     ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
-    ["toolbox", { tool_placement: { ask_user_question: "toolbox" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+    ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
   ] as const) {
     test.skipIf(!tmuxAvailable())(
       `ask in a terminal ends the prose line before a ${placement} question`,
@@ -2931,17 +2996,18 @@ describe("fx ask presentation", () => {
   const echoTool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
 
   test.skipIf(!tmuxAvailable())(
-    "fx ask on a terminal names MCP tools by the catalog's names, for an alias that took a _2 and a server whose name has a _",
+    "fx ask on a terminal names MCP tools by the catalog's names, for a tool whose plain alias another tool's name spells too and a server whose name has a _",
     async () => {
       const root = createRoot();
-      // get.item and get_item both spell mcp_fixture_get_item, so the second
-      // in the list is mcp_fixture_get_item_2. my_srv's echo could be my's
-      // srv_echo, so only the catalog says which it is.
+      // get.item and get_item both spell mcp_fixture_get_item. Only get_item
+      // needs no change, so it keeps that name though the list has get.item
+      // first. my_srv's echo could be my's srv_echo, so only the catalog says
+      // which it is.
       const list = { resultType: "complete", tools: [echoTool("get.item"), echoTool("get_item")], ttlMs: 60_000, cacheScope: "public" };
       writeNamedMcpServers(root, { fixture: { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` }, my_srv: {} });
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("open_item", "toolbox", { open: "mcp_fixture_get_item_2" }),
-        fakeGatewayToolCall("run_item", "toolbox", { run: "mcp_fixture_get_item_2", arguments: { text: "hello" } }),
+        fakeGatewayToolCall("open_item", "toolbox", { open: "mcp_fixture_get_item" }),
+        fakeGatewayToolCall("run_item", "toolbox", { run: "mcp_fixture_get_item", arguments: { text: "hello" } }),
         fakeGatewayToolCall("open_echo", "toolbox", { open: "mcp_my_srv_echo" }),
         fakeGatewayToolCall("run_echo", "toolbox", { run: "mcp_my_srv_echo", arguments: { text: "hello" } }),
         fakeGatewayFinalText("NAMED_MCP_ROWS_DONE\n"),
@@ -3398,9 +3464,10 @@ describe("fx ask presentation", () => {
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toMatch(
-        /^⚠ permission: fx ask: permission required for tool execution in noninteractive mode\s*$/m,
+        /^⚠ permission: fx ask: this action needs your approval, and fx ask can't ask you\s*$/m,
       );
-      expect(scrollback).toContain("fx ask: rerun with --auto to review this exact action automatically");
+      expect(scrollback).not.toContain("reason=");
+      expect(scrollback).toContain("fx ask: rerun with --auto to let the safety review check this exact action");
     },
     MCP_TIMEOUT,
   );

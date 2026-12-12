@@ -151,7 +151,10 @@ fn fromParts(
             .bearer = bearer,
             .team = null,
             .subject = bearer,
-            .label = if (source == .ai_gateway_api_key) "API key (AI_GATEWAY_API_KEY)" else "API key (stored)",
+            .label = if (source == .ai_gateway_api_key)
+                fmt_rt.bufPrint(label_buf, "API key ({s})", .{credentials.sourceLabel(source)}) catch "API key"
+            else
+                "API key (stored)",
         },
         .chatgpt_subscription => .{
             .scope = .codex,
@@ -319,6 +322,16 @@ test "the usage label names a login's team only by a valid team name" {
     var neither_buf: LabelBuffer = undefined;
     const neither = fromParts(.fx_login, "token", "team 123", "\xe2\x80\xaeslug", null, &neither_buf).?;
     try std.testing.expectEqualStrings("no team (fx login)", neither.label);
+}
+
+test "the usage label names the gateway endpoint's key as the endpoint's" {
+    const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
+    var env_buf: LabelBuffer = undefined;
+    try std.testing.expectEqualStrings("API key (AI_GATEWAY_API_KEY)", fromParts(.ai_gateway_api_key, "key", null, null, null, &env_buf).?.label);
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var endpoint_buf: LabelBuffer = undefined;
+    try std.testing.expectEqualStrings("API key (gateway endpoint)", fromParts(credentials.gateway_endpoint_source, "key", null, null, null, &endpoint_buf).?.label);
 }
 
 test "a clock file given as a relative path is not read" {

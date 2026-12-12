@@ -218,7 +218,7 @@ These five checks must pass before a pull request merges:
 | Check | What it runs |
 | --- | --- |
 | `Build & Test` | Formatting, the PGSO corpus, the public-surface, compactor-boundary, and indexer-boundary checks, the ReleaseSafe unit tests, the TLA+ model checks and drivers that run on every pull request, and the SDK package jobs, including the libfx durable-session model check when the change needs it |
-| `E2E (deterministic)` | Every end-to-end file, split across eight weighted shards, plus the MCP conformance baseline |
+| `E2E (deterministic)` | Every end-to-end file, split across twelve weighted shards, plus the MCP conformance baseline |
 | `Shellcheck` | `bash -n` and `shellcheck` on the scripts listed in the job, such as `benchmarks/startup.sh` and `scripts/detect-macos-need.sh` |
 | `Startup Latency` | The benchmarked CLI commands on a ReleaseSafe build, each held to 2 ms, plus the interactive performance test in `tests/e2e/tui-performance.test.ts` |
 | `macOS arm64` | The macOS checks when the change needs them, and otherwise a pass without starting a macOS runner |
@@ -227,7 +227,7 @@ CI retries a failed end-to-end file once. A file that passes only on the retry g
 
 `scripts/detect-macos-need.sh` decides whether a change needs macOS. It runs the macOS checks when the change touches:
 
-- A Zig file with a macOS, BSD, or Linux code path
+- A Zig file's macOS, BSD, or Linux code: a changed line that picks a path by the build's OS (such as `builtin.os.tag == .macos`, `isDarwin()`, or `std.os.linux`) or imports a darwin file, or a changed line in or next to such code, in a function or struct it is or picks, or in a function that calls it. A file named for macOS, such as `darwin_pidinfo.zig`, counts whole, and so does a file that is not UTF-8 or whose brackets do not balance. A `.macos` passed as data, a comment, or a string does not count. `scripts/zig_platform_code.py` decides
 - `build.zig`
 - The macOS signing script
 - The native SDK addon

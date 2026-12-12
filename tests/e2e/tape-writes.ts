@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { closeSync, openSync, readSync } from "node:fs";
-import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
+import { joinStdout } from "./render-lab/joined-stdout";
+import { readWholeStdoutFrames, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 
 const TAPE_MAGIC = Buffer.from("FXTP\x01", "binary");
 /// The magic, the first size (two u16), the start time (i64), and the byte
@@ -17,12 +18,18 @@ const TAPE_LONGEST_HEADER_BYTES = TAPE_FIXED_HEADER_BYTES + 255;
 /// finished writing has no frames yet.
 export async function writtenBytes(tapePath: string, timeoutMs: number): Promise<Buffer> {
   if (tapeHeaderStillShort(tapeHeaderBytes(tapePath))) return Buffer.alloc(0);
-  return Buffer.concat((await readWholeStdoutFrames(tapePath, timeoutMs)).map((frame) => frame.payload));
+  return joinedBytes(await readWholeStdoutFrames(tapePath, timeoutMs));
 }
 
 /// `writtenBytes` for the tape of a session that has ended.
 export function writtenBytesAfterExit(tapePath: string): Buffer {
-  return Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+  return joinedBytes(stdoutFrames(tapePath));
+}
+
+/// The stdout writes of `frames`, joined by the one rule the tape checks
+/// share (`joinStdout`).
+function joinedBytes(frames: TapeFrame[]): Buffer {
+  return Buffer.from(joinStdout(frames).text, "binary");
 }
 
 /// Whether `bytes`, the start of a tape, are a header that fx is still
