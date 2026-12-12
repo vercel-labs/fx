@@ -7971,12 +7971,23 @@ fn renewRejectedCredentialForJob(
 
 const ProviderAdmission = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
+    deps: *const AgentRuntimeDeps,
+    turn_id: u64,
+    cancel_flag: *std.atomic.Value(bool),
 
     /// The request is on its way, and its model has done nothing yet: only
     /// the provider's own signal says that it thinks
     /// (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
+    /// A host that refuses it (`admit_model_request`) cancels the turn
+    /// before anything leaves.
     fn admit(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.admit_model_request) |admit_request| {
+            if (!admit_request(self.deps.ctx, self.turn_id)) {
+                self.cancel_flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
+        }
         runtime_assistant_stream.publishTurnPhase(self.stream, .working);
     }
 };
@@ -12304,6 +12315,9 @@ fn processQueuedPromptLoop(
             };
             var provider_admission = ProviderAdmission{
                 .stream = &stream_ctx,
+                .deps = deps,
+                .turn_id = turn_id,
+                .cancel_flag = config.cancel_flag,
             };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,

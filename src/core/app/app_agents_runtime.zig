@@ -3796,6 +3796,22 @@ pub fn Runtime(comptime App: type) type {
             return dropped;
         }
 
+        /// The person decided to exit: `/quit` or `/exit`, a second Ctrl+C, Ctrl+D, or `/close` of the last
+        /// instance. Asks for the resume line on `agent`'s session, closes every agent's queue, so no turn takes a
+        /// queued prompt before the exit counts them (`closeQueuesForExit`), and ends the loop.
+        pub fn decideExit(app: *App, agent: *AppAgent) void {
+            app_session_runtime.Runtime(App).requestResumeHandoff(agent);
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(app.main_agent.worker), "closeQueueForExitDecision")) {
+                    app.main_agent.worker.closeQueueForExitDecision();
+                    if (comptime @hasField(App, "child_agents")) {
+                        for (app.child_agents.items) |child| child.agent.worker.closeQueueForExitDecision();
+                    }
+                }
+            }
+            app.should_exit = true;
+        }
+
         /// Closes every open agent's queue for the exit and counts the prompts the person typed that it held, in
         /// one step for each (`WorkerRuntime.closeQueueForExit`), by what becomes of them: a subagent's leave with
         /// it, and an instance's that its session log does not keep cannot come back. An instance's that the log

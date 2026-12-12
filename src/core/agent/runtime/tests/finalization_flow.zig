@@ -2467,6 +2467,37 @@ test "common Stop steer submitted during the hook joins the turn for every final
     }
 }
 
+test "a request that would carry steering the exit counted as unsent never leaves, and the turn ends cancelled" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
+    const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, work);
+    // Typed while the turn runs; the turn takes it before its request leaves.
+    try std.testing.expect(try worker.admitActiveSteering(alloc, try ownedWorkerPrompt(alloc, "typed before the exit")));
+
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Answer" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.steering_worker = &worker;
+    deps.exit_closes_queue_before_admit = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.cancel_flag = &worker.worker_cancel_requested;
+    var job = fixture.job();
+    job.turn_id = work.prompt.turn_id;
+    try runFakePrompt(&gateway, &deps, config, job);
+    worker.finishProcessing();
+
+    // The turn took the steer, so the exit found it in no queue but still counted it, and no request left.
+    try std.testing.expectEqual(@as(?usize, 0), deps.exit_queue_left);
+    try std.testing.expectEqual(@as(usize, 1), deps.exit_count.total());
+    try std.testing.expectEqual(@as(usize, 0), gateway.admitted_requests);
+    try std.testing.expect(worker.worker_cancel_requested.load(.seq_cst));
+}
+
 /// Runs one turn the way the worker loop starts it, with `deps` taking its
 /// steering and the mail its hand-off posts from that worker.
 fn runTurnOnWorker(alloc: std.mem.Allocator, gateway: *FakeGateway, deps: *FakeAgentRuntimeDeps) !void {

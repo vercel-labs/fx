@@ -370,6 +370,7 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
+                .admit_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "admitModelRequest")) agentAdmitModelRequest else null,
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
@@ -916,6 +917,11 @@ pub fn Bindings(comptime App: type) type {
                 }
             }
             return if (waited) .delivered else .none;
+        }
+
+        fn agentAdmitModelRequest(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.admitModelRequest(turn_id);
         }
 
         fn agentTakeSteeringBoundary(

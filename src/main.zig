@@ -9071,6 +9071,55 @@ test "fx's exit stops every child's worker before it joins main's commands" {
 /// The byte a terminal sends for Ctrl+C.
 const ctrl_c_byte: u8 = 0x03;
 
+/// The byte a terminal sends for Ctrl+D.
+const ctrl_d_byte: u8 = 0x04;
+
+/// Gives `agent`'s running turn one prompt the person typed while it runs, unsaved, which the turn takes as
+/// steering at its next boundary.
+fn giveTestSteering(agent: *agents.Agent) !void {
+    const alloc = std.heap.c_allocator;
+    try std.testing.expect(try agent.worker.admitActiveSteering(alloc, .{
+        .author = .user,
+        .prompt = try alloc.dupe(u8, "typed while it ran"),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "test-model"),
+        .api_key = try alloc.dupe(u8, "test-key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+    }));
+}
+
+test "once the person decides to exit, the running turn takes no queued prompt before the exit counts it" {
+    const Gesture = enum { quit_command, ctrl_c_twice, ctrl_d };
+    for (std.enums.values(Gesture)) |gesture| {
+        errdefer std.debug.print("gesture: {s}\n", .{@tagName(gesture)});
+        var fixture: NullSinkApp = undefined;
+        try fixture.init(std.testing.allocator);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        defer app.terminal_input_runtime.deinit(std.testing.allocator);
+        const worker = &app.main_agent.worker;
+        try std.testing.expect(worker.beginDirectProcessing(41));
+        defer worker.finishProcessing();
+        try giveTestSteering(&app.main_agent);
+
+        switch (gesture) {
+            .quit_command => for ("/quit\r") |byte| try app.handleTerminalInputByte(byte),
+            .ctrl_c_twice => for ([_]u8{ ctrl_c_byte, ctrl_c_byte }) |byte| try app.handleTerminalInputByte(byte),
+            .ctrl_d => try app.handleTerminalInputByte(ctrl_d_byte),
+        }
+        try std.testing.expect(app.should_exit);
+        try std.testing.expect(!worker.worker_cancel_requested.load(.seq_cst));
+
+        // The turn reaches a boundary after the decision and before the exit counts: it takes nothing, and
+        // the exit counts the prompt as one that cannot come back.
+        try std.testing.expect((try worker.takeSteeringBoundary(std.heap.c_allocator, 41, .model)) == .none);
+        try std.testing.expectEqual(@as(usize, 1), worker.queuedPromptCount());
+        try std.testing.expectEqual(@as(usize, 1), App.AgentsAppRuntime.closeQueuesForExit(app).unsaved);
+    }
+}
+
 /// Starts a real `newSession` while main's turn runs and a resize is pending, so the switch defers, with two
 /// subagents that each hold a queued prompt, and checks that it holds main and both subagents
 /// (`holdSubagentsForSwitch`). Returns the subagents.

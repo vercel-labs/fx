@@ -3054,7 +3054,7 @@ fn beginLinesForTest() void {
     exit_began.store(true, .seq_cst);
     terminal_given_back.store(false, .seq_cst);
     keepStoppingLines();
-    noteExitUnsentPrompts(1);
+    noteExitUnsentPrompts(.{ .unsent = 1 });
     keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
 }
 

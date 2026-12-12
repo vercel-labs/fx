@@ -584,8 +584,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             if (AgentsRuntime.openInstanceCount(app) <= 1) {
-                SessionRuntime.requestResumeHandoff(agents.screenAgentOf(app));
-                app.should_exit = true;
+                AgentsRuntime.decideExit(app, agents.screenAgentOf(app));
                 return;
             }
             if (app.agent_on_screen) |child| {

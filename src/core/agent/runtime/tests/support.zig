@@ -906,6 +906,12 @@ pub const FakeAgentRuntimeDeps = struct {
     /// from it and publishes its events and tool lifecycle to it. Its queue,
     /// events, and taken steering use `alloc`.
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
+    /// Closes `steering_worker`'s queue for the exit as the first model request is about to leave, as an
+    /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
+    /// `exit_queue_left`.
+    exit_closes_queue_before_admit: bool = false,
+    exit_count: worker_runtime.PendingUserPrompts = .{},
+    exit_queue_left: ?usize = null,
     /// A host whose main loop holds mail for the turn in a hand-off until it
     /// posts it: what the fake does when an empty reply asks it to wait. Null
     /// leaves the hook unset, as in a host with no hand-off.
@@ -1074,6 +1080,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .read_capabilities_for_launch_effort = if (self.launch_effort_catalog_read != null) readCapabilitiesForLaunchEffort else null,
             .settle_launch_effort = settleLaunchEffort,
             .model_catalog_failure = catalogFailure,
+            .admit_model_request = if (self.steering_worker != null) admitWorkerModelRequest else null,
             .take_steering_boundary = if (self.steering_worker != null)
                 takeWorkerSteeringBoundary
             else if (self.steering_messages.len > 0 or
@@ -1279,6 +1286,18 @@ pub const FakeAgentRuntimeDeps = struct {
         const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
         for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
         return .{ .continue_turn = messages };
+    }
+
+    /// Asks `steering_worker` whether the request may leave, as the app's callback does, after the exit's close
+    /// when `exit_closes_queue_before_admit` asks for it.
+    fn admitWorkerModelRequest(raw: *anyopaque, turn_id: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const worker = self.steering_worker.?;
+        if (self.exit_closes_queue_before_admit and self.exit_queue_left == null) {
+            self.exit_queue_left = worker.queuedPromptCount();
+            self.exit_count = worker.closeQueueForExit();
+        }
+        return worker.admitModelRequest(turn_id);
     }
 
     /// Takes steering from `steering_worker` and copies it into the turn's
