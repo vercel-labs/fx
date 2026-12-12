@@ -89,6 +89,7 @@ fn parseDeadlineMs(raw: ?[]const u8) i64 {
 }
 
 pub const CatalogOutcome = union(enum) {
+    built_in: bool,
     loaded: struct {
         has_model: bool,
         refused_key: bool,
@@ -121,11 +122,19 @@ pub const CatalogProbe = struct {
             .cancel_flag = &self.cancel,
         });
         self.outcome = switch (result) {
-            .loaded => |loaded| .{ .loaded = .{
-                .has_model = contains(loaded.ids.items, self.model),
-                .refused_key = if (loaded.provenance.fallback_failure) |f| f.category == .authentication else false,
-                .public_only = loaded.provenance.access.public_only_reason,
-            } },
+            .loaded => |loaded| check: {
+                const has_model = contains(loaded.ids.items, self.model) or model_catalog.findEntry(loaded.entries.items, self.model) != null;
+                const failure = loaded.provenance.fallback_failure;
+                if (loaded.built_in) {
+                    if (failure) |f| break :check .{ .failed = f.category };
+                    break :check .{ .built_in = has_model };
+                }
+                break :check .{ .loaded = .{
+                    .has_model = has_model,
+                    .refused_key = if (failure) |f| f.category == .authentication else false,
+                    .public_only = loaded.provenance.access.public_only_reason,
+                } };
+            },
             .failure => |failed| .{ .failed = failed.failure.category },
         };
         self.done.store(true, .release);
@@ -752,6 +761,14 @@ pub fn catalogChecks(
         return;
     }
     switch (probe.outcome) {
+        .built_in => |has_model| {
+            try appendStaticFix(checks, alloc, .auth, .warn, try fmt_rt.allocPrint(alloc, "fx used its built-in {s} model list. The credential was not verified.", .{label}), "send a prompt to check access");
+            if (has_model) {
+                try appendCheck(checks, alloc, .model, .ok, try fmt_rt.allocPrint(alloc, "{s} is in the built-in list", .{probe.model}), null);
+            } else {
+                try appendStaticFix(checks, alloc, .model, .warn, try fmt_rt.allocPrint(alloc, "{s} is not in the built-in list", .{probe.model}), "fx models");
+            }
+        },
         .failed => |category| switch (category) {
             .authentication => try appendStaticFix(checks, alloc, .auth, .fail, try fmt_rt.allocPrint(alloc, "{s} refused the credential", .{label}), login),
             .rate_limited => try appendStaticFix(checks, alloc, .provider, .warn, try fmt_rt.allocPrint(alloc, "{s} rate-limited the check, so the credential is not confirmed", .{label}), doctor_areas.Area.again(.auth) ++ " in a minute"),
@@ -1510,6 +1527,10 @@ fn checkEveryCatalogOutcome(alloc: Allocator) !void {
         try runCatalogChecks(alloc, &started, provider);
         var late: CatalogProbe = .{ .provider = undefined, .access = undefined, .endpoint = "", .model = "m" };
         try runCatalogChecks(alloc, &late, provider);
+        for ([_]bool{ false, true }) |listed| {
+            var fixed: CatalogProbe = .{ .provider = undefined, .access = undefined, .endpoint = "", .model = "m", .in_time = true, .outcome = .{ .built_in = listed } };
+            try runCatalogChecks(alloc, &fixed, provider);
+        }
         inline for (std.enums.values(model_catalog.FailureCategory)) |category| {
             var failed: CatalogProbe = .{ .provider = undefined, .access = undefined, .endpoint = "", .model = "m", .in_time = true, .outcome = .{ .failed = category } };
             try runCatalogChecks(alloc, &failed, provider);

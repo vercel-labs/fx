@@ -2593,7 +2593,8 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
         state.capability_resolver.catalogEntriesFor(choice.provider)
     else
         state.capability_resolver.catalogEntries();
-    try writeModelConfigOption(w, choice.model, catalog);
+    const listed = if (catalog != null) state.capability_resolver.listedModelId(choice.model) else null;
+    try writeModelConfigOption(w, choice.model, catalog, listed);
     try w.writeAll(",");
     try writeModeConfigOption(w, state.cfg.mode_registry, choice.mode);
     if (effortConfigState(state)) |config| {
@@ -2615,6 +2616,7 @@ pub fn writeModelConfigOption(
     w: *std.Io.Writer,
     current: []const u8,
     catalog: ?[]const model_catalog.ModelCatalogEntry,
+    listed: ?[]const u8,
 ) !void {
     try w.writeAll("{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current, w);
@@ -2622,7 +2624,7 @@ pub fn writeModelConfigOption(
     const entries = catalog orelse &.{};
     var wrote_current = false;
     for (entries, 0..) |entry, i| {
-        const id = entry.id;
+        const id = if (std.mem.eql(u8, entry.id, listed orelse current)) current else entry.id;
         if (i > 0) try w.writeAll(",");
         try w.writeAll("{\"value\":");
         try writeJsonStr(id, w);
@@ -2945,7 +2947,7 @@ test "only the model option uses the model config category" {
     try out.writer.writeAll("[");
     try writeProviderConfigOption(&out.writer, .gateway, &.{});
     try out.writer.writeAll(",");
-    try writeModelConfigOption(&out.writer, "example/model", null);
+    try writeModelConfigOption(&out.writer, "example/model", null, null);
     try out.writer.writeAll(",");
     try writeFastConfigOption(&out.writer, true);
     try out.writer.writeAll(",");
@@ -2970,7 +2972,7 @@ test "writeModelConfigOption produces valid json with single model fallback" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeModelConfigOption(&out.writer, "gpt-4", null);
+    try writeModelConfigOption(&out.writer, "gpt-4", null, null);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"id\":\"model\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"gpt-4\"") != null);
@@ -2987,7 +2989,7 @@ test "writeModelConfigOption includes all cached model ids" {
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeModelConfigOption(&out.writer, "openai/gpt-4o", &entries);
+    try writeModelConfigOption(&out.writer, "openai/gpt-4o", &entries, null);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"openai/gpt-4o\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
@@ -3003,7 +3005,7 @@ test "writeModelConfigOption appends current model when not in cached list" {
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeModelConfigOption(&out.writer, "custom/my-model", &entries);
+    try writeModelConfigOption(&out.writer, "custom/my-model", &entries, null);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"custom/my-model\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);

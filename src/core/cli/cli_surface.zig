@@ -475,9 +475,7 @@ fn selectCatalogModel(
     saved: ?[]const u8,
 ) ?[]const u8 {
     if (saved) |candidate| {
-        for (entries) |entry| {
-            if (std.mem.eql(u8, entry.id, candidate)) return entry.id;
-        }
+        if (model_catalog.findEntry(entries, candidate) != null) return candidate;
     }
     return if (entries.len > 0) entries[0].id else null;
 }
@@ -2395,6 +2393,42 @@ fn writeOlderPlacementWarning(alloc: Allocator, deps: RunDeps, overrides: []cons
     try writeStderr(deps, line.written());
 }
 
+fn googleUsageReport(alloc: Allocator, account: []const u8, stop: *const std.atomic.Value(bool)) ![]u8 {
+    const home = io_mod.homeDir() orelse return error.HomeNotSet;
+    var credential = (try auth_runtime.readStoredCredential(alloc, .{ .source = .google_subscription, .account_id = account })) orelse return error.GoogleSignInRequired;
+    defer credential.deinit(alloc);
+    if (credential.needsRefreshAt(io_mod.milliTimestamp())) return error.GoogleSignInRequired;
+    var label: usage_host.LabelBuffer = undefined;
+    const plan = usage_host.fromCredential(credential, &label) orelse return error.UsageUnavailable;
+    var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
+    defer dashboard.deinit();
+    if (stop.load(.seq_cst)) return error.Cancelled;
+    dashboard.open(plan);
+    dashboard.waitForFetchUnless(stop);
+    if (stop.load(.seq_cst)) return error.Cancelled;
+    var snapshot = try dashboard.snapshot(alloc);
+    defer snapshot.deinit();
+    return (output_contracts.UsageSnapshot{ .snapshot = &snapshot }).renderJson(alloc);
+}
+
+/// ACP appends a terminal method's arguments to the configured `fx acp` command.
+fn terminalLogin(alloc: Allocator, args: []const [:0]const u8) !?Command {
+    var prefix: cli_flags.Parser = .initPrefix(builtin_commands.acp_options, args);
+    while (prefix.next() catch return null) |_| {}
+    const start = prefix.index;
+    if (start == args.len or !std.mem.eql(u8, args[start], "login")) return null;
+    const login = parseLoginArgs(args[start + 1 ..]) catch return null;
+    if ((login.provider orelse return null) != .google) return null;
+    var bad: ?BadAgentValue = null;
+    var opts = parseAcpArgs(alloc, args[0..start], &bad) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer opts.deinit(alloc);
+    if (opts.agent.provider) |provider| if (provider != .google) return null;
+    return .{ .login = args[start + 1 ..] };
+}
+
 fn runNonInteractiveWithDeps(
     alloc: Allocator,
     parsed_launch: *NonInteractiveLaunch,
@@ -2458,7 +2492,11 @@ fn runNonInteractiveWithDeps(
         return .handled_success;
     };
 
-    switch (parsed_command) {
+    const effective_command = if (parsed_command == .acp and cfg.auth_mode == .local)
+        try terminalLogin(alloc, parsed_command.acp) orelse parsed_command
+    else
+        parsed_command;
+    switch (effective_command) {
         .interactive, .resume_session => unreachable,
         .help => {
             try writeTopLevelHelp(alloc, cfg.command_catalog, deps, cfg.version, .stdout);
@@ -2488,6 +2526,7 @@ fn runNonInteractiveWithDeps(
             // the server opens it, and the trace can be set up only once.
             if (acp_opts.log_file == null) configureCommandTrace(alloc);
             try cfg.acp_runner.run(alloc, .{
+                .google_usage = googleUsageReport,
                 .auth_mode = cfg.auth_mode,
                 .default_model = cfg.default_model,
                 .default_agent_step_limit = cfg.default_agent_step_limit,

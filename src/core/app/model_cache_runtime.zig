@@ -979,7 +979,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
 
-        const entry = findCatalogModel(self.catalog.items, model) orelse return null;
+        const entry = model_catalog.findEntry(self.catalog.items, model) orelse return null;
         return model_catalog_metadata.fromCatalogEntry(entry.*);
     }
 
@@ -1087,7 +1087,7 @@ pub const Runtime = struct {
             self.mutex.lockUncancelable(io_mod.getIo());
             const state = self.state;
             if (state == .ready) {
-                const metadata = if (findCatalogModel(self.catalog.items, model)) |entry|
+                const metadata = if (model_catalog.findEntry(self.catalog.items, model)) |entry|
                     model_catalog_metadata.fromCatalogEntry(entry.*)
                 else
                     null;
@@ -1144,7 +1144,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
 
-        const entry = findCatalogModel(self.catalog.items, model) orelse return null;
+        const entry = model_catalog.findEntry(self.catalog.items, model) orelse return null;
         return entry.id;
     }
 
@@ -1460,13 +1460,6 @@ fn modelProvider(model: []const u8) []const u8 {
     const slash = std.mem.findScalar(u8, model, '/') orelse return "";
     if (slash == 0) return "";
     return model[0..slash];
-}
-
-fn findCatalogModel(catalog: []const model_catalog.ModelCatalogEntry, model: []const u8) ?*const model_catalog.ModelCatalogEntry {
-    for (catalog) |*entry| {
-        if (std.mem.eql(u8, entry.id, model)) return entry;
-    }
-    return null;
 }
 
 const TestEnv = struct {
@@ -2653,7 +2646,7 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
     try std.testing.expectEqualStrings("provider/plain-fast", runtime.menu.itemAt("", 2).?.id);
 
     // A session that names the left-out model still finds it in the catalog.
-    try std.testing.expect(findCatalogModel(&entries, "anthropic/claude-opus-5-fast") != null);
+    try std.testing.expect(model_catalog.findEntry(&entries, "anthropic/claude-opus-5-fast") != null);
 
     // For a team with Token Pass, a variant the catalog marks as Token Pass
     // stays out too, while its base keeps the Fast mode row.

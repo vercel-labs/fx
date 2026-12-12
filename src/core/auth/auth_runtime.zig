@@ -2840,8 +2840,14 @@ pub const StatusSnapshot = struct {
                 .cli => credentials.missing_grok_credential_message,
                 .interactive => credentials.missing_grok_interactive_credential_message,
             },
-            .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
-            .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
+            .gemini_api_key => switch (surface) {
+                .cli => credentials.missing_google_credential_message,
+                .interactive => credentials.missing_google_interactive_credential_message,
+            },
+            .google_subscription => switch (surface) {
+                .cli => "Sign in to your Google AI Ultra plan with fx login google.",
+                .interactive => "Sign in to your Google AI Ultra plan with /provider google plan.",
+            },
             .host_managed => automatic_help,
             .configured => profile_paths.displayText(configured_or_mod_help),
         };

@@ -152,7 +152,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) cleanupIsolatedTestHome(root);
 });
 
-function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object; holdModelList?: Promise<void>; refuseModelList?: boolean } = {}) {
+function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object; holdModelList?: Promise<void>; modelListStatus?: number } = {}) {
   const root = realpathSync(createIsolatedTestHome());
   roots.push(root);
   const home = join(root, "home");
@@ -194,7 +194,7 @@ function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: 
       if (request.method === "GET" && url.pathname === "/v1beta/models") {
         modelListRequests.push(recorded);
         if (options.holdModelList) await options.holdModelList;
-        if (options.refuseModelList) return Response.json({ error: { code: 500, message: "list down" } }, { status: 500 });
+        if (options.modelListStatus) return Response.json({ error: { code: options.modelListStatus, message: "list down" } }, { status: options.modelListStatus });
         return Response.json(options.modelList ?? FAKE_MODEL_LIST);
       }
       if (isTitleGenerationRequest(body)) {
@@ -302,6 +302,74 @@ async function startRefusingConnectProxy(targetPort: number) {
 }
 
 describe("Google provider (Gemini API key)", () => {
+  for (const status of [401, 403, 500]) {
+    test(`Google diagnostics do not verify a key from the fallback list after HTTP ${status}`, async () => {
+      const f = createGeminiFixture(() => textTurnResponse("unexpected"), { modelListStatus: status });
+      const opts = { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT };
+      const result = await runFx(["doctor", "auth", "--json"], opts);
+      expect(f.modelListRequests).toHaveLength(1);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).checks).toContainEqual(expect.objectContaining({
+        name: status === 500 ? "provider" : "auth", status: "fail",
+      }));
+      expect(result.stdout).not.toContain("accepted the credential");
+      expect(result.stdout).not.toContain("is available");
+      const models = await runFx(["models", "ls", "--json"], opts);
+      expect(JSON.parse(models.stdout).ids).toContain(DEFAULT_MODEL);
+      expect(f.requests).toHaveLength(0);
+    });
+  }
+
+  test("direct Google rejects a Gateway model ID without sending a prompt", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const result = await runFx(["ask", "--provider", "google", "--model", "google/gemini-4-neon", "--no-save", "hello"], {
+      cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT,
+    });
+    expect(f.requests).toHaveLength(0);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("without the google/ prefix");
+  });
+
+  test("Google diagnostics confirm a key with a live list", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const result = await runFx(["doctor", "auth"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Google accepted the credential");
+    expect(f.modelListRequests).toHaveLength(1);
+    expect(f.requests).toHaveLength(0);
+  });
+
+  test("Google diagnostics and ask offer plan sign-in and both key options on first use", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const opts = { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google", GEMINI_API_KEY: undefined }, timeoutMs: TIMEOUT };
+    const ask = await runFx(["ask", "--no-save", "hello"], opts);
+    const doctor = await runFx(["doctor", "auth", "--json"], opts);
+    expect(ask.code).toBe(1);
+    expect(doctor.code).toBe(1);
+    const check = JSON.parse(doctor.stdout).checks[0];
+    for (const text of [ask.stderr, check.detail, check.fix]) {
+      expect(text).toMatch(/fx login google(?! --api-key)/);
+      expect(text).toContain("fx login google --api-key");
+      expect(text).toContain("GEMINI_API_KEY");
+    }
+    expect(f.allRequests).toHaveLength(0);
+  });
+
+  test("Google saved alias survives provider selection and retains its reasoning levels", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("ALIAS_OK"), { modelListStatus: 500 });
+    const alias = "gemini-flash-lite-latest";
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ models: { google: alias } }));
+    const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+    const selected = await runFx(["provider", "google"], opts);
+    expect(selected.code).toBe(0);
+    const status = await runFx(["status", "--json"], opts);
+    expect(JSON.parse(status.stdout).model).toBe(alias);
+    const reply = await runFx(["ask", "--effort", "minimal", "--no-save", "hello"], opts);
+    expect(reply.code).toBe(0);
+    expect(f.requests[0].body.model).toBe(alias);
+    expect(f.requests[0].body.generation_config.thinking_level).toBe("minimal");
+  });
+
   test("lists the live-only gemini-3.8-flash and asks it with no thinking level", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Hello from 3.8 Flash!"));
 
@@ -1177,7 +1245,7 @@ describe("Google provider (Gemini API key)", () => {
   test.skipIf(!tmuxAvailable())("TUI /model <name> typed while Google's list fails resolves against the built-in list once the load ends", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
-    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld, refuseModelList: true });
+    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld, modelListStatus: 500 });
     const stderrPath = join(f.root, "model-query-refused-stderr.log");
     writeFileSync(stderrPath, "");
     const session = await TmuxSession.create({

@@ -339,6 +339,8 @@ pub const AgentCapabilities = struct {
     /// Sends a load's history in pages when the client asks
     /// (`src/acp/history_pages.zig`).
     history_pages: bool = false,
+    google_login: enum { none, key_only, plan_and_key } = .none,
+    session_usage: bool = false,
 };
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
@@ -357,12 +359,20 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     try w.writeByte('}');
     try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}", .{if (capabilities.steering) "true" else "false"});
+    if (capabilities.session_usage) try w.writeAll(",\"sessionUsage\":true");
     if (capabilities.history_pages) try w.writeAll(",\"historyPages\":true");
     try w.writeAll("}}");
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
     try writeJsonStr(build_options.app_version, w);
     try w.writeAll("},");
-    try w.writeAll("\"authMethods\":[]}");
+    try w.writeAll("\"authMethods\":[");
+    if (capabilities.google_login == .plan_and_key) try w.writeAll(
+        \\{"type":"terminal","id":"google","name":"Sign in with Google (AI Ultra)","args":["login","google"]},
+    );
+    if (capabilities.google_login != .none) try w.writeAll(
+        \\{"type":"terminal","id":"google-api-key","name":"Gemini API key","args":["login","google","--api-key"]}
+    );
+    try w.writeAll("]}");
 }
 
 pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason, protocol: PromptProtocol) !void {

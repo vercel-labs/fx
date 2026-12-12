@@ -29,6 +29,7 @@ const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
+const google_oauth = @import("../core/auth/google_oauth.zig");
 const startup_credential_read = @import("../core/auth/startup_credential_read.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
 const model_provider = @import("../core/config/model_provider.zig");
@@ -112,6 +113,7 @@ const AcpMethod = enum {
     libfx_journal_images,
     mcp_message,
     fx_session_history,
+    fx_session_usage,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -140,6 +142,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
         if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
+        if (std.mem.eql(u8, method, "_fx/session/usage")) return .fx_session_usage;
         return .unknown;
     }
 
@@ -172,6 +175,7 @@ const AcpMethod = enum {
             .libfx_journal_open,
             .libfx_journal_images,
             .mcp_message,
+            .fx_session_usage,
             .unknown,
             => true,
         };
@@ -406,6 +410,7 @@ pub const ServerState = struct {
     client_fs_read: bool = false,
     client_fs_write: bool = false,
     client_terminal: bool = false,
+    client_terminal_auth: bool = false,
     /// The client applies `config_option_update` (`clientCapabilities._meta.fx.configOptionUpdates`),
     /// so setup replies answer before the model catalog and its options follow
     /// in an update (`catalog_update`). Without it, they wait for the catalog.
@@ -1563,7 +1568,7 @@ fn serve(
 fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, err: anyerror) !void {
     // The words `initialize` answered with when it found no credential.
     if (err == error.StartupCredentialMissing) return state.writer.writeError(alloc, id, .{
-        .code = ErrorCode.invalid_request,
+        .code = if (state.client_terminal_auth) ErrorCode.authentication_required else ErrorCode.invalid_request,
         .message = missingCredentialMessage(state.provider),
     });
     const auth_notice = auth_runtime.preparationFailureNotice(err);
@@ -2190,6 +2195,11 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         };
     }
 
+    if (state.client_terminal_auth and state.startup_credential != null and
+        (method == .session_new or method == .session_load or method == .session_resume))
+    {
+        try settleStartupCredential(state);
+    }
     return switch (method) {
         .session_new => sessions.handleNewSession(state, alloc, msg),
         .session_load => sessions.handleLoadSession(state, alloc, msg),
@@ -2211,6 +2221,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
         .fx_session_history => history_pages.handleHistory(state, alloc, msg),
+        .fx_session_usage => handleSessionUsage(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -2222,6 +2233,39 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
             .message = "Method not found",
         }),
     };
+}
+
+fn handleSessionUsage(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const report = state.cfg.google_usage orelse return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.method_not_found,
+        .message = "Method not found",
+    });
+    if (!try requireActiveSessionTarget(state, alloc, msg)) return;
+    const account = account: {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        const active = &state.active_session.?;
+        if (state.cfg.auth_mode != .local or active.provider != .google or active.credential_source != .google_subscription) break :account null;
+        break :account if (active.account_id) |id| try alloc.dupe(u8, id) else null;
+    } orelse return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_request,
+        .message = "Usage requires an active Google AI Ultra plan session.",
+    });
+    defer alloc.free(account);
+    var watch = inputWatch(state);
+    watch.start();
+    defer watch.stop();
+    const result = report(alloc, account, &watch.cancelled) catch |err| {
+        try stopWatchAfterWait(&watch);
+        if (err == error.Cancelled or err == error.OutOfMemory) return err;
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Google plan usage is unavailable. Check the session's Google sign-in.",
+        });
+    };
+    defer alloc.free(result);
+    try stopWatchAfterWait(&watch);
+    try state.writer.writeResponse(alloc, msg.id, result);
 }
 
 fn requestIdsEqual(lhs: jsonrpc.RequestId, rhs: jsonrpc.RequestId) bool {
@@ -3530,6 +3574,7 @@ const InitializeRequest = struct {
     client_fs_read: bool = false,
     client_fs_write: bool = false,
     client_terminal: bool = false,
+    client_terminal_auth: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
     client_config_option_updates: bool = false,
@@ -3588,6 +3633,11 @@ fn parseInitializeRequest(
     }
     if (capabilities.object.get("terminal")) |value| {
         request.client_terminal = value == .bool and value.bool;
+    }
+    if (capabilities.object.get("auth")) |auth| {
+        if (auth == .object) if (auth.object.get("terminal")) |value| {
+            request.client_terminal_auth = value == .bool and value.bool;
+        };
     }
     request.client_config_option_updates = acp_types.fxMetaBool(capabilities.object, "configOptionUpdates") orelse false;
     request.client_elicitation = elicitation.parseAcpCapabilities(capabilities);
@@ -4275,7 +4325,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         });
     };
     defer startup.deinit(alloc);
-    if (state.cfg.auth_mode == .local and startup.credential == null and
+    const allow_login = request.client_terminal_auth and startup.provider == .google and
+        state.cfg.auth_mode == .local and !state.cfg.minimalKernel() and !host_target.is_wasm;
+    if (!allow_login and state.cfg.auth_mode == .local and startup.credential == null and
         !(startup.provider == .gateway and state.cfg.credential_override != null))
     {
         if (startup.credential_load_failure) |failure| {
@@ -4369,6 +4421,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (startup.durable_provider_model) |model| state.flag_provider_model = try state.alloc.dupe(u8, model);
     state.seed_provider = startup.seed_provider;
 
+    var needs_login = false;
     // An `initialize` that failed after it started a read can come again.
     dropStartupCredential(state);
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
@@ -4411,6 +4464,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     // there, which asks nothing of the person; the Keychain
                     // read runs beside the request loop.
                     if (!credentials.savedCredentialMayExist(state.cfg.secret_store, state.provider, preferred)) {
+                        if (allow_login) {
+                            needs_login = true;
+                            break :routed null;
+                        }
                         return state.writer.writeError(alloc, msg.id, .{
                             .code = ErrorCode.invalid_request,
                             .message = missingCredentialMessage(state.provider),
@@ -4437,7 +4494,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     state.provider,
                     preferred,
                 );
-            routed_credential = prepared catch |err| switch (err) {
+            routed_credential = prepared catch |err| if (allow_login and (err == error.GoogleSignInRequired or err == error.GoogleSessionDamaged)) null else switch (err) {
                 error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = credentials.google_sign_in_required_message,
@@ -4449,6 +4506,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 else => return err,
             };
             if (routed_credential == null) {
+                if (allow_login) {
+                    needs_login = true;
+                    break :routed null;
+                }
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = missingCredentialMessage(state.provider),
@@ -4516,7 +4577,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // while the client goes on (`awaitFirstCatalogLoad`). The load needs
         // the credential: while the read runs, it starts once the read ends
         // (`adoptStartupCredential`).
-        if (state.startup_credential == null) {
+        if (state.startup_credential == null and !needs_login) {
             startFirstCatalogLoad(state, startup_catalog, request.client_config_option_updates);
             // The checks below read the start model, which the catalog's Token
             // Pass marks can change, so a check that reads the catalog takes its
@@ -4542,10 +4603,14 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
     if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode)) return;
 
+    // The client runs login in a separate terminal. Re-read the profile before
+    // opening a session, including on a retry after a canceled login.
+    if (needs_login) state.startup_credential = .{ .read = null, .preferred = null, .model_source = startup.model_source };
     state.terminal_ui = request.terminal_ui;
     state.client_fs_read = request.client_fs_read;
     state.client_fs_write = request.client_fs_write;
     state.client_terminal = request.client_terminal;
+    state.client_terminal_auth = allow_login;
     state.client_notices = request.client_notices;
     state.client_config_option_updates = request.client_config_option_updates;
     state.client_elicitation = request.client_elicitation;
@@ -4573,6 +4638,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .mcp_over_acp = false,
         .mcp_sse = false,
         .history_pages = session_sink.hostReadsHistoryPages(),
+        .session_usage = state.cfg.google_usage != null and state.cfg.auth_mode == .local,
+        .google_login = if (!allow_login) .none else if (google_oauth.clientConfigured()) .plan_and_key else .key_only,
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -5532,16 +5599,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             if (session.provider != .gateway) {
                 if (session.provider != .configured) {
                     try refreshModelCatalog(state);
-                    var model_available = false;
-                    if (state.capability_resolver.catalogEntries()) |entries| {
-                        for (entries) |entry| {
-                            if (std.mem.eql(u8, entry.id, value)) {
-                                model_available = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!model_available) {
+                    if (state.capability_resolver.listedModelId(value) == null) {
                         return state.writer.writeError(alloc, msg.id, .{
                             .code = ErrorCode.invalid_params,
                             .message = "Model is not available for the active provider",
@@ -5729,11 +5787,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             else
                 catalog.items[0].id;
             if (target != .configured) if (saved_model) |saved| {
-                for (catalog.items) |entry| {
-                    if (std.mem.eql(u8, entry.id, saved)) {
-                        selected_model = entry.id;
-                        break;
-                    }
+                if (model_catalog.findEntry(catalog.items, saved) != null) {
+                    selected_model = saved;
                 }
             };
             // A subagent's turn copies the session's model route under this lock when it starts,

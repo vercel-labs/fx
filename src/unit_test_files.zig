@@ -918,6 +918,7 @@ test {
     _ = @import("ui/transcript/viewport_runtime.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/codex.zig");
+    _ = @import("usage/google.zig");
     _ = @import("usage/grok.zig");
     _ = @import("usage/policy.zig");
     _ = @import("usage/report.zig");

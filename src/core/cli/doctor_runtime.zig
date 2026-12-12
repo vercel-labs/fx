@@ -5,6 +5,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
 const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -430,7 +431,7 @@ pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
         .gateway => "fx login",
         .codex => "fx login codex",
         .grok => "fx login grok",
-        .google => "set GEMINI_API_KEY",
+        .google => credentials.google_login_options,
         .configured => profile_paths.displayText("check the connection's auth in ~/.fx/settings.json or its mod"),
     };
 }
