@@ -1518,6 +1518,72 @@ describe("fx ask with hooks on MCP tools", () => {
     expect(called(shortS)).toEqual(["x"]);
   }, TIMEOUT);
 
+  // An older fx cut a long name at 64 bytes and gave a clashing one `_2`. A
+  // hook written with such a name must still run for its tool after the hashed
+  // names came: it can deny, so an upgrade never lets the call through.
+  function serveMcp(root: Root, server: string, tools: string[]) {
+    const toolsFile = join(root.workspace, "..", "older-tools.json");
+    writeFileSync(toolsFile, JSON.stringify(tools));
+    const calls = join(root.workspace, "..", "older-calls.jsonl");
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: { [server]: { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: calls } } },
+    }));
+    return () => existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+  }
+
+  const underscored = "a_server_name_long_enough_that_an_older_fx_cut_its_tool_names";
+  const hyphenated = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+  const olderNameCases = [
+    { label: "cut", server: underscored, tools: ["send_message"], matcher: `mcp_${underscored}_send_message`.slice(0, 64), run: hashedAlias(underscored, "send_message"), tool: "send_message" },
+    { label: "numbered", server: "fixture", tools: ["get_item", "get.item"], matcher: "mcp_fixture_get_item_2", run: hashedAlias("fixture", "get.item"), tool: "get.item" },
+    // A `-` makes the matcher a regular expression, which spells the older name whole.
+    { label: "hyphenated numbered", server: "my-fixture", tools: ["get_item", "get.item"], matcher: "mcp_my-fixture_get_item_2", run: hashedAlias("my-fixture", "get.item"), tool: "get.item" },
+    { label: "hyphenated cut numbered", server: hyphenated, tools: ["send_message"], matcher: `Read|${`mcp_${hyphenated}_send_message`.slice(0, 62)}_2`, run: hashedAlias(hyphenated, "send_message"), tool: "send_message" },
+  ];
+
+  test("a PreToolUse deny written with an older fx's cut or numbered name stops the tool beside mcp_*: allow (#106)", async () => {
+    const results = [];
+    for (const { label, server, tools, matcher, run } of olderNameCases) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      const called = serveMcp(root, server, tools);
+      const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "older name" } });
+      writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command: `touch '${root.hookRan}'; printf '%s' '${deny}'` }] }] } });
+      const { result } = await runAsk(root, "Run the tool.", startFakeGateway([
+        fakeGatewayToolCall("older", "toolbox", { run, arguments: { text: label } }),
+        fakeGatewayFinalText("DONE"),
+      ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+      results.push({ label, code: result.code, hookRan: existsSync(root.hookRan), called: called() });
+    }
+    expect(results).toEqual(olderNameCases.map(({ label }) => ({ label, code: 0, hookRan: true, called: [] })));
+    // Without the hook, mcp_*: allow runs the tool: the deny above is what stopped it.
+    const { server, tools, run, tool } = olderNameCases[0]!;
+    const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+    const called = serveMcp(root, server, tools);
+    const { result } = await runAsk(root, "Run the tool.", startFakeGateway([
+      fakeGatewayToolCall("older", "toolbox", { run, arguments: { text: "no hook" } }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+    expect(result.code, result.stderr).toBe(0);
+    expect(called()).toEqual([tool]);
+  }, TIMEOUT * 2);
+
+  test("a PostToolUse hook written with an older fx's cut or numbered name runs after the tool (#106)", async () => {
+    const results = [];
+    for (const { label, server, tools, matcher, run } of olderNameCases) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      const called = serveMcp(root, server, tools);
+      const seen = join(root.workspace, "..", "older-post-seen.json");
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher, hooks: [{ type: "command", command: `cat > '${seen}'` }] }] } });
+      const { result } = await runAsk(root, "Run the tool.", startFakeGateway([
+        fakeGatewayToolCall("older", "toolbox", { run, arguments: { text: label } }),
+        fakeGatewayFinalText("DONE"),
+      ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+      const toolName = existsSync(seen) ? JSON.parse(readFileSync(seen, "utf8")).tool_name : null;
+      results.push({ label, code: result.code, called: called(), toolName });
+    }
+    expect(results).toEqual(olderNameCases.map(({ label, run, tool }) => ({ label, code: 0, called: [tool], toolName: run })));
+  }, TIMEOUT * 2);
+
   test("a PostToolUse hook whose matcher is a hashed tool's permission name runs for it, and gets both names (post)", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const called = serveFiles(root, ["del.ete"]);

@@ -15,7 +15,9 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
+/// Whether the tool alias `name` names is one `Access` may use. A list it
+/// reads stops when the cancel flag is set, and the tool counts as missing.
+pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
@@ -31,9 +33,14 @@ pub const PermissionLookup = union(enum) {
     no_catalog,
 };
 
+/// A permission lookup fails only for memory, or when the turn is
+/// cancelled while it reads a server's list.
+pub const LookupError = Allocator.Error || error{Cancelled};
 /// `PermissionLookup` for alias `name`, under `rules` and `access`, which
-/// decide what a missing tool's words may say. Lives in the allocator.
-pub const PermissionFn = *const fn (*anyopaque, Allocator, []const u8, types.PermissionRuleSet, Access) Allocator.Error!PermissionLookup;
+/// decide what a missing tool's words may say. A list it reads stops when
+/// the cancel flag is set, and the lookup returns `error.Cancelled`. Lives
+/// in the allocator.
+pub const PermissionFn = *const fn (*anyopaque, Allocator, []const u8, types.PermissionRuleSet, Access, ?*std.atomic.Value(bool)) LookupError!PermissionLookup;
 /// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
 /// What a search of MCP says when there is no MCP to search.
@@ -42,7 +49,9 @@ pub const unavailable_search_output = "{\"tools\":[],\"count\":0,\"state\":\"una
 /// Why a subagent's lookup of an MCP tool, server or search finds nothing after
 /// the session's servers changed under it, in the words every such answer ends with.
 pub const servers_changed_reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
-pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access) anyerror!ValidationResult;
+/// Checks a call's arguments for the tool alias `name` names; a list it
+/// reads stops when the cancel flag is set, with `error.Cancelled`.
+pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access, ?*std.atomic.Value(bool)) anyerror!ValidationResult;
 pub const CallToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, usize, CallOptions) anyerror!?CallResult;
 pub const SearchRequest = capability_retrieval.Request;
 pub const SearchToolsFn = *const fn (*anyopaque, Allocator, SearchRequest, types.PermissionRuleSet, context_limits.Values, Access, ?*std.atomic.Value(bool)) anyerror!SearchResult;
@@ -380,6 +389,9 @@ pub const RuntimeCapabilities = struct {
     validate_tool: ?ValidateToolFn = null,
     call_tool: ?CallToolFn = null,
     access: Access = .unrestricted,
+    /// The turn's cancel flag, which stops a permission lookup that reads a
+    /// server's list.
+    cancel: ?*std.atomic.Value(bool) = null,
 };
 
 /// The server and tool's own name of the MCP tool `call` runs or a toolbox
@@ -395,10 +407,10 @@ pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.
 }
 
 /// What `runtime`'s catalog knows of MCP tool `alias` (`PermissionLookup`).
-pub fn lookupPermission(runtime: RuntimeCapabilities, arena: Allocator, alias: []const u8, rules: types.PermissionRuleSet) Allocator.Error!PermissionLookup {
+pub fn lookupPermission(runtime: RuntimeCapabilities, arena: Allocator, alias: []const u8, rules: types.PermissionRuleSet) LookupError!PermissionLookup {
     const context = runtime.context orelse return .no_catalog;
     const permission = runtime.permission orelse return .no_catalog;
-    return permission(context, arena, alias, rules, runtime.access);
+    return permission(context, arena, alias, rules, runtime.access, runtime.cancel);
 }
 
 /// The names of MCP tool `alias` when its catalog does not know it: the
@@ -430,7 +442,7 @@ pub fn validateAdvertisedDynamicTool(
     if (input.is_registered_tool) return .not_available;
     const context = input.runtime.context orelse return .not_available;
     const validate_tool = input.runtime.validate_tool orelse return .not_available;
-    return try validate_tool(context, arena, name, arguments_json, input.runtime.access);
+    return try validate_tool(context, arena, name, arguments_json, input.runtime.access, input.runtime.cancel);
 }
 
 const AvailabilityInput = struct {
@@ -454,7 +466,7 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
     if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return false;
     const context = input.runtime.context orelse return false;
     const has_tool = input.runtime.has_tool orelse return false;
-    return has_tool(context, name, input.runtime.access);
+    return has_tool(context, name, input.runtime.access, input.runtime.cancel);
 }
 
 /// The result of a direct call of an MCP tool the request didn't send, even

@@ -1122,13 +1122,17 @@ class Tree:
             files = self.files(sources)
             self.need(sources, folder=True)
             return files
+        # git is asked for every folder before any name is needed, so a file
+        # listed before a folder does not hide git's error.
+        listed = {name: self.files(name) for name in sources if not name.endswith(".zig")}
         found = []
         for name in sources:
             if name.endswith(".zig"):
                 self.need(name)
                 found.append(name)
             else:
-                found += self.sources(name)
+                self.need(name, folder=True)
+                found += listed[name]
         return found
 
     def text(self, path: str) -> str:
@@ -1441,12 +1445,12 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     tree.need(rule.module)
     tree.load([*sources, rule.module])
     # A constant that the module renamed, made a function, or gave another
-    # text would leave the rule matching the wrong name.
-    lines = zig_text.lines(tree.text(rule.module))
-    declared = re.compile(rf'pub\s+const\s+{re.escape(rule.constant)}\s*(?::[^=]*)?=\s*"{re.escape(rule.value)}"\s*;')
+    # text would leave the rule matching the wrong name. The value is the one
+    # Zig's parser gives the constant, not text on its lines, which a comment
+    # or a type can hold.
     if not any(
-        not is_test and public and name == rule.constant and declared.match("\n".join(lines[first - 1 : last]).strip())
-        for first, last, is_test, public, name in tree.facts_of(rule.module).decls
+        public and name == rule.constant and value == rule.value
+        for _line, public, name, value in tree.facts_of(rule.module).const_strings
     ):
         raise CheckError(f'{rule.module} does not declare pub const {rule.constant} = "{rule.value}" that a boundary rule names')
     found = []
