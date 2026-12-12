@@ -5802,6 +5802,46 @@ describe("cli: status", () => {
   );
 
   test(
+    "config get names the settings file as the origin of a value fx reads in another case, with spaces, or as null",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-origin-read-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const written = {
+          provider: "GATEWAY",
+          first_call_tool_choice: " None ",
+          update_channel: "DEV",
+          review_model: " openai/gpt-5 ",
+          effort: null,
+        };
+        writeFileSync(settingsPath, JSON.stringify(written), { mode: 0o600 });
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        for (const [key, value] of [
+          ["provider", "gateway"],
+          ["first_call_tool_choice", "none"],
+          ["update_channel", "dev"],
+          ["review_model", "openai/gpt-5"],
+          ["effort", "auto"],
+        ]) {
+          const get = await runFx(["config", "get", key, "--json"], { cwd, env });
+          expect([key, get.code, get.stderr]).toEqual([key, 0, ""]);
+          expect(JSON.parse(get.stdout).entries).toEqual([{ key, value, origin: "global", file: "~/.fx/settings.json" }]);
+          const text = await runFx(["config", "get", "--show-origin", key], { cwd, env });
+          expect(text.stdout).toBe(`file:~/.fx/settings.json\t${value}\n`);
+        }
+        expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual(written);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "status and doctor share the missing auth snapshot",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-status-noauth-"));

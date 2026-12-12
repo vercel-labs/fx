@@ -1827,6 +1827,62 @@ pub fn ensureStateLayout(paths: Paths) !void {
     if (paths.sessions_dir) |dir| try ensureAbsoluteDir(dir);
 }
 
+/// A `first_call_tool_choice` text as the settings reader takes it: trimmed,
+/// in any case. Null for text it ignores.
+fn readFirstCallToolChoice(text: []const u8) ?types.ToolChoice {
+    return types.ToolChoice.parse(trimSettingText(text));
+}
+
+/// A `review_model` text as the settings reader keeps it: trimmed.
+fn readReviewModel(text: []const u8) []const u8 {
+    return trimSettingText(text);
+}
+
+fn trimSettingText(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
+/// The value that a settings layer's `raw` value gives `key`, written as
+/// `fx config get` shows the value in use. It reads `raw` the way the
+/// readers in this file do, so another case, spaces around a word, an older
+/// word, or a null that means the default give the value they stand for.
+/// `raw` itself for a key whose value is read as written; null for a value
+/// the reader refuses or ignores. Strings borrow from `raw`.
+pub fn valueAsRead(key: []const u8, raw: std.json.Value) ?std.json.Value {
+    const eql = std.mem.eql;
+    if (eql(u8, key, "effort") and raw == .null) return .{ .string = auto_effort.label() };
+    if (raw != .string) return raw;
+    const text = raw.string;
+    if (eql(u8, key, "effort")) {
+        // A named effort keeps its text; only the words for auto change.
+        const effort = types.ReasoningEffort.parse(text) orelse return null;
+        return .{ .string = if (effort == .auto) auto_effort.label() else text };
+    }
+    if (eql(u8, key, "first_call_tool_choice")) return .{ .string = (readFirstCallToolChoice(text) orelse return null).label() };
+    if (eql(u8, key, "permission_mode")) return .{ .string = (parsePermissionMode(text) orelse return null).label() };
+    if (eql(u8, key, "provider")) {
+        const provider = model_provider.parse(text) orelse return null;
+        // A configured provider is named as written.
+        return .{ .string = if (provider == .configured) text else builtinProviderLabel(provider) };
+    }
+    if (eql(u8, key, "review_model")) {
+        const model = readReviewModel(text);
+        return if (model.len == 0) null else .{ .string = model };
+    }
+    if (eql(u8, key, "update_channel")) return .{ .string = (update_target.Channel.parse(text) orelse return null).label() };
+    if (tool_placement.toolOfKey(key) != null) return .{ .string = @tagName(tool_placement.Placement.parse(text) orelse return null) };
+    return raw;
+}
+
+const auto_effort: types.ReasoningEffort = .auto;
+
+fn builtinProviderLabel(provider: model_provider.ProviderId) []const u8 {
+    return switch (provider) {
+        .configured => unreachable,
+        else => provider.label(),
+    };
+}
+
 pub fn parsePermissionMode(raw: []const u8) ?types.PermissionMode {
     return types.PermissionMode.parse(raw);
 }
@@ -2658,18 +2714,17 @@ fn parseProfileOnlyFields(
     if (root.object.get("first_call_tool_choice")) |first_call_tool_choice_value| {
         const value = first_call_tool_choice_value;
         if (value != .string) return error.InvalidFirstCallToolChoiceType;
-        const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
-        if (types.ToolChoice.parse(trimmed)) |choice| {
+        if (readFirstCallToolChoice(value.string)) |choice| {
             settings.first_call_tool_choice = choice;
-        } else if (trimmed.len > 0) {
-            debug_trace.logf("core", "ignoring invalid first_call_tool_choice value={s}", .{trimmed});
+        } else if (trimSettingText(value.string).len > 0) {
+            debug_trace.logf("core", "ignoring invalid first_call_tool_choice value={s}", .{trimSettingText(value.string)});
         }
     }
 
     if (root.object.get("review_model")) |review_model_value| {
         const value = review_model_value;
         if (value != .string) return error.InvalidReviewModelType;
-        const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
+        const trimmed = readReviewModel(value.string);
         if (trimmed.len > 0) {
             settings_store.validateModel(trimmed) catch {
                 debug_trace.logf("core", "ignoring invalid review_model value", .{});
@@ -4068,6 +4123,35 @@ test "a profile with older tool_placement words loads them as the new words, wit
     line.clearRetainingCapacity();
     try writeDiagnosticLine(&line.writer, refused.diagnostics[0]);
     try std.testing.expect(std.mem.endsWith(u8, line.written(), "with the value \"always\" or \"on_demand\""));
+}
+
+test "valueAsRead gives the value each reader takes from a layer's text, or null for text it refuses" {
+    const Case = struct { key: []const u8, raw: std.json.Value, read: ?[]const u8 };
+    for ([_]Case{
+        .{ .key = "effort", .raw = .{ .string = "HIGH" }, .read = "HIGH" },
+        .{ .key = "effort", .raw = .{ .string = "Adaptive" }, .read = "auto" },
+        .{ .key = "effort", .raw = .null, .read = "auto" },
+        .{ .key = "first_call_tool_choice", .raw = .{ .string = " None\n" }, .read = "none" },
+        .{ .key = "first_call_tool_choice", .raw = .{ .string = "sometimes" }, .read = null },
+        .{ .key = "permission_mode", .raw = .{ .string = "yolo" }, .read = "full-access" },
+        .{ .key = "provider", .raw = .{ .string = "GATEWAY" }, .read = "gateway" },
+        .{ .key = "provider", .raw = .{ .string = "bad provider!" }, .read = null },
+        .{ .key = "review_model", .raw = .{ .string = "\topenai/gpt-5 " }, .read = "openai/gpt-5" },
+        .{ .key = "review_model", .raw = .{ .string = "  " }, .read = null },
+        .{ .key = "update_channel", .raw = .{ .string = "Dev" }, .read = "dev" },
+        .{ .key = "tool_placement.shell", .raw = .{ .string = "Direct" }, .read = "always" },
+        // Read as written.
+        .{ .key = "theme", .raw = .{ .string = "Light" }, .read = "Light" },
+        .{ .key = settings_keys.sandbox_team_key, .raw = .{ .string = "acme" }, .read = "acme" },
+    }) |case| {
+        const read = valueAsRead(case.key, case.raw);
+        if (case.read) |expected| {
+            try std.testing.expectEqualStrings(expected, read.?.string);
+        } else {
+            try std.testing.expect(read == null);
+        }
+    }
+    try std.testing.expectEqual(@as(i64, 8), valueAsRead("max_agent_steps", .{ .integer = 8 }).?.integer);
 }
 
 test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Vercel name" {

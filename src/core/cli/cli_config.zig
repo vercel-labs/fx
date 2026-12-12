@@ -925,30 +925,12 @@ fn labeled(set: []const settings_entries.Entry, key: []const u8, value: std.json
     return .{ .key = key, .value = value, .origin = .default };
 }
 
-/// Whether a file's `raw` value is the resolved `value`. Words are compared
-/// after the runtime's own parse, so an older spelling such as `yolo` matches
-/// `full-access`, and `toolbox` matches `on_demand`.
+/// Whether a layer's `raw` value is the resolved `value`, read the way the
+/// settings reader reads it (`config_runtime.valueAsRead`), so an older
+/// spelling such as `yolo` matches `full-access`, and `DEV` matches `dev`.
 fn sameValue(key: []const u8, raw: std.json.Value, value: std.json.Value) bool {
-    switch (raw) {
-        .string => |text| if (value == .string) {
-            const eql = std.mem.eql;
-            if (eql(u8, key, "permission_mode")) {
-                const mode = types.PermissionMode.parse(text) orelse return false;
-                return eql(u8, mode.label(), value.string);
-            }
-            if (eql(u8, key, "effort")) {
-                const effort = types.ReasoningEffort.parse(text) orelse return false;
-                return eql(u8, effort.label(), value.string);
-            }
-            if (config_runtime.tool_placement.toolOfKey(key) != null) {
-                const placement = config_runtime.tool_placement.Placement.parse(text) orelse return false;
-                return eql(u8, @tagName(placement), value.string);
-            }
-            return eql(u8, text, value.string);
-        },
-        else => {},
-    }
-    return jsonEqual(raw, value);
+    const read = config_runtime.valueAsRead(key, raw) orelse return false;
+    return jsonEqual(read, value);
 }
 
 fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
@@ -1581,6 +1563,40 @@ test "effective entries show the value in use and the layer that set it" {
     };
     try std.testing.expect(!fast_mode.?.value.bool);
     try std.testing.expectEqual(settings_entries.Origin.default, fast_mode.?.origin);
+}
+
+test "a file value the reader reads in another case, with spaces, or as null is the file's, not the default" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var review_model = "openai/gpt-5".*;
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
+    state.first_call_tool_choice = .none;
+    state.update_channel = .dev;
+    state.review_model = &review_model;
+    state.effort = .auto;
+    const set = [_]settings_entries.Entry{
+        .{ .key = "provider", .value = .{ .string = "Codex" }, .origin = .global },
+        .{ .key = "first_call_tool_choice", .value = .{ .string = " None " }, .origin = .global },
+        .{ .key = "update_channel", .value = .{ .string = "DEV" }, .origin = .global },
+        .{ .key = "review_model", .value = .{ .string = " openai/gpt-5 " }, .origin = .global },
+        .{ .key = "effort", .value = .null, .origin = .global },
+    };
+    const all = try effectiveEntries(arena, &state, .codex, &set);
+    for ([_]struct { key: []const u8, shown: []const u8 }{
+        .{ .key = "provider", .shown = "codex" },
+        .{ .key = "first_call_tool_choice", .shown = "none" },
+        .{ .key = "update_channel", .shown = "dev" },
+        .{ .key = "review_model", .shown = "openai/gpt-5" },
+        .{ .key = "effort", .shown = "auto" },
+    }) |case| {
+        const entry = for (all) |entry| {
+            if (std.mem.eql(u8, entry.key, case.key)) break entry;
+        } else return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(case.shown, entry.value.string);
+        try std.testing.expectEqual(settings_entries.Origin.global, entry.origin);
+    }
 }
 
 test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox_project values" {
