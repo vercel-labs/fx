@@ -5596,6 +5596,8 @@ test.skipIf(!tmuxAvailable())(
           PATH: path,
           FX_RECORD: tapePath,
           FX_THEME: "dark",
+          // The resume line's color is checked, so colors stay on.
+          NO_COLOR: undefined,
         },
         stderrPath,
         width: 120,
@@ -5688,7 +5690,8 @@ test.skipIf(!tmuxAvailable())(
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: realpathSync(workspace),
-        env: { ...gatewayEnv(home, gateway), FX_THEME: "dark" },
+        // The resume line's color is checked, so colors stay on.
+        env: { ...gatewayEnv(home, gateway), FX_THEME: "dark", NO_COLOR: undefined },
         stderrPath,
         width: 120,
         height: 32,
