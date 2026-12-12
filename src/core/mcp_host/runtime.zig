@@ -649,8 +649,11 @@ pub const Runtime = struct {
     /// Lives until `deinit`: every server list a reload makes stays, since
     /// other threads may still read the one they had. Only the list and its
     /// changed strings are kept; the rest of a config goes once the engine
-    /// copied it.
+    /// copied it. Over `arena_wiping`: the engine configs kept here hold a
+    /// server's headers and client secret.
     arena: std.heap.ArenaAllocator,
+    /// `gpa`, wiping each block of `arena` before it goes back (`RULES.md` R4.8).
+    arena_wiping: secret.Wiping,
     /// Replaced by `reload` on the owner thread under `mutex`; other threads
     /// read it under `mutex` (`servers`).
     resolved: config.Resolved,
@@ -1025,7 +1028,8 @@ pub const Runtime = struct {
             .gpa = gpa,
             .io = io,
             .options = options,
-            .arena = .init(gpa),
+            .arena = undefined,
+            .arena_wiping = .init(gpa),
             .resolved = undefined,
             .engine = undefined,
             .flags = &.{},
@@ -1033,6 +1037,7 @@ pub const Runtime = struct {
             .tools_epochs = &.{},
             .snapshot_arena = .init(gpa),
         };
+        r.arena = .init(r.arena_wiping.allocator());
         errdefer r.arena.deinit();
         errdefer r.snapshot_arena.deinit();
         const arena = r.arena.allocator();
@@ -1044,7 +1049,10 @@ pub const Runtime = struct {
                 .backend = store.backend,
             } },
         };
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const resolved = try config.resolve(scratch.allocator(), configs, inherited, r.options.workspace_root, io_mod.homeDir());
         const n = resolved.servers.len;
@@ -2688,7 +2696,10 @@ pub const Runtime = struct {
         mod_pins: ModPinsArg,
         mods_root: ModsRootArg,
     ) !Reloaded {
-        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(r.gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const s = scratch.allocator();
         const next = try config.resolve(s, configs, inherited, r.options.workspace_root, io_mod.homeDir());
@@ -5487,6 +5498,33 @@ test "the /mcp menu's rows pair each status with its own server's target, and a 
     try testing.expectEqual(@as(usize, 1), after.len);
     try testing.expectEqualStrings("b", after[0].status.name);
     try testing.expectEqualStrings(b_url, after[0].target orelse return error.TestExpectedTarget);
+}
+
+test "a token from the environment that a server's header carries is wiped from every block the runtime gives back" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.inherited.put("FX_TEST_MCP_TOKEN", "SECRET_MARK-env-token");
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "web",
+        .transport = .http,
+        .url = "https://web.example.invalid/mcp",
+        .bearer_token_env = @constCast("FX_TEST_MCP_TOKEN"),
+    }};
+    var options = f.options();
+    // With sharing on, the runtime keeps a copy of the engine configs too.
+    options.share = .{ .fx_home = f.home, .spawn_owner = false };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var r: Runtime = undefined;
+        try r.startOwner(scan.allocator(), testing.io, &configs, &f.inherited, options, false);
+        defer r.deinit();
+        // A reload resolves the configs again.
+        _ = try r.applyReload(&configs, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    }
+    try scan.expectWiped();
 }
 
 test "a reload that removes a server takes it out of the statuses in the same step, before it says the sign-in it ended" {
