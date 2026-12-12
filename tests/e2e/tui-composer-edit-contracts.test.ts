@@ -1931,10 +1931,135 @@ tmuxTest(
   TIMEOUT,
 );
 
+// The staged key field of the sign-in picker, which is not the inline
+// `/provider` one, holds the composer the same way
+// (`provider_picker_runtime.keyEntryHoldsComposer`).
+tmuxTest(
+  "a paste event's image the terminal sends after the sign-in picker's staged key field opened stays out of the composer, and the key stays masked",
+  async () => {
+    // No credential and no skip, so fx opens its sign-in picker.
+    const active = await startFx(false, 1, false, undefined, undefined, {
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+      FX_TEST_SKIP_ONBOARDING: "0",
+    });
+    await active.waitForPane((pane) => pane.includes("Add an API key"), TIMEOUT);
+    // A paste event while the picker lists sign-in options targets the
+    // composer and closes the picker; fx asks the terminal for the image.
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\"));
+    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("image/png").toString("base64")}\x1b\\`));
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
+    await active.waitForPane((pane) => !pane.includes("Add an API key"), TIMEOUT);
+
+    // A prompt with no credential opens the sign-in picker again.
+    await active.sendLiteralText("hello");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("Add an API key"), TIMEOUT);
+    for (let step = 0; step < 10; step++) {
+      if ((await active.capturePane()).includes("› Add an API key")) break;
+      await active.sendKeys("Down");
+      await active.waitForPane((pane) => pane.includes("›"), TIMEOUT);
+    }
+    await active.waitForPane((pane) => pane.includes("› Add an API key"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("Paste your AI Gateway API key") && pane.includes("enter saves"), TIMEOUT);
+    await active.sendLiteralText("zq7kx");
+    await active.waitForPane((pane) => pane.includes("\u2022".repeat(5)), TIMEOUT);
+
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK\x1b\\"));
+    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`));
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
+    const answered = await active.waitForPane(
+      (pane) => pane.includes(KEY_FIELD_IMAGE_NOTICE) || pane.includes("[Image"),
+      TIMEOUT,
+    );
+    expect(answered).not.toContain("[Image");
+    expect(answered).toContain(KEY_FIELD_IMAGE_NOTICE);
+
+    await active.sendLiteralText("wv");
+    const typed = await active.waitForPane((pane) => pane.includes("\u2022".repeat(7)), TIMEOUT);
+    expect(typed).toContain("Paste your AI Gateway API key");
+    expect(typed).not.toContain("[Image");
+    expect(typed).not.toContain("zq7kx");
+
+    await active.sendKeys("Escape");
+    const closed = await active.waitForPane((pane) => !pane.includes("enter saves"), TIMEOUT);
+    expect(closed).not.toContain("[Image");
+    expect(closed).not.toContain("zq7kxwv");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  TIMEOUT,
+);
+
 function sendPasteEventListing(passwordBase64: string, mimes: string): void {
   writeToFx(`\x1b]5522;type=read:status=OK:pw=${passwordBase64}\x1b\\`);
   writeToFx(`\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from(mimes).toString("base64")}\x1b\\`);
   writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+}
+
+const KEY_FIELD_PASTE_NOTICE = "paste not added while the key field is open; paste again";
+// fx's output is read as latin1, so a mask bullet is its three UTF-8 bytes.
+const MASK_BULLET = Buffer.from("\u2022", "utf8").toString("latin1");
+
+// The longest run of mask bullets in `output`.
+function longestMask(output: string): number {
+  let longest = 0;
+  for (const run of output.match(new RegExp(`(?:${MASK_BULLET})+`, "g")) ?? []) {
+    longest = Math.max(longest, run.length / MASK_BULLET.length);
+  }
+  return longest;
+}
+
+// A paste event's text that fx asked for the composer arrives after a key
+// field opened, in the same read as the start of a bracketed paste of the
+// key, whose end comes in a later read (`input_paste_runtime.pasteDecodedText`).
+for (const tail of ["part2\x1b[201~", "part2\r\x1b[201~"]) {
+  test(
+    `a paste event's text for the composer that lands while a key paste is still arriving drops alone, and the key arrives whole${tail.includes("\r") ? " with its Enter ignored" : ""}`,
+    async () => {
+      await startFxOnPty();
+      const beforeListing = ptyOutput.length;
+      sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+      await waitForOutput(
+        () => ptyOutput.slice(beforeListing).includes("\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\"),
+        "the paste event text read request",
+      );
+
+      const beforeField = ptyOutput.length;
+      writeToFx("/provider vercel api-key ");
+      await waitForOutput(() => visibleText(ptyOutput.slice(beforeField)).includes("paste a key"), "the key choices");
+      const beforeEntry = ptyOutput.length;
+      writeToFx("\x1b[B");
+      writeToFx("\r");
+      await waitForOutput(() => visibleText(ptyOutput.slice(beforeEntry)).includes("enter saves"), "the key field");
+
+      const beforeBurst = ptyOutput.length;
+      writeToFx(
+        "\x1b]5522;type=read:status=OK\x1b\\" +
+          `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("clip text").toString("base64")}\x1b\\` +
+          "\x1b]5522;type=read:status=DONE\x1b\\" +
+          "\x1b[200~sk-part1",
+      );
+      await waitForOutput(
+        () => visibleText(ptyOutput.slice(beforeBurst)).includes(KEY_FIELD_PASTE_NOTICE),
+        "the dropped composer text's notice",
+      );
+      const beforeTail = ptyOutput.length;
+      writeToFx(tail);
+      // fx before this fix typed the end of the key as keys, and an Enter in
+      // it saved the half key.
+      await waitForOutput(
+        () => longestMask(ptyOutput.slice(beforeTail)) >= 5 || visibleText(ptyOutput.slice(beforeTail)).includes("saving the key"),
+        "the key's mask",
+      );
+
+      const after = ptyOutput.slice(beforeTail);
+      expect(visibleText(after)).not.toContain("saving the key");
+      expect(longestMask(after)).toBe("sk-part1part2".length);
+      expect(visibleText(ptyOutput.slice(beforeBurst))).not.toContain("clip text");
+      expect(ptyFx!.exitCode).toBeNull();
+    },
+    TIMEOUT,
+  );
 }
 
 test(

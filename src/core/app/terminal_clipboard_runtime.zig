@@ -83,12 +83,12 @@ pub fn Runtime(comptime App: type) type {
                 try disablePasteEventsAfterDenial(app);
                 return;
             }
-            // A masked key field may have opened while the terminal answered;
-            // nothing else writes to its line while it takes keys.
-            if (outcome == .image and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
+            // A key field may have opened while the terminal answered;
+            // nothing else writes the composer while it is open.
+            if (outcome == .image and provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) {
                 debug_trace.logf(
                     "clipboard",
-                    "clipboard image dropped bytes={d} reason=key_field_takes_keys",
+                    "clipboard image dropped bytes={d} reason=key_field_holds_composer",
                     .{outcome.image.items.len},
                 );
                 try app.writeDomainNotice(.{

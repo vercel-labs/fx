@@ -676,6 +676,28 @@ pub fn Runtime(comptime App: type) type {
             return app.auth.apiKeyInlineActive();
         }
 
+        /// Whether an API key entry holds the composer, so nothing that
+        /// arrives late writes there: a clipboard image or text, or a paste
+        /// that began before the field opened. Any key field counts, the
+        /// inline one and the sign-in picker's staged one, and the key
+        /// column while its line says the key saves. The one rule for every
+        /// such write (`RULES.md` R1.8, R4.8; `ClipboardRead.tla`
+        /// KeyFieldUntouched).
+        pub fn keyEntryHoldsComposer(app: *App) bool {
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive")) {
+                if (app.auth.apiKeyEntryActive()) return true;
+            }
+            if (comptime !supported(App)) return false;
+            return app.input_runtime.picker.key_field_open;
+        }
+
+        /// How many key fields have opened so far, for a clipboard read to
+        /// learn that one opened while it ran.
+        pub fn keyEntriesOpened(app: *App) u32 {
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "apiKeyEntriesOpened")) return 0;
+            return app.auth.apiKeyEntriesOpened();
+        }
+
         /// Closes the key column once nothing holds it open: the field took
         /// its last key (Enter, Esc, Ctrl+C, or Ctrl+D) and no save runs, or
         /// its line left the composer. While a key saves, the line stays to
