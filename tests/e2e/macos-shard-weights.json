@@ -45,6 +45,7 @@
   { "file": "theme-cli.test.ts", "weight": 2 },
   { "file": "tmux-helpers.test.ts", "weight": 77 },
   { "file": "toolbox.test.ts", "weight": 2 },
+  { "file": "trace-report.test.ts", "weight": 1 },
   { "file": "tui-agent.test.ts", "weight": 1 },
   { "file": "tui-auth-source-selection.test.ts", "weight": 715 },
   { "file": "tui-command-permissions.test.ts", "weight": 142 },

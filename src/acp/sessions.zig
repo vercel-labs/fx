@@ -5446,7 +5446,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -5520,7 +5520,7 @@ test "FXC-2586: session replay uses the live MCP identity over the recorded one,
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
 
     var recorded_server = "recorded_server".*;
     var recorded_tool = "recorded_tool".*;

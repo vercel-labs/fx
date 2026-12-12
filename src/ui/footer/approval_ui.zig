@@ -1630,10 +1630,11 @@ fn buildApprovalPanelLineWithLabel(
     const dynamic_mcp = approval.request.tool_arguments_preview != null;
 
     if (row_count >= interaction_state.approval_panel_rows_spacious) {
+        var q_buf: [192]u8 = undefined;
         return switch (row_index) {
             0 => "  Permission needed · Choose one",
             1 => "",
-            2 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(label, dynamic_mcp), r }) catch "  Permission request",
+            2 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(&q_buf, label, dynamic_mcp), r }) catch "  Permission request",
             3 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
             4 => approvalActionLine(buf, label, target),
             5 => "",
@@ -1646,9 +1647,10 @@ fn buildApprovalPanelLineWithLabel(
         };
     }
 
+    var q_buf: [192]u8 = undefined;
     return switch (row_index) {
         0 => "  Permission needed · Choose one",
-        1 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(label, dynamic_mcp), r }) catch "  Permission request",
+        1 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(&q_buf, label, dynamic_mcp), r }) catch "  Permission request",
         2 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
         3 => approvalActionLine(buf, label, target),
         4 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
@@ -2013,6 +2015,9 @@ fn approvalKind(label: []const u8, dynamic_mcp: bool) []const u8 {
     if (std.mem.startsWith(u8, label, "Remember ") or
         std.mem.startsWith(u8, label, "Revoke saved-session")) return "Permission rule";
     if (dynamic_mcp) return "MCP tool";
+    if (std.mem.startsWith(u8, label, "monitor.scheduled ")) return "Scheduled monitor";
+    if (std.mem.startsWith(u8, label, "monitor.stream ")) return "Monitor";
+    if (std.mem.startsWith(u8, label, "monitor.reminder ")) return "Reminder";
     if (commandLabelPrefix(label) != null) return "Command";
     if (std.mem.startsWith(u8, label, "write_file ")) return "Write file";
     if (std.mem.startsWith(u8, label, "edit_file ")) return "Edit file";
@@ -2021,7 +2026,15 @@ fn approvalKind(label: []const u8, dynamic_mcp: bool) []const u8 {
     return "Tool";
 }
 
-fn approvalQuestion(label: []const u8, dynamic_mcp: bool) []const u8 {
+fn monitorCadenceAndBody(label: []const u8, prefix: []const u8) ?struct { every: []const u8, body: []const u8 } {
+    if (!std.mem.startsWith(u8, label, prefix)) return null;
+    const rest = label[prefix.len..];
+    const space = std.mem.findScalar(u8, rest, ' ') orelse return null;
+    if (space == 0) return null;
+    return .{ .every = rest[0..space], .body = rest[space + 1 ..] };
+}
+
+fn approvalQuestion(buf: []u8, label: []const u8, dynamic_mcp: bool) []const u8 {
     if (std.mem.eql(u8, label, "Remember allow for this saved session")) {
         return "Remember allow for this saved session?";
     }
@@ -2032,6 +2045,12 @@ fn approvalQuestion(label: []const u8, dynamic_mcp: bool) []const u8 {
         return "Revoke this saved-session permission rule?";
     }
     if (dynamic_mcp) return "Allow this MCP tool call?";
+    if (monitorCadenceAndBody(label, "monitor.scheduled ")) |sched| {
+        return std.mem.print(buf, "Would you like to run the following command every {s}?", .{sched.every}) catch "Would you like to run the following command on a schedule?";
+    }
+    if (monitorCadenceAndBody(label, "monitor.reminder ")) |rem| {
+        return std.mem.print(buf, "Would you like to set a reminder every {s}?", .{rem.every}) catch "Would you like to set a recurring reminder?";
+    }
     if (commandLabelPrefix(label) != null) return "Would you like to run the following command?";
     if (std.mem.startsWith(u8, label, "write_file ")) return "Would you like to create or update this file?";
     if (std.mem.startsWith(u8, label, "edit_file ")) return "Would you like to edit this file?";
@@ -2041,8 +2060,11 @@ fn approvalQuestion(label: []const u8, dynamic_mcp: bool) []const u8 {
 }
 
 fn approvalTarget(label: []const u8) []const u8 {
+    if (monitorCadenceAndBody(label, "monitor.scheduled ")) |sched| return sched.body;
+    if (monitorCadenceAndBody(label, "monitor.reminder ")) |rem| return rem.body;
     const prefixes = [_][]const u8{
         "shell.run ",
+        "monitor.stream ",
         "write_file ",
         "edit_file ",
         "task ",
@@ -2145,12 +2167,17 @@ fn approvalAlwaysChoice(request: permission_request.PermissionRequest) []const u
     if (request.tool_arguments_preview != null) {
         return "2. Allow this MCP tool for this session";
     }
+    if (std.mem.startsWith(u8, request.label, "monitor.scheduled ")) return "2. Yes, and don't ask again for this scheduled command";
+    if (std.mem.startsWith(u8, request.label, "monitor.stream ")) return "2. Yes, and don't ask again for this monitor command";
+    if (std.mem.startsWith(u8, request.label, "monitor.reminder ")) return "2. Yes, and don't ask again for this reminder";
     if (commandLabelPrefix(request.label) != null) return "2. Yes, and don't ask again for this exact command";
     return "2. Yes, and don't ask again for this request";
 }
 
 fn commandLabelPrefix(label: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, label, "shell.run ")) return "shell.run ";
+    if (std.mem.startsWith(u8, label, "monitor.stream ")) return "monitor.stream ";
+    if (std.mem.startsWith(u8, label, "monitor.scheduled ")) return "monitor.scheduled ";
     return null;
 }
 
@@ -3670,4 +3697,36 @@ test "inline approval rows that run out of memory while they grow are freed" {
         }
         try std.testing.expect(fail_index > row_count);
     }
+}
+
+test "approval UI discloses scheduled command cadence, reminder cadence, and stream monitor scope" {
+    var q_buf: [192]u8 = undefined;
+    try std.testing.expectEqualStrings("Scheduled monitor", approvalKind("monitor.scheduled 5m git push", false));
+    try std.testing.expectEqualStrings(
+        "Would you like to run the following command every 5m?",
+        approvalQuestion(&q_buf, "monitor.scheduled 5m git push", false),
+    );
+    try std.testing.expectEqualStrings("git push", approvalTarget("monitor.scheduled 5m git push"));
+    try std.testing.expectEqualStrings(
+        "2. Yes, and don't ask again for this scheduled command",
+        approvalAlwaysChoice(.{ .label = "monitor.scheduled 5m git push" }),
+    );
+
+    try std.testing.expectEqualStrings("Monitor", approvalKind("monitor.stream tail -f app.log", false));
+    try std.testing.expectEqualStrings(
+        "Would you like to run the following command?",
+        approvalQuestion(&q_buf, "monitor.stream tail -f app.log", false),
+    );
+    try std.testing.expectEqualStrings("tail -f app.log", approvalTarget("monitor.stream tail -f app.log"));
+
+    try std.testing.expectEqualStrings("Reminder", approvalKind("monitor.reminder 1d Triage CVEs", false));
+    try std.testing.expectEqualStrings(
+        "Would you like to set a reminder every 1d?",
+        approvalQuestion(&q_buf, "monitor.reminder 1d Triage CVEs", false),
+    );
+    try std.testing.expectEqualStrings("Triage CVEs", approvalTarget("monitor.reminder 1d Triage CVEs"));
+    try std.testing.expectEqualStrings(
+        "2. Yes, and don't ask again for this reminder",
+        approvalAlwaysChoice(.{ .label = "monitor.reminder 1d Triage CVEs" }),
+    );
 }

@@ -1882,6 +1882,85 @@ describe.skipIf(SKIP)("tui: resize", () => {
     LARGE_SKILL_TIMEOUT,
   );
 
+  // From #5572's deep review (FXC-3994): the wrap's tests read its bytes, so
+  // this one reads what tmux draws. tmux joins a zero-width character to the
+  // cell before it, so one that a break leaves alone shows on the gutter, or
+  // on a row of only blanks.
+  test(
+    "a reply's zero-width characters at its breaks show on no gutter and on no row of their own after a resize",
+    async () => {
+      const root = realpathSync(
+        mkdtempSync(join(tmpdir(), "fx-resize-zero-width-")),
+      );
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const response = [
+        "abc \u200b def \u0301 ghi",
+        "ab \u0301 c",
+        "  \u0301def",
+        "  \u200b   abcdef",
+        "See[^1]",
+        "[^1]: \u200b  abc",
+        "ZERO_WIDTH_DONE",
+      ].join("\n\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(response)]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-zero-width-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "frame_schedule,frame_diff,frame_commit,scroll,resize",
+          NO_COLOR: "1",
+        },
+        width: 80,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+        minimumHistoryLines: MINIMUM_RESIZE_HISTORY_LINES,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("show the zero-width breaks");
+      await waitForLiveScrollbackText(session, "ZERO_WIDTH_DONE", 30_000);
+
+      const mark = /[\u0300-\u036f\u200b-\u200d]/;
+      for (const width of [5, 4, 3]) {
+        const beforeResize = readTraceLines(tracePath).length - 1;
+        await session.resizeWindow(width, 30, 500);
+        await waitForCommittedTraceAttempt(
+          tracePath,
+          beforeResize,
+          (candidate) => attemptHasReason(candidate, "resize"),
+        );
+        const rows = (await session.captureFullScrollback()).split("\n");
+        // The gutter is two columns at these widths. A mark on a space of the
+        // line's own, after it, marks that space and stays.
+        const onGutter = rows.filter((row) => /^ {0,2}[\u0300-\u036f\u200b-\u200d]/.test(row));
+        const ofMarks = rows.filter(
+          (row) => mark.test(row) && row.replace(/[\s\u0300-\u036f\u200b-\u200d]/g, "") === "",
+        );
+        expect({ width, onGutter, ofMarks }).toEqual({ width, onGutter: [], ofMarks: [] });
+      }
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    LARGE_SKILL_TIMEOUT,
+  );
+
   test(
     "a tmux that does not answer holds neither typed text nor the resize and Ctrl+L repaints, which still clear the scrollback",
     async () => {

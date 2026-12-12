@@ -1,8 +1,10 @@
 //! Built-in color themes and theme.json parsing.
 //!
-//! `fx_dark` and `fx_light` retain their historical palette bytes. The ui
-//! keeps diff marker accents off until a theme is explicitly selected. Both
-//! core presentation and ui rendering resolve their themed values from here.
+//! `fx_dark` and `fx_light` retain their historical palette colors, each
+//! slot drawn with a zero-padded escape of its own (`withDistinctSlotEscapes`).
+//! The ui keeps diff marker accents off until a theme is explicitly selected.
+//! Both core presentation and ui rendering resolve their themed values from
+//! here.
 //! A theme file uses either the native fx slot schema or the VS Code theme
 //! schema (`colors` + `tokenColors`), so editor themes like GitHub Dark apply
 //! directly. Hex colors resolve to truecolor escapes when the terminal

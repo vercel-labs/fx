@@ -3,6 +3,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 const display_width = @import("../shared/display_width.zig");
+const link_rows = @import("../shared/link_rows.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const ansi = @import("presentation/ansi.zig");
@@ -194,27 +195,27 @@ pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocat
 }
 
 const sgr_reset = "\x1b[0m";
-const osc8_close = "\x1b]8;;\x1b\\";
 
+/// The first `words` pieces of `text`. Its links keep the rule of every
+/// writer (`link_rows`): it leaves out a close that closes nothing and an
+/// opener after its last cell, and closes the link still open at its end.
 fn cutText(alloc: Allocator, text: []const u8, words: usize) Allocator.Error![]u8 {
     var end: usize = 0;
     for (0..words) |_| end = display_width.nextWordPieceEnd(text, end, true);
     const kept = text[0..end];
-    const open = openStylesAndLink(kept);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, kept);
-    if (open.link) try out.appendSlice(alloc, osc8_close);
-    if (open.styles) try out.appendSlice(alloc, sgr_reset);
+    var held: ?[]const u8 = null;
+    try link_rows.appendRowText(alloc, &out, kept, &held);
+    if (held != null) try out.appendSlice(alloc, link_rows.link_close);
+    if (stylesOpenAtEnd(kept)) try out.appendSlice(alloc, sgr_reset);
     return out.toOwnedSlice(alloc);
 }
 
-const OpenAtEnd = struct { styles: bool = false, link: bool = false };
-
-/// Whether `bytes` ends inside a style or an OSC 8 link. Any SGR other than
-/// a plain reset counts as a style, since closing one more is harmless.
-fn openStylesAndLink(bytes: []const u8) OpenAtEnd {
-    var open: OpenAtEnd = .{};
+/// Whether `bytes` ends inside a style. Any SGR other than a plain reset
+/// counts as one, since closing one more is harmless.
+fn stylesOpenAtEnd(bytes: []const u8) bool {
+    var open = false;
     var index: usize = 0;
     while (index < bytes.len) {
         if (bytes[index] != 0x1b) {
@@ -228,11 +229,7 @@ fn openStylesAndLink(bytes: []const u8) OpenAtEnd {
         }
         const sequence = bytes[index..end];
         if (std.mem.startsWith(u8, sequence, "\x1b[") and sequence[sequence.len - 1] == 'm') {
-            open.styles = !(std.mem.eql(u8, sequence, "\x1b[0m") or std.mem.eql(u8, sequence, "\x1b[m"));
-        } else if (std.mem.startsWith(u8, sequence, "\x1b]8;")) {
-            const params_end = std.mem.findScalarPos(u8, sequence, 4, ';') orelse sequence.len;
-            const uri_start = @min(params_end + 1, sequence.len);
-            open.link = uri_start < sequence.len and !std.mem.startsWith(u8, sequence[uri_start..], "\x1b\\") and sequence[uri_start] != 0x07;
+            open = !(std.mem.eql(u8, sequence, "\x1b[0m") or std.mem.eql(u8, sequence, "\x1b[m"));
         }
         index = end;
     }
@@ -277,6 +274,47 @@ test "a tail cut keeps whole word pieces and closes the style and link it leaves
     const whole = try cutToWords(alloc, &events, wordCount(&events));
     defer freeEventSlice(alloc, whole);
     try std.testing.expectEqualStrings(&link_text, whole[2].text);
+}
+
+// From #5677's deep review (FXC-4032): the cut read its links by a rule of
+// its own, not by `link_rows`, the one rule of every writer (R1.8).
+test "a tail cut leaves out a link close that closes nothing and an opener after its last cell" {
+    const alloc = std.testing.allocator;
+    var lone_close = ("one " ++ link_rows.link_close ++ "two three").*;
+    // A wide character ends the piece before it, so the cut ends right
+    // after the opener.
+    var trailing_opener = ("one" ++ link_rows.test_link_a ++ "\u{65e5} more").*;
+    const cases = [_]struct { text: []u8, words: usize, want: []const u8 }{
+        .{ .text = &lone_close, .words = 2, .want = "one two " },
+        .{ .text = &trailing_opener, .words = 1, .want = "one" },
+    };
+    for (cases) |case| {
+        const events = [_]Event{.{ .text = case.text }};
+        const cut = try cutToWords(alloc, &events, case.words);
+        defer freeEventSlice(alloc, cut);
+        try std.testing.expectEqualStrings(case.want, cut[0].text);
+    }
+}
+
+test "a tail cut closes a link that a malformed OSC 8 leaves open" {
+    const alloc = std.testing.allocator;
+    // `ESC]8;bad` has no second `;`, so the terminal reads it as no link and
+    // keeps the link before it open.
+    var text = (link_rows.test_link_a ++ "one \x1b]8;bad\x1b\\two three").*;
+    const events = [_]Event{.{ .text = &text }};
+    const cut = try cutToWords(alloc, &events, 2);
+    defer freeEventSlice(alloc, cut);
+    try std.testing.expectEqualStrings(link_rows.test_link_a ++ "one \x1b]8;bad\x1b\\two " ++ link_rows.link_close, cut[0].text);
+}
+
+test "a tail cut writes no close for an OSC 8 opener with no terminator" {
+    // An escape with no terminator runs to the end of the text, so only a
+    // cut of the whole text keeps one: the terminal reads it as no link.
+    const alloc = std.testing.allocator;
+    const text = "see \x1b]8;;https://example.com the";
+    const cut = try cutText(alloc, text, textWordCount(text));
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings(text, cut);
 }
 
 /// Frees every event in `events` and the slice itself.

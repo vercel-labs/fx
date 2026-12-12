@@ -512,6 +512,7 @@ const App = struct {
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slashRegistry();
+        if (!self.monitor_enabled) registry = registry.withoutMonitorInMenu();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
@@ -1441,23 +1442,30 @@ const App = struct {
         self.mcp.cancelReload();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
+        // The exit's last words are a fact of its start, so all they depend
+        // on is decided here, before the closer can see the exit
+        // (`tests/tla/tui_close/TuiClose.tla` LastWords). The resume request
+        // moves from a subagent's screen to its instance, and from an
+        // instance that saved nothing to one that saved a turn.
+        AgentsAppRuntime.liftResumeIntent(self);
+        // Counted now, so every end of the exit, a cut too, says how many
+        // prompts had not started (R3.8). No worker takes them from here on:
+        // only the event loop, which the exit ended, sends a waiting prompt.
+        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+            AgentsAppRuntime.discardChildSubmissions(self);
+        var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
         // and the turn this exit did not finish stays open for the next
         // launch (`closer.beginExit`, `tests/tla/tui_close/TuiClose.tla`
         // KeyExit, ExitWithinBudget, SessionResumable). Nothing below joins a
         // thread that can wait past it, and nothing is freed: the process
-        // ends next.
-        app_lifecycle.beginExit();
-        // A cut from here on, also one while the terminal is given back,
-        // ends with this line.
-        keepCutResumeLine(main_agent);
-        // Counted now, so every end of the exit, a cut too, says how many
-        // prompts had not started (R3.8). No worker takes them from here on:
-        // only the event loop, which the exit ended, sends a waiting prompt.
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
-            AgentsAppRuntime.discardChildSubmissions(self);
-        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
+        // ends next. A cut from here on, also one while the terminal is given
+        // back, ends with these words.
+        app_lifecycle.beginExit(.{
+            .unsent_prompts = unsent_prompts,
+            .resume_line = self.exitResumeLine(&resume_line_buffer),
+        });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1519,8 +1527,6 @@ const App = struct {
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
         self.model_cache.dropHeldModelQuery("shutdown");
-        // Quitting from a subagent's screen resumes its instance.
-        AgentsAppRuntime.liftResumeIntent(self);
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
@@ -1757,13 +1763,15 @@ const App = struct {
         );
     }
 
-    /// Keeps the resume line a cut of the exit writes: main's saved
-    /// session's, as its own close would name, in fx's own theme, as the exit
-    /// prints it once it released a named one (`releaseAppliedThemes`).
-    fn keepCutResumeLine(agent: *agents.Agent) void {
-        var buffer: [512]u8 = undefined;
-        const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return;
-        app_lifecycle.keepExitResumeLine(ui_render.formatOwnResumeHandoff(&buffer, id) catch return);
+    /// The resume line a cut of the exit writes, formatted into `buffer`:
+    /// the saved session of the instance that holds the resume request, as
+    /// its own close would name it, in fx's own theme, as the exit prints it
+    /// once it released a named one (`releaseAppliedThemes`). Null when that
+    /// close would name none.
+    fn exitResumeLine(self: *App, buffer: []u8) ?[]const u8 {
+        const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
+        const id = SessionAppRuntime.exitResumeSessionId(holder) orelse return null;
+        return ui_render.formatOwnResumeHandoff(buffer, id) catch null;
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit
@@ -6048,9 +6056,7 @@ test "the /new scrollback handoff keeps the terminal's background while a switch
     // The handoff runs only in a terminal of the frame's size.
     const pty = try test_pty.TestPty.open();
     defer pty.close();
-    var size: std.posix.winsize = .{ .row = 12, .col = 80, .xpixel = 0, .ypixel = 0 };
-    const set_size: c_int = @intCast(std.c.T.IOCSWINSZ);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    try pty.setSize(12, 80);
     var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
     defer written_file.close(io);
     var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
@@ -6111,6 +6117,195 @@ test "the /new scrollback handoff keeps the terminal's background while a switch
     try app.collectThemeFacts();
     try flushFrameForTest(&app);
     try std.testing.expectEqual(@as(?u24, 0xf4f0e0), app.shell.shadow_vt.?.default_background);
+}
+
+test "a loop pass that gives the background back keeps it for the owed read when a waiting /new and a switch follow" {
+    // From #5550's deep review: in one `loopCommitFrame` pass, a frame gave
+    // the terminal its own background back (OSC 111), a /new that waited for
+    // the terminal's size settled, and a /theme typed while it waited
+    // replayed and drew at once. That frame read the monitor's note from
+    // before the give-back, that the terminal showed fx's background, so it
+    // wrote holly's over the give-back, and the read the give-back owed
+    // never asked (`tests/tla/theme/ThemeReads.tla` GiveBack, FrameBg).
+    const test_pty = @import("core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    // The handoff runs only in a terminal of the frame's size.
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(12, 80);
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    // Every control write goes where the frames go, in order.
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    try app.shell.writeTranscript(alloc, &app.metrics, "old session retained\n", true);
+    try flushFrameForTest(&app);
+
+    // A dark terminal answers the read of a switch to holly-dark, and fx
+    // gives it holly's background.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+    try app.collectThemeFacts();
+    try app.collectThemeFacts();
+    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try flushFrameForTest(&app);
+    try std.testing.expectEqual(@as(?u24, 0x0b3d0b), app.shell.shadow_vt.?.default_background);
+    try app.collectThemeFacts();
+    try std.testing.expect(monitor.own_background);
+
+    // `/theme fx` draws on the terminal's own background. A /new waits for
+    // the terminal's size, and the /theme typed after it waits for the /new.
+    for ("/theme fx\r") |byte| try app.handleTerminalInputByte(byte);
+    try pty.setSize(12, 100);
+    for ("/new\r") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
+    for ("/theme holly-dark\r") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.hasDeferredSessionInput());
+    try pty.setSize(12, 80);
+
+    // One loop pass: the frame that gives the background back, the /new's
+    // handoff, and the replayed switch's frame.
+    var buffer: [64 * 1024]u8 = undefined;
+    try App.loopCommitFrame(&app);
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
+    var written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+    const give_back = std.mem.findLast(u8, written, "\x1b]111") orelse return error.TestExpectedBackgroundGiveBack;
+    // The switch's frame keeps the background the terminal has.
+    try std.testing.expect(std.mem.findPos(u8, written, give_back, "\x1b]11;#") == null);
+    try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+    // The loop's next pass asks, and only then may a frame give the terminal
+    // holly's color.
+    try app.collectThemeFacts();
+    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try flushFrameForTest(&app);
+    written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+    const query_at = std.mem.findPos(u8, written, give_back, ui_terminal.theme_background_query_with_fence) orelse return error.TestExpectedBackgroundQuery;
+    try std.testing.expect((std.mem.findPos(u8, written, give_back, "\x1b]11;#") orelse written.len) > query_at);
+
+    // The terminal is light now, and holly's light background follows.
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ "\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try flushFrameForTest(&app);
+    try std.testing.expectEqual(@as(?u24, 0xf4f0e0), app.shell.shadow_vt.?.default_background);
+}
+
+test "a /new handoff that is the first frame to keep the terminal's background owes the frame that gives it back" {
+    // From #5550's review (FXC-3839): the handoff notes that it kept the
+    // background, so once the read's query is out a frame gives the
+    // terminal the theme's background, also when the answer changes nothing.
+    const test_pty = @import("core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    // The handoff runs only in a terminal of the frame's size.
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(12, 80);
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    // Every control write goes where the frames go, in order.
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    try app.shell.writeTranscript(alloc, &app.metrics, "old session retained\n", true);
+    try flushFrameForTest(&app);
+
+    // A settings change during a paste switches to holly-dark, and no frame
+    // draws before the pasted /new.
+    app.input_runtime.paste.begin(.composer, 1024);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+    try app.collectThemeFacts();
+    try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
+    app.input_runtime.paste.resetWithTrace(.session_reset);
+    try app.collectThemeFacts();
+    try std.testing.expect(monitor.query_state == .awaiting_response_fence);
+    try std.testing.expect(!monitor.background_kept);
+
+    try app.newSession(app.screenAgent());
+    try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+    // The fence answers and the query goes out: the read no longer needs the
+    // terminal's background, so fx owes it the theme's.
+    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+    try std.testing.expect(monitor.takeBackgroundRelease());
 }
 
 test "poll timeout stays active 8 ms while session picker loads" {
@@ -8782,6 +8977,145 @@ fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize, recorded: bool) !vo
     }
 }
 
+test "a close, a switch, and fx's end stop every subagent's worker before they join any agent's commands" {
+    const managed_execution = @import("core/execution/managed_execution.zig");
+    const Stop = enum { close_first_instance, switch_subagents, stop_children };
+    for ([_]Stop{ .close_first_instance, .switch_subagents, .stop_children }) |stop| {
+        const alloc = std.testing.allocator;
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        if (stop == .close_first_instance) _ = try addTestInstanceAgent(&app, "second");
+        const first = try addTestChildAgent(&app, "child-1");
+        const second = try addTestChildAgent(&app, "child-2");
+        // Runs inside the first join of an agent's commands, the wait that can take seconds: by then the
+        // other subagent's worker must be stopped too, or it starts its queued prompt meanwhile.
+        const Seen = struct {
+            var workers: [2]*WorkerRuntime = undefined;
+            var all_stopped_at_first_join: ?bool = null;
+            fn run(_: *anyopaque) void {
+                if (all_stopped_at_first_join != null) return;
+                all_stopped_at_first_join = workers[0].interactiveAdmissionSnapshot() == .stopped and
+                    workers[1].interactiveAdmissionSnapshot() == .stopped;
+            }
+        };
+        Seen.workers = .{ &first.agent.worker, &second.agent.worker };
+        Seen.all_stopped_at_first_join = null;
+        managed_execution.test_stop_window_hook = .{ .context = &app, .run = Seen.run };
+        defer managed_execution.test_stop_window_hook = null;
+
+        switch (stop) {
+            .close_first_instance => try App.AgentsAppRuntime.closeFirstInstance(&app),
+            .switch_subagents => _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent),
+            .stop_children => App.AgentsAppRuntime.stopChildren(&app, .cooperative),
+        }
+
+        try std.testing.expectEqual(@as(?bool, true), Seen.all_stopped_at_first_join);
+    }
+}
+
+/// How a deferred session switch with held subagents ends, for `deferredSwitchWithSubagents`.
+const DeferredSwitchEnd = enum { input_limit, resize_timeout, worker_timeout, ctrl_c_then_worker_timeout, goes_ahead };
+
+/// A real `newSession` while main's turn runs and a resize is pending, so the switch defers, with two subagents
+/// that each hold a queued prompt (`holdSubagentsForSwitch`). A cancel lets main and both subagents go on, and
+/// each subagent then starts its held prompt exactly once; a switch that goes ahead counts both prompts in its
+/// notice and drops the subagents (R3.8).
+fn deferredSwitchWithSubagents(end: DeferredSwitchEnd) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.terminal_input_runtime.deinit(alloc);
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const beta = try addTestChildAgent(&app, "beta");
+    const children = [_]*app_agents_runtime.ChildAgent{ alpha, beta };
+    try giveTestQueuedPrompts(&alpha.agent, 1, false);
+    try giveTestQueuedPrompts(&beta.agent, 1, false);
+    // A native switch defers while a resize is pending, as "active native turn cancels before resize-deferred
+    // session handoff" sets up.
+    app.shell.has_committed_frame = true;
+    app.shell.render_requests.observeResizeSignal(100, 100);
+    app.main_agent.worker.worker_processing = true;
+    defer app.main_agent.worker.worker_processing = false;
+
+    try app.newSession(&app.main_agent);
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
+    try std.testing.expect(app.main_agent.worker.session_transition_held);
+    const c_alloc = std.heap.c_allocator;
+    for (children) |child| {
+        try std.testing.expect(child.agent.worker.parent_switch_held);
+        try std.testing.expect((try child.agent.worker.tryTakeNextWork(c_alloc)) == null);
+    }
+
+    const switch_runtime = app_session_runtime.Runtime(App);
+    switch (end) {
+        .input_limit => try switch_runtime.cancelPendingLiveSessionForInputLimit(&app, &app.main_agent),
+        .resize_timeout => try switch_runtime.cancelPendingLiveSessionForTimeout(&app, &app.main_agent),
+        .worker_timeout => {
+            app.main_agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+            try switch_runtime.settlePendingLiveSessionTransition(&app, &app.main_agent);
+        },
+        .ctrl_c_then_worker_timeout => {
+            try app.handleTerminalInputByte(3);
+            try std.testing.expect(app.terminal_input_runtime.hasDeferredSessionInput());
+            app.main_agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+            try switch_runtime.settlePendingLiveSessionTransition(&app, &app.main_agent);
+            try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+            // Main and the subagents stay held until the deferred Ctrl+C replays.
+            try std.testing.expect(app.main_agent.worker.session_transition_held);
+            for (children) |child| try std.testing.expect(child.agent.worker.parent_switch_held);
+            _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+            switch_runtime.finishDeferredSessionInputReplay(&app, &app.main_agent);
+        },
+        .goes_ahead => {
+            app.main_agent.worker.worker_processing = false;
+            app.shell.has_committed_frame = false;
+            app.main_agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+            try switch_runtime.settlePendingLiveSessionTransition(&app, &app.main_agent);
+            try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+            try std.testing.expect(!app.main_agent.worker.session_transition_held);
+            try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "2 queued subagent prompts were not sent.") != null);
+            return;
+        },
+    }
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(!app.main_agent.worker.session_transition_held);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Session change cancelled") != null);
+    for (children) |child| {
+        try std.testing.expect(!child.agent.worker.parent_switch_held);
+        const job = (try child.agent.worker.tryTakeNextWork(c_alloc)) orelse return error.TestExpectedPrompt;
+        try std.testing.expect(job == .prompt);
+        worker_runtime.freeWorkItem(c_alloc, job);
+        try std.testing.expect((try child.agent.worker.tryTakeNextWork(c_alloc)) == null);
+    }
+}
+
+test "a deferred switch cancelled for the input limit lets main and both held subagents go on, each prompt once" {
+    try deferredSwitchWithSubagents(.input_limit);
+}
+
+test "a deferred switch cancelled for the resize timeout lets main and both held subagents go on, each prompt once" {
+    try deferredSwitchWithSubagents(.resize_timeout);
+}
+
+test "a deferred switch cancelled for the worker timeout lets main and both held subagents go on, each prompt once" {
+    try deferredSwitchWithSubagents(.worker_timeout);
+}
+
+test "a deferred switch with a deferred Ctrl+C lets main and both held subagents go on after the replay, each prompt once" {
+    try deferredSwitchWithSubagents(.ctrl_c_then_worker_timeout);
+}
+
+test "a deferred switch that goes ahead counts both held subagents' prompts and drops the subagents" {
+    try deferredSwitchWithSubagents(.goes_ahead);
+}
+
 test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -9707,16 +10041,16 @@ test "one catalog adapter: a context asks the host there is when an operation ru
 
     app.mcp.host = first;
     const ctx = tuiToolContext(&app, (&app).screenAgent());
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted));
+    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted, null));
 
     // A reload that brought a new host: the context made before it sees the new one.
     app.mcp.host = second;
-    try std.testing.expect(!ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted));
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted));
+    try std.testing.expect(!ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted, null));
+    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted, null));
 
     // The last server went: the context says MCP is unavailable and breaks nothing.
     app.mcp.host = null;
-    try std.testing.expect(!ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted));
+    try std.testing.expect(!ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_other_echo", .unrestricted, null));
     try std.testing.expect(try ctx.mcp_call_tool.?(ctx.mcp_ctx.?, arena, "mcp_other_echo", "{}", 4096, .{}) == null);
     const query = try lexical_relevance.prepare("echo");
     const found = try ctx.mcp_search_tools.?(ctx.mcp_ctx.?, arena, .{ .query = &query, .kind = .mcp }, .{}, ctx.context_limits, .unrestricted, null);
