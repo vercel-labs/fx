@@ -390,6 +390,14 @@ class BoundaryCheckTests(unittest.TestCase):
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
 
+    def test_outside_a_repository_a_file_listed_before_a_folder_shows_git_s_error(self) -> None:
+        # The #5671 deep review: in a rule's list, a missing file before a
+        # folder was named before git was asked for the folder.
+        shutil.rmtree(self.repo.path / ".git")
+        with self.assertRaises(check_boundaries.CheckError) as raised:
+            check_boundaries.Tree(self.repo.path).sources(("src/core/gone.zig", "src"))
+        self.assertIn("git ls-files failed", str(raised.exception))
+
     def test_a_check_runs_in_a_repository_whose_folder_name_ends_in_a_line_break(self) -> None:
         # The callers' command substitution dropped the line break and
         # entered a folder that is not there.
@@ -2340,6 +2348,11 @@ class NameFrontDoorTests(unittest.TestCase):
             'export fn tool_name() void {}\n',
             'pub const tool_name = "other";\n',
             'pub var tool_name = "toolbox";\n',
+            # The #5671 deep review: a line match read the text in a comment
+            # or in the type, not the value Zig gives the constant.
+            'pub const tool_name: // = "toolbox";\n[]const u8 = "other";\n',
+            'pub const tool_name: struct {\n    const x = "toolbox";\n} = .{};\n',
+            'export const tool_name = "toolbox";\n',
         ):
             with self.subTest(text=text):
                 repo = Repo(self)
@@ -2349,7 +2362,20 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertIn(b'src/core/tooling/toolbox.zig does not declare pub const tool_name = "toolbox" that a boundary rule names', result.stderr)
 
     def test_the_rule_takes_the_constant_with_a_type_or_over_lines(self) -> None:
-        for text in ('pub const tool_name: []const u8 = "toolbox";\n', 'pub const tool_name =\n    "toolbox";\n'):
+        for text in (
+            'pub const tool_name: []const u8 = "toolbox";\n',
+            'pub const tool_name =\n    "toolbox";\n',
+            # The #5671 deep review: Zig gives each of these the value
+            # "toolbox", and a line match refused them.
+            'pub const built = true; pub const tool_name = "toolbox";\n',
+            'pub const tool_name = // comment\n    "toolbox";\n',
+            'pub const tool_name: []const u8 = "toolbox" // comment\n;\n',
+            'pub const @"tool_name" = "toolbox";\n',
+            'pub const tool_name =\n    \\\\toolbox\n;\n',
+            'pub const tool_name = "\\x74oolbox";\n',
+            'pub const tool_name: if (@sizeOf(u8) == 1) []const u8 else void = "toolbox";\n',
+            'const name = "toolbox";\npub const tool_name = name;\n',
+        ):
             with self.subTest(text=text):
                 repo = Repo(self)
                 repo.write({"src/core/tooling/toolbox.zig": text})
