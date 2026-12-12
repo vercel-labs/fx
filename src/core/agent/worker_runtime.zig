@@ -3229,6 +3229,13 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.yield_held = true;
+        // The turn stopped at the save before its next request, so the tools
+        // of the step before it all ended, even when that step's phase still
+        // says it works on them: a steer ends the hold and joins the held
+        // request (`tests/e2e/tui-resume.test.ts` "upgrade ctrl-g: a steer
+        // sent while the restart holds a turn at the last step joins its
+        // request").
+        self.tool_phase_step_id = null;
         // Wakes a thread that waits to see the hold start.
         self.worker_cond.broadcast(io_mod.getIo());
         defer self.yield_held = false;
@@ -12814,6 +12821,49 @@ test "a held turn wakes when the restart is cancelled" {
     try std.testing.expectEqual(WorkerRuntime.TurnActivity.held_for_restart, held_while_waiting);
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.go_on, result);
     try std.testing.expectEqual(WorkerRuntime.TurnActivity.running, activity_after);
+}
+
+test "a steer ends the restart's hold and joins the held request, also after the step before it ran tools" {
+    const Holder = struct {
+        fn run(held: *WorkerRuntime, result: *WorkerRuntime.RestartHoldEnd) void {
+            result.* = held.holdForRestart();
+        }
+    };
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    defer runtime.worker_processing = false;
+    runtime.active_turn_id = 41;
+    // The step before the hold worked on tool calls, which all ended.
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+    askRestartForTest(&runtime, &phase);
+    var result: WorkerRuntime.RestartHoldEnd = .stop;
+    const thread = try std.Thread.spawn(.{}, Holder.run, .{ &runtime, &result });
+    var joined = false;
+    defer if (!joined) {
+        cancelRestartForTest(&runtime, &phase);
+        thread.join();
+    };
+    runtime.worker_mutex.lockUncancelable(io);
+    while (!runtime.yield_held) try runtime.worker_cond.wait(io, &runtime.worker_mutex);
+    runtime.worker_mutex.unlock(io);
+
+    // The steer asks no tool to yield: it ends the hold, which the app lets
+    // go once the steer is queued, and the held step takes it in place.
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer the held turn", "model"));
+    try std.testing.expect(runtime.isCancelRequested());
+    try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
+    cancelRestartForTest(&runtime, &phase);
+    thread.join();
+    joined = true;
+    try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.cancelled, result);
+    const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
+    defer freeSteeringMessages(alloc, guidance);
+    try std.testing.expectEqual(@as(usize, 1), guidance.len);
+    try std.testing.expectEqualStrings("steer the held turn", guidance[0].text);
 }
 
 test "a cancelled restart takes back the nudge it made" {

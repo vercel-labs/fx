@@ -14439,6 +14439,11 @@ fn processQueuedPromptLoop(
             }
         }
 
+        // The step works on its tool calls from here, also ones the model
+        // sent whole, with no streamed arguments to publish this phase, so a
+        // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
+
         // A direct call of an MCP tool fx didn't send fails and points the
         // model at toolbox run: listing the tool now would change the tools
         // every earlier request sent (`Toolbox.tla` ToolsFixed).
