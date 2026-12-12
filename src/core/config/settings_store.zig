@@ -414,6 +414,10 @@ pub const Tightened = struct {
     }
 };
 
+/// The path a failed save could not use: fx's folder, the lock that keeps two saves apart, or the settings file. A
+/// failure to write the temporary file that replaces the settings file counts as the settings file.
+pub const SavePath = enum { folder, lock, file };
+
 pub const Store = struct {
     durable_home: ?io_mod.VerifiedDir,
     display_root: []u8,
@@ -428,6 +432,8 @@ pub const Store = struct {
     fail_parent_sync_after_rename: bool = false,
     fail_migration_snapshot: bool = false,
     last_failure_cleanup: LegacyCleanup = .{},
+    /// The path the last failed mutation could not use. A failed open is always the folder's, so the caller names it.
+    last_failed_path: SavePath = .file,
 
     fn initReadOnlyAbsent(alloc: Allocator, home_path: []const u8) !Store {
         return .{
@@ -582,6 +588,7 @@ pub const Store = struct {
     ) !CommitOutcome {
         self.last_failure_cleanup.deinit(alloc);
         self.last_failure_cleanup = .{};
+        self.last_failed_path = .file;
         const operation = mutation.operation();
         const mutation_mode = mutation.mutationMode();
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
@@ -612,10 +619,13 @@ pub const Store = struct {
             return .unchanged;
         }
 
-        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
-            error.LockBusy => return error.SettingsLockBusy,
-            error.LockUnsupported => return error.SettingsLockUnsupported,
-            else => return err,
+        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, profile_paths.settings_lock_file_name, lock_deadline_ms) catch |err| {
+            self.last_failed_path = .lock;
+            return switch (err) {
+                error.LockBusy => error.SettingsLockBusy,
+                error.LockUnsupported => error.SettingsLockUnsupported,
+                else => err,
+            };
         };
         defer lock.release();
 
@@ -666,7 +676,10 @@ pub const Store = struct {
                 alloc,
                 application.migration_fields,
                 existing,
-            ) catch return error.SettingsMigrationSnapshotFailed;
+            ) catch {
+                self.last_failed_path = .folder;
+                return error.SettingsMigrationSnapshotFailed;
+            };
             var recovery_paths_owned = recovery_paths.len > 0;
             defer if (recovery_paths_owned) freeRecoveryPaths(alloc, recovery_paths);
 
@@ -747,6 +760,10 @@ pub const Store = struct {
             } };
         }
         return error.SettingsConcurrentModification;
+    }
+
+    pub fn failedPath(self: *const Store) SavePath {
+        return self.last_failed_path;
     }
 
     pub fn takeFailureCleanup(self: *Store) LegacyCleanup {

@@ -780,7 +780,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
-                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure.err) });
+                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure) });
                 return writeHookFailure(alloc, ctx, json, "hook_trust", "McpTrustNotSaved", message);
             },
             .outcome => {},
@@ -798,11 +798,16 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
     return writeRendered(alloc, ctx, snapshot, format);
 }
 
-/// Why the trust of the servers in `.mcp.json` was not saved. fx keeps that trust in the profile's settings file, not
-/// in `.mcp.json`, so the words name the settings file, the one that failed. Allocated with `arena`.
-fn mcpTrustSaveFailure(arena: Allocator, home: []const u8, err: anyerror) ![]const u8 {
-    const settings_file = try encodeSafe(arena, try profile_paths.settingsPath(arena, home));
-    return concatText(arena, &.{ "could not save ", settings_file, ": ", try arena.print("{f}", .{error_words.of(err)}) });
+/// Why the trust of the servers in `.mcp.json` was not saved. fx keeps that trust in the profile's settings, not in
+/// `.mcp.json`, so the words name the path of the settings save that failed: fx's folder, the save's lock, or the
+/// settings file. Allocated with `arena`.
+fn mcpTrustSaveFailure(arena: Allocator, home: []const u8, failure: config_runtime.CommitFailure) ![]const u8 {
+    const words = try arena.print("{f}", .{error_words.of(failure.err)});
+    return switch (failure.path orelse .folder) {
+        .folder => concatText(arena, &.{ "could not save the settings in ", try encodeSafe(arena, try profile_paths.rootDir(arena, home)), ": ", words }),
+        .lock => concatText(arena, &.{ "could not lock ", try encodeSafe(arena, try profile_paths.settingsLockPath(arena, home)), " to save the settings: ", words }),
+        .file => concatText(arena, &.{ "could not save ", try encodeSafe(arena, try profile_paths.settingsPath(arena, home)), ": ", words }),
+    };
 }
 
 /// Whether the folder has a project MCP file. A file fx cannot stat counts as none: the MCP step then has nothing to do.
@@ -821,7 +826,7 @@ fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, 
     defer attempt.deinit(arena);
     const mcp = switch (attempt) {
         .failure => |failure| {
-            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure.err) });
+            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure) });
             return writeHookFailure(alloc, ctx, json, "hook_untrust", "McpTrustNotSaved", message);
         },
         .outcome => |outcome| outcome != .unchanged,

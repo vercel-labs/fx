@@ -1905,6 +1905,8 @@ pub const LegacyCleanup = settings_store.LegacyCleanup;
 pub const CommitFailure = struct {
     err: anyerror,
     cleanup: LegacyCleanup = .{},
+    /// The path that failed, when the save got as far as fx's folder.
+    path: ?settings_store.SavePath = null,
 
     pub fn deinit(self: *CommitFailure, alloc: Allocator) void {
         self.cleanup.deinit(alloc);
@@ -1940,13 +1942,14 @@ pub fn attemptUserPreferencesInHome(
     patch: UserSettingsPatch,
 ) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
+        return .{ .failure = .{ .err = err, .path = .folder } };
     };
     defer store.deinit(alloc);
     const outcome = store.applyUserPatch(alloc, patch) catch |err| {
         return .{ .failure = .{
             .err = err,
             .cleanup = store.takeFailureCleanup(),
+            .path = store.failedPath(),
         } };
     };
     return .{ .outcome = outcome };
@@ -1969,7 +1972,7 @@ fn attemptProjectMcpMutationInHome(
     action: project_config.ProjectMcpAction,
 ) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
+        return .{ .failure = .{ .err = err, .path = .folder } };
     };
     defer store.deinit(alloc);
     const outcome = store.applyProjectMcpMutation(alloc, .{
@@ -1978,6 +1981,7 @@ fn attemptProjectMcpMutationInHome(
     }) catch |err| return .{ .failure = .{
         .err = err,
         .cleanup = store.takeFailureCleanup(),
+        .path = store.failedPath(),
     } };
     return .{ .outcome = outcome };
 }
@@ -6739,6 +6743,35 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     const workspaces = parsed.value.object.get("workspaces").?.object;
     const entry = workspaces.get(workspace).?.object;
     try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
+}
+
+test "a failed project MCP save says which path failed: fx's folder, the save's lock, or the settings file" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    try tmp.dir.createDirPath(zio, "lock/.fx/settings.lock");
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "lock", workspace, .lock);
+
+    try tmp.dir.createDirPath(zio, "file/.fx/settings.json");
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "file", workspace, .file);
+
+    try tmp.dir.createDirPath(zio, "folder");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "folder/.fx", .data = "" });
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "folder", workspace, .folder);
+}
+
+fn expectProjectMcpSaveFails(alloc: Allocator, dir: std.Io.Dir, home_name: []const u8, workspace: []const u8, path: settings_store.SavePath) !void {
+    const home = try io_mod.dirRealpathAlloc(alloc, dir, home_name);
+    defer alloc.free(home);
+    var attempt = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer attempt.deinit(alloc);
+    try std.testing.expect(attempt == .failure);
+    try std.testing.expectEqual(@as(?settings_store.SavePath, path), attempt.failure.path);
 }
 
 test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an entry it leaves empty goes away" {
