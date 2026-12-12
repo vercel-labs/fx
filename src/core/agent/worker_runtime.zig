@@ -1120,6 +1120,16 @@ pub const WorkerRuntime = struct {
     handed_off_turn_id: u64 = 0,
     /// When true, queued work will not start.
     turn_start_held: bool = false,
+    /// Set once by `closeQueueForExit`, or earlier by `closeQueueForExitDecision`: no queued prompt starts or
+    /// joins the running turn from then on, so every prompt the exit counted stays unsent. The worker waits
+    /// until the exit stops it. Guarded by `worker_mutex`.
+    exit_queue_closed: bool = false,
+    /// The prompts the person typed that turn `steering_unsent_turn_id` took as steering and that no model
+    /// request has carried yet, by whether the session log keeps them (`pendingUserPromptsIn`). The exit
+    /// counts them with the queue, and `admitModelRequest` clears them as a request leaves. Guarded by
+    /// `worker_mutex`.
+    steering_unsent: PendingUserPrompts = .{},
+    steering_unsent_turn_id: u64 = 0,
     /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
     test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
     /// Set once by a host that applies each `finish_prompt` this worker
@@ -2126,7 +2136,7 @@ pub const WorkerRuntime = struct {
     pub fn takeQueuedPromptForTurn(self: *WorkerRuntime, alloc: std.mem.Allocator, turn_id: u64) ?QueuedPrompt {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.queued_prompts.items.len == 0 or self.worker_processing or self.worker_stop_requested) return null;
+        if (self.queued_prompts.items.len == 0 or self.worker_processing or self.worker_stop_requested or self.exit_queue_closed) return null;
         const prompt = self.queued_prompts.orderedRemove(0);
         if (self.queued_prompts.items.len == 0) {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
@@ -2684,7 +2694,7 @@ pub const WorkerRuntime = struct {
     pub fn hasPendingPlainSteering(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.worker_processing or self.active_turn_id == 0 or self.worker_stop_requested) return false;
+        if (!self.worker_processing or self.active_turn_id == 0 or self.worker_stop_requested or self.exit_queue_closed) return false;
         var pending = false;
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != self.active_turn_id) continue;
@@ -2728,7 +2738,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         const cancel_requested = self.worker_cancel_requested.load(.seq_cst);
-        if (!self.worker_processing or self.active_turn_id != turn_id) {
+        if (!self.worker_processing or self.active_turn_id != turn_id or self.exit_queue_closed) {
             return if (kind == .cancelled and cancel_requested) .interrupt else .none;
         }
 
@@ -2828,6 +2838,34 @@ pub const WorkerRuntime = struct {
         self.typed_this_turn.appendAssumeCapacity(line);
     }
 
+    /// Counts `prompt`, which turn `turn_id` takes as steering, until a model request carries it
+    /// (`steering_unsent`).
+    fn noteSteeringUnsentLocked(self: *WorkerRuntime, turn_id: u64, prompt: QueuedPrompt) void {
+        if (self.steering_unsent_turn_id != turn_id) {
+            self.steering_unsent = .{};
+            self.steering_unsent_turn_id = turn_id;
+        }
+        const one = pendingUserPromptsIn(&.{prompt}, runtime_profile.host.durable_sessions);
+        self.steering_unsent.recorded += one.recorded;
+        self.steering_unsent.unrecorded += one.unrecorded;
+    }
+
+    /// Whether turn `turn_id`'s model request may leave, asked once as it is about to. It clears the
+    /// steering the turn took (`steering_unsent`), which this request carries. False once the exit closed the
+    /// queue and counted that steering as unsent: the request must not leave, so no counted prompt reaches the
+    /// model (R3.8).
+    pub fn admitModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.steering_unsent_turn_id != turn_id or self.steering_unsent.total() == 0) return true;
+        if (self.exit_queue_closed) {
+            debug_trace.eventf("worker", "model_request_refused_for_exit", .{ .turn_id = turn_id }, "steering_unsent={d}", .{self.steering_unsent.total()});
+            return false;
+        }
+        self.steering_unsent = .{};
+        return true;
+    }
+
     fn takeSteeringLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, result_alloc: std.mem.Allocator, turn_id: u64) ![]SteeringMessage {
         var steering_count: usize = 0;
         for (self.queued_prompts.items) |prompt| {
@@ -2879,6 +2917,7 @@ pub const WorkerRuntime = struct {
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
             }
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
+            self.noteSteeringUnsentLocked(turn_id, prompt);
             freeQueuedPrompt(alloc, prompt);
         }
         self.queued_prompts.shrinkRetainingCapacity(kept);
@@ -3516,7 +3555,7 @@ pub const WorkerRuntime = struct {
             // Leftover steering is not work: with only that queued, wait on.
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
-            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.switchHeldLocked() or
+            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.switchHeldLocked() or self.exit_queue_closed or
                 gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
@@ -3541,7 +3580,7 @@ pub const WorkerRuntime = struct {
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!(((self.queued_prompts.items.len == 0 and
                 self.queued_context_compaction == null) or self.turn_start_held or
-                self.switchHeldLocked() or gate_ms != null or self.stopsForRestart()) and
+                self.switchHeldLocked() or self.exit_queue_closed or gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
@@ -3597,7 +3636,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if (self.queued_prompts.items.len == 0 or
-            self.turn_start_held or self.switchHeldLocked() or
+            self.turn_start_held or self.switchHeldLocked() or self.exit_queue_closed or
             self.worker_stop_requested or self.commitGateRemainingMsLocked() != null or
             self.stopsForRestart())
         {
@@ -3612,7 +3651,7 @@ pub const WorkerRuntime = struct {
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if ((self.queued_prompts.items.len == 0 and
             self.queued_context_compaction == null) or self.turn_start_held or
-            self.switchHeldLocked() or self.worker_stop_requested or
+            self.switchHeldLocked() or self.exit_queue_closed or self.worker_stop_requested or
             self.commitGateRemainingMsLocked() != null or self.stopsForRestart())
         {
             return null;
@@ -3649,7 +3688,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn takeNextPromptLocked(self: *WorkerRuntime, alloc: std.mem.Allocator) !?QueuedPrompt {
-        if (self.worker_stop_requested or self.queued_prompts.items.len == 0) return null;
+        if (self.worker_stop_requested or self.exit_queue_closed or self.queued_prompts.items.len == 0) return null;
 
         const queued = self.queued_prompts.items[0];
         const transfer_history = self.queued_prompts.items.len == 1;
@@ -4117,6 +4156,34 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
+    }
+
+    /// The exit's count of this worker's queue (`countPendingUserPrompts`) and of the steering its running turn
+    /// took but no model request carried (`steering_unsent`), taken in the same step that closes the queue: from
+    /// here no queued prompt starts or joins the running turn, and the turn sends no request with that steering
+    /// (`admitModelRequest`), so none counted is sent after (R3.8).
+    pub fn closeQueueForExit(self: *WorkerRuntime) PendingUserPrompts {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.exit_queue_closed = true;
+        var counts = pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
+        const steering: PendingUserPrompts = if (self.worker_processing and self.steering_unsent_turn_id == self.active_turn_id)
+            self.steering_unsent
+        else
+            .{};
+        counts.recorded += steering.recorded;
+        counts.unrecorded += steering.unrecorded;
+        debug_trace.logf("worker", "queue closed for exit queued={d} steering_unsent={d}", .{ self.queued_prompts.items.len, steering.total() });
+        return counts;
+    }
+
+    /// Closes the queue as the person decides to exit, before the exit counts it (`closeQueueForExit`), so no
+    /// turn takes a queued prompt in between.
+    pub fn closeQueueForExitDecision(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.exit_queue_closed = true;
+        debug_trace.logf("worker", "queue closed at exit decision queued={d}", .{self.queued_prompts.items.len});
     }
 
     /// Appends to `ids` the session log's input id of each prompt `countPendingUserPrompts` counts as recorded,
@@ -7609,6 +7676,29 @@ test "a subagent's continuation of a turn a restart stopped still queues while t
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
+test "the exit's count closes the queue: no steering joins the running turn and no queued prompt starts" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "steer the turn", "model")));
+    const queued = runtime.queuedPromptCount();
+    try std.testing.expect(queued > 0);
+
+    const counted = runtime.closeQueueForExit();
+
+    try std.testing.expectEqual(queued, counted.total());
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .model)) == .none);
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .finalizing)) == .none);
+    try std.testing.expect(runtime.takeQueuedPromptForTurn(alloc, 42) == null);
+    try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
+    try std.testing.expectEqual(queued, runtime.queuedPromptCount());
+    // The exit's stop then ends the worker's wait, which starts nothing.
+    runtime.requestStop();
+    try std.testing.expect((try runtime.waitAndTakeNextPrompt(alloc)) == null);
+    try std.testing.expectEqual(queued, runtime.queuedPromptCount());
+}
+
 test "a shutdown's cancel wakes the worker only with the stop already set, so it starts no queued prompt" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -7702,6 +7792,44 @@ test "a root's session switch holds a subagent's steering and its next turn unti
     const job = (try runtime.tryTakeNextPrompt(alloc)) orelse return error.TestExpectedPrompt;
     defer freeQueuedPrompt(alloc, job);
     try std.testing.expectEqualStrings("typed on the subagent", job.prompt);
+}
+
+test "the exit counts the steering a turn took until a model request carries it, and refuses that request" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "unsaved", "model")));
+    var saved = try makePrompt(alloc, "saved", "model");
+    saved.input_id = 7;
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, saved));
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expectEqual(@as(usize, 2), boundary.continue_turn.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // The exit closes the queue before the request that carries them leaves: it counts both by whether the
+    // session log keeps them, and that request, or a retry of it, never leaves.
+    const counted = runtime.closeQueueForExit();
+    try std.testing.expectEqual(PendingUserPrompts{ .recorded = @intFromBool(runtime_profile.host.durable_sessions), .unrecorded = 2 - @as(usize, @intFromBool(runtime_profile.host.durable_sessions)) }, counted);
+    try std.testing.expect(!runtime.admitModelRequest(41));
+    try std.testing.expect(!runtime.admitModelRequest(41));
+}
+
+test "the exit does not count steering that a model request already carried" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "sent", "model")));
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(runtime.admitModelRequest(41));
+
+    try std.testing.expectEqual(@as(usize, 0), runtime.closeQueueForExit().total());
+    try std.testing.expect(runtime.admitModelRequest(41));
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {

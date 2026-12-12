@@ -17,6 +17,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_lifecycle = @import("app_lifecycle.zig");
 const app_commands = @import("app_commands.zig");
 const DroppedPrompts = app_session_runtime.DroppedPrompts;
 const app_agent_runtime = @import("app_agent_runtime.zig");
@@ -3795,6 +3796,40 @@ pub fn Runtime(comptime App: type) type {
             return dropped;
         }
 
+        /// The person decided to exit: `/quit` or `/exit`, a second Ctrl+C, Ctrl+D, or `/close` of the last
+        /// instance. Asks for the resume line on `agent`'s session, closes every agent's queue, so no turn takes a
+        /// queued prompt before the exit counts them (`closeQueuesForExit`), and ends the loop.
+        pub fn decideExit(app: *App, agent: *AppAgent) void {
+            app_session_runtime.Runtime(App).requestResumeHandoff(agent);
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(app.main_agent.worker), "closeQueueForExitDecision")) {
+                    app.main_agent.worker.closeQueueForExitDecision();
+                    if (comptime @hasField(App, "child_agents")) {
+                        for (app.child_agents.items) |child| child.agent.worker.closeQueueForExitDecision();
+                    }
+                }
+            }
+            app.should_exit = true;
+        }
+
+        /// Closes every open agent's queue for the exit and counts the prompts the person typed that it held, in
+        /// one step for each (`WorkerRuntime.closeQueueForExit`), by what becomes of them: a subagent's leave with
+        /// it, and an instance's that its session log does not keep cannot come back. An instance's that the log
+        /// keeps come back when its session is reopened, so the exit does not count them. Runs as the exit begins,
+        /// with `discardChildSubmissions`, so a cut says them too (R3.8).
+        pub fn closeQueuesForExit(app: *App) app_lifecycle.ExitPrompts {
+            var prompts: app_lifecycle.ExitPrompts = .{};
+            if (firstOpen(app)) prompts.unsaved += app.main_agent.worker.closeQueueForExit().unrecorded;
+            for (app.child_agents.items) |child| {
+                const pending = child.agent.worker.closeQueueForExit();
+                switch (child.agent.role) {
+                    .subagent => prompts.subagent += pending.total(),
+                    .instance => prompts.unsaved += pending.unrecorded,
+                }
+            }
+            return prompts;
+        }
+
         /// Stops every child agent and closes its session, each in its own
         /// context: its worker stops and is joined, its last finished turns are
         /// saved, its session closes, and its state is freed. Runs before main's
@@ -3900,14 +3935,35 @@ pub fn Runtime(comptime App: type) type {
         /// count after misses (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop, `mutant-join-before-stop`,
         /// `mutant-join-before-stop-all`, `mutant-cancel-then-stop`).
         fn stopWorkersThenCommands(set: []const *ChildAgent, comptime mode: ChildStop) void {
+            stopWorkers(set);
+            for (set) |child| stopCommands(&child.agent, mode);
+        }
+
+        /// Stops each agent's worker in `set`, its cancel and its stop in one step, and ends its commands'
+        /// requests, so a later stop of its commands never waits on them.
+        fn stopWorkers(set: []const *ChildAgent) void {
             for (set) |child| {
                 child.agent.worker.requestShutdown();
                 if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             }
-            for (set) |child| switch (mode) {
-                .cooperative => child.agent.managed_executions.shutdown(),
-                .force => child.agent.managed_executions.terminateForProcessExit(),
-            };
+        }
+
+        fn stopCommands(agent: *AppAgent, comptime mode: ChildStop) void {
+            switch (mode) {
+                .cooperative => agent.managed_executions.shutdown(),
+                .force => agent.managed_executions.terminateForProcessExit(),
+            }
+        }
+
+        /// Stops every child agent's worker, then main's commands, as fx's exit does after it stopped main's own
+        /// worker: the same order as `stopWorkersThenCommands`. A main command that ignores its stop holds its
+        /// join for seconds, and a child's worker still running then would start a queued prompt that the
+        /// exit's count misses (R3.8). The children's commands stop after, in `stopChildren` or
+        /// `stopChildrenForExit`.
+        pub fn stopWorkersThenMainCommands(app: *App, comptime mode: ChildStop) void {
+            stopWorkers(app.child_agents.items);
+            if (comptime agents.hasAgentField(App, "mcp_call")) app.main_agent.mcp_call.end();
+            stopCommands(&app.main_agent, mode);
         }
 
         /// Closes the hand-offs at shutdown, releasing every slot thread still

@@ -77,7 +77,7 @@ var terminal_given_back: std.atomic.Value(bool) = .init(false);
 /// The exit's last words, kept as the exit learns them so a cut can write
 /// them from the closer thread or a signal handler: the line that counts the
 /// prompts the exit dropped before they started, then the resume line.
-var cut_unsent_line: [96]u8 = undefined;
+var cut_unsent_line: [exit_prompts_line_max_bytes]u8 = undefined;
 var cut_unsent_line_len: std.atomic.Value(usize) = .init(0);
 var cut_resume_line: [512]u8 = undefined;
 var cut_resume_line_len: std.atomic.Value(usize) = .init(0);
@@ -262,8 +262,8 @@ fn installAbnormalExitHandlersWithProgress(
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
 pub const ExitLastWords = struct {
-    /// How many prompts the exit dropped before they started (R3.8).
-    unsent_prompts: usize,
+    /// The prompts the exit drops that no session keeps (R3.8).
+    dropped_prompts: ExitPrompts,
     /// The resume line the exit's close prints, in fx's own theme, or null
     /// when it prints none.
     resume_line: ?[]const u8,
@@ -276,7 +276,7 @@ pub const ExitLastWords = struct {
 /// closer can see the exit: a cut at once after it still writes them
 /// (`tests/tla/tui_close/TuiClose.tla` LastWords).
 pub fn beginExit(words: ExitLastWords) void {
-    noteExitUnsentPrompts(words.unsent_prompts);
+    noteExitUnsentPrompts(words.dropped_prompts);
     if (words.resume_line) |line| keepExitResumeLine(line);
     keepStoppingLines();
     exit_began.store(true, .release);
@@ -376,12 +376,9 @@ pub fn noteTerminalGivenBack() void {
     terminal_given_back.store(true, .release);
 }
 
-/// How many prompts the exit dropped before they started, for the cut's
-/// notice.
-fn noteExitUnsentPrompts(count: usize) void {
-    const line = unsentPromptsLine(&cut_unsent_line, count) orelse "";
-    // The literal for one prompt is not in the buffer yet.
-    if (line.ptr != &cut_unsent_line) @memcpy(cut_unsent_line[0..line.len], line);
+/// The prompts the exit drops, for the cut's notice.
+fn noteExitUnsentPrompts(prompts: ExitPrompts) void {
+    const line = unsentPromptsLine(&cut_unsent_line, prompts) orelse "";
     cut_unsent_line_len.store(line.len, .release);
 }
 
@@ -428,12 +425,52 @@ fn writeExitScreen(bytes: []const u8) bool {
     return std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len) > 0;
 }
 
-/// The line that says how many prompts the exit dropped before they started,
-/// or null for none (R3.8).
-pub fn unsentPromptsLine(buffer: []u8, count: usize) ?[]const u8 {
-    if (count == 0) return null;
-    if (count == 1) return "1 prompt had not started, so it was not sent.\n";
-    return std.mem.print(buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch null;
+/// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (R3.8). A
+/// queued prompt the session log keeps is not here: it comes back when its session is reopened.
+pub const ExitPrompts = struct {
+    /// Prompts that had not started, which no worker had.
+    unsent: usize = 0,
+    /// An instance's queued prompts that its session log does not keep, from an unsaved session or a failed write.
+    unsaved: usize = 0,
+    /// The subagents' queued prompts.
+    subagent: usize = 0,
+};
+
+/// Room for the longest line, with the largest count in each sentence.
+pub const exit_prompts_line_max_bytes = 256;
+
+/// The line that says which prompts the exit drops, one sentence for each group, written into `buffer`, or null
+/// for none (R3.8). Each sentence says what happens to its prompts, and only what is true for them.
+pub fn unsentPromptsLine(buffer: []u8, prompts: ExitPrompts) ?[]const u8 {
+    if (prompts.unsent == 0 and prompts.unsaved == 0 and prompts.subagent == 0) return null;
+    var w = std.Io.Writer.fixed(buffer);
+    writeExitPromptSentences(&w, prompts) catch return null;
+    w.writeAll("\n") catch return null;
+    return w.buffered();
+}
+
+fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writer.Error!void {
+    if (prompts.unsent == 1) {
+        try w.writeAll("1 prompt had not started, so it was not sent.");
+    } else if (prompts.unsent > 1) {
+        try w.print("{d} prompts had not started, so they were not sent.", .{prompts.unsent});
+    }
+    if (prompts.unsaved > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (prompts.unsaved == 1) {
+            try w.writeAll("1 queued prompt was not sent. It was not saved, so it cannot come back.");
+        } else {
+            try w.print("{d} queued prompts were not sent. They were not saved, so they cannot come back.", .{prompts.unsaved});
+        }
+    }
+    if (prompts.subagent > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (prompts.subagent == 1) {
+            try w.writeAll("1 queued subagent prompt was not sent.");
+        } else {
+            try w.print("{d} queued subagent prompts were not sent.", .{prompts.subagent});
+        }
+    }
 }
 
 /// Ends every cut of the exit, on the closer thread after its save, at the
@@ -2866,6 +2903,33 @@ test "an owner change that drops a kept paint traces what it dropped and why" {
     try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change") != null);
 }
 
+test "the exit's line says each group of prompts it drops once, in order, and only what is true for it" {
+    var buffer: [exit_prompts_line_max_bytes]u8 = undefined;
+    const cases = [_]struct { prompts: ExitPrompts, text: ?[]const u8 }{
+        .{ .prompts = .{}, .text = null },
+        .{ .prompts = .{ .unsent = 1 }, .text = "1 prompt had not started, so it was not sent.\n" },
+        .{ .prompts = .{ .unsent = 2 }, .text = "2 prompts had not started, so they were not sent.\n" },
+        .{ .prompts = .{ .unsaved = 1 }, .text = "1 queued prompt was not sent. It was not saved, so it cannot come back.\n" },
+        .{ .prompts = .{ .unsaved = 2 }, .text = "2 queued prompts were not sent. They were not saved, so they cannot come back.\n" },
+        .{ .prompts = .{ .subagent = 1 }, .text = "1 queued subagent prompt was not sent.\n" },
+        .{ .prompts = .{ .subagent = 2 }, .text = "2 queued subagent prompts were not sent.\n" },
+        .{ .prompts = .{ .unsent = 1, .unsaved = 1 }, .text = "1 prompt had not started, so it was not sent. 1 queued prompt was not sent. It was not saved, so it cannot come back.\n" },
+        .{ .prompts = .{ .unsent = 1, .subagent = 1 }, .text = "1 prompt had not started, so it was not sent. 1 queued subagent prompt was not sent.\n" },
+        .{ .prompts = .{ .unsaved = 2, .subagent = 1 }, .text = "2 queued prompts were not sent. They were not saved, so they cannot come back. 1 queued subagent prompt was not sent.\n" },
+        .{
+            .prompts = .{ .unsent = 2, .unsaved = 3, .subagent = 4 },
+            .text = "2 prompts had not started, so they were not sent. 3 queued prompts were not sent. They were not saved, so they cannot come back. 4 queued subagent prompts were not sent.\n",
+        },
+    };
+    for (cases) |case| {
+        const line = unsentPromptsLine(&buffer, case.prompts);
+        if (case.text) |text| try std.testing.expectEqualStrings(text, line.?) else try std.testing.expect(line == null);
+    }
+    const max = std.math.maxInt(usize);
+    const longest = unsentPromptsLine(&buffer, .{ .unsent = max, .unsaved = max, .subagent = max }).?;
+    try std.testing.expect(std.mem.endsWith(u8, longest, " queued subagent prompts were not sent.\n"));
+}
+
 test "the exit's last words are claimed once, by the exit's end or by a cut, and kept ready to write" {
     resetExitLinesForTest();
     defer resetExitLinesForTest();
@@ -2874,10 +2938,12 @@ test "the exit's last words are claimed once, by the exit's end or by a cut, and
     try std.testing.expect(claimExitLines());
 
     exit_began.store(true, .seq_cst);
-    noteExitUnsentPrompts(1);
+    noteExitUnsentPrompts(.{ .unsent = 1 });
     try std.testing.expectEqualStrings("1 prompt had not started, so it was not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
-    noteExitUnsentPrompts(3);
+    noteExitUnsentPrompts(.{ .unsent = 3 });
     try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    noteExitUnsentPrompts(.{ .unsent = 3, .unsaved = 1, .subagent = 2 });
+    try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent. 1 queued prompt was not sent. It was not saved, so it cannot come back. 2 queued subagent prompts were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
     keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
     try std.testing.expectEqualStrings("Resume this session with:\nfx --resume session-123\n", cut_resume_line[0..cut_resume_line_len.load(.seq_cst)]);
     // The exit's own end takes them first: a cut after it writes nothing.
@@ -2888,7 +2954,7 @@ test "the exit's last words are claimed once, by the exit's end or by a cut, and
     // writes no words, since stdout here is the test runner's.
     resetExitLinesForTest();
     exit_began.store(true, .seq_cst);
-    noteExitUnsentPrompts(0);
+    noteExitUnsentPrompts(.{});
     try std.testing.expectEqual(@as(usize, 0), cut_unsent_line_len.load(.seq_cst));
     writeExitLines();
     try std.testing.expect(!claimExitLines());
@@ -2929,7 +2995,7 @@ test "a close signal at once after the exit began still writes both of the exit'
     defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
 
     try std.testing.expect(closer.start(CutFinishForTest.finish));
-    beginExit(.{ .unsent_prompts = 2, .resume_line = "Resume this session with:\nfx --resume session-123\n" });
+    beginExit(.{ .dropped_prompts = .{ .unsent = 2 }, .resume_line = "Resume this session with:\nfx --resume session-123\n" });
     // A third Ctrl+C, before the exit took any other step.
     closer.handler(.INT);
     while (CutFinishForTest.signal.load(.seq_cst) == 0) {
@@ -2988,7 +3054,7 @@ fn beginLinesForTest() void {
     exit_began.store(true, .seq_cst);
     terminal_given_back.store(false, .seq_cst);
     keepStoppingLines();
-    noteExitUnsentPrompts(1);
+    noteExitUnsentPrompts(.{ .unsent = 1 });
     keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
 }
 

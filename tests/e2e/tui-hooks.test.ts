@@ -2580,6 +2580,83 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// The person steers while a PreCompact hook of the turn's second request runs. fx stops the hook to let the steer in,
+// the turn takes it, and the hook runs again for the request that now carries it, so the turn holds a steer that no
+// request has carried. A /quit there must name it: the session is unsaved, so nothing else keeps it (R3.8). Each run
+// of the hook writes its pid and its count, then sleeps; only fx stops it.
+const STEER_TAKEN_PROMPT = "STEER_TAKEN_NOT_SENT";
+const UNSAVED_STEER_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
+const RUN_COUNTING_HOOK_CMD = 'N=$(cat "$REV_COUNT" 2>/dev/null || echo 0); echo $$ > "$REV_PID"; echo $((N+1)) > "$REV_COUNT"; exec sleep 30';
+
+test.skipIf(!tmuxAvailable())(
+  "/quit names a steer that the running turn took but no request carried, in an unsaved session",
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+    }));
+    const letters = "a b c d e f g h i j k l m n o p q r s t";
+    writeFileSync(join(fixture.workspace, "a.txt"), `${letters}\n${`${letters}\n`.repeat(999)}`);
+    const pidFile = join(fixture.root, "steer-pre.pid");
+    const countFile = join(fixture.root, "steer-pre.count");
+    const hookRuns = () => (existsSync(countFile) ? Number(readFileSync(countFile, "utf8").trim()) : 0);
+    writeProjectHooks(fixture, {
+      hooks: { PreCompact: [{ hooks: [{ type: "command", id: "steer-pre", command: RUN_COUNTING_HOOK_CMD, timeout: 60 }] }] },
+    });
+    await trust(fixture, "steer-pre");
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fixture.home, ".fx", "sessions"), "not a folder");
+    let steerReachedModel = false;
+    let summaryRequests = 0;
+    let turnRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (raw.includes(STEER_TAKEN_PROMPT)) steerReachedModel = true;
+      const request = JSON.parse(raw);
+      const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+        raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+      if (summary) {
+        summaryRequests++;
+        return fakeGatewayFinalText(COMPACT_SUMMARY);
+      }
+      turnRequests++;
+      // a.txt's preview puts the turn's next request over the line, so it compacts first.
+      if (turnRequests === 1) return fakeGatewayToolCall("steer-read-a", "read_file", { path: "a.txt", line_count: 1000 });
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    }, { models: () => autoCatalog });
+    const session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: join(fixture.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+      env: fxEnv(fixture, gateway, { REV_PID: pidFile, REV_COUNT: countFile }),
+    });
+    shell = { session, gateway, fixture };
+    try {
+      await session.waitForText("Sessions are not saved", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Read a.txt.");
+      expect(await waitForCondition(() => hookRuns() === 1, TIMEOUT)).toBe(true);
+      await session.sendText(STEER_TAKEN_PROMPT);
+      expect(await waitForCondition(() => hookRuns() === 2, TIMEOUT)).toBe(true);
+
+      await session.sendText("/quit");
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
+      expect(session.paneStatus().status).toBe(0);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(count(printed, UNSAVED_STEER_EXIT_LINE)).toBe(1);
+      expect(steerReachedModel).toBe(false);
+      expect(turnRequests).toBe(1);
+      expect(summaryRequests).toBe(0);
+    } finally {
+      const hookPid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : undefined;
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 const STEER_SKILL = "steer-skill";
 const SKILL_BODY = "SKILL_STEER_BODY";
 const SKILL_STEER_TEXT = "SKILL_STEER_NOW";

@@ -1850,6 +1850,104 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     TIMEOUT,
   );
 
+  // The exit's last words for an unsaved session whose launched instance holds a queued prompt behind its running
+  // turn. No session log keeps that prompt, so the exit says it was not sent and cannot come back, once (R3.8).
+  const UNSAVED_QUEUED_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
+
+  async function withUnsavedQueuedInstance(env: Record<string, string>, run: (host: Host) => Promise<void>): Promise<void> {
+    const home = createIsolatedTestHome();
+    const fxHome = join(home, "profile");
+    mkdirSync(fxHome, { mode: 0o700 });
+    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fxHome, "sessions"), "not a folder");
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-exit-")));
+    const respond = (body: string) => {
+      const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+      if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+      return answerByLetter(body);
+    };
+    try {
+      await withHost(
+        respond,
+        { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access", ...env }, reuse: { home, workspace }, remainOnExit: true },
+        async (host) => {
+          const { session } = host;
+          await session.waitForText("Sessions are not saved", 30_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C unsaved queued");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C unsaved queued") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+          await run(host);
+        },
+      );
+    } finally {
+      cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function exitWords(session: TmuxSession): Promise<string> {
+    return (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  }
+
+  test(
+    "/quit says a launched instance's queued prompt that its unsaved session could not keep was not sent",
+    async () => {
+      await withUnsavedQueuedInstance({}, async ({ session }) => {
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(0);
+        const printed = await exitWords(session);
+        expect(printed.split(UNSAVED_QUEUED_EXIT_LINE).length - 1).toBe(1);
+        expect(printed).not.toContain("had not started");
+        expect(printed).not.toContain("Resume this session with");
+      });
+    },
+    TIMEOUT,
+  );
+
+  for (const cut of ["deadline", "SIGINT", "SIGTERM"] as const) {
+    test(
+      `a ${cut} cut of the exit still says a launched instance's queued prompt that no session kept was not sent`,
+      async () => {
+        // The exit holds while it gives the terminal back. A signal cuts it there, as a third Ctrl+C sends SIGINT
+        // once the terminal is back; with no signal, the closer cuts it at its deadline. The cut writes the line the
+        // exit kept when it began (R3.8).
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-exit-cut-"));
+        const heldPath = join(markers, "shutdown.held");
+        const releasePath = join(markers, "shutdown.release");
+        try {
+          await withUnsavedQueuedInstance(
+            { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath },
+            async ({ session }) => {
+              const fxPid = session.processPid();
+              await session.sendText("/quit");
+              expect(await waitForCondition(() => existsSync(heldPath), 15_000)).toBe(true);
+              if (cut !== "deadline") process.kill(fxPid, cut);
+              expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+              expect(session.paneStatus().status).toBe(cut === "SIGTERM" ? 143 : cut === "SIGINT" ? 130 : 0);
+              const printed = await exitWords(session);
+              expect(printed.split(UNSAVED_QUEUED_EXIT_LINE).length - 1).toBe(1);
+              expect(printed).not.toContain("had not started");
+            },
+          );
+        } finally {
+          writeFileSync(releasePath, "go");
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
     async () => {

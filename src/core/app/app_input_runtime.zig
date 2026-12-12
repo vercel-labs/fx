@@ -2362,8 +2362,7 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.gestures = transition.next;
             if (transition.result == .activated) {
                 debug_trace.logf("shutdown", "ctrl_c_exit_activated", .{});
-                app_session_runtime.Runtime(App).requestResumeHandoff(agent);
-                app.should_exit = true;
+                app_agents_runtime.Runtime(App).decideExit(app, agent);
                 return;
             }
 
@@ -2447,8 +2446,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (agent.stream.active) return;
-            app_session_runtime.Runtime(App).requestResumeHandoff(agent);
-            app.should_exit = true;
+            app_agents_runtime.Runtime(App).decideExit(app, agent);
         }
 
         fn isComposerEditingByte(
