@@ -2612,7 +2612,7 @@ pub fn controlBoundaryAt(
         try prepareControlBoundary(alloc, bytes, cols, raw_offset);
     errdefer boundary.deinit(alloc);
     if (source_preparation.prefix_oracle and from != null) {
-        try checkControlBoundaryAgainstFull(alloc, bytes, cols, raw_offset, &boundary);
+        try checkControlBoundaryAgainstFull(bytes, cols, raw_offset, &boundary);
     }
     return boundary;
 }
@@ -2652,12 +2652,15 @@ const OracleFeed = struct {
     pending_wrap: bool,
 };
 
-/// A flow's first bytes, by two hashes of them, their length and the width.
+/// A flow's first bytes, by two hashes of them, their length and the width,
+/// and whether the grid that feeds them keeps colors
+/// (`vt_emulator.colors_enabled`).
 const OracleFeedKey = struct {
     hash: u64,
     check: u64,
     len: usize,
     cols: u16,
+    colors_enabled: bool,
 };
 
 /// The full feeds the oracles made, for the test run (test builds only). A
@@ -2672,7 +2675,7 @@ var oracle_feed_lock: std.Io.Mutex = .init;
 
 /// The state a full feed of `bytes[0..raw_offset]` at `cols` gives, fed
 /// once per test run.
-fn oracleFullFeed(alloc: Allocator, bytes: []const u8, cols: u16, raw_offset: usize) !OracleFeed {
+fn oracleFullFeed(bytes: []const u8, cols: u16, raw_offset: usize) !OracleFeed {
     if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
     const prefix = bytes[0..raw_offset];
     const key: OracleFeedKey = .{
@@ -2680,12 +2683,17 @@ fn oracleFullFeed(alloc: Allocator, bytes: []const u8, cols: u16, raw_offset: us
         .check = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, prefix),
         .len = raw_offset,
         .cols = cols,
+        .colors_enabled = vt_emulator.colors_enabled,
     };
     oracle_feed_lock.lockUncancelable(io_mod.getIo());
     defer oracle_feed_lock.unlock(io_mod.getIo());
     if (oracle_feeds.get(key)) |feed| return feed;
-    var full = try prepareControlBoundary(alloc, bytes, cols, raw_offset);
-    defer full.deinit(alloc);
+    // The feed allocates from its own arena, not the caller's allocator, so
+    // a test that counts or fails the caller's allocations sees the same
+    // ones whether the feed was made before or not.
+    var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const full = try prepareControlBoundary(scratch.allocator(), bytes, cols, raw_offset);
     const arena = oracle_feed_arena.allocator();
     const feed: OracleFeed = .{
         .resume_bytes = try arena.dupe(u8, full.resume_bytes),
@@ -2700,13 +2708,12 @@ fn oracleFullFeed(alloc: Allocator, bytes: []const u8, cols: u16, raw_offset: us
 /// The oracle for an advanced boundary: feeds the whole prefix and compares.
 /// A mismatch fails a test; otherwise the full boundary wins.
 fn checkControlBoundaryAgainstFull(
-    alloc: Allocator,
     bytes: []const u8,
     cols: u16,
     raw_offset: usize,
     advanced: *const PreparedControlBoundary,
 ) !void {
-    const full = try oracleFullFeed(alloc, bytes, cols, raw_offset);
+    const full = try oracleFullFeed(bytes, cols, raw_offset);
     if (std.mem.eql(u8, full.resume_bytes, advanced.resume_bytes) and
         std.mem.eql(u8, full.steady_bytes, advanced.steady_bytes) and
         full.cursor_col == advanced.cursor_col and
@@ -2723,14 +2730,13 @@ fn checkControlBoundaryAgainstFull(
 /// whole prefix up to `offset` and compares the endpoint. A mismatch fails a
 /// test.
 fn checkResumeEndpointAgainstFull(
-    alloc: Allocator,
     bytes: []const u8,
     cols: u16,
     base_offset: usize,
     offset: usize,
     advanced: *const PreparedResumeDocumentAppend,
 ) !void {
-    const full = try oracleFullFeed(alloc, bytes, cols, offset);
+    const full = try oracleFullFeed(bytes, cols, offset);
     if (std.mem.eql(u8, full.resume_bytes, advanced.endpoint_resume_bytes) and
         full.cursor_col == advanced.endpoint_cursor_col and
         full.pending_wrap == advanced.endpoint_pending_wrap) return;
@@ -2914,7 +2920,7 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
                 );
                 defer advanced.deinit(alloc);
                 if (source_preparation.prefix_oracle) {
-                    try checkResumeEndpointAgainstFull(alloc, prepared.bytes, cols, base_offset, offset, &advanced);
+                    try checkResumeEndpointAgainstFull(prepared.bytes, cols, base_offset, offset, &advanced);
                 }
                 if (prepared.projection_resume_bytes.len > 0) {
                     alloc.free(prepared.projection_resume_bytes);

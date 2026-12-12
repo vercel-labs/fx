@@ -38,8 +38,7 @@ pub const State = struct {
         self.entities.clearImageAndSkillTokens(alloc);
         self.picker.resetInlinePickerEpisode();
         self.picker.resetFilePickerIndex();
-        self.picker.clearModelPickerFlow();
-        self.picker.resetProviderHighlights();
+        self.picker.forgetMovedHighlights();
         self.composer_history.resetNavigation(alloc);
         self.edit_history.reset(alloc);
     }

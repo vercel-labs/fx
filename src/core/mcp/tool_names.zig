@@ -381,6 +381,44 @@ pub fn hasOlderFxAliasShape(name: []const u8) bool {
     return number[0] != '0' and !std.mem.eql(u8, number, "1");
 }
 
+/// Whether an fx before hashed aliases could have given the tool whose
+/// permission name is `permission_name` the alias `name`: that name cut at
+/// `max_alias_bytes`, or cut to make room for `_` and a number from 2, then
+/// that ending, as a tool took when another had its name. Which tool got a
+/// number hung on the order fx listed them, so a numbered name fits every tool
+/// with that start. A deny or ask written with such a name keeps holding its
+/// tool, so an upgrade never makes a rule more permissive; it never allows.
+/// Neither allocates.
+pub fn olderFxAliasOf(name: []const u8, permission_name: []const u8) bool {
+    if (name.len > max_alias_bytes or !core_types.isMcpToolName(name)) return false;
+    if (permission_name.len > max_alias_bytes and std.mem.eql(u8, name, permission_name[0..max_alias_bytes])) return true;
+    var start = name.len;
+    while (start > 0 and std.ascii.isDigit(name[start - 1])) start -= 1;
+    if (start == name.len or start == 0 or name[start - 1] != '_') return false;
+    const number = name[start..];
+    if (number[0] == '0' or std.mem.eql(u8, number, "1")) return false;
+    const ending = name.len - (start - 1);
+    const kept = permission_name[0..@min(permission_name.len, max_alias_bytes - ending)];
+    return std.mem.eql(u8, name[0 .. start - 1], kept);
+}
+
+test "a name an older fx cut or numbered fits only the tools it could have named" {
+    const long = "mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool-names_send_message";
+    try std.testing.expect(olderFxAliasOf(long[0..64], long));
+    try std.testing.expect(!olderFxAliasOf(long[0..63], long));
+    try std.testing.expect(!olderFxAliasOf(long, long));
+    // A number took the room the cut left: `_2` follows the first 62 bytes.
+    const numbered = long[0..62] ++ "_2";
+    try std.testing.expect(olderFxAliasOf(numbered, long));
+    try std.testing.expect(!olderFxAliasOf(long[0..61] ++ "_2", long));
+    try std.testing.expect(olderFxAliasOf("mcp_fixture_get_item_2", "mcp_fixture_get_item"));
+    try std.testing.expect(olderFxAliasOf("mcp_fixture_get_item_12", "mcp_fixture_get_item"));
+    for ([_][]const u8{ "mcp_fixture_get_item_1", "mcp_fixture_get_item_02", "mcp_fixture_get_item", "mcp_fixture_get_item_", "mcp_fixture_get_items_2", "read_file_2" }) |name| {
+        errdefer std.debug.print("name: {s}\n", .{name});
+        try std.testing.expect(!olderFxAliasOf(name, "mcp_fixture_get_item"));
+    }
+}
+
 /// Whether server `server_name` could have given `name`: it is in the
 /// server's namespace (`matchesServer`), or it is a hashed alias whose start
 /// agrees with `mcp_<server>_` as far as both go. Neither allocates.

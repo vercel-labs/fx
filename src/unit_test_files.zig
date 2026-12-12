@@ -544,6 +544,7 @@ test {
     _ = @import("core/shared/language_script.zig");
     _ = @import("core/shared/leased_lock.zig");
     _ = @import("core/shared/lexical_relevance.zig");
+    _ = @import("core/shared/link_rows.zig");
     _ = @import("core/shared/list_window.zig");
     _ = @import("core/shared/local_address.zig");
     _ = @import("core/shared/local_time.zig");
@@ -863,7 +864,6 @@ test {
     _ = @import("ui/render_engine/frame_retention.zig");
     _ = @import("ui/render_engine/frame_scroll_plan.zig");
     _ = @import("ui/render_engine/frame_surface.zig");
-    _ = @import("ui/render_engine/link_rows.zig");
     _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/paint_plan.zig");
     _ = @import("ui/render_engine/question_resolution.zig");

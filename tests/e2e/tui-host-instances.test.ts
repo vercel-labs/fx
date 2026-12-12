@@ -3068,7 +3068,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       let reportTurns = 0;
       const respond = (body: string): Response | Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           reportTurns += 1;
           return text("close_reported", "CLOSE_MAIN_REPORTED");
         }
@@ -3136,7 +3136,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const releases: Array<() => void> = [];
       const respond = (body: string): Response | Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("switch_reported", "SWITCH_MAIN_REPORTED");
         }
         // The subagent's request waits until the test ends.
@@ -3194,12 +3194,19 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-restore-tree-")));
-      const respond = (body: string) => {
+      // The keeper's turn answers only once fx 2 has saved the turn that sent
+      // its task, so its report starts a turn of its own.
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      const respond = async (body: string): Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("keep_reported", "KEEP_MAIN_REPORTED");
         }
-        if (texts.join("\n").includes("KEEP_TASK")) return text("keep_child", "KEEP_CHILD_DONE");
+        if (texts.join("\n").includes("KEEP_TASK")) {
+          // Only the keeper's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          return refused ?? text("keep_child", "KEEP_CHILD_DONE");
+        }
         if (texts.at(-1)?.includes("KEEP_USER")) {
           if (answered(body)) return text("keep_final", "KEEP_MAIN_FINAL");
           return call("keep_sub", "subagent", { request: { action: "message", agent: "keeper", message: "KEEP_TASK note it" } });
@@ -3208,18 +3215,24 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       };
       try {
         await withHost(respond, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+          hold = holdChildAnswer(home);
           await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("HOST_A saved");
-          await session.waitForText("HOST_ANSWER_A", 30_000);
+          // fx 1's turn must be saved before the mark, since the hold counts
+          // every root session's turns.
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await switchAgent(session, "next");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
+          hold.mark();
           await session.sendText("KEEP_USER start a keeper");
           await session.waitForReplyAndTurnEnd("KEEP_MAIN_REPORTED", 45_000);
+          // The report came in a turn of its own, after fx 2's reply.
+          expect(await session.capturePane()).toContain("KEEP_MAIN_FINAL");
           await session.sendText("/exit");
           await session.waitForSessionEnd(15_000);
-        });
+        }).finally(() => hold?.check());
         const group = hostRecords(home).find((ids) => ids.length === 2);
         expect(group).toBeDefined();
 
@@ -3347,7 +3360,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         hold = holdChildAnswer(home);
         hold.mark();
         await session.sendText("TREE_USER_FINDER start a finder");
-        await session.waitForText("TREE_FINDER_FINAL", 45_000);
+        await session.waitForReplyAndTurnEnd("TREE_FINDER_FINAL", 45_000);
         const deadline = Date.now() + 15_000;
         while (!childAsked && Date.now() < deadline) await Bun.sleep(25);
       }).finally(() => hold?.check());
@@ -3475,7 +3488,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await switchAgent(session, 2);
         await session.waitForPane((pane) => pane.includes("TREE_LEND_USER") && pane.includes("Subagent writer needs permission"), 15_000);
         await session.sendKeys("1");
-        await session.waitForText("TREE_LEND_MAIN_DONE", 30_000);
+        // fx 2's reply is already on screen before the approval, so the test
+        // waits for the write the approval lets through.
+        await waitUntil("the subagent's write", () => existsSync(join(workspace, "lent.txt")), 30_000, session);
         expect(readFileSync(join(workspace, "lent.txt"), "utf8")).toBe("TREE_LENT\n");
       }).finally(() => hold?.check());
     },

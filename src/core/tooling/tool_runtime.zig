@@ -2079,7 +2079,7 @@ fn mcpOpenDenied(ctx: Context, arena: Allocator, alias: []const u8) !bool {
     if (rules.rules.len == 0) return false;
     const runtime_context = ctx.mcp_ctx orelse return false;
     const lookup = ctx.mcp_permission orelse return false;
-    return switch (try lookup(runtime_context, arena, alias, rules, ctx.mcp_access)) {
+    return switch (try lookup(runtime_context, arena, alias, rules, ctx.mcp_access, runtimeCancelFlag(ctx))) {
         .found => |permission| permissions.mcpRuleDecision(rules, "mcp_select_tool", permissions.McpNames.of(permission, alias)) == .deny,
         .missing => true,
         .no_catalog => false,
@@ -2838,6 +2838,7 @@ fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
         .validate_tool = ctx.mcp_validate_tool,
         .call_tool = ctx.mcp_call_tool,
         .access = ctx.mcp_access,
+        .cancel = runtimeCancelFlag(ctx),
     };
 }
 

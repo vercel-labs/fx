@@ -20,6 +20,7 @@
 #   silent-drop      shutdown frees a read without logging it          EveryReadSettles
 #   text-to-screen   Ctrl+V's text goes to the agent on screen         ImageToRequester
 #   paste-reads-text /paste pastes clipboard text with no image        PasteStaysImageOnly
+#   no-key-check     a read lands while a key field takes keys         KeyFieldUntouched
 #
 # The trace-*.cfg configs check TraceClipboardRead, the checker the driver
 # uses, on the sample runs in ClipboardTraces.tla: four runs of the design
@@ -53,6 +54,7 @@ ClipboardRead clipboard-read-mutation-no-handoff-check NoSwapDuringHandoff
 ClipboardRead clipboard-read-mutation-silent-drop EveryReadSettles
 ClipboardRead clipboard-read-mutation-text-to-screen ImageToRequester
 ClipboardRead clipboard-read-mutation-paste-reads-text PasteStaysImageOnly
+ClipboardRead clipboard-read-mutation-no-key-check KeyFieldUntouched
 TraceClipboardRead trace-image -
 TraceClipboardRead trace-timeout -
 TraceClipboardRead trace-quit -

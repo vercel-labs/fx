@@ -1944,6 +1944,187 @@ test "a reload waits at its hook after it read the config, and one cancelled the
     try std.testing.expectEqual(@as(usize, 2), h.runtime.servers().len);
 }
 
+/// Test only: a profile whose mods each have one MCP server, `node srv.js`, named `srv` and the mod's name, and one
+/// profile server, `own`, that runs in this process rather than in the servers fx shares between sessions, so it
+/// starts at once.
+const ModServersFixture = struct {
+    tmp: std.testing.TmpDir,
+    workspace: []u8,
+    mods_dir: []u8,
+    home_guard: *TestHome,
+    /// The store locks the test holds, as another fx would, until `releaseStoreLocks`.
+    held: std.ArrayList(mods_mod.store.Lock) = .empty,
+
+    /// How long a test waits for a cleanup to start or a cancel to end it, in milliseconds.
+    const start_limit_ms = 10_000;
+    const cancel_limit_ms = 1_000;
+
+    const server_body = "const rl = require('readline').createInterface({ input: process.stdin });\n" ++
+        "rl.on('line', (line) => { const m = JSON.parse(line); if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'a', version: '1' } } }) + '\\n'); else if (m.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [] } }) + '\\n'); });\n";
+
+    fn init(fx: *ModServersFixture, names: []const []const u8) !void {
+        const alloc = std.testing.allocator;
+        const io = io_mod.getIo();
+        fx.tmp = std.testing.tmpDir(.{});
+        errdefer fx.tmp.cleanup();
+        try fx.tmp.dir.createDirPath(io, "home/.fx/mods");
+        try fx.tmp.dir.createDirPath(io, "workspace");
+        const home = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, "home");
+        defer alloc.free(home);
+        fx.workspace = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, "workspace");
+        errdefer alloc.free(fx.workspace);
+        fx.mods_dir = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, "home/.fx/mods");
+        errdefer alloc.free(fx.mods_dir);
+        fx.home_guard = try TestHome.install(alloc, home);
+        errdefer fx.home_guard.deinit();
+        fx.held = .empty;
+        try fx.tmp.dir.writeFile(io, .{ .sub_path = "own", .data = @import("../core/mcp_host/fake_server.zig").script, .flags = .{ .permissions = .executable_file } });
+        const own_script = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, "own");
+        defer alloc.free(own_script);
+        const profile = try alloc.print("{{\"mcpServers\":{{\"own\":{{\"command\":\"{s}\",\"shared\":false}}}}}}", .{own_script});
+        defer alloc.free(profile);
+        try fx.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = profile });
+        for (names) |name| {
+            const src = try alloc.print("src-{s}", .{name});
+            defer alloc.free(src);
+            try fx.tmp.dir.createDirPath(io, src);
+            const script = try alloc.print("{s}/srv.js", .{src});
+            defer alloc.free(script);
+            try fx.tmp.dir.writeFile(io, .{ .sub_path = script, .data = server_body });
+            const manifest_path = try alloc.print("{s}/mod.json", .{src});
+            defer alloc.free(manifest_path);
+            const manifest = try alloc.print("{{\"name\":\"{s}\",\"version\":\"1.0.0\",\"mcp\":{{\"srv{s}\":{{\"command\":[\"node\",\"srv.js\"]}}}}}}", .{ name, name });
+            defer alloc.free(manifest);
+            try fx.tmp.dir.writeFile(io, .{ .sub_path = manifest_path, .data = manifest });
+            const src_path = try io_mod.dirRealpathAlloc(alloc, fx.tmp.dir, src);
+            defer alloc.free(src_path);
+            try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, fx.mods_dir, name, src_path));
+        }
+    }
+
+    fn deinit(fx: *ModServersFixture) void {
+        fx.releaseStoreLocks();
+        fx.held.deinit(std.testing.allocator);
+        fx.home_guard.deinit();
+        std.testing.allocator.free(fx.mods_dir);
+        std.testing.allocator.free(fx.workspace);
+        fx.tmp.cleanup();
+    }
+
+    fn load(fx: *ModServersFixture) !*mcp_host.Host {
+        return (try loadHost(std.testing.allocator, fx.workspace, @import("tools.zig").registry, .{})) orelse error.TestExpectedNonNull;
+    }
+
+    /// Holds each mod's store lock, as another fx's `fx mod` command does, so a cleanup of it waits.
+    fn holdStoreLocks(fx: *ModServersFixture, names: []const []const u8) !void {
+        const io = io_mod.getIo();
+        for (names) |name| {
+            const lock = switch (try mods_mod.realOps().acquire_lock(null, io, fx.mods_dir, name, 0)) {
+                .acquired => |held| held,
+                .busy => return error.TestUnexpectedResult,
+            };
+            fx.held.append(std.testing.allocator, lock) catch |err| {
+                var unheld = lock;
+                unheld.release(io);
+                return err;
+            };
+        }
+    }
+
+    fn releaseStoreLocks(fx: *ModServersFixture) void {
+        for (fx.held.items) |*lock| lock.release(io_mod.getIo());
+        fx.held.clearRetainingCapacity();
+    }
+
+    fn destroyHost(h: *mcp_host.Host) void {
+        h.destroy();
+    }
+};
+
+test "a host's destroy returns only once the store cleanup of its mod versions has ended" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    var fx: ModServersFixture = undefined;
+    try fx.init(&.{"alpha"});
+    defer fx.deinit();
+    const h = try fx.load();
+    // The cleanup that the stop of a replaced host starts for alpha's version waits for the lock, up to its deadline.
+    try fx.holdStoreLocks(&.{"alpha"});
+    const before = mods_mod.mod_pins.cleanupsRunning();
+    h.retire();
+    h.destroy();
+    // Nothing of the host still runs: its cleanup no longer reads the profile's environment or its folder, which this
+    // test frees next.
+    try std.testing.expect(mods_mod.mod_pins.cleanupsRunning() <= before);
+}
+
+test "a cancel of a host's destroy ends its store cleanup at once, though another fx holds the store lock of each mod" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var fx: ModServersFixture = undefined;
+    try fx.init(&.{ "alpha", "beta" });
+    defer fx.deinit();
+    const h = try fx.load();
+    // Uncancelled, the cleanup waits up to the lock deadline for each mod, 4 seconds in all.
+    try fx.holdStoreLocks(&.{ "alpha", "beta" });
+    const before = mods_mod.mod_pins.cleanupsRunning();
+    const sleeps = io_mod.lockSleeps();
+    h.retire();
+    var destroying = try io.concurrent(ModServersFixture.destroyHost, .{h});
+    try std.testing.expect(mods_mod.mod_pins.cleanupsRunningAbove(before, ModServersFixture.start_limit_ms));
+    // The cleanup sleeps between its tries of alpha's lock: the cancel comes in that sleep.
+    try std.testing.expect(io_mod.lockSleptSince(sleeps, ModServersFixture.start_limit_ms));
+    const cancelled_at = io_mod.milliTimestamp();
+    destroying.cancel(io);
+    try std.testing.expect(io_mod.milliTimestamp() - cancelled_at < ModServersFixture.cancel_limit_ms);
+    try std.testing.expect(mods_mod.mod_pins.cleanupsRunning() <= before);
+}
+
+test "a new host starts its servers while the replaced host's store cleanup still waits on another fx's lock" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var fx: ModServersFixture = undefined;
+    try fx.init(&.{ "alpha", "beta" });
+    defer fx.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const old = try fx.load();
+    var old_owned = true;
+    defer if (old_owned) {
+        old.retire();
+        old.destroy();
+    };
+    const next = try fx.load();
+    defer {
+        next.retire();
+        next.destroy();
+    }
+    // Both hosts have read the saved logins, which each does once, before its first request.
+    _ = try old.runtime.statuses(arena.allocator());
+    _ = try next.runtime.statuses(arena.allocator());
+
+    try fx.holdStoreLocks(&.{ "alpha", "beta" });
+    const before = mods_mod.mod_pins.cleanupsRunning();
+    old.retire();
+    old_owned = false;
+    var destroying = try io.concurrent(ModServersFixture.destroyHost, .{old});
+    var destroyed = false;
+    // The cleanup ends once the locks go, and the old host with it, before the fixture's folder goes.
+    defer if (!destroyed) {
+        fx.releaseStoreLocks();
+        destroying.await(io);
+    };
+    try std.testing.expect(mods_mod.mod_pins.cleanupsRunningAbove(before, ModServersFixture.start_limit_ms));
+    // The old host's servers are gone, so the new host starts a server now, while the old host's cleanup still waits
+    // on the locks.
+    const listed = try next.runtime.tools(arena.allocator(), "own", null);
+    try std.testing.expect(listed == .tools);
+    try std.testing.expect(mods_mod.mod_pins.cleanupsRunning() > before);
+
+    fx.releaseStoreLocks();
+    destroying.await(io);
+    destroyed = true;
+}
+
 test "a reload whose mod pins can't be copied asks its hook again before it builds a new host, and builds none once fx closes" {
     if (comptime build_options.libfx) return error.SkipZigTest;
     const alloc = std.testing.allocator;

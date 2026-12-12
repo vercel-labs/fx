@@ -39,8 +39,11 @@ pub const Engine = struct {
     /// `wants` for `ev`: any builtin, or any hook that matches either of its names.
     pub fn wantsEvent(self: *const Engine, hooks: []const *const config.Hook, ev: event.Event) bool {
         if (self.wants(hooks, ev.name, ev.match_value)) return true;
-        const alt = ev.alt_match_value orelse return false;
-        return self.wants(hooks, ev.name, alt);
+        if (ev.alt_match_value) |alt| if (self.wants(hooks, ev.name, alt)) return true;
+        for (hooks) |hook| {
+            if (hookMatchesOlder(hook, ev)) return true;
+        }
+        return false;
     }
 
     /// How many of `hooks` fit this event and match `match_value`. A caller that ran only the
@@ -90,7 +93,8 @@ pub const Engine = struct {
         for (hooks) |hook| {
             const on_name = hookMatches(hook, ev.name, ev.match_value);
             const on_alt = if (ev.alt_match_value) |alt| hookMatches(hook, ev.name, alt) else false;
-            if (!on_name and !on_alt) continue;
+            const on_older = hookMatchesOlder(hook, ev);
+            if (!on_name and !on_alt and !on_older) continue;
             if (cancel) |flag| {
                 if (flag.load(.acquire)) {
                     stopped_by_cancel = true;
@@ -162,7 +166,13 @@ pub const Engine = struct {
             };
             // A hook can always deny or ask; whether its allow stands is the event's rule (`Event.allow_stands`).
             const on_permission = if (ev.alt_match_value != null) on_alt else on_name;
-            const allows = if (ev.allow_stands) |rule| rule(on_name, on_permission, hook.matcher.isExact()) else true;
+            // A hook that matched only a name an older fx gave the tool can deny or ask, never allow.
+            const allows = if (!on_name and !on_alt)
+                false
+            else if (ev.allow_stands) |rule|
+                rule(on_name, on_permission, hook.matcher.isExact())
+            else
+                true;
             const result = if (allows) given else withoutAllow(given);
 
             const elapsed = finished -| started;
@@ -205,6 +215,19 @@ fn hookMatches(hook: *const config.Hook, name: event.EventName, match_value: ?[]
         .tool_name => hook.matcher.matchesTool(value),
         else => hook.matcher.matches(value),
     };
+}
+
+/// Whether `hook` names, in a list of names, a name an older fx gave the
+/// event's tool (`Event.older_name`). A regular expression or `*` already
+/// matched the tool's names, which begin with what the older names kept.
+fn hookMatchesOlder(hook: *const config.Hook, ev: event.Event) bool {
+    const fits = ev.older_name orelse return false;
+    if (hook.event != ev.name or !hook.matcher.isExact()) return false;
+    const permission = ev.alt_match_value orelse ev.match_value orelse return false;
+    for (hook.matcher.names) |name| {
+        if (fits(name, permission)) return true;
+    }
+    return false;
 }
 
 /// `result` with an allow turned into no decision.
@@ -323,6 +346,18 @@ test "hooks run in order and their answers merge" {
     try std.testing.expectEqualStrings("two", fake.calls.items[1].argv[0]);
 }
 
+/// `tool_names.olderFxAliasOf` for these tests, which may import only `std`: the name cut at 64 bytes, or
+/// cut for `_` and a number from 2 and then that ending.
+fn olderForTest(name: []const u8, permission_name: []const u8) bool {
+    if (name.len > 64) return false;
+    if (permission_name.len > 64 and std.mem.eql(u8, name, permission_name[0..64])) return true;
+    const sep = std.mem.findScalarLast(u8, name, '_') orelse return false;
+    const number = name[sep + 1 ..];
+    if (number.len == 0 or number[0] == '0' or std.mem.eql(u8, number, "1")) return false;
+    for (number) |c| if (!std.ascii.isDigit(c)) return false;
+    return std.mem.eql(u8, name[0..sep], permission_name[0..@min(permission_name.len, 64 - (name.len - sep))]);
+}
+
 test "a hook that matches either name fires, and its allow stands as the event's rule says" {
     const alloc = std.testing.allocator;
     const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
@@ -334,9 +369,11 @@ test "a hook that matches either name fires, and its allow stands as the event's
             return on_name and (exact or on_alt);
         }
     }.stands;
-    const Case = struct { matcher: []const u8, stdout: []const u8, match_value: []const u8, alt: ?[]const u8, rule: bool = true, decision: answer.Decision };
+    const Case = struct { matcher: []const u8, stdout: []const u8, match_value: []const u8, alt: ?[]const u8, older: bool = false, rule: bool = true, decision: answer.Decision };
     const hashed = "mcp_files_read_page_1ab767d02ee36b6a";
     const long_s = "mcp_tttttttttttttttttttt-long-server-name-for-t";
+    const long_name = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
+    const cut = long_name[0..64];
     for ([_]Case{
         // A name list on the permission name alone does not allow a hashed alias; it denies.
         .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .proceed },
@@ -349,6 +386,15 @@ test "a hook that matches either name fires, and its allow stands as the event's
         .{ .matcher = "mcp_files_.*", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .allow },
         .{ .matcher = long_s ++ "_.*", .stdout = allow, .match_value = long_s ++ "_039eb2aa06e6c0cf", .alt = long_s ++ "he-gate-check-xyz_send_message", .decision = .proceed },
         .{ .matcher = long_s ++ "_.*", .stdout = deny, .match_value = long_s ++ "_039eb2aa06e6c0cf", .alt = long_s ++ "he-gate-check-xyz_send_message", .decision = .deny },
+        // A hook written as one exact name for the alias an older fx cut short still runs: it denies,
+        // but never allows. Its name has no `-`, so it is a list of names, which matches whole names only.
+        .{ .matcher = cut, .stdout = deny, .match_value = "mcp_a_server_name_long_enough_that_an_older_fx_cut_0123456789abcdef", .alt = long_name, .older = true, .decision = .deny },
+        .{ .matcher = cut, .stdout = allow, .match_value = "mcp_a_server_name_long_enough_that_an_older_fx_cut_0123456789abcdef", .alt = long_name, .older = true, .decision = .proceed },
+        .{ .matcher = cut, .stdout = allow, .match_value = "mcp_a_server_name_long_enough_that_an_older_fx_cut_0123456789abcdef", .alt = long_name, .older = true, .rule = false, .decision = .proceed },
+        // A numbered alias an older fx gave one of two tools with the same name fits both, so its hook denies either.
+        .{ .matcher = "mcp_fixture_get_item_2", .stdout = deny, .match_value = "mcp_fixture_get_item", .alt = null, .older = true, .decision = .deny },
+        .{ .matcher = "mcp_fixture_get_item_2", .stdout = deny, .match_value = "mcp_fixture_get_item_0123456789abcdef", .alt = "mcp_fixture_get_item", .older = true, .decision = .deny },
+        .{ .matcher = "mcp_fixture_get_item_2", .stdout = allow, .match_value = "mcp_fixture_get_item", .alt = null, .older = true, .decision = .proceed },
     }) |case| {
         const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = case.stdout } } }};
         const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"]}}]}}]}}}}", .{case.matcher});
@@ -365,6 +411,7 @@ test "a hook that matches either name fires, and its allow stands as the event's
             .scope = testScope(),
             .match_value = case.match_value,
             .alt_match_value = case.alt,
+            .older_name = if (case.older) olderForTest else null,
             .allow_stands = if (case.rule) mcp_rule else null,
         };
         try std.testing.expect(runner.wantsEvent(hooks, ev));
