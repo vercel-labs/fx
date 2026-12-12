@@ -163,17 +163,20 @@ function settingsPath(home: string): string {
 }
 
 /** A temp HOME with the setting, its key file, and a saved fx login it selects. */
-async function setUp(options: { hostname?: "127.0.0.1" | "::1"; keyMode?: number; baseUrl?: string } = {}) {
+async function setUp(
+  options: { hostname?: "127.0.0.1" | "::1"; keyMode?: number; baseUrl?: string; provider?: string; issuer?: string } = {},
+) {
   const gateway = new StrictGateway(options.hostname ?? "127.0.0.1");
   const home = createIsolatedTestHome();
   const fixture: Fixture = { home, gateways: [gateway], proxy: await WatchProxy.start() };
   fixtures.push(fixture);
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   chmodSync(join(home, ".fx"), 0o700);
-  writeFxLogin(home, "https://vercel.com", LOGIN_TOKEN);
+  writeFxLogin(home, options.issuer ?? "https://vercel.com", LOGIN_TOKEN);
   writeFileSync(
     settingsPath(home),
     JSON.stringify({
+      ...(options.provider ? { provider: options.provider } : {}),
       credential_source: "fx_login",
       gateway_endpoint: { base_url: options.baseUrl ?? gateway.baseUrl, key_file: KEY_FILE },
       models: { gateway: MODEL },
@@ -380,6 +383,56 @@ describe("gateway endpoint setting", () => {
     expect(gateway.routes).toEqual([]);
     expectOnlyTheEndpoint(fixture);
   }, TIMEOUT);
+
+  test("fx usage says why the key file cannot be used, in text and JSON", async () => {
+    const { fixture, gateway } = await setUp({ keyMode: 0o644 });
+    gateway.plan();
+    const refusal = "Other users can read the gateway endpoint key file; run chmod 600.";
+    const text = await fx(fixture, ["usage"]);
+    expect(text.code).not.toBe(0);
+    expect(text.stderr).toContain(`fx usage: ${refusal}`);
+    expect(text.stdout + text.stderr).not.toContain("needs an AI Gateway sign-in");
+    const json = await fx(fixture, ["usage", "--json"]);
+    expect(json.code).not.toBe(0);
+    expect(json.stdout + json.stderr).toContain(refusal);
+    expect(json.stdout + json.stderr).not.toContain("no_gateway_sign_in");
+    expect(gateway.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  for (const provider of ["gateway", "codex"]) {
+    test(`fx teams on ${provider} keeps the picked team for when the setting is removed and sends the login to no Gateway address`, async () => {
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname === "/v2/teams") {
+            return Response.json({ teams: [{ id: "team_new", slug: "team-new", name: "Team New" }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const issuer = `http://127.0.0.1:${vercel.port}`;
+        const { fixture, gateway } = await setUp({ provider, issuer });
+        gateway.plan();
+        const teams = await fx(fixture, ["teams"], { FX_TEST_OAUTH_ISSUER_URL: issuer, AI_GATEWAY_API_KEY: undefined });
+        expect(teams.code, teams.stderr).toBe(0);
+        expect(teams.stdout).toContain("Selected Vercel team: Team New (team-new).");
+        expect(teams.stdout).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.");
+        expect(teams.stderr).not.toContain("could not reach AI Gateway");
+        const auth = JSON.parse(readFileSync(join(fixture.home, ".fx", "auth.json"), "utf8"));
+        expect(auth.team_id).toBe("team_new");
+        const settings = JSON.parse(readFileSync(settingsPath(fixture.home), "utf8"));
+        expect(settings.credential_source).toBe("fx_login");
+        expect(settings.provider).toBe(provider);
+        expect(gateway.routes).toEqual([]);
+        expectOnlyTheEndpoint(fixture);
+      } finally {
+        vercel.stop(true);
+      }
+    }, TIMEOUT);
+  }
 
   test("a setting fx cannot use says why, and no other credential stands in", async () => {
     const { fixture, gateway } = await setUp({ baseUrl: "http://localhost:8787" });

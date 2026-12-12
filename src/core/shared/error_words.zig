@@ -35,11 +35,6 @@ pub fn write(writer: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void 
     try writeParts(writer, name);
 }
 
-/// `write` for an error value.
-pub fn writeError(writer: *std.Io.Writer, err: anyerror) std.Io.Writer.Error!void {
-    return write(writer, @errorName(err));
-}
-
 /// `err` in words as a `{f}` format argument.
 pub fn of(err: anyerror) Words {
     return .{ .name = @errorName(err) };

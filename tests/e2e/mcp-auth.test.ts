@@ -2150,6 +2150,7 @@ describe("MCP login", () => {
   test("fx mcp login to a server that refuses the new login, whose retry then hangs past the wait, is refused, exits 1, and saves nothing", async () => {
     upstream = startModernMcpHttpFixture("json");
     const barrier = mkdtempSync(join(tmpdir(), "fx-mcp-check-barrier-"));
+    cleanupRoots.push(barrier);
     const started = join(barrier, "started");
     const release = join(barrier, "release");
     auth = startAuthFixture(upstream.url, { refusal: REFUSAL, checkBarrierStartedPath: started, checkBarrierReleasePath: release, checkBarrierMs: 80_000 });
@@ -2207,6 +2208,7 @@ describe("MCP login", () => {
   test.skipIf(!tmuxAvailable())("a new login the server refuses is refused when the saved logins can't be read meanwhile, and nothing is saved", async () => {
     upstream = startModernMcpHttpFixture("json");
     const barrier = mkdtempSync(join(tmpdir(), "fx-mcp-check-barrier-"));
+    cleanupRoots.push(barrier);
     const started = join(barrier, "started");
     const release = join(barrier, "release");
     auth = startAuthFixture(upstream.url, {
@@ -2935,6 +2937,7 @@ describe("MCP login", () => {
   test.skipIf(!tmuxAvailable())("/trace says a sign-in ended because the person signed out while the server checked the new login", async () => {
     upstream = startModernMcpHttpFixture("json");
     const barrier = mkdtempSync(join(tmpdir(), "fx-mcp-check-barrier-"));
+    cleanupRoots.push(barrier);
     const started = join(barrier, "started");
     const release = join(barrier, "release");
     auth = startAuthFixture(upstream.url, {
@@ -3031,6 +3034,7 @@ describe("MCP login", () => {
   test.skipIf(!tmuxAvailable())("a login another fx saved is not taken in place of a new login that waits for its check request", async () => {
     upstream = startModernMcpHttpFixture("json");
     const barrier = mkdtempSync(join(tmpdir(), "fx-mcp-check-barrier-"));
+    cleanupRoots.push(barrier);
     const started = join(barrier, "started");
     const release = join(barrier, "release");
     auth = startAuthFixture(upstream.url, {
@@ -3073,6 +3077,7 @@ describe("MCP login", () => {
   test.skipIf(!tmuxAvailable())("a logout while a new login waits for its check request ends that login: nothing is saved and nothing says signed in", async () => {
     upstream = startModernMcpHttpFixture("json");
     const barrier = mkdtempSync(join(tmpdir(), "fx-mcp-check-barrier-"));
+    cleanupRoots.push(barrier);
     const started = join(barrier, "started");
     const release = join(barrier, "release");
     auth = startAuthFixture(upstream.url, {
@@ -5358,6 +5363,7 @@ describe("MCP login", () => {
   test("a login that can't be saved says so, and fx mcp login fails", async () => {
     upstream = startModernMcpHttpFixture("json");
     const barrier = mkdtempSync(join(tmpdir(), "fx-mcp-code-barrier-"));
+    cleanupRoots.push(barrier);
     const started = join(barrier, "started");
     const release = join(barrier, "release");
     auth = startAuthFixture(upstream.url, { codeBarrierStartedPath: started, codeBarrierReleasePath: release });
