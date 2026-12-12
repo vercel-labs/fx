@@ -190,7 +190,7 @@ bun test ./tests/tla/drivers/gemini_auth/               # fx ask and fx logout g
 tests/tla/auto_classifier/check.sh                      # the automatic review's packet and its planted mutations
 bun tests/tla/drivers/auto_classifier/driver.ts --self-check  # fx ask reviews along ReviewPacketTrace.tla; --fuzz, --stress, --parallel
 bun tests/tla/drivers/auto_classifier/review-wait.ts --self-check  # fx ask runs along ReviewWaitTrace.tla; --fuzz
-FX_TLA_ASSISTANT_STREAM_VARIANT=design_a bun test ./tests/tla/drivers/assistant_stream/   # fx ask and interactive TUI pacer along StreamTail.tla / StreamTailTrace.tla
+FX_TLA_ASSISTANT_STREAM_VARIANT=design_a bun test ./tests/tla/drivers/assistant_stream/   # fx ask and interactive TUI pacer along StreamTail.tla / StreamTailTrace.tla; paced-trace.test.ts needs a release fx, so run zig build -Doptimize=ReleaseSafe first or set FX_TLA_BIN to one
 tests/tla/compaction/check.sh                           # provider compaction, its fallback, cancels and crashes around a compaction, and their planted bugs
 bun test ./tests/tla/drivers/compaction/                # fx's compaction along ProviderCompaction.tla and CompactionCancel.tla
 tests/tla/recovery/check.sh                             # the recovery model and its planted bugs
