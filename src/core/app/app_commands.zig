@@ -1612,7 +1612,7 @@ pub fn Handlers(comptime App: type) type {
         /// (`provider_picker_runtime.closeKeyColumnPastEntry`). False when no
         /// picker gave a draft back.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
-            if (comptime !hasModelPickerDraft()) return false;
+            if (comptime !inputRuntimeHas("model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             if (picker == .google_api_key) return provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app);
             const query_bytes = app.input_runtime.edit_state.input.items.len;
@@ -1631,7 +1631,7 @@ pub fn Handlers(comptime App: type) type {
         /// land in that picker's query box. False when no such draft waits.
         /// Every model picker's draft comes back through here.
         pub fn giveBackModelPickerDraftOf(app: *App, picker: ?core_input_runtime.ModelPicker) bool {
-            if (comptime !hasModelPickerDraft()) return false;
+            if (comptime !inputRuntimeHas("model_picker_draft")) return false;
             const holder = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             if (picker != null and picker.? != holder) return false;
             if (comptime @hasField(App, "model_choice_target")) {
@@ -1653,10 +1653,6 @@ pub fn Handlers(comptime App: type) type {
             app.input_runtime.setDraftAsideForModelPicker(picker);
             errdefer _ = giveBackModelPickerDraftOf(app, picker);
             try @call(.auto, open, .{app} ++ args);
-        }
-
-        fn hasModelPickerDraft() bool {
-            return @hasField(App, "input_runtime") and @hasField(@FieldType(App, "input_runtime"), "model_picker_draft");
         }
 
         fn requestFooterPaint(app: *App) void {

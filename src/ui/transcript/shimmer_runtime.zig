@@ -301,7 +301,7 @@ const StaticLabelRows = struct {
         else if (leavesRoomForWidest(row, 1, cols)) 1 else 0;
         // Rows of only zero-width characters at the label's start, such as a
         // combining mark before a break, go with the break after them
-        // (`display_width.zeroWidthRowsLen`).
+        // (`display_width.zeroWidthRowsLenAtLineStart`).
         const label = row[prefix_end..];
         return .{
             .row = row,
@@ -310,7 +310,7 @@ const StaticLabelRows = struct {
             .continuation_indent_width = continuation_indent_width,
             .cols = cols,
             .max_rows = max_rows,
-            .remaining = label[display_width.zeroWidthRowsLen(label, cols - prefix_width, true)..],
+            .remaining = label[display_width.zeroWidthRowsLenAtLineStart(label, cols - prefix_width)..],
         };
     }
 
@@ -344,7 +344,7 @@ const StaticLabelRows = struct {
         // Rows of only zero-width characters after the break, such as a
         // combining mark between two spaces, go with it, so the next row
         // starts at a character that draws.
-        after = after[display_width.zeroWidthRowsLen(after, self.cols - self.continuation_indent_width, false)..];
+        after = after[display_width.zeroWidthRowsLenAfterBreak(after, self.cols - self.continuation_indent_width)..];
         var rest: []const u8 = "";
         if (after.len > 0 and link_rows.rowFirstCell(after, 0, after.len) == after.len) {
             // What the label holds after the break draws no cell, so it

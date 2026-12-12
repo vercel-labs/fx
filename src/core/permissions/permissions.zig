@@ -1523,6 +1523,10 @@ pub fn sessionGrantAllowed(grants: []const types.PermissionGrant, tool_name: []c
     return sessionGrantMatch(grants, tool_name, target_path) != null;
 }
 
+/// The grant domain of one reminder (`tool_admission.reminderGrantToolName`).
+/// It matches exactly, as command grants do, but no shell refresh retires it.
+pub const reminder_grant_prefix = "monitor:reminder:";
+
 /// Whether a session grant permission name belongs to a shell command or a
 /// command monitor (`bash`, `monitor:stream`, `monitor:scheduled:<every>`).
 /// Each lives in its own tool-name domain so grants never cross between single
@@ -1567,11 +1571,11 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
     }
 
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const is_command_grant = isCommandGrantPermission(permission);
+    const exact = isCommandGrantPermission(permission) or std.mem.startsWith(u8, permission, reminder_grant_prefix);
     for (grants) |grant| {
-        if (is_command_grant) {
-            // Command and monitor command grants match exact permission domain
-            // and exact target identity, never wildcards or other monitor kinds.
+        if (exact) {
+            // Command, monitor command, and reminder grants match exact permission
+            // domain and exact target identity, never wildcards or other monitor kinds.
             if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), permission)) continue;
             if (!std.mem.eql(u8, grant.target_path, pattern)) continue;
         } else {
