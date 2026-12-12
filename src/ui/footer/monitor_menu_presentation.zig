@@ -60,19 +60,18 @@ fn listCell(ctx_ptr: *const anyopaque, item: usize, column: usize, buf: []u8) []
     };
 }
 
-/// Flattens, escapes, and caps a label cell so an overlong label cannot starve
-/// the summary column on narrow terminals (`break-ui`).
+/// Flattens, escapes, and ellipsizes a label cell through `row_text` so an
+/// overlong label ends with `…` and never starves the summary column (`break-ui`).
 fn fitLabelCell(buf: []u8, label: []const u8, max_cols: usize) []const u8 {
-    var fixed = std.heap.FixedBufferAllocator.init(buf);
-    const encoded = text_utils.encodeTerminalSafeInline(fixed.allocator(), label, buf.len / 2) catch
-        return label[0..@min(label.len, max_cols)];
-    if (display_width.visibleWidth(encoded.bytes) <= max_cols) return encoded.bytes;
-    if (max_cols <= 1) return "…";
-    const prefix = display_width.prefixByWidth(encoded.bytes, max_cols - 1);
-    const out = fixed.allocator().alloc(u8, prefix.len + "…".len) catch return prefix;
-    @memcpy(out[0..prefix.len], prefix);
-    @memcpy(out[prefix.len..], "…");
-    return out;
+    var scratch: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var out: std.ArrayList(u8) = .empty;
+    row_text.appendTerminalSafeSingleLine(fixed.allocator(), &out, label, max_cols) catch {
+        return if (max_cols > 0) "…" else "";
+    };
+    const len = @min(out.items.len, buf.len);
+    @memcpy(buf[0..len], out.items[0..len]);
+    return buf[0..len];
 }
 
 fn listSpec(p: Projection, title: []const u8, cell_ctx: *const ListCellCtx) menu_frame.Spec {
@@ -456,4 +455,32 @@ test "empty state and detail view render inside the menu within terminal width" 
     try std.testing.expect(std.mem.find(u8, joined.items, "mon-1.log") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "--paginate") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "Stop monitor") != null);
+}
+
+test "a 200-char label ends with an ellipsis at 120 and 40 columns" {
+    const alloc = std.testing.allocator;
+    const long_label = text_utils.repeat("a", 200);
+    const sample_rows = [_]menu.Row{.{
+        .id = @constCast("mon-1"),
+        .label = @constCast(long_label),
+        .kind = .stream,
+        .body = @constCast("echo hi"),
+        .events_emitted = 0,
+    }};
+    const p = Projection{
+        .state = .{ .active = true, .screen = .list, .rows = @constCast(&sample_rows) },
+    };
+    for ([_]u16{ 120, 40 }) |width| {
+        const count = try menuRowCount(alloc, p, width, 12);
+        const rows = try composeRows(alloc, p, width, count);
+        defer {
+            for (rows) |*r| r.deinit(alloc);
+            alloc.free(rows);
+        }
+        const plain = try plainRowText(alloc, rows[2].items);
+        defer alloc.free(plain);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(rows[2].items) < width);
+        // The cut label must end with an ellipsis (followed by space before summary).
+        try std.testing.expect(std.mem.find(u8, plain, "aaa…  ") != null);
+    }
 }

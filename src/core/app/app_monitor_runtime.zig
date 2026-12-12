@@ -127,11 +127,21 @@ pub fn Runtime(comptime App: type) type {
 
         fn tickInstance(app: *App, agent: *AppAgent, now_ms: i64) void {
             tickMonitors(app, agent, now_ms);
-            // A monitor that started or ended on the visible instance changes the footer's count.
-            if (agent.monitors.takeCountChange() and agent == agents.screenAgentOf(app)) {
-                refreshMenuIfOpen(app);
-                if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            const count_changed = agent.monitors.takeCountChange();
+            const menu_changed = agent.monitors.takeMenuChange();
+            if (agent == agents.screenAgentOf(app)) {
+                if (menu_changed and menuActive(app)) {
+                    refreshMenuIfOpen(app);
+                    if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+                } else if (count_changed) {
+                    if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+                }
             }
+        }
+
+        fn menuActive(app: *App) bool {
+            if (comptime !@hasField(App, "monitor_menu")) return false;
+            return app.monitor_menu.active;
         }
 
         /// Opens the inline `/monitor` menu for the currently visible instance.
@@ -141,6 +151,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
             app.monitor_menu.close(app.alloc);
             app.monitor_menu.active = true;
+            _ = shown.monitors.takeMenuChange();
             try refreshMenuRows(app, shown);
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
         }

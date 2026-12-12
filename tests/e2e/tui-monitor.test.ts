@@ -1139,6 +1139,56 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.quit();
 });
 
+scenario("/monitor menu refreshes event counts live in both list and detail views without closing", async (profile) => {
+  const go1 = join(profile.workspace, "go1");
+  const go2 = join(profile.workspace, "go2");
+  const cmd = `while [ ! -e '${go1}' ]; do sleep 0.05; done; printf 'ev%s-one\\n' 'ent'; while [ ! -e '${go2}' ]; do sleep 0.05; done; printf 'ev%s-two\\n' 'ent'; sleep 30`;
+  profile.script("Start eventer.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: cmd, label: "eventer" }),
+    () => fakeGatewayFinalText("EVENTER_STARTED"),
+  ]);
+  profile.answer("event-one", "SAW_EVENT_ONE");
+  profile.answer("event-two", "SAW_EVENT_TWO");
+
+  const shell = await profile.launch({ env: { ...TRACED, FX_TEST_MONITOR_GAP_MS: "300" } });
+  await shell.session.resizeWindow(100, 24, 150);
+  await shell.session.sendText("Start eventer.");
+  await shell.session.waitForReplyAndTurnEnd("EVENTER_STARTED", 30_000);
+  await shell.session.waitForText("1 monitor", 30_000);
+
+  // Open /monitor while count is 0/100, then trigger event-one without closing the menu.
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 1", 30_000);
+  await shell.session.waitForText("0/100", 30_000);
+  const beforePane = await shell.session.capturePane();
+  expect(beforePane).toContain("0/100");
+
+  writeFileSync(go1, "");
+  await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_ONE", 30_000);
+  await shell.session.waitForText("1/100", 5_000);
+  const afterPane = await shell.session.capturePane();
+  expect(afterPane).toContain("Monitors 1");
+  expect(afterPane).toContain("eventer");
+  expect(afterPane).toContain("1/100");
+
+  // Open detail view and trigger event-two without closing detail.
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  const detailBefore = await shell.session.capturePane();
+  expect(detailBefore).toContain("1/100");
+
+  writeFileSync(go2, "");
+  await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_TWO", 30_000);
+  await shell.session.waitForText("2/100", 5_000);
+  const detailAfter = await shell.session.capturePane();
+  expect(detailAfter).toContain("Stop monitor");
+  expect(detailAfter).toContain("2/100");
+
+  await shell.session.sendKeys("Escape");
+  await shell.session.sendKeys("Escape");
+  await shell.quit();
+});
+
 test.skipIf(!tmuxAvailable())("/monitor with experimental.monitor off prints the enable hint", async () => {
   const profile = new Profile("slash-monitor-off", FX_BIN);
   let passed = false;

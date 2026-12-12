@@ -65,9 +65,17 @@ pub const State = struct {
         return null;
     }
 
-    /// Replaces the cached rows and keeps selection/detail coherent when
-    /// monitors start or end while the menu is open.
+    /// Replaces the cached rows while keeping selection pinned to the same
+    /// monitor id (and keeping an open detail screen on its monitor while it
+    /// still exists).
     pub fn replaceRows(self: *State, alloc: Allocator, next: []Row) void {
+        var prev_id_buf: [64]u8 = undefined;
+        const prev_selected_id: ?[]const u8 = if (self.selected < self.rows.len and self.rows[self.selected].id.len <= prev_id_buf.len) blk: {
+            const id = self.rows[self.selected].id;
+            @memcpy(prev_id_buf[0..id.len], id);
+            break :blk prev_id_buf[0..id.len];
+        } else null;
+
         self.clearRows(alloc);
         self.rows = next;
         if (self.screen == .detail and self.openRow() == null) {
@@ -78,9 +86,21 @@ pub const State = struct {
         if (self.rows.len == 0) {
             self.selected = 0;
             self.window_start = 0;
-        } else if (self.selected >= self.rows.len) {
+            return;
+        }
+        if (prev_selected_id) |id| {
+            for (self.rows, 0..) |row, idx| {
+                if (std.mem.eql(u8, row.id, id)) {
+                    self.selected = idx;
+                    if (self.window_start > idx) self.window_start = idx;
+                    return;
+                }
+            }
+        }
+        if (self.selected >= self.rows.len) {
             self.selected = self.rows.len - 1;
         }
+        if (self.window_start > self.selected) self.window_start = self.selected;
     }
 
     pub fn openDetail(self: *State, alloc: Allocator, id: []const u8) Allocator.Error!void {
@@ -234,4 +254,23 @@ test "matchesFilter matches id, label, kind, schedule, and body case-insensitive
     try std.testing.expect(matchesFilter(row, "5m"));
     try std.testing.expect(matchesFilter(row, "vercel-labs"));
     try std.testing.expect(!matchesFilter(row, "nonexistent"));
+}
+
+test "replaceRows keeps selection on the same monitor id when an earlier monitor ends" {
+    const alloc = std.testing.allocator;
+    var state: State = .{ .active = true, .screen = .list, .selected = 1 };
+    defer state.deinit(alloc);
+
+    const first = try alloc.alloc(Row, 2);
+    first[0] = .{ .id = try alloc.dupe(u8, "mon-1"), .label = try alloc.dupe(u8, "a"), .kind = .stream, .body = try alloc.dupe(u8, "x") };
+    first[1] = .{ .id = try alloc.dupe(u8, "mon-2"), .label = try alloc.dupe(u8, "b"), .kind = .stream, .body = try alloc.dupe(u8, "y") };
+    state.rows = first;
+
+    const next = try alloc.alloc(Row, 2);
+    next[0] = .{ .id = try alloc.dupe(u8, "mon-2"), .label = try alloc.dupe(u8, "b"), .kind = .stream, .body = try alloc.dupe(u8, "y"), .events_emitted = 1 };
+    next[1] = .{ .id = try alloc.dupe(u8, "mon-3"), .label = try alloc.dupe(u8, "c"), .kind = .stream, .body = try alloc.dupe(u8, "z") };
+    state.replaceRows(alloc, next);
+
+    try std.testing.expectEqual(@as(usize, 0), state.selected);
+    try std.testing.expectEqualStrings("mon-2", state.rows[state.selected].id);
 }

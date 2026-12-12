@@ -345,6 +345,10 @@ pub const Registry = struct {
     last_save_ms: i64 = 0,
     /// How many monitors the footer last showed (`takeCountChange`).
     shown_count: usize = 0,
+    /// Bumped whenever monitors start, stop, or emit an event (`takeMenuChange`).
+    menu_revision: u64 = 0,
+    shown_menu_revision: u64 = 0,
+    shown_menu_version: u64 = 0,
     /// The session whose monitors these are, so a switch to another session
     /// (`/new`, `/resume`) is noticed (`followSession`). Owned.
     session: ?[]u8 = null,
@@ -641,6 +645,18 @@ pub const Registry = struct {
         return true;
     }
 
+    /// Whether any monitor started, ended, or emitted an event since the last
+    /// call, so an open `/monitor` menu refreshes without redrawing on idle ticks.
+    pub fn takeMenuChange(self: *Registry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.menu_revision == self.shown_menu_revision and self.version == self.shown_menu_version) return false;
+        self.shown_menu_revision = self.menu_revision;
+        self.shown_menu_version = self.version;
+        return true;
+    }
+
     /// Copies every monitor's loop facts. Caller frees each with `deinit`
     /// and the slice with `alloc`.
     pub fn seen(self: *Registry, alloc: Allocator) Allocator.Error![]Seen {
@@ -810,6 +826,7 @@ pub const Registry = struct {
 
         const label = try alloc.dupe(u8, item.label);
         item.events_emitted += 1;
+        self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
         item.last_hash = hash;
         item.pending.clearRetainingCapacity();
@@ -941,6 +958,7 @@ pub const Registry = struct {
             }
             const label = try alloc.dupe(u8, item.label);
             item.events_emitted += 1;
+            self.menu_revision +%= 1;
             item.last_event_ms = now_ms;
             return .{ .post_event = .{
                 .label = label,
@@ -1010,6 +1028,7 @@ pub const Registry = struct {
             item.first_run_done = true;
             item.baseline = fp;
             item.events_emitted += 1;
+            self.menu_revision +%= 1;
             item.last_event_ms = now_ms;
             return .{ .post_event = .{
                 .label = label,
@@ -1047,6 +1066,7 @@ pub const Registry = struct {
         const label = try alloc.dupe(u8, item.label);
         item.baseline = fp;
         item.events_emitted += 1;
+        self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
         return .{ .post_event = .{
             .label = label,
@@ -1108,6 +1128,7 @@ pub const Registry = struct {
         errdefer alloc.free(label);
         const body = try alloc.dupe(u8, safe.bytes);
         item.events_emitted += 1;
+        self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
         return .{ .post_event = .{
             .label = label,
