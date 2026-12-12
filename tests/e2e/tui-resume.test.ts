@@ -53,7 +53,7 @@ import {
   turnSettled,
 } from "./tmux-helpers";
 import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
-import { readTapeFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
@@ -1412,10 +1412,12 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
-function expectAltExitToPreserveNormalViewport(tapePath: string): void {
+async function expectAltExitToPreserveNormalViewport(tapePath: string): Promise<void> {
   // fx's writes, joined, without the tape's frame headers between them, so a
-  // marker that two writes split reads whole (FXC-4005).
-  const tape = Buffer.from(joinStdout(readTapeFrames(tapePath)).text, "binary");
+  // marker that two writes split reads whole (FXC-4005). fx still runs when
+  // the tests check, so the read waits until the tape's last frame is whole
+  // (FXC-4134).
+  const tape = Buffer.from(joinStdout(await readWholeStdoutFrames(tapePath, TIMEOUT)).text, "binary");
   const leaveAlternate = Buffer.from("\x1b[?1049l");
   const leaveOffset = tape.lastIndexOf(leaveAlternate);
   expect(leaveOffset).toBeGreaterThanOrEqual(0);
@@ -1431,7 +1433,7 @@ function expectAltExitToPreserveNormalViewport(tapePath: string): void {
 
 // FXC-4005: the check searched the tape file itself, so a marker that two
 // writes split had a frame header in its middle and was not found.
-test("the normal viewport check after the alternate screen reads markers that two writes split", () => {
+test("the normal viewport check after the alternate screen reads markers that two writes split", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-joined-"));
   try {
     const exit = "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
@@ -1440,11 +1442,41 @@ test("the normal viewport check after the alternate screen reads markers that tw
     for (let cut = 1; cut < exit.length; cut += 1) {
       const tapePath = join(dir, `cut-${cut}.fxtape`);
       writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: exit.slice(0, cut) }, { kind: 1, payload: exit.slice(cut) }, later]));
-      expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath);
     }
     const clearsFirstRow = join(dir, "clears-first-row.fxtape");
     writeFileSync(clearsFirstRow, tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" }]));
-    expect(() => expectAltExitToPreserveNormalViewport(clearsFirstRow)).toThrow();
+    await expect(expectAltExitToPreserveNormalViewport(clearsFirstRow)).rejects.toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// FXC-4134: both live callers check the tape while fx still runs, and fx
+// writes a frame's header and its payload in two writes
+// (`src/core/workspace/record_tape.zig`), so the check can find the last
+// frame cut short. It waits until the frame is whole, and then still sees a
+// first normal frame that clears row 1.
+test("the normal viewport check waits for a running fx's half-written last frame", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-half-written-"));
+  try {
+    const viewer = { kind: 1, payload: "\x1b[?1049h\x1b[?2026hviewer\x1b[?2026l" };
+    const exit = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l" };
+    const clearsFirstRow = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" };
+    for (const [last, clears] of [[exit, false], [clearsFirstRow, true]] as const) {
+      const whole = tapeBytes([viewer, last]);
+      // Each cut leaves the last frame's header or its payload short.
+      for (let cut = tapeBytes([viewer]).length + 1; cut < whole.length; cut += 1) {
+        const tapePath = join(dir, `cut-${cut}.fxtape`);
+        writeFileSync(tapePath, whole.subarray(0, cut));
+        // An async check reads the tape once before its first wait, so this
+        // read finds the frame cut; the timer then writes the rest, as fx does.
+        const check = expectAltExitToPreserveNormalViewport(tapePath);
+        setTimeout(() => writeFileSync(tapePath, whole), 1);
+        if (clears) await expect(check).rejects.toThrow("expect(received).toBe(expected)");
+        else await check;
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -2243,7 +2275,7 @@ test.skipIf(!tmuxAvailable())(
         normalizeVolatileStatusRows(compactGrid),
       );
       expect(countOccurrences(restoredScrollback, "FULL_CTRL_O_DONE")).toBe(1);
-      expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
       if (active) {
@@ -3221,7 +3253,7 @@ test.skipIf(!tmuxAvailable())(
       const leaveAlternate = Buffer.from("\x1b[?1049l");
       const leaveOffset = tape.lastIndexOf(leaveAlternate);
       expect(leaveOffset).toBeGreaterThan(enterOffset);
-      expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
       if (active) {
