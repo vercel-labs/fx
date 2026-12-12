@@ -230,8 +230,12 @@ try {
 // promise rejects, with or without a journal. With a journal, the journal
 // never says the turn accepted it, so a durable session runs it next. Each
 // way the host closes steering runs while the turn's tool runs, so the steer
-// waits in the host's queue. The core closes steering itself only as a turn
-// ends with nothing queued, so its close never drops a steer.
+// waits in the host's queue, and so does the core's own exit (`exit`, through
+// `markExited`, which `proc_exit` and a module that throws call). An exit
+// ends the turn first, so its end hands the steer back before the engine
+// fails what still waits with the exit's error. The core closes steering
+// itself only as a turn ends with nothing queued, so its close never drops a
+// steer.
 const queuedSteerText = "QUEUED_STEER_NEVER_SENT";
 
 function memoryJournal() {
@@ -258,6 +262,7 @@ async function queuedSteerThroughClose(close, journaled) {
   let turn;
   let steer;
   let queuedAtClose = null;
+  let stateAfterClose = null;
   const agent = await createFxEngine({
     apiKey: "steering-close-key",
     model: "steering/model",
@@ -275,7 +280,9 @@ async function queuedSteerThroughClose(close, journaled) {
         if (close === "cancel") turn.cancel();
         else if (close === "closeSteering") closingRuntime.closeSteering();
         else if (close === "closeStdin") closingRuntime.closeStdin();
+        else if (close === "exit") closingRuntime.markExited(1);
         else closingRuntime.abort(closeError);
+        stateAfterClose = hostSteeringState();
         return "WORK_DONE";
       },
     }],
@@ -287,7 +294,12 @@ async function queuedSteerThroughClose(close, journaled) {
     const ended = await withTimeout(turn.result.then((value) => value.stopReason, (error) => error), `the turn (${label})`);
     await drain;
     assert.equal(queuedAtClose, 2, `the steer waited in the host's queue as steering closed (${label})`);
-    assert.equal(ended, close === "abort" ? closeError : "cancelled", `how the turn ended (${label})`);
+    assert.equal(stateAfterClose, -1, `steering reads closed at once, before the engine reacts (${label})`);
+    if (close === "exit") {
+      assert.match(String(ended?.message), /fx-core exited with code 1/, `the turn fails with the exit's error (${label})`);
+    } else {
+      assert.equal(ended, close === "abort" ? closeError : "cancelled", `how the turn ended (${label})`);
+    }
     await withTimeout(
       assert.rejects(steer, /the turn ended before it took the steer/, `the steer is handed back (${label})`),
       `the steer's hand-back (${label})`,
@@ -323,7 +335,7 @@ async function queuedSteerThroughClose(close, journaled) {
   }
 }
 
-const closePaths = ["cancel", "closeSteering", "closeStdin", "abort"];
+const closePaths = ["cancel", "closeSteering", "closeStdin", "abort", "exit"];
 for (const journaled of [true, false]) {
   for (const close of closePaths) await queuedSteerThroughClose(close, journaled);
 }
@@ -381,6 +393,73 @@ for (const journaled of [true, false]) {
   for (const close of ["cancel", "closeSteering"]) await withdrawnAfterClose(close, journaled);
 }
 console.log("core steering withdraw after close passed: a steer withdrawn after steering closed, before the turn ended, settled as withdrawn and never reached the model");
+
+// The core takes a steer queued while the tool ran, and exits before the
+// journal stores that it accepted it: here the core's message with
+// `input_accepted` never reaches the engine, and nothing more does. The turn
+// took the steer, so its end hands nothing back; once the turn and the
+// journal end, the steer's wait for its acceptance fails with the exit's
+// error instead of waiting forever.
+{
+  const label = "exit between the take and its acceptance";
+  modelRequests.length = 0;
+  const journal = memoryJournal();
+  const id = "taken-then-exit";
+  let dyingRuntime;
+  let turn;
+  let steer;
+  let acceptDropped = false;
+  let takeSeen = false;
+  const agent = await createFxEngine({
+    apiKey: "steering-close-key",
+    model: "steering/model",
+    fetch,
+    persistence: journal,
+    runtimeFactory: async (options) => {
+      dyingRuntime = await wasmRuntimeFactory(wasm)(options);
+      const setLineHandler = dyingRuntime.setLineHandler.bind(dyingRuntime);
+      dyingRuntime.setLineHandler = (handler) => setLineHandler((message, size) => {
+        if (dyingRuntime.exitCode !== null) return undefined;
+        const events = message.method === "libfx/journal_append" ? message.params?.events ?? [] : [];
+        let handled;
+        if (events.some((event) => event.type === "input_accepted" && event.data?.id === id)) acceptDropped = true;
+        else {
+          handled = handler(message, size);
+          if (message.params?.update?._meta?.fx?.steering?.inputId === id) takeSeen = true;
+        }
+        if (acceptDropped && takeSeen) dyingRuntime.markExited(1);
+        return handled;
+      });
+      return dyingRuntime;
+    },
+    tools: [{
+      name: "work",
+      description: "Work while a steer waits for the next boundary",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        steer = turn.steer(queuedSteerText, id);
+        steer.catch(() => {});
+        return "WORK_DONE";
+      },
+    }],
+  });
+  try {
+    turn = agent.prompt("do the work");
+    const drain = (async () => { try { for await (const _event of turn) {} } catch {} })();
+    const ended = await withTimeout(turn.result.then(() => "ended", (error) => error), `the turn (${label})`);
+    await drain;
+    assert.ok(takeSeen && acceptDropped, `the core took the steer and exited before its acceptance was stored (${label})`);
+    assert.match(String(ended?.message), /fx-core exited with code 1/, `the turn fails with the exit's error (${label})`);
+    await withTimeout(
+      assert.rejects(steer, /fx-core exited with code 1/, `the steer fails with the exit's error (${label})`),
+      `the steer after the exit (${label})`,
+    );
+    assert.ok(!journal.events.some((event) => event.type === "input_accepted" && event.data?.id === id), `the journal never says the turn accepted the steer (${label})`);
+    console.log("core steering exit after a take passed: a steer the core took before it exited, with its acceptance never stored, failed with the exit's error");
+  } finally {
+    await withTimeout(agent.close().catch(() => {}), `close (${label})`);
+  }
+}
 
 // abort() while no prompt runs, then a prompt and a steer at once, before the
 // engine sees the exit: the aborted runtime opens no steering for that

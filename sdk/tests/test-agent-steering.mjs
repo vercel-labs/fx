@@ -187,6 +187,8 @@ const toolServer = createServer((request, response) => {
     else if (body.includes("TWO_STEPS") && !body.includes("first_step")) events = toolCall("first_step", "first");
     else if (body.includes("TWO_STEPS") && !body.includes("second_step")) events = toolCall("second_step", "second");
     else if (body.includes("TWO_STEPS")) events = reply("TWO_STEPS_DONE");
+    else if (body.includes("WITHDRAW_FIRST") && !body.includes("withdraw_step")) events = toolCall("withdraw_step", "hold");
+    else if (body.includes("WITHDRAW_FIRST")) events = reply("WITHDRAW_DONE");
     else if (body.includes("HAND_BACK")) events = toolCall("hold_step", "hold");
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
@@ -275,7 +277,63 @@ try {
       await handBack.close().catch(() => {});
     }
   }
-  console.log(`${backend} steer settlement passed: a steer taken between two tool steps resolved before the second tool, and one waiting at a cancel or close was handed back`);
+  // Withdrawn while the tool runs, before the boundary after it takes the
+  // steer: `withdraw()` says the model never saw it, the steer's promise
+  // resolves `{ id, withdrawn: true }`, and the turn goes on without it. The
+  // withdraw comes at once, before the steer is sent, or one event-loop turn
+  // later, once the steer waits for the core to take it.
+  for (const [journaled, order] of [[false, "at once"], [false, "after the send"], [true, "at once"], [true, "after the send"]]) {
+    const label = `${order}, ${journaled ? "with a journal" : "without a journal"}`;
+    const key = `${journaled ? "journal" : "plain"}-${order === "at once" ? "now" : "later"}`;
+    const id = `steer-withdrawn-${key}`;
+    const text = `WITHDRAWN_BEFORE_TAKE_${key.toUpperCase()}`;
+    const stored = [];
+    let turn;
+    let steered;
+    let withdrawal;
+    const withdrawing = await createFxEngine({
+      ...toolOptions([
+        {
+          name: "hold",
+          async execute() {
+            steered = turn.steer(text, id);
+            steered.catch(() => {});
+            if (order === "after the send") await new Promise((resolveTick) => setImmediate(resolveTick));
+            withdrawal = turn.withdraw(id);
+            withdrawal.catch(() => {});
+            return "HELD";
+          },
+        },
+      ]),
+      ...(journaled
+        ? {
+          persistence: {
+            async load() { return { journal: [] }; },
+            async append({ data }) {
+              stored.push(...JSON.parse(new TextDecoder().decode(data)).events);
+              return { cursor: String(stored.length) };
+            },
+          },
+        }
+        : {}),
+    });
+    try {
+      const firstRequest = toolBodies.length;
+      turn = withdrawing.prompt("WITHDRAW_FIRST please");
+      const events = [];
+      for await (const event of turn) events.push(event);
+      assert.equal((await turn.result).stopReason, "end_turn", `the turn goes on (${label})`);
+      assert.equal(await withdrawal, "withdrawn", `the model never saw the steer (${label})`);
+      assert.deepEqual(await steered, { id, withdrawn: true }, `the steer settles as withdrawn (${label})`);
+      assert.ok(!events.some((event) => event.type === "user_message" && event.id === id), `the steer never joined the turn (${label})`);
+      const bodies = toolBodies.slice(firstRequest);
+      assert.equal(bodies.length, 2, `the tool step and the reply (${label})`);
+      assert.ok(bodies.every((body) => !body.includes(text)), `no request carries the steer (${label})`);
+    } finally {
+      await withdrawing.close().catch(() => {});
+    }
+  }
+  console.log(`${backend} steer settlement passed: a steer taken between two tool steps resolved before the second tool, one waiting at a cancel or close was handed back, and one withdrawn before the take settled as withdrawn`);
 } finally {
   toolServer.closeAllConnections();
   await new Promise((resolveClose) => toolServer.close(resolveClose));
