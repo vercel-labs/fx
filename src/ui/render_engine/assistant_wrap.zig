@@ -386,7 +386,11 @@ fn wrapAssistantTextWithBaseGutter(
             try out.appendSlice(alloc, text[i .. i + unit.byte_len]);
             if (literal_command) zero_width_run_bytes += unit.byte_len;
             i += unit.byte_len;
-            if (!literal_command) word_breaks.takeMarks(out.items, marks_start, i, sgr, hyperlink);
+            // A mark draws no cell, so it opens no link that is only due:
+            // the run's next row takes only the link the row holds, and a
+            // reflow that moves a cell past it opens the due link before
+            // that cell (FXC-4045).
+            if (!literal_command) word_breaks.takeMarks(out.items, marks_start, i, sgr, if (link_due) null else hyperlink);
             continue;
         } else if (literal_command) {
             zero_width_run_bytes = 0;
@@ -3401,5 +3405,64 @@ test "the zero-width characters after a line's last break go with it past a tab"
         const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text, 5, null);
         defer alloc.free(wrapped);
         try std.testing.expect(std.mem.findScalar(u8, wrapped, '\n') != null);
+    }
+}
+
+/// Fails when a row of `wrapped` ends inside a link: each row closes the
+/// links it opens, so no text on the next row joins them.
+fn expectRowsCloseLinks(wrapped: []const u8) !void {
+    var rows = std.mem.splitScalar(u8, wrapped, '\n');
+    while (rows.next()) |row| {
+        var link_open = false;
+        var index: usize = 0;
+        while (index < row.len) {
+            if (row[index] != 0x1b) {
+                index += 1;
+                continue;
+            }
+            const end = display_width.ansiSequenceEnd(row, index);
+            const sequence = row[index..end];
+            // An OSC 8 sequence with an empty target closes the link.
+            if (std.mem.startsWith(u8, sequence, "\x1b]8;")) {
+                const params_end = std.mem.findScalarPos(u8, sequence, 4, ';') orelse sequence.len;
+                const target = std.mem.trimEnd(u8, sequence[@min(params_end + 1, sequence.len)..], "\x1b\\\x07");
+                link_open = target.len > 0;
+            }
+            index = end;
+        }
+        try std.testing.expect(!link_open);
+    }
+}
+
+// From #5687's deep review (FXC-4045, B-1): the marks after a space took the
+// link they came in as the space run's next link, though a mark draws no cell
+// and so opens no link. The link closed before any cell, so its close was
+// left out too, and a reflow at that run opened the next row with the link,
+// over text outside it, and never closed it.
+test "a link of only zero-width characters after a space opens on no row" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\u{301}", "\u{200b}" }) |mark| {
+        const text = try std.mem.concat(alloc, u8, &.{ "aaa \x1b]8;;https://e.x\x1b\\", mark, "\x1b]8;;\x1b\\bbbbbb ccc ddd eee" });
+        defer alloc.free(text);
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
+        const at8 = try wrapTranscriptAssistantTextInterruptible(alloc, text, 8, null);
+        defer alloc.free(at8);
+        try std.testing.expectEqualStrings("  aaa\n  bbbbbb\n  ccc\n  ddd\n  eee", at8);
+        for (1..21) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            errdefer std.debug.print("at {d} columns\n", .{cols});
+            const closed = try wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+            defer alloc.free(closed);
+            const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .open);
+            defer alloc.free(open.bytes);
+            const plain = try wrapAssistantText(alloc, text, cols);
+            defer alloc.free(plain);
+            for ([_][]const u8{ closed, open.bytes, plain }) |wrapped| {
+                errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(wrapped)});
+                try expectRowsCloseLinks(wrapped);
+                // The link draws no cell, so no row opens it.
+                try std.testing.expect(std.mem.find(u8, wrapped, "https://e.x") == null);
+            }
+        }
     }
 }

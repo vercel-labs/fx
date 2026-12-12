@@ -292,6 +292,24 @@ test "markdown quote and list rows hold no zero-width characters that start thei
     };
 }
 
+// From #5687's deep review (FXC-4045, B-1): a link whose text is only a
+// mark, after a space, opened again on the next row over the plain text
+// there, and no row closed it.
+test "markdown rows open no link whose text is only a zero-width character" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "aaa [\u{301}](https://example.com/zw)bbbbbb ccc ddd eee",
+        "aaa [\u{200b}](https://example.com/zw)bbbbbb ccc ddd eee",
+    }) |text| for (8..21) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
+        const rows = try renderRows(alloc, text, cols, .{});
+        defer alloc.free(rows);
+        try std.testing.expect(std.mem.find(u8, rows, "https://example.com/zw") == null);
+        try std.testing.expect(std.mem.find(u8, rows, "bbbbbb") != null);
+    };
+}
+
 test "markdown document rows each close the styles and links they open" {
     const alloc = std.testing.allocator;
     const rows = try renderRows(
