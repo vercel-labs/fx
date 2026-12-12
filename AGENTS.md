@@ -495,7 +495,10 @@ commit before it, smoke-tests them, and caches that commit's binaries, so a
 pull request based on it restores its base binary instead of building it.
 The macOS binaries build on Linux, which gives the same bytes as a build on
 macOS, and a macOS runner of each architecture measures and smoke-tests them.
-Pull requests never save that cache. When the base commit does not build, such
+Pull requests never save that cache. After the saves, the push run deletes
+main's entries of that cache that no job read for 12 hours
+(`scripts/delete_stale_caches.py`); a pull request whose base entry is gone
+builds its base instead. When the base commit does not build, such
 as on a broken `main`, the check warns and reports no delta instead of failing.
 
 Each platform check is informational. An increase of at least 52,429 bytes

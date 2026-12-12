@@ -194,6 +194,35 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Each push to main saves one entry per target, so after the saves this job
+  # deletes main's entries for those targets that no job read for 12 hours
+  # (MAX_AGE in scripts/delete_stale_caches.py), and never the commit just
+  # saved. Pull requests read almost every entry they read within an hour, and
+  # one that misses builds its base instead. The size checks do not wait for
+  # this job, and a failed API call only warns.
+  prune-base-cache:
+    name: Delete old binary-size cache entries
+    needs: compare
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete entries no job read for 12 hours
+        run: |
+          for target in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
+            python3 -m scripts.delete_stale_caches \
+              --prefix "binary-size-base-v1-$target-zig-" \
+              --keep-suffix="-$HEAD_SHA"
+          done
+
   # The macOS binaries come from the Linux build above: a Linux cross build
   # with these flags gives the same bytes as a build on macOS. A macOS runner
   # of the target's architecture measures them with the macOS tools and runs
