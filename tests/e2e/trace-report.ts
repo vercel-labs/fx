@@ -105,39 +105,41 @@ export async function waitForNewTraceReport(
   throw new Error(`no finished fx-trace-*.jsonl file appeared in ${dir}`);
 }
 
-/** What `runTrace` needs of a terminal session (`TmuxSession`): a way to type, and the whole scrollback. */
+/** What `runTrace` needs of a terminal session (`TmuxSession`): a way to type, and a wait on the whole scrollback. */
 export type TraceSession = {
   sendText(text: string): Promise<unknown>;
-  captureFullScrollback(): Promise<string>;
   waitForStableScrollback(predicate: (scrollback: string) => boolean, timeoutMs?: number): Promise<string>;
 };
 
 /**
- * The notices that end a `/trace` job, one for each job, with the spaces left out, so a notice that wraps at the
- * pane's edge still counts (`src/core/app/app_commands.zig` collectTraceFacts). "Clipboard copy failed. Trace saved
- * at" holds "Trace saved at".
+ * The notes that end a `/trace` job, with the spaces left out, so a note that wraps still counts
+ * (`src/core/app/app_commands.zig` collectTraceFacts). "Clipboard copy failed. Trace saved at" holds "Trace saved at".
+ * fx shows them in the status line, one at a time, and each goes after a few seconds (`src/core/output/status_note.zig`).
  */
 const TRACE_END_NOTICES = ["Tracecopiedtoclipboard.", "Tracesavedat", "Couldnotcreatetrace.", "Failedtobuildtrace."];
 
-/** How many `/trace` jobs `scrollback` shows as ended. */
+/** How long a note that ends a `/trace` can show, with a margin: a failure shows longest (`status_note.error_show_ms`). */
+const TRACE_END_NOTE_GONE_MS = 12_000;
+
+/** How many `/trace` end notes `scrollback` shows. */
 export function traceEndNoticeCount(scrollback: string): number {
   const text = scrollback.replace(/\s+/g, "");
   return TRACE_END_NOTICES.reduce((count, notice) => count + text.split(notice).length - 1, 0);
 }
 
 /**
- * Sends `/trace`, runs `onSent`, such as a wait for its file, then waits until that `/trace` is done: the count of
- * ended notices grew.
+ * Waits until no earlier `/trace` end note shows, sends `/trace`, runs `onSent`, such as a wait for its file, then
+ * waits until that `/trace` is done: its end note shows.
  *
- * A `/trace` is done when its notice shows, not when its file appears: the job names the file, then copies it to
- * the clipboard (osascript on macOS), and fx refuses another `/trace` until the tick has shown the job's notice
+ * A `/trace` is done when its note shows, not when its file appears: the job names the file, then copies it to
+ * the clipboard (osascript on macOS), and fx refuses another `/trace` until the tick has shown the job's note
  * ("/trace is still running. Wait for it to finish.").
  */
 async function sendTraceAndWaitForNotice(session: TraceSession, timeoutMs: number, onSent?: () => Promise<void>): Promise<void> {
-  const before = traceEndNoticeCount(await session.captureFullScrollback());
+  await session.waitForStableScrollback((scrollback) => traceEndNoticeCount(scrollback) === 0, TRACE_END_NOTE_GONE_MS);
   await session.sendText("/trace");
   if (onSent) await onSent();
-  await session.waitForStableScrollback((scrollback) => traceEndNoticeCount(scrollback) > before, timeoutMs);
+  await session.waitForStableScrollback((scrollback) => traceEndNoticeCount(scrollback) > 0, timeoutMs);
 }
 
 /**

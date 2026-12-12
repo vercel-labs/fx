@@ -71,6 +71,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
+const status_note = @import("../output/status_note.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
 else
@@ -94,9 +95,10 @@ else
 
 const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
 
+/// Shows how `/trace` went in the status line, where "Preparing trace…" showed while it ran, so the flow starts
+/// and ends in one place.
 fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
-    try app.writeDomainNotice(.{ .topic = "", .tone = tone, .body = body }, true);
-    app.shell.render_requests.request(.transcript);
+    try status_note.showOn(app, .{ .topic = "trace", .tone = tone, .body = body });
 }
 
 /// Where a finished `/trace` job left the trace, as its notice says it.
@@ -305,11 +307,11 @@ fn handleWorkspaceCommand(app: anytype, rest: []const u8) !void {
     };
 
     if (!tryBeginWorkspaceMutation(app)) {
-        try app.writeDomainNotice(.{
+        try status_note.showOn(app, .{
             .topic = "workspace",
             .tone = .neutral,
             .body = "Workspace changes are unavailable until the active and queued work finishes.",
-        }, true);
+        });
         return;
     }
     defer agents.screenAgentOf(app).worker.releaseTurnStartHold();
@@ -541,11 +543,11 @@ pub fn Handlers(comptime App: type) type {
                 break :blk app.urlOpener().open(app.alloc, feedback_runtime.url) catch false;
             } else false;
             if (opened) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "",
                     .tone = .neutral,
                     .body = "Opened https://fx.sh/feedback.",
-                }, true);
+                });
                 return;
             }
             try app.writeDomainNotice(.{
@@ -578,6 +580,7 @@ pub fn Handlers(comptime App: type) type {
                 try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
+            if (comptime @hasField(App, "status_note")) app.status_note.clear();
             app.shell.render_requests.request(.footer);
         }
 
@@ -1857,11 +1860,11 @@ pub fn Handlers(comptime App: type) type {
             var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
             if (replies.len == 0) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .neutral,
                     .body = "No assistant reply to copy.",
-                }, true);
+                });
                 return;
             }
             const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
@@ -1874,26 +1877,26 @@ pub fn Handlers(comptime App: type) type {
                         break :blk copyReply(app, candidate.text);
                     }
                 }
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .@"error",
                     .body = "Copy target not found. Type /copy followed by a space to see targets.",
-                }, true);
+                });
                 return;
             };
             if (!copied) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .@"error",
                     .body = "Failed to copy to clipboard.",
-                }, true);
+                });
                 return;
             }
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "clipboard",
                 .tone = .neutral,
                 .body = "Copied to clipboard.",
-            }, true);
+            });
         }
 
         fn commandSubmitFeedback(ctx: *anyopaque) !void {
@@ -2313,7 +2316,7 @@ test "workspace list reports refresh rejection without replacing access" {
             return false;
         }
 
-        noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.last_tone = notice.tone;
             try self.transcript.appendSlice(self.alloc, notice.body);
         }
@@ -3227,7 +3230,7 @@ const ClipboardCommandFakeApp = struct {
         if (self.copied_text) |text| self.alloc.free(text);
     }
 
-    noinline fn writeDomainNotice(
+    pub noinline fn writeDomainNotice(
         self: *ClipboardCommandFakeApp,
         notice: types.SemanticNotice,
         _: bool,

@@ -298,6 +298,15 @@ fn buildPendingCardProjection(
 }
 
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+/// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
+/// shows there whichever kind it is.
+fn statusNoteText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "status_note")) return "";
+    const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
+    return app.status_note.textBefore(io_mod.milliTimestamp(), mcp_said_ms);
+}
+
 fn hookStatusText(app: anytype) []const u8 {
     const App = @TypeOf(app.*);
     if (comptime @hasField(App, "hook_job")) {
@@ -1216,6 +1225,8 @@ pub fn Runtime(comptime App: type) type {
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
+                .status_note = statusNoteText(app),
+                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text

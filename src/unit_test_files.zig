@@ -340,6 +340,7 @@ test {
     _ = @import("core/input/recent_files.zig");
     _ = @import("core/input/registered_entities.zig");
     _ = @import("core/input/runtime.zig");
+    _ = @import("core/input/suffix_shape.zig");
     _ = @import("core/input/text_boundaries.zig");
     _ = @import("core/input/text_scalar.zig");
     _ = @import("core/input/vertical_navigation.zig");
@@ -418,6 +419,7 @@ test {
     _ = @import("core/output/full_transcript_page.zig");
     _ = @import("core/output/output_contracts.zig");
     _ = @import("core/output/session_list_text.zig");
+    _ = @import("core/output/status_note.zig");
     _ = @import("core/output/transcript_presentation.zig");
     _ = @import("core/output/transcript_release.zig");
     _ = @import("core/output/turn_clock.zig");

@@ -29,11 +29,11 @@ pub fn Runtime(comptime App: type) type {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             reader.begin(io_mod.milliTimestamp(), image_attachments.max_source_image_bytes) catch {
                 debug_trace.logf("clipboard", "clipboard request skipped reason=request_pending", .{});
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .neutral,
                     .body = "still waiting for the clipboard image from the terminal",
-                }, true);
+                });
                 return;
             };
             app.terminal_input_runtime.pending_clipboard_read = .ctrl_v_image;
@@ -43,7 +43,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("clipboard", "clipboard request write failed err={s}", .{@errorName(err)});
                 const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
                 defer app.alloc.free(line);
-                try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
+                try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
                 return;
             };
             debug_trace.logf("clipboard", "clipboard image requested from terminal", .{});
@@ -91,11 +91,11 @@ pub fn Runtime(comptime App: type) type {
                     "clipboard image dropped bytes={d} reason=key_field_takes_keys",
                     .{outcome.image.items.len},
                 );
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .neutral,
                     .body = input_paste_runtime.key_field_image_notice,
-                }, true);
+                });
                 return;
             }
             // A menu or the model picker may have taken the composer while the
@@ -106,11 +106,11 @@ pub fn Runtime(comptime App: type) type {
                     "clipboard image dropped bytes={d} reason=menu_borrows_composer",
                     .{outcome.image.items.len},
                 );
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .neutral,
                     .body = "image not attached while the model picker is open; paste again",
-                }, true);
+                });
                 return;
             }
             try image_commands.Commands(App).attachTerminalClipboardOutcome(app, outcome);
@@ -157,40 +157,40 @@ pub fn Runtime(comptime App: type) type {
                     app_input_runtime.Runtime(App).syncCatalogMenus(app, agent);
                     app_input_runtime.Runtime(App).settleModelPickerDraft(app);
                 },
-                .no_text => try app.writeDomainNotice(.{
+                .no_text => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .neutral,
                     .body = "clipboard is empty",
-                }, true),
+                }),
                 .denied => try disablePasteEventsAfterDenial(app),
                 .too_large => try reportTextTooLarge(app, kept),
                 .busy => try writeClipboardBusyNotice(app),
-                .timed_out => try app.writeDomainNotice(.{
+                .timed_out => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .@"error",
                     .body = "terminal didn't send the clipboard text; paste again",
-                }, true),
-                .malformed => try app.writeDomainNotice(.{
+                }),
+                .malformed => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .@"error",
                     .body = "terminal sent unreadable clipboard text; paste again",
-                }, true),
-                .unsupported => try app.writeDomainNotice(.{
+                }),
+                .unsupported => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .@"error",
                     .body = "this terminal can't send clipboard text",
-                }, true),
+                }),
             }
         }
 
         fn reportTextTooLarge(app: *App, kept: @FieldType(@TypeOf(app.terminal_input_runtime.pending_clipboard_read), "paste_event_text")) !void {
             if (kept.owner == .auth_code or kept.owner == .auth_picker) {
                 app.shell.render_requests.request(.footer);
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "auth",
                     .tone = .@"error",
                     .body = input_paste_runtime.secretTooLongNotice(kept.owner),
-                }, true);
+                });
                 return;
             }
             const scalar_owner: text_scalar.Owner = switch (kept.owner) {
@@ -218,16 +218,16 @@ pub fn Runtime(comptime App: type) type {
 
                 switch (outcome) {
                     .busy => try writeClipboardBusyNotice(app),
-                    .timed_out => try app.writeDomainNotice(.{
+                    .timed_out => try status_note.showOn(app, .{
                         .topic = "input",
                         .tone = .@"error",
                         .body = "terminal didn't send the clipboard paste; paste again",
-                    }, true),
-                    .malformed => try app.writeDomainNotice(.{
+                    }),
+                    .malformed => try status_note.showOn(app, .{
                         .topic = "input",
                         .tone = .@"error",
                         .body = "terminal sent an unreadable clipboard paste; paste again",
-                    }, true),
+                    }),
                     .paste_event => |*event| {
                         app.terminal_input_runtime.paste_events_seen = true;
                         try startPasteEventRead(app, event, now_ms);
@@ -269,11 +269,11 @@ pub fn Runtime(comptime App: type) type {
                     "paste event skipped mimes_bytes={d} reason={s}",
                     .{ event.mimes.items.len, if (empty) "empty_mime_list" else "unsupported_mime" },
                 );
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .neutral,
                     .body = if (empty) "clipboard is empty" else "the clipboard holds nothing fx can paste",
-                }, true);
+                });
                 return;
             };
 
@@ -315,26 +315,26 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("clipboard", "paste event read write failed err={s}", .{@errorName(err)});
                 const line = try app.alloc.print("failed to read clipboard paste: {s}; paste again", .{@errorName(err)});
                 defer app.alloc.free(line);
-                try app.writeDomainNotice(.{ .topic = "input", .tone = .@"error", .body = line }, true);
+                try status_note.showOn(app, .{ .topic = "input", .tone = .@"error", .body = line });
                 return;
             };
         }
 
         fn dropPasteEvent(app: *App, reason: []const u8) !void {
             debug_trace.logf("clipboard", "paste event dropped reason={s}", .{reason});
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
                 .body = input_paste_runtime.no_text_notice,
-            }, true);
+            });
         }
 
         fn writeClipboardBusyNotice(app: *App) !void {
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .@"error",
                 .body = image_commands.terminal_clipboard_busy_notice,
-            }, true);
+            });
         }
 
         fn disablePasteEventsAfterDenial(app: *App) !void {
@@ -344,11 +344,11 @@ pub fn Runtime(comptime App: type) type {
                 disable_failed = true;
                 debug_trace.logf("clipboard", "paste_events_disable_failed err={s}", .{@errorName(err)});
             };
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .@"error",
                 .body = paste_event_denied_notice,
-            }, true);
+            });
             if (disable_failed) {
                 try app.writeDomainNotice(.{
                     .topic = "input",
@@ -372,6 +372,7 @@ const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("../shared/types.zig");
 const TestUiInput = @import("../../ui/input/runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 const ClipboardTestFakeApp = struct {
     pub const input_byte_limit: usize = 4096;

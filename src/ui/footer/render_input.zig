@@ -570,6 +570,11 @@ pub const RenderContext = struct {
     hook_status: []const u8 = "",
     /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
     trace_status: []const u8 = "",
+    /// A short note that goes away by itself, such as "Copied to clipboard." (`status_note.zig`), shown with the
+    /// other statuses.
+    status_note: []const u8 = "",
+    /// Whether the note says something failed, so it shows in the warning style.
+    status_note_warns: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the

@@ -38,6 +38,7 @@ const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const types = @import("../shared/types.zig");
 const wait = @import("../wait/wait.zig");
+const status_note = @import("../output/status_note.zig");
 
 fn oauthAuthEnabled(comptime App: type) bool {
     return runtime_profile.allows(App, .native_auth) or
@@ -1059,11 +1060,11 @@ pub fn Runtime(comptime App: type) type {
             // flight; it reads the new credential when it continues.
             const turn_busy = agent.stream.active and !requestWaitsForSignIn(app, agent);
             if (!auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) return false;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "provider",
                 .tone = .neutral,
                 .body = provider_busy_message,
-            }, true);
+            });
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -1651,11 +1652,11 @@ pub fn Runtime(comptime App: type) type {
             switch (app.auth.beginApiKeySave(app.alloc, keySaveTicket(app, agent, view.api_key_target))) {
                 .started => app.shell.render_requests.request(.footer),
                 .empty => {},
-                .busy => try app.writeDomainNotice(.{
+                .busy => try status_note.showOn(app, .{
                     .topic = "auth",
                     .tone = .warning,
                     .body = "Still saving the previous API key. Nothing was stored for this one; try again in a moment.",
-                }, true),
+                }),
             }
         }
 
@@ -2359,19 +2360,19 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 },
                 .source_choice => if (pendingPromptBlocksPreparation(app, agent)) {
-                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = credential_busy_message }, true);
+                    try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                     return true;
                 },
                 .api_key_save => {
                     if (pendingPromptBlocksPreparation(app, agent)) {
-                        try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = credential_busy_message }, true);
+                        try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                         return true;
                     }
                     // The prompt may wait for this key, as for a sign-in.
                     if (promptAwaitsSignIn(agent)) return false;
                 },
                 .team_choice => if (pendingPromptBlocksPreparation(app, agent)) {
-                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = provider_busy_message }, true);
+                    try status_note.showOn(app, .{ .topic = "provider", .tone = .neutral, .body = provider_busy_message });
                     return true;
                 },
             }
@@ -2435,11 +2436,11 @@ pub fn Runtime(comptime App: type) type {
         fn rejectPendingPreparation(app: *App) !bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationPending")) return false;
             if (!app.auth.providerPreparationPending()) return false;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "provider",
                 .tone = .neutral,
                 .body = "Provider preparation is still in progress. ctrl+c cancels.",
-            }, true);
+            });
             return true;
         }
 
@@ -2449,11 +2450,11 @@ pub fn Runtime(comptime App: type) type {
         fn rejectFinishingSignInRefresh(app: *App) !bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "signInRefreshFinishing")) return false;
             if (!app.auth.signInRefreshFinishing()) return false;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "auth",
                 .tone = .neutral,
                 .body = "A sign-in refresh is still finishing. Try again in a moment.",
-            }, true);
+            });
             return true;
         }
 
@@ -4175,7 +4176,7 @@ const BusySignInApp = struct {
         prompt_agent.submission.retry_after_auth = false;
     }
 
-    fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
         self.notice_count += 1;
     }
 
@@ -5046,7 +5047,7 @@ const TestApp = struct {
         try self.transcript.appendSlice(self.alloc, text);
     }
 
-    fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
         self.notice_write_count += 1;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
@@ -6804,7 +6805,7 @@ test "gemini API key save switches to Google and persists preference despite dam
             self.transcript.deinit(self.alloc);
         }
 
-        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             try self.transcript.appendSlice(self.alloc, notice.body);
             try self.transcript.append(self.alloc, '\n');
         }
@@ -6983,7 +6984,7 @@ const ConfiguredSwitchApp = struct {
         self.transcript.deinit(self.alloc);
     }
 
-    fn writeDomainNotice(self: *ConfiguredSwitchApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *ConfiguredSwitchApp, notice: types.SemanticNotice, _: bool) !void {
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
     }

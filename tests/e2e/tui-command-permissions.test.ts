@@ -3471,9 +3471,13 @@ describe("effect-aware command permissions", () => {
       expect(report.one("transcript").emitted).toBe(entries.length);
       expect(entries.some((entry) => entry.kind === "assistant" && String(entry.text).includes("TRACE_RENDER_DONE"))).toBe(true);
       if (process.platform !== "darwin") {
-        // The notice names the file, however the pane wraps it.
-        const screen = (await activeSession.captureFullScrollback()).replace(/\s+/g, "");
-        expect(screen).toContain(`Tracesavedat${reportPath}.`);
+        // The status line names the file, cut with "…" where the row ends; the transcript never holds the note.
+        const rows = (await activeSession.capturePane()).trimEnd().split("\n");
+        const statusLine = rows.at(-1) ?? "";
+        const shown = statusLine.slice(statusLine.indexOf("Trace saved at")).trimEnd().replace(/…$/, "");
+        expect(shown.length).toBeGreaterThan("Trace saved at /".length);
+        expect(`Trace saved at ${reportPath}. Review and redact it before sharing.`.startsWith(shown)).toBe(true);
+        expect(rows.slice(0, -1).join("\n")).not.toContain("Trace saved at");
       }
       expect(existsSync(join(root.home, ".fx", "logs", "trace.log"))).toBe(false);
       expect(statSync(reportPath).mode & 0o077).toBe(0);

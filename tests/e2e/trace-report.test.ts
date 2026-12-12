@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runFailingTrace, runTrace, type TraceSession, traceEndNoticeCount } from "./trace-report";
 
-// What `src/core/app/app_commands.zig` writes when a `/trace` job ends, one shape for each way it ends.
+// What `src/core/app/app_commands.zig` shows in the status line when a `/trace` job ends, one shape for each way it
+// ends. The note goes after a few seconds (`src/core/output/status_note.zig`).
 const REDACT = "Review and redact it before sharing.";
 const COPIED = `Trace copied to clipboard. ${REDACT}`;
 const COPY_FAILED = (path: string) => `Clipboard copy failed. Trace saved at ${path}. ${REDACT}`;
@@ -72,6 +73,11 @@ class FakeTraceSession implements TraceSession {
 
   show(line: string): void {
     this.scrollback += `\n${line}`;
+  }
+
+  /** Takes `line` away, as a status note goes when its time is up. */
+  hide(line: string): void {
+    this.scrollback = this.scrollback.replace(`\n${line}`, "");
   }
 
   async waitForStableScrollback(predicate: (scrollback: string) => boolean, timeoutMs = 15_000): Promise<string> {
@@ -160,7 +166,7 @@ describe("traceEndNoticeCount", () => {
 });
 
 describe("runTrace", () => {
-  test("with an earlier notice in the scrollback, returns only after the new notice that follows the file", async () => {
+  test("with an earlier note showing, sends only once it goes, and returns only after the new note that follows the file", async () => {
     const dir = traceFolder();
     const earlier = writeTrace(dir, "fx-trace-2026-01-01-000000-aaaaaaaaaaaa.jsonl");
     let written = "";
@@ -169,7 +175,12 @@ describe("runTrace", () => {
     });
 
     const run = runTrace(session, dir, 5_000);
-    // The file is whole and the wait for the notice has begun; the earlier notice is not this one.
+    // The earlier note still shows, so the helper has not sent yet: a new note would take its place unseen.
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    expect(session.sent).toEqual([]);
+
+    session.hide(SAVED(earlier));
+    // The file is whole and the wait for the note has begun.
     expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
     expect(written).not.toBe("");
 
@@ -178,15 +189,18 @@ describe("runTrace", () => {
     const report = await run;
     expect(report.path).toBe(written);
     expect(session.sent).toEqual(["/trace"]);
-    expect(traceEndNoticeCount(session.scrollback)).toBe(2);
+    expect(traceEndNoticeCount(session.scrollback)).toBe(1);
   });
 });
 
 describe("runFailingTrace", () => {
-  test("does not take the notice that a /trace is still running, and returns on Failed to build trace.", async () => {
+  test("does not take the note that a /trace is still running, and returns on Failed to build trace.", async () => {
     const session = new FakeTraceSession(`> /trace\n${SAVED("/tmp/fx-trace-a.jsonl")}`);
 
     const run = runFailingTrace(session, 5_000);
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    expect(session.sent).toEqual([]);
+    session.hide(SAVED("/tmp/fx-trace-a.jsonl"));
     expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
     session.show(STILL_RUNNING);
     expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);

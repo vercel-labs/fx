@@ -21,6 +21,7 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const submission_state = @import("../session/submission_state.zig");
 const composer_menu = @import("composer_menu.zig");
 const wait = @import("../wait/wait.zig");
+const status_note = @import("../output/status_note.zig");
 pub const PendingPhase = submission_state.PendingPhase;
 const PendingPhaseError = submission_state.PendingPhaseError;
 pub const PendingPromptDraft = submission_state.PendingPromptDraft;
@@ -1426,11 +1427,11 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// notice rather than vanishing. Only `/sandbox setup` calls this.
         pub fn submitUserPrompt(app: *App, text: []const u8) !void {
             if (app.subagentOnScreen()) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "subagent",
                     .tone = .neutral,
                     .body = "This command works on main's screen. Go back to main to run it.",
-                }, true);
+                });
                 return;
             }
             switch (try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{})) {
