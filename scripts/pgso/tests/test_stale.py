@@ -472,6 +472,33 @@ class FindNightProfileTests(unittest.TestCase):
             stale.find_night_profile("o/r", "aarch64-linux", api),
         )
 
+    def nights(self, conclusions: dict[int, dict[str, str]]):
+        def answer(path: str, key: str | None = None) -> object:
+            if "/workflows/" in path:
+                return {"workflow_runs": [{"id": run, "head_sha": f"{run}" * 4} for run in conclusions]}
+            run = int(path.split("/runs/")[1].split("/")[0])
+            if "/jobs" in path:
+                return {"jobs": [{"name": stale.TARGETS[target].aggregate_job, "conclusion": conclusion}
+                                 for target, conclusion in conclusions[run].items()]}
+            # Every night left candidate artifacts for both targets, as a
+            # night whose qualification failed or was skipped late can.
+            return {"artifacts": [
+                {"name": f"{check.artifact_prefix}{run}-attempt-1", "expired": False, "created_at": "2026-12-11T09:00:00Z"}
+                for check in stale.TARGETS.values()
+            ]}
+
+        return answer
+
+    def test_a_night_counts_only_for_a_target_whose_own_aggregate_passed(self) -> None:
+        # The Dec 11 night: Linux passed, the macOS aggregate was skipped.
+        api = self.nights({2: {"aarch64-linux": "success", "aarch64-macos": "skipped"}, 1: {"aarch64-linux": "success", "aarch64-macos": "success"}})
+        self.assertEqual(2, stale.find_night_profile("o/r", "aarch64-linux", api)["run_id"])
+        self.assertEqual({"run_id": 1, "head_sha": "1111", "artifact": "pgso-candidate-1-attempt-1"}, stale.find_night_profile("o/r", "aarch64-macos", api))
+        # And the other way round.
+        api = self.nights({2: {"aarch64-linux": "failure", "aarch64-macos": "success"}, 1: {"aarch64-linux": "success", "aarch64-macos": "success"}})
+        self.assertEqual(1, stale.find_night_profile("o/r", "aarch64-linux", api)["run_id"])
+        self.assertEqual(2, stale.find_night_profile("o/r", "aarch64-macos", api)["run_id"])
+
     def test_no_qualified_night_is_an_error(self) -> None:
         with self.assertRaisesRegex(PgsoError, "no qualified nightly profile"):
             stale.find_night_profile("o/r", "aarch64-linux", self.api({1: "failure"}, {}))
@@ -570,6 +597,128 @@ class AlreadyCheckedTests(unittest.TestCase):
             for command, call in calls.items():
                 self.assertIn(f"--target {target}", call, (target, command))
 
+
+
+WORKFLOWS = PGSO.parents[1] / ".github" / "workflows"
+
+
+def triggers(text: str) -> dict[str, list[str]]:
+    """The events under `on:`, each with its `paths:` entries."""
+    block = re.search(r"^on:\n((?:  .*\n|\n)+)", text, re.MULTILINE).group(1)
+    events: dict[str, list[str]] = {}
+    for line in block.splitlines():
+        if event := re.fullmatch(r"  ([a-z_]+):.*", line):
+            events[event.group(1)] = []
+            current = event.group(1)
+        elif path := re.fullmatch(r"      - (.+)", line):
+            events[current].append(path.group(1).strip('"'))
+    return events
+
+
+def permissions(text: str) -> dict[str, dict[str, str]]:
+    """Each `permissions:` block, under the workflow (`""`) or its job id."""
+    found: dict[str, dict[str, str]] = {}
+    job, in_jobs = "", False
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line == "jobs:":
+            in_jobs = True
+        elif in_jobs and (name := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)):
+            job = name.group(1)
+        if block := re.fullmatch(r"( *)permissions:(.*)", line):
+            indent, inline = len(block.group(1)), block.group(2).strip()
+            entries = {"": inline} if inline else {}
+            for entry in lines[index + 1:]:
+                if not entry.startswith(" " * (indent + 2)):
+                    break
+                key, _, value = entry.strip().partition(":")
+                entries[key] = value.strip()
+            found["" if indent == 0 else job] = entries
+    return found
+
+
+class StaleWorkflowRulesTests(unittest.TestCase):
+    def test_macos_runs_on_a_schedule_or_a_dispatch_never_a_pull_request(self) -> None:
+        # macOS runners are scarce, and the Linux check already covers pull requests.
+        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
+        self.assertEqual({"schedule": [], "workflow_dispatch": []}, triggers(text))
+
+    def test_linux_runs_on_pull_requests_only_for_the_pgso_paths(self) -> None:
+        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            {
+                "schedule": [],
+                "pull_request": ["scripts/pgso/**", "build.zig", ".github/workflows/pgso-stale-linux-arm64.yml"],
+                "workflow_dispatch": [],
+            },
+            triggers(text),
+        )
+
+    def test_only_the_report_job_may_write_and_only_issues(self) -> None:
+        for check in stale.TARGETS.values():
+            text = (WORKFLOWS / check.workflow).read_text(encoding="utf-8")
+            self.assertEqual(
+                {"": {"actions": "read", "contents": "read"}, "report": {"contents": "read", "issues": "write"}},
+                permissions(text),
+                check.workflow,
+            )
+
+    def test_the_rule_readers_see_a_planted_fault(self) -> None:
+        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
+        planted = text.replace("on:\n  schedule:\n", "on:\n  pull_request:\n  schedule:\n", 1)
+        self.assertIn("pull_request", triggers(planted))
+        planted = text.replace("permissions:\n  actions: read\n  contents: read\n", "permissions:\n  actions: read\n  contents: write\n", 1)
+        self.assertEqual("write", permissions(planted)[""]["contents"])
+        planted = text.replace("    runs-on: macos-15\n", "    runs-on: macos-15\n    permissions: write-all\n", 1)
+        self.assertEqual({"": "write-all"}, permissions(planted)["stale-candidate"])
+
+
+class NightlyNameTests(unittest.TestCase):
+    # The job that calls each target's PGSO workflow in the release dry run.
+    PGSO_WORKFLOWS = {"aarch64-linux": "pgso-linux-arm64.yml", "aarch64-macos": "pgso-macos-arm64.yml"}
+
+    def caller_job(self, workflow: str) -> str:
+        job = ""
+        for line in (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8").splitlines():
+            if name := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line):
+                job = name.group(1)
+            elif line.strip() == f"uses: ./.github/workflows/{workflow}":
+                return job
+        self.fail(f"{stale.NIGHTLY_WORKFLOW} does not call {workflow}")
+
+    def test_each_target_reads_the_aggregate_job_and_artifact_its_nightly_writes(self) -> None:
+        self.assertEqual(set(self.PGSO_WORKFLOWS), set(stale.TARGETS))
+        for target, workflow in self.PGSO_WORKFLOWS.items():
+            text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+            aggregate = re.search(r"^  aggregate:\n    name: (.+)\n", text, re.MULTILINE).group(1)
+            self.assertEqual(f"{self.caller_job(workflow)} / {aggregate}", stale.TARGETS[target].aggregate_job, target)
+            self.assertIn(f"name: {stale.TARGETS[target].artifact_prefix}${{{{ github.sha }}}}-attempt-", text, target)
+
+    def test_the_issue_titles_are_the_ones_people_watch(self) -> None:
+        self.assertEqual("Stale-profile PGSO check failed", stale.TARGETS["aarch64-linux"].issue_title)
+        self.assertEqual("Stale-profile PGSO check failed on macOS arm64", stale.TARGETS["aarch64-macos"].issue_title)
+
+
+class CommandTargetTests(unittest.TestCase):
+    def run_main(self, argv: list[str], name: str, answer: object):
+        with mock.patch.object(stale, name, return_value=answer) as called, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, stale.main(argv))
+        return called, out.getvalue()
+
+    def test_already_checked_asks_about_the_target_it_is_given(self) -> None:
+        argv = ["already-checked", "--repo", "o/r", "--sha", "a" * 40, "--run-id", "5"]
+        called, out = self.run_main(argv + ["--target", "aarch64-macos"], "already_checked", True)
+        called.assert_called_once_with("o/r", "a" * 40, 5, "aarch64-macos")
+        self.assertEqual("true\n", out)
+        called, _ = self.run_main(argv, "already_checked", False)
+        called.assert_called_once_with("o/r", "a" * 40, 5, "aarch64-linux")
+
+    def test_report_reports_on_the_target_it_is_given(self) -> None:
+        argv = ["report", "--repo", "o/r", "--result", "failure", "--run-url", "u", "--commit", "c"]
+        called, _ = self.run_main(argv + ["--target", "aarch64-macos"], "report", "opened an issue")
+        called.assert_called_once_with("failure", repo="o/r", run_url="u", commit="c", target="aarch64-macos")
+        called, _ = self.run_main(argv, "report", "opened an issue")
+        called.assert_called_once_with("failure", repo="o/r", run_url="u", commit="c", target="aarch64-linux")
 
 class GhApiTests(unittest.TestCase):
     def test_every_page_of_a_listing_is_joined(self) -> None:
