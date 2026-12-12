@@ -47,7 +47,6 @@ const WordBreaks = struct {
         defer self.drawn_after_last = false;
         if (self.last) |*last| {
             if (!self.drawn_after_last and onlyEscapes(out[last.end..word_break.start])) {
-                last.has_marks = last.has_marks or word_break.has_marks;
                 last.end = word_break.end;
                 last.source_end = word_break.source_end;
                 last.next_sgr = word_break.next_sgr;
@@ -265,8 +264,15 @@ fn wrapAssistantTextWithBaseGutter(
             if (infeasibleMarkerEnd(text, i, base_gutter, cols)) |marker_end| {
                 i = marker_end;
                 // The row draws no marker, so its text starts the row, and
-                // the blanks that start it make no row (FXC-3993).
-                if (col == base_gutter + 1) drop_blank = lineStartBlankDrop(text, i, null, col, cols, content_cols, replace_wide_runes_at_one_content_col);
+                // the blanks that start it make no row (FXC-3993). When the
+                // text there finds none, as for a tab that the row holds
+                // before a mark, the blanks that the line's start found
+                // still go, so the mark draws on no blank cell and starts
+                // no row.
+                if (col == base_gutter + 1) {
+                    const marker_drop = lineStartBlankDrop(text, i, null, col, cols, content_cols, replace_wide_runes_at_one_content_col);
+                    if (marker_drop.until > marker_drop.from) drop_blank = marker_drop;
+                }
                 continue;
             }
         }
@@ -3102,6 +3108,16 @@ test "a line whose marker does not fit makes no row of only the zero-width chara
     for ([_]MarksCase{
         .{ .text = "\x1b[2m[1] \x1b[22m\u{200b}  abc", .cols = 4, .want = "  ab\n  c" },
         .{ .text = "\x1b[2m  \x1b[22m\u{301}  abc", .cols = 4, .want = "  ab\n  c" },
+        // From #5687's ship gate: the blanks found again after the marker
+        // were none, since the tab fits the row, and they took the place of
+        // the tab and the mark that the line's start found, so the mark drew
+        // on the tab's blank cells or started a row.
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{301}abc", .cols = 1, .want = "a\nb\nc" },
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{301}abc", .cols = 2, .want = " a\n b\n c" },
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{301}abc", .cols = 3, .want = "  a\n  b\n  c" },
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{301}abc", .cols = 4, .want = "  ab\n  c" },
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{301}abc", .cols = 5, .want = "  abc" },
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{301}abc", .cols = 6, .want = "  abc" },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         try expectMarksCase(case);
