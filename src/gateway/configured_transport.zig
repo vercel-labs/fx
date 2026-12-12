@@ -52,8 +52,9 @@ pub const Headers = struct {
 
     /// Fails with `MissingConfiguredProviderHeader` when a header's variable
     /// is unset or empty, and with `InvalidConfiguredProviderHeader` when its
-    /// value could not travel in a header.
-    pub fn resolve(alloc: Allocator, definition: *const definitions.Definition, extra: []const ExtraHeader) !Headers {
+    /// value could not travel in a header. The session ID is borrowed for
+    /// the request. Model list requests pass null.
+    pub fn resolve(alloc: Allocator, definition: *const definitions.Definition, extra: []const ExtraHeader, session_id: ?[]const u8) !Headers {
         const list = try alloc.alloc(std.http.Header, definition.headers.len + extra.len + 1);
         var headers: Headers = .{ .list = list[0..0], .storage = list };
         errdefer headers.deinit(alloc);
@@ -90,6 +91,11 @@ pub const Headers = struct {
         if (definition.protocol == .@"anthropic-messages" and !version_given) {
             list[count] = .{ .name = "anthropic-version", .value = "2023-06-01" };
             count += 1;
+        } else if (definition.session_id_header) |name| {
+            if (definitions.header_value(session_id) == .usable and !headerNamed(headers.list, name)) {
+                list[count] = .{ .name = name, .value = session_id.? };
+                count += 1;
+            }
         }
         headers.list = list[0..count];
         return headers;
@@ -135,6 +141,25 @@ fn headerNamed(headers: []const std.http.Header, name: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(header.name, name)) return true;
     }
     return false;
+}
+
+test "configured Responses session header skips missing or invalid IDs and respects helper headers" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-responses","base_url":"http://localhost:8080/v1","auth":{"type":"none"}}}
+    );
+    defer registry.deinit(alloc);
+    const def = registry.get("local").?;
+    for ([_]?[]const u8{ null, "", "unsafe\r\nheader" }) |id| {
+        var headers = try Headers.resolve(alloc, def, &.{}, id);
+        defer headers.deinit(alloc);
+        try std.testing.expectEqual(0, headers.list.len);
+    }
+    var value = "from-helper".*;
+    var headers = try Headers.resolve(alloc, def, &.{.{ .name = "Session-ID", .value = &value }}, "from-session");
+    defer headers.deinit(alloc);
+    try std.testing.expectEqual(1, headers.list.len);
+    try std.testing.expectEqualStrings("from-helper", headers.list[0].value);
 }
 
 fn maskOne(alloc: Allocator, detail: []u8, value: []const u8) Allocator.Error![]u8 {
@@ -214,7 +239,7 @@ pub fn send(alloc: Allocator, definition: *const definitions.Definition, request
             error.TooManyConnections => error.ConfiguredCommandAuthLimit,
         };
         defer lease.deinit(alloc);
-        var headers = try Headers.resolve(alloc, definition, lease.headers);
+        var headers = try Headers.resolve(alloc, definition, lease.headers, request.session_id);
         defer headers.deinit(alloc);
         var result = try postAndClassify(alloc, definition, request, lease.token, &headers, payload, consume);
         if (result == .failed and result.failed.http_status == .unauthorized) {
@@ -225,7 +250,7 @@ pub fn send(alloc: Allocator, definition: *const definitions.Definition, request
     }
     const token = try tokenOf(definition, request);
     // Before anything is sent: a header that cannot be filled in fails here.
-    var headers = try Headers.resolve(alloc, definition, &.{});
+    var headers = try Headers.resolve(alloc, definition, &.{}, request.session_id);
     defer headers.deinit(alloc);
     return postAndClassify(alloc, definition, request, token, &headers, payload, consume);
 }
@@ -466,7 +491,7 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
             error.HelperFailed, error.TooManyConnections => .{ .failure = .credential },
         };
         defer lease.deinit(alloc);
-        var headers = Headers.resolve(alloc, definition, lease.headers) catch |err| switch (err) {
+        var headers = Headers.resolve(alloc, definition, lease.headers, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .failure = .credential },
         };
@@ -480,7 +505,7 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
         }
         return result;
     }
-    var headers = Headers.resolve(alloc, definition, &.{}) catch |err| switch (err) {
+    var headers = Headers.resolve(alloc, definition, &.{}, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = .credential },
     };
