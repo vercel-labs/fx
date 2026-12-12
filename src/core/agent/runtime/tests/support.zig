@@ -17,6 +17,8 @@ const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
 const command_replay_store = @import("../../../session/command_replay_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
+const session_adapter = @import("../../../session/session_adapter.zig");
+const session_sink = @import("../../../session/session_sink.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_catalog = @import("../../../gateway/model_catalog.zig");
@@ -835,6 +837,12 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records the session log took with its pieces: a send's record goes in
     /// the write before that send.
     session_log_record_saves: usize = 0,
+    /// A real session log each piece also goes to, through the sink a host's
+    /// callbacks use (`SessionSink.turnProgress`); borrowed.
+    session_log: ?*session_adapter.Session = null,
+    /// Each save's `TurnProgress.rewrites`, in order, up to the array's size.
+    session_log_rewrites: [64]u32 = @splat(0),
+    session_log_rewrite_count: usize = 0,
     /// Wires `save_prompt_images`, counting the saves: a session writes each
     /// prompt image before the request, which opens an image turn on disk.
     enable_prompt_image_save: bool = false,
@@ -1304,6 +1312,22 @@ pub const FakeAgentRuntimeDeps = struct {
     fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.session_log_pieces += 1;
+        if (self.session_log_rewrite_count < self.session_log_rewrites.len) {
+            self.session_log_rewrites[self.session_log_rewrite_count] = progress.rewrites;
+            self.session_log_rewrite_count += 1;
+        }
+        if (self.session_log) |log| {
+            const sink: session_sink.SessionSink = .{ .v2 = log };
+            const intent = try sink.turnProgress(
+                progress.user,
+                progress.execution,
+                progress.saved_execution,
+                .{ .calls = progress.running_calls, .assistant = progress.running_assistant },
+                progress.recovery_record,
+                progress.rewrites,
+            );
+            try sink.store(intent);
+        }
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;
             self.noteRecordSave('P');

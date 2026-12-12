@@ -3405,6 +3405,7 @@ pub const Session = struct {
         const streamed = self.streamed.items;
         const held = streamed.len;
         const quick = self.turn_open and !self.turn_stale and !rewritten and held <= pieces.events.len;
+        if (builtin.is_test and self.turn_open and rewritten) self.test_stream.marked_saves += 1;
         if (!quick) {
             try self.encodeRange(a, pieces, 0, pieces.events.len);
             return self.streamedPrefix(pieces.encoded, .stream, countResults(pieces.events));
@@ -8775,6 +8776,9 @@ const TestStream = struct {
     boundary_only: bool = false,
     /// Bytes `Session.encodeRange` encoded so far.
     encoded_bytes: usize = 0,
+    /// Stream saves of an open turn that compared every piece because the
+    /// host marked a rewrite.
+    marked_saves: usize = 0,
 };
 
 /// How many of the open turn's pieces `samePiece` had to parse because the

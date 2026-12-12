@@ -3758,6 +3758,80 @@ test "a step that ends on a repeated failure joins its notes and notice before t
     }
 }
 
+test "notes that join before a step's steering reach the next save as a rewrite, and the session compares every piece for it" {
+    const session_adapter = @import("../../../session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/nested");
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/nested/AGENTS.md", .data = "NOTE_SCOPE_RULE" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/nested/a.txt", .data = "a" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const notice = "notice from a tool";
+
+    // As in the case above: the last step reads a file in a folder with its
+    // own rules and raises a notice, and the user's steering is taken at the
+    // step's end, so the step's notes join before that steering.
+    const failing = [_]ToolCall{toolCall("shell_failing", "shell", "{\"command\":\"false\"}")};
+    const failing_and_read = [_]ToolCall{
+        toolCall("shell_failing_last", "shell", "{\"command\":\"false\"}"),
+        toolCall("read_nested", "read_file", "{\"path\":\"nested/a.txt\"}"),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &failing },
+        .{ .tool_calls = &failing },
+        .{ .tool_calls = &failing_and_read },
+        .{ .content = "Done" },
+    };
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var model = "test-model".*;
+    const session = try session_adapter.Session.create(alloc, &store, workspace, .ask, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer session.close();
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.model = @constCast("anthropic/claude-sonnet-5.5");
+    job.permission_mode = .auto;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "shell failed", .status = .failure } },
+        .{ .result = .{ .model_output = "shell failed", .status = .failure } },
+        .{ .result = .{ .model_output = "shell failed", .status = .failure } },
+        .{ .result = .{ .model_output = "read output", .system_notice = notice } },
+    };
+    hooks.steering_messages = &.{"typed steering text"};
+    hooks.steering_take_at = 4;
+    hooks.enable_session_log = true;
+    hooks.session_log = session;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    const last = gateway.request_bodies.items.len - 1;
+    try expectBodyContainsInOrder(&gateway, last, &.{ "read output", "NOTE_SCOPE_RULE", notice, "typed steering text" });
+
+    // The insert before the steering is the turn's first rewrite: a save
+    // before it carries no mark, and the save after it carries the new count.
+    const rewrites = hooks.session_log_rewrites[0..hooks.session_log_rewrite_count];
+    try std.testing.expect(rewrites.len >= 2);
+    try std.testing.expectEqual(@as(u32, 0), rewrites[0]);
+    try std.testing.expect(std.mem.max(u32, rewrites) >= 1);
+    // The session took the count and compared every piece of that save.
+    try std.testing.expect(session.seen_rewrites >= 1);
+    try std.testing.expect(session.test_stream.marked_saves >= 1);
+}
+
 test "a tool's notice stays in a turn cancelled once the step's last result is in" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
