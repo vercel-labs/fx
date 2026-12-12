@@ -32,6 +32,9 @@ else
 const captured_wait_poll_ms: i64 = 10;
 /// Tests set a long poll, so a run that misses its wake-up shows as slow.
 var test_captured_wait_poll_ms: ?i64 = null;
+/// Tests set a long termination grace, so a stop that grants it where it
+/// should kill at once shows as slow.
+var test_termination_grace_ms: ?i64 = null;
 
 /// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
 /// which another call can drop its last hold on one of them.
@@ -538,6 +541,12 @@ const Entry = struct {
             authority,
         );
         errdefer route.deinit(owned);
+        if (builtin.is_test) {
+            if (test_termination_grace_ms) |grace| switch (route) {
+                .approved_shell => |*shell| shell.termination_grace_ms = grace,
+                .direct_read_only => {},
+            };
+        }
         const replay_capability = try duplicateReplayCapability(
             runtime,
             input.replay_capability,
@@ -2704,20 +2713,45 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
+    // A cooperative stop grants the whole grace to a command that ignores
+    // TERM, and process exit kills it at once, so a termination that ends
+    // within half of the grace killed it, on a runner of any speed, where a
+    // bound of 500 ms under the built-in 800 ms was not (FXC-4033).
+    const grace_ms: i64 = 60_000;
+    test_termination_grace_ms = grace_ms;
+    defer test_termination_grace_ms = null;
+
+    const OutputSeen = struct {
+        event: std.Io.Event = .unset,
+
+        fn append(
+            raw: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            _: []const u8,
+        ) !void {
+            const seen: *@This() = @ptrCast(@alignCast(raw));
+            seen.event.set(io_mod.getIo());
+        }
+    };
+    var output_seen: OutputSeen = .{};
     var cancel = std.atomic.Value(bool).init(false);
     var input = StartCapturedInput{
         .execution_id = "exit-while-cancelling",
         // Ignoring TERM keeps the cancelled foreground wait inside its join
-        // for the whole cooperative termination grace.
-        .command = "trap '' TERM; while :; do sleep 1; done",
+        // for the whole cooperative termination grace. The command prints
+        // once its trap is set.
+        .command = "trap '' TERM; printf 'ready\\n'; while :; do sleep 1; done",
         .cwd = "/tmp",
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 30_000,
+        .timeout_ms = 2 * grace_ms,
         .command_artifact_dir = null,
-        .yield_time_ms = 30_000,
+        .yield_time_ms = 2 * grace_ms,
         .cancel_flag = &cancel,
+        .output_chunk_ctx = &output_seen,
+        .on_output_chunk = OutputSeen.append,
     };
     input.authority = testAuthority(input);
 
@@ -2728,31 +2762,25 @@ test "process-exit termination joins a command a cancelled foreground wait is al
         }
     };
     const foreground = try std.Thread.spawn(.{}, Foreground.run, .{ &runtime, input });
+    defer foreground.join();
+    // A failed wait below still ends the command, so the join above returns.
+    errdefer runtime.terminateForProcessExit();
 
-    const admitted_deadline_ms = io_mod.milliTimestamp() + 2_000;
-    while (true) {
-        if (try runtime.captured_command_alloc(alloc, input.execution_id)) |command| {
-            alloc.free(command);
-            break;
-        }
-        if (io_mod.milliTimestamp() > admitted_deadline_ms) return error.TestUnexpectedResult;
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    }
-    // Let the shell install its trap, then cancel the foreground wait so it
-    // parks in joinEntry behind the ignored TERM. Process-exit termination
-    // then joins the same thread; unserialized, glibc rejects the second
-    // pthread_join with EINVAL, and a join that races the first one's
-    // completion reuses a released handle.
-    io_mod.sleep(200 * std.time.ns_per_ms);
+    try output_seen.event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+        .raw = .fromMilliseconds(first_output_wait_ms),
+        .clock = .awake,
+    } });
+    // Cancel the foreground wait so it parks in joinEntry behind the ignored
+    // TERM. Process-exit termination then joins the same thread;
+    // unserialized, glibc rejects the second pthread_join with EINVAL, and a
+    // join that races the first one's completion reuses a released handle.
     cancel.store(true, .seq_cst);
     io_mod.sleep(100 * std.time.ns_per_ms);
 
     const started_ms = io_mod.milliTimestamp();
     runtime.terminateForProcessExit();
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    foreground.join();
-    // Force escalation lands well inside the 800 ms cooperative grace.
-    try std.testing.expect(elapsed_ms < 500);
+    try std.testing.expect(elapsed_ms < grace_ms / 2);
 }
 
 test "captured stop returns lost when its worker cannot settle" {
@@ -2761,22 +2789,27 @@ test "captured stop returns lost when its worker cannot settle" {
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
 
+    // The output callback holds the worker until the test releases it, so
+    // the worker cannot settle the entry.
     const BlockingOutput = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
         fn append(
             raw: *anyopaque,
             _: ?types.ToolLifecycleId,
             _: command_contract.CommandOutputStream,
             _: []const u8,
         ) !void {
-            const flags: *[2]std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
-            flags[0].store(true, .seq_cst);
-            while (!flags[1].load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+            const blocking: *@This() = @ptrCast(@alignCast(raw));
+            blocking.entered.set(io_mod.getIo());
+            blocking.release.waitUncancelable(io_mod.getIo());
         }
     };
-    var callback_flags = [_]std.atomic.Value(bool){
-        .init(false),
-        .init(false),
-    };
+    var blocking: BlockingOutput = .{};
+    // Every way out releases the worker, so the runtime's deinit can join
+    // it: a failed check ends the test instead of hanging it.
+    defer blocking.release.set(io_mod.getIo());
     var input = StartCapturedInput{
         .execution_id = "managed-stop-stalled",
         .command = "printf 'ready\\n'; sleep 30",
@@ -2787,35 +2820,31 @@ test "captured stop returns lost when its worker cannot settle" {
         .timeout_ms = null,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
-        .output_chunk_ctx = &callback_flags,
+        .output_chunk_ctx = &blocking,
         .on_output_chunk = BlockingOutput.append,
     };
     input.authority = testAuthority(input);
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    try blocking.entered.waitTimeout(io_mod.getIo(), .{ .duration = .{
+        .raw = .fromMilliseconds(first_output_wait_ms),
+        .clock = .awake,
+    } });
 
-    const callback_deadline_ms = io_mod.milliTimestamp() + 2_000;
-    while (!callback_flags[0].load(.seq_cst) and
-        io_mod.milliTimestamp() < callback_deadline_ms)
-    {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(callback_flags[0].load(.seq_cst));
-
-    var stop_finished = std.atomic.Value(bool).init(false);
+    var stop_finished: std.Io.Event = .unset;
     var stop_lost = std.atomic.Value(bool).init(false);
     var stop_failed = std.atomic.Value(bool).init(false);
     const StopTask = struct {
         fn run(
             rt: *Runtime,
-            finished: *std.atomic.Value(bool),
+            finished: *std.Io.Event,
             lost: *std.atomic.Value(bool),
             failed: *std.atomic.Value(bool),
         ) void {
+            defer finished.set(io_mod.getIo());
             var stopped = rt.stop(std.testing.allocator, "managed-stop-stalled", true) catch {
                 failed.store(true, .seq_cst);
-                finished.store(true, .seq_cst);
                 return;
             };
             // A lost result carries no running time, quiet time, or notice:
@@ -2836,7 +2865,6 @@ test "captured stop returns lost when its worker cannot settle" {
                 failed.store(true, .seq_cst);
             };
             stopped.deinit(std.testing.allocator);
-            finished.store(true, .seq_cst);
         }
     };
     const stop_thread = try std.Thread.spawn(
@@ -2844,9 +2872,16 @@ test "captured stop returns lost when its worker cannot settle" {
         StopTask.run,
         .{ &runtime, &stop_finished, &stop_lost, &stop_failed },
     );
-    io_mod.sleep(250 * std.time.ns_per_ms);
-    const settled_before_release = stop_finished.load(.seq_cst);
-    callback_flags[1].store(true, .seq_cst);
+    // The stop returns after its own settle timeout,
+    // `captured_stop_settle_timeout_ms`, and one that waits for the worker
+    // returns only after the release below. A wait this long tells them
+    // apart on a runner of any speed, where 250 ms was not (FXC-4033).
+    const stop_wait_ms: i64 = 30_000;
+    const settled_before_release = if (stop_finished.waitTimeout(io_mod.getIo(), .{ .duration = .{
+        .raw = .fromMilliseconds(stop_wait_ms),
+        .clock = .awake,
+    } })) |_| true else |_| false;
+    blocking.release.set(io_mod.getIo());
     stop_thread.join();
 
     try std.testing.expect(settled_before_release);
