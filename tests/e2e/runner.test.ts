@@ -2654,6 +2654,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     extra: string[] = [],
     mode: "remote" | "isolated" = "remote",
     graceMs = 30_000,
+    ignored: Array<"INT" | "HUP"> = [],
   ): { child: ChildProcess; result: Promise<RunnerResult> } {
     const home = homeOf(repo);
     const state = stateOf(repo);
@@ -2693,7 +2694,14 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       command,
     ];
     const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...runner.env };
-    const child = spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    // A shell that ignores a signal and then execs fx hands fx the signal ignored, as nohup does.
+    const child = ignored.length === 0
+      ? spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] })
+      : spawn("sh", ["-c", `trap '' ${ignored.join(" ")}; exec "$0" "$@"`, FX_BIN, ...args], {
+        cwd: repo,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
     children.push(child);
     const result = new Promise<RunnerResult>((resolve, reject) => {
       let stdout = "";
@@ -3964,6 +3972,63 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.stderr).toBe("fx: did not run: profile media has an unknown argument --bogus\n");
     expect(runner.api.log.slice(before).some((entry) => entry.route === "createSandbox")).toBe(false);
   }, TIMEOUT);
+
+  // --- The stop signals a terminal sends, and the ones the runner's parent ignored (V10) ---
+
+  // Resolves once the command's `ready` line reaches the runner's stdout, so the runner knows the command's id.
+  const readyLine = (child: ChildProcess) =>
+    new Promise<void>((ready) => child.stdout?.on("data", (chunk) => {
+      if (String(chunk).includes("ready")) ready();
+    }));
+
+  // The signal of each kill request in `entries`, and what the fake left the exec's command as.
+  const stopSteps = (entries: FakeVercelLogEntry[]) => {
+    const exec = entries.find((entry) => entry.route === "cmd" && entry.kind === "exec");
+    return {
+      kills: entries.filter((entry) => entry.route === "kill").map((entry) => (entry.body as { signal?: number } | undefined)?.signal),
+      command: runner.api.commands().find((view) => view.id === exec?.commandId)?.status,
+    };
+  };
+
+  test("a SIGHUP stops a running command as SIGTERM does: exit 129, N5, and the command is killed (V10)", async () => {
+    const before = runner.api.log.length;
+    const run = spawnRemote(makeRepo("stop-sighup"), "echo ready; exec sleep 30");
+    await readyLine(run.child);
+    run.child.kill("SIGHUP");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [15], command: "killed" });
+    expect(result.code).toBe(129);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+  }, TIMEOUT * 2);
+
+  test("a SIGINT that the runner's parent ignored does not stop the run: the command ends on its own with its own exit code (V10)", async () => {
+    const repo = makeRepo("ignored-sigint");
+    const before = runner.api.log.length;
+    // The command waits for a file that the test makes in the sandbox only after the SIGINT.
+    const run = spawnRemote(repo, "echo ready; while [ ! -e go ]; do sleep 0.05; done; echo done", [], [], [], "remote", 30_000, ["INT"]);
+    await readyLine(run.child);
+    run.child.kill("SIGINT");
+    writeFileSync(join(runner.api.remotePath(repo), "go"), "");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [], command: "exited" });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("ready\ndone\n");
+    expect(result.stderr).toBe(ranLine(1));
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM still stops a run whose parent ignored SIGINT, after a SIGINT: exit 143, N5, and the command is killed (V10)", async () => {
+    const before = runner.api.log.length;
+    const run = spawnRemote(makeRepo("ignored-sigint-then-sigterm"), "echo ready; exec sleep 30", [], [], [], "remote", 30_000, ["INT"]);
+    await readyLine(run.child);
+    run.child.kill("SIGINT");
+    run.child.kill("SIGTERM");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [15], command: "killed" });
+    expect(result.code).toBe(143);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+  }, TIMEOUT * 2);
 });
 
 // The host's text for a placed run (spec L6, N7): the runner's `fx:` lines and the exit
