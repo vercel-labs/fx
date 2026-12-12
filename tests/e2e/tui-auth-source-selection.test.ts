@@ -7187,6 +7187,46 @@ tmuxTest(
 );
 
 tmuxTest(
+  "an inline key save that lands after a resume of another local session keeps that session local",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-same-resume-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fixture = await startStaleKeySave(home, "local", {
+      // Another session on the same local connection, so the resume leaves
+      // the provider and the credential as they were.
+      beforeStart: async (env) => {
+        const seeded = await runFx(["ask", "--provider", "local", "seed local session"], { env, timeoutMs: 20_000 });
+        if (seeded.code !== 0) throw new Error(seeded.stdout + seeded.stderr);
+      },
+      // A turn first, so the local credential is chosen before the save.
+      beforeSave: async () => {
+        await session!.sendText("first local turn");
+        await session!.waitForReplyAndTurnEnd("LOCAL_PROVIDER_REPLY", TIMEOUT);
+      },
+    });
+    try {
+      await session!.sendText("/resume");
+      await session!.waitForPane((pane) => pane.includes("enter resume") && pane.includes("seed local session"), TIMEOUT);
+      await session!.sendKeys("Enter");
+      await session!.waitForText("session resumed", TIMEOUT);
+
+      fixture.saveCheck.release();
+      await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      // The resumed history already shows a local reply, so wait on requests.
+      await session!.sendText("which provider answers");
+      await session!.waitForPane(() => fixture.localModels.length > 2 || gateway!.requests.length > 0, TIMEOUT);
+      expect(fixture.localModels).toEqual(["local-model", "local-model", "local-model"]);
+      expect(gateway!.requests).toHaveLength(0);
+      await expectStaleSaveLeftNoTrace(home);
+    } finally {
+      fixture.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
   "an inline key save that lands after a second instance resumes a local session keeps the local provider",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-resume-"));
