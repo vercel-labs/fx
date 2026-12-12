@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Every tmux command fx runs goes through src/ui/tmux_command.zig. In a test
-# build it reaches only a server of the test's own, by a socket in the test's
-# tmp folder, and never the default server or the one TMUX names, so a test
-# never touches the developer's tmux. No other file under src/, tests
-# included, names tmux as a command.
+# fx runs no tmux command. No file under src/, tests included, names tmux as
+# a command, so no code and no unit test can reach the developer's tmux.
 # scripts/check_boundaries.py holds the rule and runs the check.
 
 set -euo pipefail
