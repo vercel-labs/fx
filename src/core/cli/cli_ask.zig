@@ -2273,11 +2273,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
             try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
         } else {
-            try notice_writer.writer.print(
-                "fx ask: config {s}: {s}",
-                .{ @tagName(diagnostic.layer), @tagName(diagnostic.cause) },
-            );
-            try config_runtime.writeDiagnosticMetadata(&notice_writer.writer, diagnostic);
+            try notice_writer.writer.writeAll("fx ask: ");
+            try config_runtime.writeDiagnosticLine(&notice_writer.writer, diagnostic);
         }
         try notice_writer.writer.writeByte('\n');
         const notice = try notice_writer.toOwnedSlice();
@@ -3549,20 +3546,18 @@ fn finishCliPermissionOutcome(
     switch (outcome.requirement orelse .approval_required) {
         .configured_rule => try writeBlockedActionGuidance(
             ctx,
-            "fx ask: permission required by configured rule",
+            "fx ask: a permission rule asks before this action, and fx ask can't ask you",
             label,
-            "noninteractive_permission_prompt_unavailable",
-            "fx ask: rerun in the interactive shell to approve this action, or add a narrow matching permission rule before retrying\n",
+            "fx ask: to allow it, approve it in an interactive fx session, or add a narrow permission rule that allows it\n",
         ),
         .approval_required => try writeBlockedActionGuidance(
             ctx,
-            "fx ask: permission required for tool execution in noninteractive mode",
+            "fx ask: this action needs your approval, and fx ask can't ask you",
             label,
-            "noninteractive_permission_prompt_unavailable",
             if (permission_mode == .auto)
-                "fx ask: human approval is required for this action; use the interactive shell to approve it, or add a narrow matching permission rule\n"
+                "fx ask: the safety review needs a person to approve this action; approve it in an interactive fx session, or add a narrow permission rule that allows it\n"
             else
-                "fx ask: rerun with --auto to review this exact action automatically, or use the interactive shell to approve it\n",
+                "fx ask: rerun with --auto to let the safety review check this exact action, or approve it in an interactive fx session\n",
         ),
     }
     try recordToolCallRejected(
@@ -3602,21 +3597,18 @@ fn writeBlockedActionGuidance(
     ctx: *AskContext,
     headline: []const u8,
     label: []const u8,
-    reason: []const u8,
     hint: []const u8,
 ) !void {
     // In terminal mode the guidance goes to the presentation, so it starts on its own row.
     // Writing it at the presentation's cursor would run it into the tool header above.
     if (ctx.presenter) |presenter| {
-        const body = try ctx.alloc.print("{s}\nfx ask: blocked action: {s}\nfx ask: reason={s}\n{s}", .{ headline, label, reason, std.mem.trimEnd(u8, hint, "\n") });
+        const body = try ctx.alloc.print("{s}\nfx ask: blocked action: {s}\n{s}", .{ headline, label, std.mem.trimEnd(u8, hint, "\n") });
         defer ctx.alloc.free(body);
         return presenter.pushNotice(.{ .topic = "permission", .tone = .warning, .body = body });
     }
     try ctx.writeLine(headline);
     try ctx.writeStderr("fx ask: blocked action: ");
     try ctx.writeStderr(label);
-    try ctx.writeStderr("\nfx ask: reason=");
-    try ctx.writeStderr(reason);
     try ctx.writeStderr("\n");
     try ctx.writeStderr(hint);
 }
@@ -4966,16 +4958,24 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     else
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
     defer ctx.alloc.free(message);
+    var breaks_line = false;
     if (ctx.presenter) |presenter| {
-        const was_finished = presenter.finished;
+        breaks_line = !presenter.finished;
         presenter.finish() catch |err| {
             debug_trace.logf("cli_ask", "ask presenter finish before http error failed err={s}", .{@errorName(err)});
+            if (err == error.TerminalHungUp) ctx.output_terminal_hung_up = true;
         };
-        if (!was_finished) try ctx.writeStderr("\n");
     }
-    try ctx.writeStderr("fx ask: ");
-    try ctx.writeStderr(message);
-    try ctx.writeStderr("\n");
+    // An HTTP error after the terminal hung up prints nothing; the ask ends
+    // 129 (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (ctx.output_terminal_hung_up or ctx.mcp_terminal_hung_up.load(.acquire)) {
+        debug_trace.logf("cli_ask", "dropped the http error line status={d} reason=terminal_hung_up", .{@backingInt(status)});
+    } else {
+        if (breaks_line) try ctx.writeStderr("\n");
+        try ctx.writeStderr("fx ask: ");
+        try ctx.writeStderr(message);
+        try ctx.writeStderr("\n");
+    }
     if (ctx.output_mode.capturesJson()) {
         try ctx.assistant_output.appendSlice(ctx.alloc, message);
         try ctx.assistant_output.append(ctx.alloc, '\n');
@@ -7541,7 +7541,7 @@ test "headless yolo warning precedes startup configuration diagnostics" {
         u8,
         stderr_capture.bytes.items,
         permissions.yolo_warning_text ++ "\n" ++
-            "fx ask: config user: malformed_settings\n",
+            "fx ask: ~/.fx/settings.json is ignored: fx can't read it as settings\n",
     ));
 }
 
@@ -9139,7 +9139,8 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
     try std.testing.expectEqualStrings("error", ctx.tool_call_records.items[0].status);
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "noninteractive_permission_prompt_unavailable") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "fx ask: this action needs your approval, and fx ask can't ask you\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "reason=") == null);
 
     stderr_capture.bytes.clearRetainingCapacity();
     ctx.output_mode = .quiet;
@@ -9149,7 +9150,8 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet.txt\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "noninteractive_permission_prompt_unavailable") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "fx ask: this action needs your approval, and fx ask can't ask you\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "reason=") == null);
 }
 
 test "fx ask permission prompt policy requires explicit captured-mode opt in and TTY stdin" {
@@ -9468,10 +9470,9 @@ test "fx ask preserves CLI headless blocker diagnostics" {
         &.{},
     ));
     const expected_configured_stderr = try arena.print(
-        "fx ask: permission required by configured rule\n" ++
+        "fx ask: a permission rule asks before this action, and fx ask can't ask you\n" ++
             "fx ask: blocked action: {s}\n" ++
-            "fx ask: reason=noninteractive_permission_prompt_unavailable\n" ++
-            "fx ask: rerun in the interactive shell to approve this action, or add a narrow matching permission rule before retrying\n",
+            "fx ask: to allow it, approve it in an interactive fx session, or add a narrow permission rule that allows it\n",
         .{configured_label},
     );
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
@@ -9497,10 +9498,9 @@ test "fx ask preserves CLI headless blocker diagnostics" {
         &.{},
     ));
     const expected_approval_stderr = try arena.print(
-        "fx ask: permission required for tool execution in noninteractive mode\n" ++
+        "fx ask: this action needs your approval, and fx ask can't ask you\n" ++
             "fx ask: blocked action: {s}\n" ++
-            "fx ask: reason=noninteractive_permission_prompt_unavailable\n" ++
-            "fx ask: rerun with --auto to review this exact action automatically, or use the interactive shell to approve it\n",
+            "fx ask: rerun with --auto to let the safety review check this exact action, or approve it in an interactive fx session\n",
         .{approval_label},
     );
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
@@ -12537,6 +12537,52 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     try std.testing.expect(ctx.output_terminal_hung_up);
     try std.testing.expect(!ctx.output_write_failed);
     try std.testing.expect(!ctx.output_reader_gone);
+}
+
+test "a model request refused after the terminal hung up writes no error line and ends the ask on the hang-up" {
+    // The ask drew its first rows, sent its request, and the terminal closed before the 401 came back.
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        true,
+        slave,
+        .{
+            .rows = 20,
+            .cols = 60,
+            .content_bottom = 20,
+            .divider_top_row = 20,
+            .input_row = 20,
+            .divider_bottom_row = 20,
+            .hint_row = 20,
+        },
+        .{ .row = 1, .col = 1 },
+        false,
+    );
+    defer presenter.deinit();
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .terminal_no_color;
+    ctx.presenter = &presenter;
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    try pushHttpError(@ptrCast(&ctx), .unauthorized, "provider rejected secret-key body", .ai_gateway_api_key);
+
+    try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+    try std.testing.expect(ctx.output_terminal_hung_up);
+    try std.testing.expect(ctx.failed);
 }
 
 test "an MCP question with the terminal already hung up asks nothing and returns TerminalHungUp" {

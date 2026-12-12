@@ -30,6 +30,7 @@ const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
+const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
 
@@ -1003,13 +1004,14 @@ test "gateway JSON transport preserves non-success HTTP status" {
 }
 
 pub fn gatewayBaseUrl() []const u8 {
-    // A refused value falls back to the default gateway; startup names it.
+    // A refused value falls back to the gateway endpoint or the default
+    // gateway; startup names it.
     return switch (gateway_base_url.decide(io_mod.getenv(gateway_base_url.env_name))) {
         .accepted => |url| url,
-        .unset => default_gateway_base_url,
+        .unset => gateway_endpoint.baseUrl() orelse default_gateway_base_url,
         .refused => |refusal| {
             debug_trace.logf("stream", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
-            return default_gateway_base_url;
+            return gateway_endpoint.baseUrl() orelse default_gateway_base_url;
         },
     };
 }
@@ -2077,7 +2079,7 @@ pub fn streamGatewayCompletion(
     on_tool_start: ?ToolStartCallback,
     cancel_flag: *std.atomic.Value(bool),
 ) !StreamResult {
-    input_loop_guard.noteNetworkRequest("gateway_stream");
+    input_loop_guard.noteBlockingWork(.gateway_stream);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const expected_provider_tool_name = try expectedProviderToolName(alloc, request.payload);
     return streamGatewayCompletionCore(
@@ -2101,7 +2103,7 @@ pub fn streamGatewayCompletionBounded(
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
 ) !StreamResult {
-    input_loop_guard.noteNetworkRequest("gateway_stream");
+    input_loop_guard.noteBlockingWork(.gateway_stream);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const expected_provider_tool_name = try expectedProviderToolName(alloc, request.payload);
     var operation = BoundedStreamingGatewayOperation{
@@ -3014,7 +3016,7 @@ noinline fn runBoundedCancelableErased(
     run_fn: *const fn (*anyopaque) anyerror!void,
     deinit_fn: *const fn (*anyopaque, std.mem.Allocator) void,
 ) !void {
-    input_loop_guard.noteNetworkRequest("bounded_http");
+    input_loop_guard.noteBlockingWork(.bounded_http);
     if (cancel.ends()) {
         debug_trace.logf("stream", "bounded termination cause=cancellation phase=admission", .{});
         return error.Cancelled;
@@ -3255,7 +3257,7 @@ fn openBoundedPostWith(
     target: PostTarget,
     request_open_override: ?RequestOpenOverride,
 ) !OpenedRequest {
-    input_loop_guard.noteNetworkRequest("bounded_http");
+    input_loop_guard.noteBlockingWork(.bounded_http);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     std.debug.assert(deadline.clock == .awake);
     const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);

@@ -13,9 +13,12 @@ import re
 import time
 import unittest
 
-from scripts.tests.workflow_text import WORKFLOWS, workflow_files, workflow_jobs
+from scripts import zig_text
+from scripts.tests.workflow_text import WORKFLOWS, has_line, workflow_files, workflow_jobs
 
 CI = WORKFLOWS / "ci.yml"
+MACOS = WORKFLOWS / "macos.yml"
+BUILD_ZIG = WORKFLOWS.parents[1] / "build.zig"
 
 
 def job_key(job: str, key: str) -> str | None:
@@ -169,6 +172,30 @@ class CiJobLimitTests(unittest.TestCase):
         counted = re.search(r"jq -e 'length == (\d+) and all\(\.\[\]; \. == \"success\"\)'", gate)
         self.assertIsNotNone(counted)
         self.assertEqual(len(needs), int(counted.group(1)))
+
+    def test_build_and_test_requires_the_macos_compile_of_every_unit_test(self) -> None:
+        # A pull request that the macOS detector skips still compiles its
+        # macOS code, on Linux, with the optimize mode the macOS unit tests use.
+        jobs = workflow_jobs(CI.read_text(encoding="utf-8"))
+        needs = [name.strip() for name in job_key(jobs["zig"], "needs").strip("[]").split(",")]
+        self.assertIn("macos-compile", needs)
+        job = jobs["macos-compile"]
+        self.assertEqual("ubuntu-latest", job_key(job, "runs-on"))
+        # It runs on every pull request and push; only the dev gate leaves it out.
+        self.assertEqual(["${{ !inputs.dev_gate }}"], re.findall(r"(?m)^\s+if:[ \t]+(.+?)[ \t]*$", job))
+        self.assertIsNone(re.search(r"continue-on-error", job))
+        self.assertTrue(has_line(job, "target: [aarch64-macos, x86_64-macos]"))
+        self.assertTrue(has_line(job, "TARGET: ${{ matrix.target }}"))
+        imports = "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
+        self.assertTrue(has_line(job, imports))
+        self.assertTrue(has_line(job, 'zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all'))
+        unit = workflow_jobs(MACOS.read_text(encoding="utf-8"))["unit"]
+        self.assertTrue(has_line(unit, imports))
+        self.assertIn("-Doptimize=ReleaseSafe", unit)
+        # The step compiles a twin of every binary that `zig build test` runs.
+        build = zig_text.read(BUILD_ZIG)
+        self.assertTrue(has_line(build, "addTestCompileStep(b, exe, test_step);"))
+        self.assertEqual(1, build.count('b.step("test-compile",'))
 
     def test_the_build_job_still_makes_the_fx_build(self) -> None:
         build = workflow_jobs(CI.read_text(encoding="utf-8"))["build"]

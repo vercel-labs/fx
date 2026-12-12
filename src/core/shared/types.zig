@@ -628,7 +628,8 @@ pub const RefusedEnvOverride = enum {
         };
     }
 
-    fn accepts(self: RefusedEnvOverride) []const u8 {
+    /// The values the variable takes, such as "ask, auto, or full-access".
+    pub fn accepts(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
             .provider_order => provider_order.text_rule,
             .provider_strict, .ultrafast_mode => env_bool_words,
