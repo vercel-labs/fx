@@ -1998,10 +1998,11 @@ pub const WorkerRuntime = struct {
         return if (joining.count() > 0) joining else waiting;
     }
 
-    /// Whether `prompt` joins the running turn at its next boundary. The
-    /// caller holds `worker_mutex`.
+    /// Whether `prompt` joins the running turn at its next boundary. Nothing
+    /// does while a switch holds this worker, which keeps steering out of the
+    /// turn. The caller holds `worker_mutex`.
     fn joinsActiveTurnLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
-        if (!self.worker_processing or self.active_turn_id == 0) return false;
+        if (!self.worker_processing or self.active_turn_id == 0 or self.switchHeldLocked()) return false;
         return prompt.delivery.activeTurnId() == self.active_turn_id;
     }
 
@@ -7650,6 +7651,26 @@ test "direct steering applies at the boundary without cancellation and seals bef
     defer freeQueuedPrompt(alloc, late);
     try std.testing.expect(!try runtime.admitActiveSteering(alloc, late));
     try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+}
+
+test "mail does not join a turn while a root's session switch holds the worker, so wait names the next turn" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 9;
+    var report = try makePrompt(alloc, "report", "model");
+    report.author = .child;
+    try runtime.postMail(alloc, report);
+    try std.testing.expect(runtime.queuedMailJoinsTurn());
+
+    // The hold keeps steering out of the running turn, so the report waits for a later turn.
+    runtime.holdForParentSwitch();
+    try std.testing.expect(!runtime.queuedMailJoinsTurn());
+    try std.testing.expect(runtime.queuedAuthors().contains(.child));
+
+    runtime.releaseParentSwitchHold();
+    try std.testing.expect(runtime.queuedMailJoinsTurn());
 }
 
 test "a root's session switch holds a subagent's steering and its next turn until it lets go" {
