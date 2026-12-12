@@ -1155,6 +1155,10 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
+                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                    .state = app.monitor_menu,
+                    .filter = app.input_runtime.edit_state.input.items,
+                } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
                     app.slashRegistry(),

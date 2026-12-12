@@ -23,6 +23,7 @@ const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const help_menu_presentation = @import("help_menu_presentation.zig");
 const settings_menu_presentation = @import("settings_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const menu_frame = @import("menu_frame.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
@@ -790,6 +791,20 @@ pub fn composeFooterFrame(
             for (menu_rows, 0..) |*menu_row, menu_row_index| {
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
             }
+        } else if (input.picker_kind == .monitors and ctx.monitor_menu.active()) {
+            const menu_rows = try monitor_menu_presentation.composeRows(
+                alloc,
+                ctx.monitor_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer {
+                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
+                alloc.free(menu_rows);
+            }
+            for (menu_rows, 0..) |*menu_row, menu_row_index| {
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
+            }
         } else if (input.picker_kind == .help and ctx.help_menu.active) {
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
@@ -1027,6 +1042,13 @@ pub fn composeFooterFrame(
             shell.layout.cols,
             ctx.ctrl_c_pending,
             mcp_host_menu_presentation.hintVariants(ctx.mcp_host_menu),
+        )
+    else if (input.show_picker and input.picker_kind == .monitors and ctx.monitor_menu.active())
+        try input_presentation.composeVariantHintRow(
+            alloc,
+            shell.layout.cols,
+            ctx.ctrl_c_pending,
+            monitor_menu_presentation.hintVariants(ctx.monitor_menu),
         )
     else if (input.show_picker and input.picker_kind == .help)
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
