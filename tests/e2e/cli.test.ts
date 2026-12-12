@@ -15741,11 +15741,17 @@ describe("cli: ask stream events", () => {
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
       const longContent = "x".repeat(5000);
+      const opaqueValues = ["opaque-api-value", "opaque-client-value", "opaque-access-value"];
+      writeFileSync(
+        join(workspace, "config.yaml"),
+        `api_key: ${opaqueValues[0]}\nclient_secret: "${opaqueValues[1]}"\naccess_token = ${opaqueValues[2]}\nname: demo\n`,
+        "utf8",
+      );
 
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
         step += 1;
-        if (step % 3 === 1) {
+        if (step % 4 === 1) {
           return fakeGatewaySse([
             {
               type: "tool-call",
@@ -15756,7 +15762,13 @@ describe("cli: ask stream events", () => {
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
-        if (step % 3 === 2) {
+        if (step % 4 === 3) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_read", toolName: "read_file", input: { path: "config.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (step % 4 === 2) {
           return fakeGatewaySse([
             {
               type: "tool-call",
@@ -15790,9 +15802,14 @@ describe("cli: ask stream events", () => {
           expect(JSON.stringify(call.arguments)).not.toContain("FAKEVALUE77777");
           expect(call.result.text).not.toContain("FAKEVALUE77777");
         }
-        expect(calls.map((call: { call_id: string }) => call.call_id)).toEqual(["call_shell", "call_write"]);
+        expect(calls.map((call: { call_id: string }) => call.call_id)).toEqual(["call_shell", "call_write", "call_read"]);
         withoutCallDetails(calls);
-        const [shell, write] = calls;
+        const [shell, write, read] = calls;
+        for (const value of opaqueValues) expect(jsonRun.stdout).not.toContain(value);
+        expect(read.result.text).toContain("api_key: [redacted]");
+        expect(read.result.text).toContain('client_secret: "[redacted]"');
+        expect(read.result.text).toContain("access_token = [redacted]");
+        expect(read.result.text).toContain("name: demo");
         expect(shell.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
         expect(shell.result.text).toContain("done");
         expect(shell.result.truncated).toBe(false);
@@ -15807,8 +15824,9 @@ describe("cli: ask stream events", () => {
         for (const event of events.filter((event) => event.type === "tool_start" || event.type === "tool_end")) {
           expect(JSON.stringify(event)).not.toContain("FAKEVALUE77777");
         }
-        expect(events.map((event) => event.type)).toEqual(["turn_start", "tool_start", "tool_end", "tool_start", "tool_end", "result"]);
-        const [, shellStart, shellEnd, writeStart, writeEnd, result] = events;
+        expect(events.map((event) => event.type)).toEqual(["turn_start", "tool_start", "tool_end", "tool_start", "tool_end", "tool_start", "tool_end", "result"]);
+        for (const value of opaqueValues) expect(streamRun.stdout).not.toContain(value);
+        const [, shellStart, shellEnd, writeStart, writeEnd, , , result] = events;
         expect(shellStart.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
         expect(writeStart.arguments.content).toBe(`${"x".repeat(4096)}…[904 more bytes]`);
         const streamCalls = result.tool_calls;

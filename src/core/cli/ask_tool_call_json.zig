@@ -76,7 +76,9 @@ fn writeBoundValue(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Val
 }
 
 fn writeBoundString(alloc: Allocator, writer: *std.Io.Writer, text: []const u8) !void {
-    const valid = try text_utils.dupeValidUtf8(alloc, text);
+    const fields_masked = try maskSecretFields(alloc, text);
+    defer alloc.free(fields_masked);
+    const valid = try text_utils.dupeValidUtf8(alloc, fields_masked);
     defer alloc.free(valid);
     const kept = text_utils.utf8PrefixByBytes(valid, text_max_bytes);
     if (kept.len == valid.len) return text_utils.writeJsonCompact(valid, writer);
@@ -84,6 +86,122 @@ fn writeBoundString(alloc: Allocator, writer: *std.Io.Writer, text: []const u8) 
     defer marked.deinit();
     try marked.writer.print("{s}…[{d} more bytes]", .{ kept, valid.len - kept.len });
     try text_utils.writeJsonCompact(marked.written(), writer);
+}
+
+const field_mask = "[redacted]";
+/// Longest key `maskSecretFields` reads; a longer run of key bytes is no key.
+const field_key_max_bytes = 64;
+
+/// `text` with the value of each field whose key names a secret
+/// (`text_utils.isSecretKey`, fx's one key rule) replaced by `[redacted]`:
+/// `key: value`, `key = value`, and `"key": "value"`, as YAML, TOML, .env,
+/// and JSON write them, also inside a JSON string as `\"key\":\"value\"`.
+/// The text mask catches secret-shaped values and `KEY=value`; a file or a
+/// command's output can also hold an opaque value under such a key, and
+/// this JSON leaves fx for scripts and CI logs. A count, digits under a key
+/// that ends in `tokens`, such as `max_tokens: 1200`, stays. The caller owns
+/// the returned text.
+pub fn maskSecretFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var written: usize = 0;
+    var at: usize = 0;
+    while (at < text.len) {
+        const value = secretFieldValueAt(text, at) orelse {
+            at += 1;
+            continue;
+        };
+        try out.appendSlice(alloc, text[written..value.start]);
+        try out.appendSlice(alloc, field_mask);
+        written = value.end;
+        at = value.end;
+    }
+    try out.appendSlice(alloc, text[written..]);
+    return out.toOwnedSlice(alloc);
+}
+
+const FieldValue = struct { start: usize, end: usize };
+
+fn isFieldKeyByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.';
+}
+
+/// The length of the quote at `at`: `"`, `'`, or the `\"` a JSON string
+/// writes for a quote inside it; zero for none.
+fn quoteLenAt(text: []const u8, at: usize) usize {
+    if (at >= text.len) return 0;
+    if (text[at] == '"' or text[at] == '\'') return 1;
+    if (text[at] == '\\' and at + 1 < text.len and text[at + 1] == '"') return 2;
+    return 0;
+}
+
+fn skipLineSpace(text: []const u8, start: usize) usize {
+    var at = start;
+    while (at < text.len and (text[at] == ' ' or text[at] == '\t')) at += 1;
+    return at;
+}
+
+/// The value of the secret field whose key starts at `at`, or null.
+fn secretFieldValueAt(text: []const u8, at: usize) ?FieldValue {
+    if (at > 0 and isFieldKeyByte(text[at - 1])) return null;
+    const key_quote_len = quoteLenAt(text, at);
+    const key_start = at + key_quote_len;
+    var key_end = key_start;
+    while (key_end < text.len and isFieldKeyByte(text[key_end])) key_end += 1;
+    if (key_end == key_start or key_end - key_start > field_key_max_bytes) return null;
+    const key = text[key_start..key_end];
+    var after_key = key_end;
+    if (key_quote_len > 0) {
+        if (!std.mem.eql(u8, text[at..key_start], text[key_end..@min(text.len, key_end + key_quote_len)])) return null;
+        after_key += key_quote_len;
+    }
+    const separator = skipLineSpace(text, after_key);
+    if (separator >= text.len or (text[separator] != ':' and text[separator] != '=')) return null;
+    if (!text_utils.isSecretKey(key)) return null;
+    const value_at = skipLineSpace(text, separator + 1);
+    const value = fieldValueAt(text, value_at) orelse return null;
+    if (std.ascii.startsWithIgnoreCase(text[value.start..], field_mask)) return null;
+    if (isCount(key, text[value.start..value.end])) return null;
+    return value;
+}
+
+/// The quoted string or the one bare word at `at`. A bare word ends at
+/// space, a separator, or a quote or backslash, so a value inside a JSON
+/// string never takes the escape after it.
+fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
+    const quote_len = quoteLenAt(text, at);
+    if (quote_len > 0) {
+        const quote = text[at .. at + quote_len];
+        const start = at + quote_len;
+        var end = start;
+        while (end < text.len and text[end] != '\n') : (end += 1) {
+            if (quote_len == 1 and text[end] == '\\') {
+                end += 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, text[end..], quote)) break;
+        }
+        end = @min(end, text.len);
+        if (end == start) return null;
+        return .{ .start = start, .end = end };
+    }
+    var end = at;
+    while (end < text.len) : (end += 1) {
+        switch (text[end]) {
+            ' ', '\t', '\r', '\n', ',', ';', '}', ']', '"', '\'', '\\' => break,
+            else => {},
+        }
+    }
+    if (end == at) return null;
+    return .{ .start = at, .end = end };
+}
+
+fn isCount(key: []const u8, value: []const u8) bool {
+    if (!std.ascii.endsWithIgnoreCase(key, "tokens")) return false;
+    for (value) |byte| {
+        if (!std.ascii.isDigit(byte)) return false;
+    }
+    return true;
 }
 
 /// What the model read from a call, as `result` shows it.
@@ -108,10 +226,14 @@ pub const ResultPreview = struct {
 
 /// `result_text` masked and cut as `ResultPreview` says. It is masked whole
 /// before the cut, so a cut never leaves part of a secret the mask missed.
+/// A result can hold a file or a command's output, so its secret fields are
+/// masked too (`maskSecretFields`).
 pub fn previewResult(alloc: Allocator, result_text: []const u8) Allocator.Error!ResultPreview {
     const masked = try execution_memory.maskTextForDisplay(alloc, result_text);
     defer alloc.free(masked);
-    const valid = try text_utils.dupeValidUtf8(alloc, masked);
+    const fields_masked = try maskSecretFields(alloc, masked);
+    defer alloc.free(fields_masked);
+    const valid = try text_utils.dupeValidUtf8(alloc, fields_masked);
     defer alloc.free(valid);
     const kept = text_utils.utf8PrefixByBytes(valid, text_max_bytes);
     return .{
@@ -229,6 +351,71 @@ test "writeTimes writes ISO 8601 UTC times and a duration that is never negative
     try std.testing.expectEqualStrings(",\"started_at\":null,\"ended_at\":null,\"duration_ms\":0", out.written());
 }
 
+test "maskSecretFields masks opaque values under secret-named keys in YAML, TOML, .env, and JSON" {
+    const alloc = std.testing.allocator;
+    const read_file_output =
+        "<path>config.yaml</path>\n<content>\n" ++
+        "1\tapi_key: opaque-value-one\n" ++
+        "2\tclient_secret: \"opaque two\"\n" ++
+        "3\taccess_token = opaque3\n" ++
+        "4\tname: demo\n" ++
+        "</content>";
+    const masked = try maskSecretFields(alloc, read_file_output);
+    defer alloc.free(masked);
+    try std.testing.expectEqualStrings(
+        "<path>config.yaml</path>\n<content>\n" ++
+            "1\tapi_key: [redacted]\n" ++
+            "2\tclient_secret: \"[redacted]\"\n" ++
+            "3\taccess_token = [redacted]\n" ++
+            "4\tname: demo\n" ++
+            "</content>",
+        masked,
+    );
+
+    const json = try maskSecretFields(alloc, "{\"api_key\": \"opaque\", \"access_token\":\"x1\", \"max_tokens\": 1200, \"token\": 77, \"name\": \"demo\"}");
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings("{\"api_key\": \"[redacted]\", \"access_token\":\"[redacted]\", \"max_tokens\": 1200, \"token\": [redacted], \"name\": \"demo\"}", json);
+}
+
+test "maskSecretFields masks fields inside a JSON string and leaves it valid JSON" {
+    const alloc = std.testing.allocator;
+    const shell_result = "{\"state\":\"completed\",\"output_delta\":\"{\\\"client_secret\\\":\\\"opaque\\\"}\\napi_key: opaque2\\n\"}";
+    const masked = try maskSecretFields(alloc, shell_result);
+    defer alloc.free(masked);
+    try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, masked, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("{\"client_secret\":\"[redacted]\"}\napi_key: [redacted]\n", parsed.value.object.get("output_delta").?.string);
+}
+
+test "maskSecretFields leaves text without secret fields, and masked text, as it is" {
+    const alloc = std.testing.allocator;
+    const plain = [_][]const u8{
+        "the token is required",
+        "name: demo, path = /tmp/x",
+        "api_key:",
+        "password: [redacted]",
+        "mytoken_count",
+        "input_tokens: 12",
+    };
+    for (plain) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        try std.testing.expectEqualStrings(text, masked);
+    }
+}
+
+test "previewResult and argument strings mask secret fields" {
+    const alloc = std.testing.allocator;
+    const preview = try previewResult(alloc, "1\tclient_secret: opaque-client-value\n");
+    defer preview.deinit(alloc);
+    try std.testing.expectEqualStrings("1\tclient_secret: [redacted]\n", preview.text);
+
+    const shown = (try maskArguments(alloc, "write_file", "{\"path\":\".env\",\"content\":\"access_token: opaque-access-value\\n\"}")).?;
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("{\"path\":\".env\",\"content\":\"access_token: [redacted]\\n\"}", shown);
+}
+
 /// The most bytes of a call's arguments or result the `ask_tool_call_json`
 /// fuzz target reads: past the cut, so a round reaches it.
 const fuzz_input_bytes = text_max_bytes + 512;
@@ -245,8 +432,9 @@ fn expectStringsWithinCut(value: std.json.Value) !void {
 }
 
 /// Fuzzed bytes as a call's arguments and as its result: arguments show as
-/// null or as a JSON object whose strings are all within the cut, and a
-/// result shows as valid UTF-8 within the cut that counts every byte.
+/// null or as a JSON object whose strings are all within the cut, secret
+/// fields masked once stay the same when masked again, and a result shows
+/// as valid UTF-8 within the cut that counts every byte.
 fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
     var input_buf: [fuzz_input_bytes]u8 = undefined;
     const input = input_buf[0..smith.slice(&input_buf)];
@@ -261,6 +449,9 @@ fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(parsed == .object);
         try expectStringsWithinCut(parsed);
     }
+    const fields_masked = maskSecretFields(alloc, input) catch return;
+    const masked_again = maskSecretFields(alloc, fields_masked) catch return;
+    try std.testing.expectEqualStrings(fields_masked, masked_again);
     const preview = previewResult(alloc, input) catch return;
     try std.testing.expect(preview.text.len <= text_max_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview.text));
@@ -275,6 +466,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"depth\":1,\"depth\":2}",
             "{\"a\":[1,{\"b\":\"\xc3\xa9\xff\"}]}",
             "<path>a.txt</path>\n<content>\n1\thello\n</content>",
+            "1\tapi_key: opaque\n2\t\"client_secret\": \"x\\\"y\"\n3\tmax_tokens: 12\n",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
