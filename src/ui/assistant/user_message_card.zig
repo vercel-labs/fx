@@ -786,7 +786,7 @@ fn collectLogicalLinesWithFirstPrefix(
             // A first row of only zero-width characters, such as a combining
             // mark before a break, goes with the break when more of the line
             // follows it. A line of only such characters keeps its row
-            // (`display_width.zeroWidthRowsLen`).
+            // (`display_width.zeroWidthRowsLenAtLineStart`).
             if (line_rows == 0 and display_width.onlyZeroWidthCharacters(fragment) and
                 display_width.trimBreakWhitespace(remaining[used..]).len > 0)
             {
