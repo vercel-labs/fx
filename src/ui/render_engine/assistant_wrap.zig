@@ -3419,6 +3419,10 @@ test "a mark that only tabs come before at a line's text start goes with them" {
         .{ .text = "\t\u{301}abc", .cols = 4, .want = "  ab\n  c" },
         .{ .text = "\t\u{301}abc", .cols = 12, .want = "  abc" },
         .{ .text = "\t\t\u{301}abc", .cols = 12, .want = "  abc" },
+        // From #5687's deep review (F-2): at the row's last column the tab
+        // moves no column, so the mark after it joined the gutter. No style
+        // is open, so the row writes no close either.
+        .{ .text = "\u{200b}\t\u{301}\x1b[22mx", .cols = 3, .want = "  x" },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         const alloc = std.testing.allocator;
