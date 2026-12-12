@@ -15944,11 +15944,17 @@ fn settleResetChain(run: *BusyTerminalRun, notice: u32, end: ResetChainEnd) !voi
         _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, live, .unknown_raw);
         try run.frame();
     }
+    // The states a failed chain prints: a history that was never written,
+    // and the state after the taller footer.
+    const Seen = struct { diag: transcript_runtime.TranscriptCommitDiagnostic, catchup: bool };
+    var stalled: ?Seen = null;
+    errdefer if (stalled) |seen| std.debug.print("never written: state {t} view {d} history {d} catch-up {}\n", .{ seen.diag.state, seen.diag.visual_offset, seen.diag.history_visual_offset, seen.catchup });
+    var after_footer: ?Seen = null;
+    errdefer if (after_footer) |seen| std.debug.print("after the taller footer: state {t} view {d} history {d} catch-up {}\n", .{ seen.diag.state, seen.diag.visual_offset, seen.diag.history_visual_offset, seen.catchup });
     var frames: usize = 0;
     while (!try fillWritten(h) or h.shell.hasOwedBytes()) : (frames += 1) {
         if (frames >= 60) {
-            const d = h.shell.transcriptCommitDiagnostic();
-            std.debug.print("never written: state {t} view {d} history {d} catch-up {}\n", .{ d.state, d.visual_offset, d.history_visual_offset, h.shell.historyCatchupPending() });
+            stalled = .{ .diag = h.shell.transcriptCommitDiagnostic(), .catchup = h.shell.historyCatchupPending() };
             // A taller footer then asks for the rows the history owes; the
             // scrollback check below says whether they are written twice.
             if (end == .live_rows_then_taller_footer) break;
@@ -15960,8 +15966,7 @@ fn settleResetChain(run: *BusyTerminalRun, notice: u32, end: ResetChainEnd) !voi
     if (end == .live_rows_then_taller_footer) {
         try run.growFooter(2 * @as(usize, h.shell.layout.cols));
         for (0..8) |_| try run.frame();
-        const d = h.shell.transcriptCommitDiagnostic();
-        std.debug.print("after the taller footer: state {t} view {d} history {d} catch-up {}\n", .{ d.state, d.visual_offset, d.history_visual_offset, h.shell.historyCatchupPending() });
+        after_footer = .{ .diag = h.shell.transcriptCommitDiagnostic(), .catchup = h.shell.historyCatchupPending() };
     }
     try capturePhysicalFrameInto(h, run.screen);
     try expectFillScrollbackIsStore(h, run.screen, &.{});
