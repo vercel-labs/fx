@@ -34,6 +34,8 @@ export interface PathsRun {
   texts: Record<string, string>;
   /** The tool name of each `tools/call` the small server received, in order. */
   fixtureCalls: string[];
+  /** Whether fx was stopped because its stderr held `PathsOptions.stopWhen`. */
+  stopped: boolean;
 }
 export interface PathsOptions {
   /** The fx binary under test. */
@@ -66,6 +68,10 @@ export interface PathsOptions {
   parentFirst?: string[];
   /** The small server renames its tool to this when a step creates `LIST_CHANGE_RELEASE` in the workspace, and says so with `list_changed`. */
   listChange?: { to: string };
+  /** More variables for fx, such as `FX_TRACE_SCOPES`. */
+  env?: Record<string, string>;
+  /** Stop fx as soon as its stderr holds this text, such as a trace event, for a run that waits on purpose (`PathsRun.stopped`). */
+  stopWhen?: string;
 }
 
 /** The variable the `keyed` server (see `extraServers`) is held for. */
@@ -244,16 +250,33 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
         FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
         FX_MODEL: MODEL,
         ...(options.mode === "ask" ? { FX_PERMISSION_MODE: "ask" } : {}),
+        ...options.env,
       },
     });
+    // A guard for a run that never ends; no test ends on it.
     timer = setTimeout(() => proc.kill(), 150_000);
-    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    let stopped = false;
+    const readStderr = async () => {
+      const reader = proc.stderr.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return text + decoder.decode();
+        text += decoder.decode(value, { stream: true });
+        if (options.stopWhen && !stopped && text.includes(options.stopWhen)) {
+          stopped = true;
+          proc.kill();
+        }
+      }
+    };
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), readStderr(), proc.exited]);
     clearTimeout(timer);
     timer = undefined;
     const observations = all
       .filter((s) => texts[s.id] !== undefined)
       .map((s) => ({ path: s.path, tool: s.tool, shown: s.shown(texts[s.id]!), text: texts[s.id]! }));
-    return { code, stdout, stderr, observations, texts, fixtureCalls: fixtureCalls(wireLog) };
+    return { code, stdout, stderr, observations, texts, fixtureCalls: fixtureCalls(wireLog), stopped };
   } catch (err) {
     bodyFailed = true;
     throw err;

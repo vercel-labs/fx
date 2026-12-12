@@ -147,7 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     # A banned folder that moved would leave the check nothing to guard.
     gone = missing_banned(args.repo)
     if gone:
-        message = f"{', '.join(gone)} is named in the check but is not a folder in the tree"
+        if len(gone) == 1:
+            message = f"{gone[0]} is named in the check but is not a folder in the tree"
+        else:
+            message = f"{' and '.join(gone)} are named in the check but are not folders in the tree"
         print(f"libfx boundary check: {display(message)}", file=sys.stderr)
         return 1
     if not found:
