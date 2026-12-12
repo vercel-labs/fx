@@ -118,7 +118,40 @@ class RuleTests(unittest.TestCase):
 
     def test_a_line_nested_too_deeply_is_skipped_alone(self) -> None:
         with mock.patch.object(stale.json, "loads", side_effect=RecursionError("maximum recursion depth exceeded")):
-            self.assertEqual("it is nested too deeply to read", stale.parse_entry("[[[]]]"))
+            self.assertEqual(
+                "it is nested too deeply to read (RecursionError: maximum recursion depth exceeded)",
+                stale.parse_entry("[[[]]]"),
+            )
+
+    def test_any_exception_while_reading_a_line_skips_only_that_line(self) -> None:
+        # The gate of #5776: OverflowError from a time outside years 1 to 9999
+        # was not caught and stopped the whole target. Any exception, of any
+        # type, while reading one line now only skips that line.
+        class Planted(Exception):
+            pass
+
+        good = [json.dumps({"id": id, "key": key("x86_64-linux", str(id) * 40), "ref": stale.MAIN, "last_accessed_at": "2026-12-11T08:00:00Z"}) for id in (1, 2)]
+        marked = json.dumps({"id": 3, "key": key("x86_64-linux", "3" * 40), "ref": stale.MAIN, "last_accessed_at": "2026-12-11T09:00:00Z"})
+        real_parse_time = stale.parse_time
+
+        def parse_time(text: str) -> datetime.datetime:
+            if text == "2026-12-11T09:00:00Z":
+                raise Planted("planted in parse_time")
+            return real_parse_time(text)
+
+        with mock.patch.object(stale, "parse_time", side_effect=parse_time):
+            entries, skipped = stale.parse_entries("\n".join([good[0], marked, good[1]]))
+        self.assertEqual([1, 2], [entry.id for entry in entries])
+        self.assertEqual([(marked, "its last_accessed_at is not a time (Planted: planted in parse_time)")], skipped)
+        # Raised outside the time, it is caught around the whole line.
+        with mock.patch.object(stale.json, "loads", side_effect=Planted("planted in loads")):
+            self.assertEqual("reading it raised Planted: planted in loads", stale.parse_entry(good[0]))
+
+    def test_a_time_outside_years_1_to_9999_in_utc_is_not_a_time(self) -> None:
+        for text in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+            with self.subTest(text=text):
+                line = json.dumps({"id": 1, "key": key("x86_64-linux", "1" * 40), "ref": stale.MAIN, "last_accessed_at": text})
+                self.assertEqual("its last_accessed_at is not a time (OverflowError: date value out of range)", stale.parse_entry(line))
 
     def test_a_listed_item_that_is_not_a_cache_entry_is_skipped_with_its_reason(self) -> None:
         good = {"id": 7, "key": key("x86_64-linux", "7" * 40), "ref": "refs/heads/main", "last_accessed_at": "2026-12-12T08:00:00Z"}
@@ -139,7 +172,10 @@ class RuleTests(unittest.TestCase):
         }
         for line, why in cases.items():
             with self.subTest(line=line):
-                self.assertEqual(why, stale.parse_entry(line))
+                reason = stale.parse_entry(line)
+                self.assertIsInstance(reason, str)
+                # A reason from an exception names it after the reason.
+                self.assertTrue(reason == why or reason.startswith(f"{why} ("), reason)
         entries, skipped = stale.parse_entries(f"5\n\n{json.dumps(good)}\nnull\n")
         self.assertEqual([stale.parse_entry(json.dumps(good))], entries)
         self.assertEqual([("5", "it is not an object"), ("null", "it is not an object")], skipped)
@@ -252,6 +288,21 @@ class ScriptTests(unittest.TestCase):
                 self.assertIn(f"::warning::skipped a listed item under {PREFIX}, because ", result.stdout)
                 self.assertIn(f", so it stays: {line[:200]}\n", result.stdout)
         self.assertIn(f"{PREFIX}: 1 entries, 1 deleted, 0 not deleted, 0 kept, 7 items skipped", result.stdout)
+
+    def test_a_time_that_overflows_utc_skips_only_that_line(self) -> None:
+        good = json.loads(api_line(3, key("x86_64-linux", "3" * 40), hours(20)))
+        lines = [
+            api_line(1, key("x86_64-linux", "1" * 40), hours(20)),
+            json.dumps({**good, "last_accessed_at": "0001-01-01T00:00:00+01:00"}) + "\n",
+            json.dumps({**good, "last_accessed_at": "9999-12-31T23:59:59-01:00"}) + "\n",
+            api_line(2, key("x86_64-linux", "2" * 40), hours(20)),
+        ]
+        result = self.run_script(lines)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("stopped", result.stdout)
+        self.assertEqual(["1", "2"], self.deleted())
+        self.assertEqual(2, result.stdout.count("because its last_accessed_at is not a time (OverflowError: date value out of range)"))
+        self.assertIn(f"{PREFIX}: 2 entries, 2 deleted, 0 not deleted, 0 kept, 2 items skipped", result.stdout)
 
     def test_a_deeply_nested_line_skips_only_that_line(self) -> None:
         # Some Python versions raise RecursionError for this line, others read

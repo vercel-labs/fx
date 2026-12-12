@@ -68,16 +68,31 @@ def parse_time(text: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(stamp).astimezone(datetime.timezone.utc)
 
 
+def describe(error: BaseException) -> str:
+    """An exception's type and message, cut to 200 characters."""
+    return f"{type(error).__name__}: {error}"[:200]
+
+
 def parse_entry(line: str) -> Entry | str:
     """The cache entry in `line`, one API cache object as JSON, or why the
     line is not one: an object with an integer id and a string key, ref, and
-    last_accessed_at that is a time."""
+    last_accessed_at that is a time. Any exception while reading the line
+    only makes it a line to skip, with the exception named in the reason, so
+    one odd line never stops the prune of the others."""
+    try:
+        return read_entry(line)
+    except Exception as error:  # noqa: BLE001 - one line must never stop the others
+        return f"reading it raised {describe(error)}"
+
+
+def read_entry(line: str) -> Entry | str:
+    """parse_entry's work, which may raise."""
     try:
         item = json.loads(line)
-    except ValueError:
-        return "it is not JSON"
-    except RecursionError:
-        return "it is nested too deeply to read"
+    except RecursionError as error:
+        return f"it is nested too deeply to read ({describe(error)})"
+    except ValueError as error:
+        return f"it is not JSON ({describe(error)})"
     if not isinstance(item, dict):
         return "it is not an object"
     id = item.get("id")
@@ -88,8 +103,8 @@ def parse_entry(line: str) -> Entry | str:
             return f"its {field} is not a string"
     try:
         accessed = parse_time(item["last_accessed_at"])
-    except ValueError:
-        return "its last_accessed_at is not a time"
+    except Exception as error:  # noqa: BLE001 - such as OverflowError outside years 1 to 9999
+        return f"its last_accessed_at is not a time ({describe(error)})"
     return Entry(id, item["key"], item["ref"], accessed)
 
 
