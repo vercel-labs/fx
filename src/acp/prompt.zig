@@ -6366,7 +6366,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending
     var mcp_state: mcp_host.Host = undefined;
     try mcp_state.catalog.init(std.testing.allocator, std.testing.io, &mcp_runtime_state, .{});
     defer mcp_state.catalog.deinit();
-    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();

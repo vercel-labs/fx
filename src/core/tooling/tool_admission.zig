@@ -1762,7 +1762,7 @@ pub fn mcpPermissionForCall(input: Input, arena: Allocator, call: ToolCall) tool
 
 /// The alias of the MCP tool `call` runs or opens; null for any other call,
 /// such as an open of a server.
-fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {
+fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!?[]const u8 {
     if (call.toolbox_lookup) |lookup| {
         if (!std.mem.eql(u8, lookup.permission, "mcp_select_tool")) return null;
         if (!types.isMcpToolName(lookup.target)) return null;
@@ -1774,7 +1774,10 @@ fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) Allocator.Erro
         const kind = tool_args.optionalStringArg(args, "kind") orelse return lookup.target;
         return if (std.mem.eql(u8, kind, "mcp_server")) null else lookup.target;
     }
-    return if (isAvailableDynamicTool(input, call.name)) call.name else null;
+    if (isAvailableDynamicTool(input, call.name)) return call.name;
+    // A cancel that stopped the list read ends the call as cancelled, never as a call of no MCP tool.
+    if (input.mcp_runtime.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    return null;
 }
 
 /// The alias of the MCP tool `call` runs or opens, whose names are `permission`.
@@ -5200,7 +5203,7 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
     const CountingMcp = struct {
         calls: usize = 0,
 
-        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
+        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.calls += 1;
             return true;
@@ -5233,7 +5236,7 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
 
 test "an MCP call is denied by either of its names, allowed only by its alias, and granted by its exact identity" {
     const Catalog = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             return true;
         }
 
@@ -5302,7 +5305,7 @@ test "an MCP call is denied by either of its names, allowed only by its alias, a
 const OneMcpTool = struct {
     permission_name: []const u8,
 
-    fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
+    fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
         return true;
     }
 
@@ -5504,7 +5507,7 @@ test "a plain MCP alias's allow runs by rule and by saved rule, and an empty ses
 
 test "interactive dynamic MCP approval projects bounded terminal-safe arguments only" {
     const AvailableMcp = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             return true;
         }
     };
@@ -9916,7 +9919,7 @@ test "built-in structured review sends exact arguments without redundant schema"
 
 test "selected dynamic MCP review receives exact arguments and advertised schema" {
     const Mcp = struct {
-        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access) bool {
+        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             return std.mem.eql(u8, name, "mcp_example_write");
         }
     };
