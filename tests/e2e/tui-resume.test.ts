@@ -6805,7 +6805,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
           }
           await active.sendText("SECOND_PROMPT waits in the queue");
           // An image prompt's row starts with its image token.
-          await active.waitForText(blocker === "image" ? "┋ [Image #1]SECOND_PROMPT waits in the queue" : "┋ SECOND_PROMPT waits in the queue", TIMEOUT);
+          await active.waitForText(blocker === "image" ? "┋ [Image #1] SECOND_PROMPT waits in the queue" : "┋ SECOND_PROMPT waits in the queue", TIMEOUT);
         } else {
           await active.sendLiteral("SECOND_PROMPT typed, not sent");
           await active.waitForPane((pane) => composerContains(pane, "SECOND_PROMPT typed, not sent"), TIMEOUT);
