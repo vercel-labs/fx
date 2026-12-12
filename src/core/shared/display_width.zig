@@ -213,6 +213,26 @@ pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
     return width;
 }
 
+/// Whether `text`, without its ANSI escape sequences, fits `max_width`
+/// columns: `visibleWidthIgnoringAnsi(text) <= max_width`. It stops at the
+/// first unit that does not fit, so it reads at most one unit past the
+/// columns, not the whole text.
+pub noinline fn fitsWidthIgnoringAnsi(text: []const u8, max_width: usize) bool {
+    var width: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            i = ansiSequenceEnd(text, i);
+            continue;
+        }
+        const unit = displayUnitAt(text, i);
+        if (unit.cell_width > max_width - width) return false;
+        width += unit.cell_width;
+        i += unit.byte_len;
+    }
+    return true;
+}
+
 // Returns the first variant whose visible width fits max_width, falling back
 // to the last (shortest) variant so callers always get something to clip.
 pub noinline fn widestFitting(variants: []const []const u8, max_width: usize) []const u8 {
@@ -1214,6 +1234,53 @@ test "visibleWidthIgnoringAnsi skips CSI sequences" {
     try std.testing.expectEqual(@as(usize, 5), visibleWidthIgnoringAnsi("\x1b[1mhello\x1b[22m"));
     try std.testing.expectEqual(@as(usize, 3), visibleWidthIgnoringAnsi("\x1b[48;5;236mfoo\x1b[49m"));
     try std.testing.expectEqual(@as(usize, 7), visibleWidthIgnoringAnsi("\x1b[1mEnfoque\x1b[22m"));
+}
+
+// FXC-4044: the fit check takes the place of a whole-text measure, so it must
+// give the same answer for every text and width, at no columns too.
+test "fitsWidthIgnoringAnsi answers as the whole-text width does" {
+    const texts = [_][]const u8{
+        "",
+        "\x1b[1m\x1b[22m",
+        "\u{301}\u{200b}",
+        "\x1b[2m\u{301}\x1b[22m",
+        "hello",
+        "\x1b[1mhello\x1b[22m world",
+        "\u{65e5}\u{672c}a",
+        "a\u{65e5}",
+        "\u{1f469}\u{200d}\u{1f4bb}x",
+        "1\u{fe0f}\u{20e3}",
+        "e\u{301}e\u{301}",
+        "\xff\xfe a \xc3",
+        "ab\x1b[",
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+        "a\x00b\x07c\x7f",
+        "\tab\tc",
+        "one\ntwo",
+    };
+    for (texts) |text| {
+        const width = visibleWidthIgnoringAnsi(text);
+        for (0..width + 3) |max_width| {
+            errdefer std.debug.print("text {f} max_width {d}\n", .{ std.zig.fmtString(text), max_width });
+            try std.testing.expectEqual(width <= max_width, fitsWidthIgnoringAnsi(text, max_width));
+        }
+        try std.testing.expect(fitsWidthIgnoringAnsi(text, std.math.maxInt(usize)));
+    }
+}
+
+test "fitsWidthIgnoringAnsi reads a long text only up to the columns" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, &reads) |words, *read| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "\x1b[1mword\x1b[22m ");
+        const before = unitReadsForTest();
+        try std.testing.expect(!fitsWidthIgnoringAnsi(text.items, 20));
+        read.* = unitReadsForTest() - before;
+    }
+    try std.testing.expectEqual(reads[0], reads[1]);
+    try std.testing.expect(reads[0] <= 21);
 }
 
 test "shouldWrapAt is strictly overflow-based" {
