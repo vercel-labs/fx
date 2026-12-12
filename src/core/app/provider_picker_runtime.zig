@@ -1199,10 +1199,12 @@ const ColumnTestApp = struct {
         /// How often the Google plan got each `PlanAnswer`, and how often a Google sign-in began.
         plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0),
         google_sign_ins: usize = 0,
-        /// How often a Vercel OAuth sign-in began, and how often the picker
-        /// switched to the ambient OIDC token.
         vercel_sign_ins: usize = 0,
         oidc_switches: usize = 0,
+        fx_login_switches: usize = 0,
+        /// Team lists the picker took that could not load, so
+        /// `finishTeamsForProviderPicker` answered `unavailable`.
+        team_list_failures: usize = 0,
         /// How often the source inventory was refreshed: Enter on a method.
         inventory_refreshes: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
@@ -1330,17 +1332,26 @@ const FakeAuthRuntime = struct {
     /// The same three answers as the real `applySourceChoice`.
     pub const SourceChoice = enum { switched, busy, unavailable };
 
+    /// A switch makes `source` the credential in use, as the real one does.
     pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, source: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
         app.auth.handoffs += 1;
-        if (source == .vercel_oidc_token) app.auth.oidc_switches += 1;
-        if (source != .google_subscription) return .switched;
-        app.auth.plan_answers_seen[@backingInt(app.auth.plan_answer)] += 1;
-        return switch (app.auth.plan_answer) {
-            .switched => .switched,
-            .busy => .busy,
-            .unavailable => .unavailable,
-            .sign_in_required => error.GoogleSignInRequired,
+        const choice: SourceChoice = if (source != .google_subscription) .switched else choice: {
+            app.auth.plan_answers_seen[@backingInt(app.auth.plan_answer)] += 1;
+            break :choice switch (app.auth.plan_answer) {
+                .switched => .switched,
+                .busy => .busy,
+                .unavailable => .unavailable,
+                .sign_in_required => return error.GoogleSignInRequired,
+            };
         };
+        if (choice != .switched) return choice;
+        app.auth.source = source;
+        switch (source) {
+            .vercel_oidc_token => app.auth.oidc_switches += 1,
+            .fx_login => app.auth.fx_login_switches += 1,
+            else => {},
+        }
+        return choice;
     }
 
     pub fn beginGoogleSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
@@ -1371,7 +1382,11 @@ const FakeAuthRuntime = struct {
     /// `needs_sign_in` for no session and `unavailable` for a list that
     /// could not load.
     pub fn finishTeamsForProviderPicker(app: *ColumnTestApp, loaded: anyerror!login_flow.TeamSelection) !TeamColumn {
-        var selection = loaded catch |err| return if (err == error.NoSession) .needs_sign_in else .unavailable;
+        var selection = loaded catch |err| {
+            if (err == error.NoSession) return .needs_sign_in;
+            app.auth.team_list_failures += 1;
+            return .unavailable;
+        };
         app.auth.releaseLoadedTeamSelection(app.alloc);
         app.auth.teams = selection.take();
         return .ready;
@@ -2024,8 +2039,18 @@ test "a team list that arrives after the text moved to another provider changes 
                 try std.testing.expectEqualStrings("/login vercel oauth ", app.input_runtime.edit_state.input.items);
                 try std.testing.expectEqual(ProviderPickerStage.team, rt.columnQuery(&app).?.stage);
             },
-            .unavailable, .needs_sign_in_with_ambient_token => try std.testing.expect(app.auth.handoffs > 0),
+            else => {},
         }
+        // A list that could not load keeps the login, with no sign-in; no
+        // session switches to the ambient token, also with no sign-in.
+        const switches: struct { oidc: usize, fx_login: usize } = switch (arrival) {
+            .ready => .{ .oidc = 0, .fx_login = 0 },
+            .unavailable => .{ .oidc = 0, .fx_login = 1 },
+            .needs_sign_in_with_ambient_token => .{ .oidc = 1, .fx_login = 0 },
+        };
+        try std.testing.expectEqual(@as(usize, 0), app.auth.vercel_sign_ins);
+        try std.testing.expectEqual(switches.oidc, app.auth.oidc_switches);
+        try std.testing.expectEqual(switches.fx_login, app.auth.fx_login_switches);
     }
 }
 
@@ -2348,29 +2373,32 @@ test "a /provider column follows its text whatever edits and picker keys made it
     var no_key_method_column: usize = 0;
     var no_key_field: usize = 0;
     var handoffs: usize = 0;
-    // Team lists that arrived on the method column of the provider they
-    // loaded for, and on the method column of another provider.
+    // On the method column the list loaded for, or another provider's.
     var teams_on_their_provider: usize = 0;
     var teams_on_another_provider: usize = 0;
-    // How often the Google plan got each answer, the Google sign-ins that
-    // began, and those that began in the step of each answer.
     var plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     var google_sign_ins: usize = 0;
     var sign_ins_by_answer: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
-    // Enter on the Google plan with no saved plan, and the Google sign-ins
-    // that began in a step with no plan answer.
     var plan_picks_with_no_saved_plan: usize = 0;
     var google_sign_ins_with_no_answer: usize = 0;
-    // For each answer to Enter on oauth: the Vercel sign-ins and the switches
-    // to the ambient OIDC token that began in its step, and the answers that
-    // had a token to switch to. Also the sign-ins and switches that began in
-    // a step with no such answer.
+    // What began in the step of each answer to Enter on oauth, and what the
+    // ambient OIDC token was then: there to switch to, already the
+    // credential in use, or not there at all.
     const outcome_count = @typeInfo(TeamOutcome).@"enum".field_names.len;
     var vercel_sign_ins_by_outcome: [outcome_count]usize = @splat(0);
     var oidc_switches_by_outcome: [outcome_count]usize = @splat(0);
+    var fx_login_switches_by_outcome: [outcome_count]usize = @splat(0);
     var token_answers_by_outcome: [outcome_count]usize = @splat(0);
+    var token_in_use_answers_by_outcome: [outcome_count]usize = @splat(0);
+    var no_token_answers_by_outcome: [outcome_count]usize = @splat(0);
+    var oidc_switches_with_token_in_use: usize = 0;
+    // A team list that arrives and could not load answers too, through
+    // `continueOauthChoice`, in a step with no answer to Enter on oauth.
+    var failed_lists_taken: usize = 0;
+    var fx_login_switches_on_failed_lists: usize = 0;
     var vercel_sign_ins_with_no_outcome: usize = 0;
     var oidc_switches_with_no_outcome: usize = 0;
+    var fx_login_switches_with_no_outcome: usize = 0;
     for (0..sequence_count) |walk| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
@@ -2382,6 +2410,9 @@ test "a /provider column follows its text whatever edits and picker keys made it
         // oauth switches to in place of a sign-in. The walk's index picks
         // them, so the walk draws no more random numbers than before.
         if (walk % 4 == 0) edited.auth.available.insert(.vercel_oidc_token);
+        // Half of those start with the token as the credential in use, so
+        // Enter on oauth has no token to switch to.
+        if (walk % 8 == 0) edited.auth.source = .vercel_oidc_token;
         // The provider whose oauth Enter started the team list that loads.
         var teams_loading_for: ?model_provider.ProviderId = null;
         // Half the walks start after Enter on oauth began a team list, so the
@@ -2392,6 +2423,13 @@ test "a /provider column follows its text whatever edits and picker keys made it
             teams_loading_for = rt.columnQuery(&edited).?.provider;
             edited.auth.team_outcome = .loading;
             try std.testing.expect(try rt.submit(&edited));
+            // Setup, not the walk: a list that loads begins nothing.
+            if (edited.auth.vercel_sign_ins != 0 or edited.auth.oidc_switches != 0 or edited.auth.fx_login_switches != 0) {
+                std.debug.print("the setup's Enter on oauth began {d} Vercel sign-ins, {d} OIDC switches, and {d} switches to the login\n", .{ edited.auth.vercel_sign_ins, edited.auth.oidc_switches, edited.auth.fx_login_switches });
+            }
+            try std.testing.expectEqual(@as(usize, 0), edited.auth.vercel_sign_ins);
+            try std.testing.expectEqual(@as(usize, 0), edited.auth.oidc_switches);
+            try std.testing.expectEqual(@as(usize, 0), edited.auth.fx_login_switches);
         }
         try edited.input_runtime.edit_state.setText(alloc, starts[random.uintLessThan(usize, starts.len)]);
         var after_picker_key = false;
@@ -2406,12 +2444,15 @@ test "a /provider column follows its text whatever edits and picker keys made it
             const outcomes_before = edited.auth.team_outcomes_seen;
             const vercel_sign_ins_before = edited.auth.vercel_sign_ins;
             const oidc_switches_before = edited.auth.oidc_switches;
+            const fx_login_switches_before = edited.auth.fx_login_switches;
+            const list_failures_before = edited.auth.team_list_failures;
             const refreshes_before = edited.auth.inventory_refreshes;
             const plan_selected = planSelectedForTest(&edited, before);
             const saved_plan = edited.auth.available.contains(.google_subscription);
             // From the walk's own facts, not from the code it checks: a token
-            // is there, and it is not the credential already.
-            const oidc_usable = edited.auth.available.contains(.vercel_oidc_token) and edited.auth.source != .vercel_oidc_token;
+            // is there, and whether it is the credential already.
+            const token_there = edited.auth.available.contains(.vercel_oidc_token);
+            const token_in_use = edited.auth.source == .vercel_oidc_token;
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
             // A step picks the Google plan at most once, so the sign-ins it
@@ -2432,18 +2473,36 @@ test "a /provider column follows its text whatever edits and picker keys made it
             // sign-ins it began belong to that answer.
             const vercel_began = edited.auth.vercel_sign_ins - vercel_sign_ins_before;
             const oidc_switched = edited.auth.oidc_switches - oidc_switches_before;
+            const fx_login_switched = edited.auth.fx_login_switches - fx_login_switches_before;
             var oauth_answered = false;
             for (edited.auth.team_outcomes_seen, outcomes_before, 0..) |after, outcomes, outcome| {
                 if (after == outcomes) continue;
                 try std.testing.expectEqual(outcomes + 1, after);
+                team_outcomes_seen[outcome] += 1;
                 vercel_sign_ins_by_outcome[outcome] += vercel_began;
                 oidc_switches_by_outcome[outcome] += oidc_switched;
-                if (oidc_usable) token_answers_by_outcome[outcome] += 1;
+                fx_login_switches_by_outcome[outcome] += fx_login_switched;
+                if (!token_there) {
+                    no_token_answers_by_outcome[outcome] += 1;
+                } else if (token_in_use) {
+                    token_in_use_answers_by_outcome[outcome] += 1;
+                    oidc_switches_with_token_in_use += oidc_switched;
+                } else {
+                    token_answers_by_outcome[outcome] += 1;
+                }
                 oauth_answered = true;
             }
-            if (!oauth_answered) {
+            const list_failed = edited.auth.team_list_failures - list_failures_before;
+            if (!oauth_answered and list_failed > 0) {
+                try std.testing.expectEqual(@as(usize, 1), list_failed);
+                failed_lists_taken += 1;
+                fx_login_switches_on_failed_lists += fx_login_switched;
                 vercel_sign_ins_with_no_outcome += vercel_began;
                 oidc_switches_with_no_outcome += oidc_switched;
+            } else if (!oauth_answered) {
+                vercel_sign_ins_with_no_outcome += vercel_began;
+                oidc_switches_with_no_outcome += oidc_switched;
+                fx_login_switches_with_no_outcome += fx_login_switched;
             }
             switch (step) {
                 .picker_key => {
@@ -2482,7 +2541,6 @@ test "a /provider column follows its text whatever edits and picker keys made it
                 if (query.stage == .api_key) no_key_field += 1;
             };
         }
-        for (edited.auth.team_outcomes_seen, 0..) |count, outcome| team_outcomes_seen[outcome] += count;
         for (edited.auth.plan_answers_seen, 0..) |count, answer| plan_answers_seen[answer] += count;
         google_sign_ins += edited.auth.google_sign_ins;
         handoffs += edited.auth.handoffs;
@@ -2532,12 +2590,12 @@ test "a /provider column follows its text whatever edits and picker keys made it
     try std.testing.expect(plan_picks_with_no_saved_plan > 0);
     try std.testing.expectEqual(plan_picks_with_no_saved_plan, google_sign_ins_with_no_answer);
     // Enter on oauth with no session to list teams for (`needs_sign_in`), or
-    // with a refusal while work runs (`blocked`), switches to an ambient OIDC
-    // token when there is one. Else `needs_sign_in` opens a Vercel sign-in and
-    // `blocked` does nothing. A list that loads or cannot load does neither,
-    // and a list that arrives later in this walk loads or fails, so it does
-    // neither too.
-    for (vercel_sign_ins_by_outcome, oidc_switches_by_outcome, token_answers_by_outcome, team_outcomes_seen, 0..) |began, switched, with_token, seen, index| {
+    // after credential preparation failed (`blocked`), switches to an ambient
+    // OIDC token that is not the credential already. Else `needs_sign_in`
+    // opens a Vercel sign-in and `blocked` does nothing. A list that cannot
+    // load (`unavailable`) keeps the login: one switch to it. A list that
+    // loads, or arrives later in this walk, does none of these.
+    for (vercel_sign_ins_by_outcome, oidc_switches_by_outcome, fx_login_switches_by_outcome, token_answers_by_outcome, team_outcomes_seen, 0..) |began, switched, kept_login, with_token, seen, index| {
         const outcome: TeamOutcome = @fromBackingInt(@intCast(index));
         const expected_sign_ins: usize = switch (outcome) {
             .ready, .loading, .blocked, .unavailable => 0,
@@ -2547,26 +2605,52 @@ test "a /provider column follows its text whatever edits and picker keys made it
             .ready, .loading, .unavailable => 0,
             .needs_sign_in, .blocked => with_token,
         };
-        if (began != expected_sign_ins or switched != expected_switches) {
-            std.debug.print("{d} Vercel sign-ins and {d} OIDC switches began on {d} {t} answers, {d} with a token\n", .{ began, switched, seen, outcome, with_token });
+        const expected_logins: usize = switch (outcome) {
+            .ready, .loading, .needs_sign_in, .blocked => 0,
+            .unavailable => seen,
+        };
+        if (began != expected_sign_ins or switched != expected_switches or kept_login != expected_logins) {
+            std.debug.print("{d} Vercel sign-ins, {d} OIDC switches, and {d} switches to the login began on {d} {t} answers, {d} with a token to switch to\n", .{ began, switched, kept_login, seen, outcome, with_token });
         }
         try std.testing.expectEqual(expected_sign_ins, began);
         try std.testing.expectEqual(expected_switches, switched);
+        try std.testing.expectEqual(expected_logins, kept_login);
     }
     const sign_in_answers = team_outcomes_seen[@backingInt(TeamOutcome.needs_sign_in)];
     const sign_in_with_token = token_answers_by_outcome[@backingInt(TeamOutcome.needs_sign_in)];
     const blocked_with_token = token_answers_by_outcome[@backingInt(TeamOutcome.blocked)];
-    if (sign_in_with_token == 0 or sign_in_with_token == sign_in_answers or blocked_with_token == 0) {
-        std.debug.print("{d} of {d} needs_sign_in answers and {d} blocked answers had an OIDC token\n", .{ sign_in_with_token, sign_in_answers, blocked_with_token });
+    const sign_in_token_in_use = token_in_use_answers_by_outcome[@backingInt(TeamOutcome.needs_sign_in)];
+    const blocked_token_in_use = token_in_use_answers_by_outcome[@backingInt(TeamOutcome.blocked)];
+    const blocked_no_token = no_token_answers_by_outcome[@backingInt(TeamOutcome.blocked)];
+    if (sign_in_with_token == 0 or sign_in_with_token == sign_in_answers or blocked_with_token == 0 or
+        sign_in_token_in_use == 0 or blocked_token_in_use == 0 or blocked_no_token == 0)
+    {
+        std.debug.print("needs_sign_in: {d} answers, {d} with a token to switch to, {d} with the token in use; blocked: {d} with a token to switch to, {d} with the token in use, {d} with no token\n", .{ sign_in_answers, sign_in_with_token, sign_in_token_in_use, blocked_with_token, blocked_token_in_use, blocked_no_token });
     }
     try std.testing.expect(sign_in_with_token > 0);
     try std.testing.expect(sign_in_with_token < sign_in_answers);
     try std.testing.expect(blocked_with_token > 0);
-    if (vercel_sign_ins_with_no_outcome != 0 or oidc_switches_with_no_outcome != 0) {
-        std.debug.print("{d} Vercel sign-ins and {d} OIDC switches began with no answer to Enter on oauth\n", .{ vercel_sign_ins_with_no_outcome, oidc_switches_with_no_outcome });
+    try std.testing.expect(sign_in_token_in_use > 0);
+    try std.testing.expect(blocked_token_in_use > 0);
+    try std.testing.expect(blocked_no_token > 0);
+    // A token that is the credential already is no reason to switch again.
+    if (oidc_switches_with_token_in_use != 0) {
+        std.debug.print("{d} OIDC switches began on {d} answers whose token was in use\n", .{ oidc_switches_with_token_in_use, sign_in_token_in_use + blocked_token_in_use });
+    }
+    try std.testing.expectEqual(@as(usize, 0), oidc_switches_with_token_in_use);
+    // A list that arrives and could not load keeps the login, as Enter's
+    // `unavailable` answer does: one switch to it for each such list.
+    if (failed_lists_taken == 0 or fx_login_switches_on_failed_lists != failed_lists_taken) {
+        std.debug.print("{d} switches to the login began on {d} team lists that could not load\n", .{ fx_login_switches_on_failed_lists, failed_lists_taken });
+    }
+    try std.testing.expect(failed_lists_taken > 0);
+    try std.testing.expectEqual(failed_lists_taken, fx_login_switches_on_failed_lists);
+    if (vercel_sign_ins_with_no_outcome != 0 or oidc_switches_with_no_outcome != 0 or fx_login_switches_with_no_outcome != 0) {
+        std.debug.print("{d} Vercel sign-ins, {d} OIDC switches, and {d} switches to the login began with no answer to Enter on oauth\n", .{ vercel_sign_ins_with_no_outcome, oidc_switches_with_no_outcome, fx_login_switches_with_no_outcome });
     }
     try std.testing.expectEqual(@as(usize, 0), vercel_sign_ins_with_no_outcome);
     try std.testing.expectEqual(@as(usize, 0), oidc_switches_with_no_outcome);
+    try std.testing.expectEqual(@as(usize, 0), fx_login_switches_with_no_outcome);
 }
 
 /// Whether Enter on `query` would pick the Google plan: the method column,
