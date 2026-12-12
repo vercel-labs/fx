@@ -1963,7 +1963,10 @@ pub const WorkerRuntime = struct {
         try self.enqueuePromptLocked(alloc, queued);
         // Under the lock, so the trace orders it against the turn's takes
         // (`tests/tla/drivers/subagent/main-mail.test.ts`).
-        debug_trace.eventf("worker", "mail_posted", .{ .turn_id = self.active_turn_id }, "worker={x} mail={s} delivery={s}", .{ @intFromPtr(self), @tagName(queued.mail), if (joins) "joined" else "waits" });
+        // Held mail keeps the running turn as its target, which takes it if the hold ends while the turn runs, but
+        // it joins nothing while a switch holds the worker (`joinsActiveTurnLocked`).
+        const delivery = if (!joins) "waits" else if (self.switchHeldLocked()) "held" else "joined";
+        debug_trace.eventf("worker", "mail_posted", .{ .turn_id = self.active_turn_id }, "worker={x} mail={s} delivery={s}", .{ @intFromPtr(self), @tagName(queued.mail), delivery });
     }
 
     /// Whether mail waiting in this queue joins the running turn at its next
@@ -2348,7 +2351,8 @@ pub const WorkerRuntime = struct {
 
     /// The reason a wait for mail to join `turn_id` need not block, or null when
     /// it should: mail can still join, and none has yet. The checks are the
-    /// terms of the rule in `postMailWith`. The caller holds `worker_mutex`.
+    /// terms of the rule in `postMailWith`, and a switch hold, under which no
+    /// mail joins (`joinsActiveTurnLocked`). The caller holds `worker_mutex`.
     fn joinedMailWakeLocked(self: *const WorkerRuntime, turn_id: u64) ?JoinedMailWake {
         if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .interrupted;
         if (!self.worker_processing or self.active_turn_id != turn_id or self.direct_steering_closed) return .closed;
@@ -2891,13 +2895,7 @@ pub const WorkerRuntime = struct {
         return messages;
     }
 
-    pub fn holdSessionTransition(self: *WorkerRuntime) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        self.session_transition_held = true;
-    }
-
-    /// Holds turn starts for a session switch, as `holdSessionTransition`, and returns whether this call took the
+    /// Holds turn starts for a session switch (`session_transition_held`), and returns whether this call took the
     /// hold. False when it was held already, by a switch that releases it itself.
     pub fn takeSessionTransitionHold(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -7676,6 +7674,42 @@ test "mail does not join a turn while a root's session switch holds the worker, 
 
     _ = runtime.releaseParentSwitchHold();
     try std.testing.expect(runtime.queuedMailJoinsTurn());
+}
+
+test "mail posted while a switch holds the worker is traced as held, not joined" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "held-mail.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker");
+
+    // Two workers, each in a running turn, so the first's waiting mail does not decide the second's.
+    var free = WorkerRuntime{};
+    defer free.deinit(alloc);
+    var held = WorkerRuntime{};
+    defer held.deinit(alloc);
+    for ([_]*WorkerRuntime{ &free, &held }) |runtime| {
+        try std.testing.expect(runtime.beginDirectProcessing(41));
+        var report = try makePrompt(alloc, "a report", "model");
+        report.author = .child;
+        report.mail = .report;
+        if (runtime == &held) _ = runtime.holdForParentSwitch();
+        try runtime.postMail(alloc, report);
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "event=mail_posted"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "delivery=joined"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "delivery=held"));
 }
 
 test "a root's session switch holds a subagent's steering and its next turn until it lets go" {
@@ -12697,7 +12731,7 @@ test "session transition hold keeps an existing queued prompt until released" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "test/model"));
-    runtime.holdSessionTransition();
+    try std.testing.expect(runtime.takeSessionTransitionHold());
     try std.testing.expect(!runtime.tryHoldTurnStart());
     try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
