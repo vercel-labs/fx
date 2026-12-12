@@ -2188,19 +2188,19 @@ test "core.app_worker_runtime web progress labels keep the non-bold status style
         try std.testing.expect(std.mem.find(u8, label, "\x1b[1m") == null);
     }
     try std.testing.expectEqualStrings(
-        "● Searching\x1b[0m \x1b[38;5;245mzig terminal\x1b[0m",
+        "● Searching\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig terminal\x1b[0m",
         cases[0],
     );
     try std.testing.expectEqualStrings(
-        "● Found 2 results\x1b[0m \x1b[38;5;245mzig terminal\x1b[0m",
+        "● Found 2 results\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig terminal\x1b[0m",
         cases[1],
     );
     try std.testing.expectEqualStrings(
-        "● Fetching\x1b[0m \x1b[38;5;245mhttps://example.com\x1b[0m",
+        "● Fetching\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com\x1b[0m",
         cases[2],
     );
     try std.testing.expectEqualStrings(
-        "● Converting\x1b[0m \x1b[38;5;245mhttps://example.com\x1b[0m",
+        "● Converting\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com\x1b[0m",
         cases[3],
     );
 }

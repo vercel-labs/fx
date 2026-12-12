@@ -1315,7 +1315,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
     expect(attemptLine(shrinkAttempt, "transcript_transition_finalize ")).toContain(
       "body_disposition=paint",
     );
-    expect(attemptLine(shrinkAttempt, "tmux_clear_history_complete")).toBeUndefined();
+    expect(attemptLine(shrinkAttempt, "[frame_commit] wire_frame ")).toContain("reset=none");
     const shrinkGrid = await waitForSkillsMenuGrid(s, LARGE_SKILL_COUNT);
     expectSkillsMenuGrid(shrinkGrid, LARGE_SKILL_COUNT, fixture.names);
     const shrinkScrollback = await s.captureFullScrollback();
@@ -1515,11 +1515,11 @@ async function runRapidSkillResizeAttempt(
     expect(attemptLine(grow.attempt, "attempt_result ")).toContain(
       "shadow_state=committed",
     );
-    expect(attemptLine(shrink.attempt, "tmux_clear_history_complete")).toContain(
-      "tmux_clear_history_complete",
+    expect(attemptLine(shrink.attempt, "[frame_commit] wire_frame ")).toContain(
+      "reset=clear",
     );
-    expect(attemptLine(grow.attempt, "tmux_clear_history_complete")).toContain(
-      "tmux_clear_history_complete",
+    expect(attemptLine(grow.attempt, "[frame_commit] wire_frame ")).toContain(
+      "reset=clear",
     );
 
     await s.sendKeys("C-[");
@@ -1653,7 +1653,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
               tracePath,
               afterLine,
               (attempt) => attemptHasReason(attempt, "resize") &&
-                attemptLine(attempt, "tmux_clear_history_complete") !== undefined,
+                attemptLine(attempt, "[frame_commit] wire_frame ")?.includes("reset=clear") === true,
               10_000,
             );
           onServer("set-option", "-g", "prefix", "C-a");
@@ -1693,7 +1693,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             terminal.resize(100, 32);
           }
           const settled = await waitForSettledResize(beforeMode);
-          expect(attemptLine(settled, "tmux_clear_history_complete")).toBeDefined();
+          expect(attemptLine(settled, "[frame_commit] wire_frame ")).toContain("reset=clear");
           expect(format("#{pane_mode}")).toBe(paneMode);
           expect(format("#{pane_in_mode}")).toBe("1");
           // Also catch a delayed mode exit after the committed frame.
@@ -1878,6 +1878,180 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(findFooterBlocks(grid)).toHaveLength(1);
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
+    },
+    LARGE_SKILL_TIMEOUT,
+  );
+
+  // From #5572's deep review (FXC-3994): the wrap's tests read its bytes, so
+  // this one reads what tmux draws. tmux joins a zero-width character to the
+  // cell before it, so one that a break leaves alone shows on the gutter, or
+  // on a row of only blanks.
+  test(
+    "a reply's zero-width characters at its breaks show on no gutter and on no row of their own after a resize",
+    async () => {
+      const root = realpathSync(
+        mkdtempSync(join(tmpdir(), "fx-resize-zero-width-")),
+      );
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const response = [
+        "abc \u200b def \u0301 ghi",
+        "ab \u0301 c",
+        "  \u0301def",
+        "  \u200b   abcdef",
+        "See[^1]",
+        "[^1]: \u200b  abc",
+        "ZERO_WIDTH_DONE",
+      ].join("\n\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(response)]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-zero-width-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "frame_schedule,frame_diff,frame_commit,scroll,resize",
+          NO_COLOR: "1",
+        },
+        width: 80,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+        minimumHistoryLines: MINIMUM_RESIZE_HISTORY_LINES,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("show the zero-width breaks");
+      await waitForLiveScrollbackText(session, "ZERO_WIDTH_DONE", 30_000);
+
+      const mark = /[\u0300-\u036f\u200b-\u200d]/;
+      for (const width of [5, 4, 3]) {
+        const beforeResize = readTraceLines(tracePath).length - 1;
+        await session.resizeWindow(width, 30, 500);
+        await waitForCommittedTraceAttempt(
+          tracePath,
+          beforeResize,
+          (candidate) => attemptHasReason(candidate, "resize"),
+        );
+        const rows = (await session.captureFullScrollback()).split("\n");
+        // The gutter is two columns at these widths. A mark on a space of the
+        // line's own, after it, marks that space and stays.
+        const onGutter = rows.filter((row) => /^ {0,2}[\u0300-\u036f\u200b-\u200d]/.test(row));
+        const ofMarks = rows.filter(
+          (row) => mark.test(row) && row.replace(/[\s\u0300-\u036f\u200b-\u200d]/g, "") === "",
+        );
+        expect({ width, onGutter, ofMarks }).toEqual({ width, onGutter: [], ofMarks: [] });
+      }
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    LARGE_SKILL_TIMEOUT,
+  );
+
+  test(
+    "a tmux that does not answer holds neither typed text nor the resize and Ctrl+L repaints, which still clear the scrollback",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resize-slow-tmux-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const bin = join(root, "bin");
+      const hold = join(root, "tmux-hold");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(bin);
+      writeFileSync(stderrPath, "");
+      // The tmux that fx finds first on its PATH answers nothing while the
+      // hold file exists, like a tmux server busy with another client. It
+      // gives up after 30 seconds, so no copy outlives the test.
+      writeFileSync(hold, "");
+      writeFileSync(
+        join(bin, "tmux"),
+        [
+          "#!/bin/sh",
+          "i=0",
+          `while [ -e ${shellQuote(hold)} ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done`,
+          "exit 1",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const markers = Array.from(
+        { length: 48 },
+        (_, index) => `SLOW_TMUX_MARKER_${String(index).padStart(3, "0")}`,
+      );
+      const response = markers
+        .map(
+          (marker) =>
+            `${marker} keeps this assistant transcript taller than the terminal viewport.`,
+        )
+        .join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(response)]);
+      gateways.push(gateway);
+      const header = /𝒇x v\d+\.\d+\.\d+\b/g;
+      try {
+        session = await createResizeSession({
+          cmd: `sh -c ${shellQuote(
+            `printf 'PRE_FX_MARKER_slow_tmux\\n'; exec ${shellQuote(FX_BIN)}`,
+          )}`,
+          cwd: workspace,
+          env: {
+            HOME: home,
+            PATH: `${bin}:${process.env.PATH}`,
+            AI_GATEWAY_API_KEY: "fake-slow-tmux-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+          },
+          width: 120,
+          height: 34,
+          stderrPath,
+          remainOnExit: true,
+          minimumHistoryLines: MINIMUM_RESIZE_HISTORY_LINES,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("render the slow tmux transcript");
+        await waitForLiveScrollbackText(session, markers.at(-1)!, 30_000);
+
+        await session.resizeWindow(72, 24);
+        const resizeDraft = "typed after the resize";
+        await session.sendLiteral(resizeDraft);
+        await session.waitForText(resizeDraft, 5_000);
+        const resized = await waitForScrollbackWithoutText(session, "PRE_FX_MARKER_");
+        expect(resized.match(header)).toHaveLength(1);
+        expectOrderedMarkersWithoutBlankHole(resized, markers);
+        expect(countOccurrences(resized, resizeDraft)).toBe(1);
+
+        await session.sendKeys("C-l");
+        const clearDraft = `${resizeDraft} and the clear`;
+        await session.sendLiteral(" and the clear");
+        await session.waitForText(clearDraft, 5_000);
+        const cleared = await waitForScrollbackWithoutText(session, "SLOW_TMUX_MARKER_");
+        expect(cleared.match(header)).toHaveLength(1);
+        expect(countOccurrences(cleared, clearDraft)).toBe(1);
+        expect(findFooterBlocks(await waitForSettledFooter(session))).toHaveLength(1);
+        expect(session.isPaneAlive()).toBe(true);
+        expectEmptyStderr(stderrPath);
+      } finally {
+        rmSync(hold, { force: true });
+      }
     },
     LARGE_SKILL_TIMEOUT,
   );
@@ -5174,8 +5348,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const lightReplayStart = stdoutAfterLightTheme.lastIndexOf("\x1b[3J");
       expect(lightReplayStart).toBeGreaterThanOrEqual(0);
       const lightReplayAndTail = stdoutAfterLightTheme.slice(lightReplayStart);
-      expect(lightReplayAndTail).toContain(`\x1b[38;5;235m${inlineMarker}`);
-      expect(lightReplayAndTail).not.toContain(`\x1b[38;5;255m${inlineMarker}`);
+      // A builtin slot can draw its color with leading zeros, so that each
+      // slot has bytes of its own.
+      expect(lightReplayAndTail).toMatch(new RegExp(`\x1b\\[38;5;0*235m${inlineMarker}`));
+      expect(lightReplayAndTail).not.toMatch(new RegExp(`\x1b\\[38;5;0*255m${inlineMarker}`));
       const resetCountAfter = countOccurrences(
         Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",

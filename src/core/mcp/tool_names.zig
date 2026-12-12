@@ -278,9 +278,10 @@ pub fn permissionNameOf(alloc: Allocator, server: []const u8, tool: []const u8) 
 pub const plainAliasOf = permissionNameOf;
 
 /// Whether a rule that names `name` names an MCP tool the way only an older
-/// fx did (`hasOlderFxAliasShape`), so it may cover no tool now: rules match
-/// a tool's whole permission name (`permissionNameOf`), never a name cut
-/// short or numbered. False when a tool in `known`, the permission names of
+/// fx did (`hasOlderFxAliasShape`). An allow of it may cover no tool now: an
+/// allow matches a tool's alias, never a name cut short or numbered. A deny
+/// or ask of it still holds each tool an older fx could have given it
+/// (`olderFxAliasOf`). False when a tool in `known`, the permission names of
 /// the tools fx has listed, has that name. A tool fx has not listed yet may
 /// have it too, so a caller says "if".
 pub fn ruleNamesOlderAlias(name: []const u8, known: []const []const u8) bool {
@@ -373,12 +374,93 @@ test "an exact allow is known to name no tool's alias from the trusted servers a
 /// still has it, so a caller says "if".
 pub fn hasOlderFxAliasShape(name: []const u8) bool {
     if (!core_types.isMcpToolName(name) or name.len > max_alias_bytes or isHashedAlias(name)) return false;
-    if (name.len == max_alias_bytes) return true;
+    return name.len == max_alias_bytes or olderNumberedStart(name) != null;
+}
+
+/// How many bytes of `name` an older fx kept before the `_` and number from 2
+/// it ended the name with, or null when `name` has no such ending. A hashed
+/// alias is a name fx gives now, though its hex can be all digits, and the
+/// kept start holds more than `mcp_`, as each tool's name did.
+fn olderNumberedStart(name: []const u8) ?usize {
+    if (!core_types.isMcpToolName(name) or name.len > max_alias_bytes or isHashedAlias(name)) return null;
     var start = name.len;
     while (start > 0 and std.ascii.isDigit(name[start - 1])) start -= 1;
-    if (start == name.len or start <= core_types.mcp_tool_prefix.len or name[start - 1] != '_') return false;
+    if (start == name.len or name[start - 1] != '_') return null;
+    const kept = start - 1;
+    if (kept <= core_types.mcp_tool_prefix.len) return null;
     const number = name[start..];
-    return number[0] != '0' and !std.mem.eql(u8, number, "1");
+    if (number[0] == '0' or std.mem.eql(u8, number, "1")) return null;
+    return kept;
+}
+
+/// Whether an fx before hashed aliases could have given the tool whose
+/// permission name is `permission_name` the alias `name`: that name cut at
+/// `max_alias_bytes`, or cut to make room for `_` and a number from 2, then
+/// that ending, as a tool took when another had its name. Which tool got a
+/// number hung on the order fx listed them, so a numbered name fits every tool
+/// with that start. A deny or ask written with such a name keeps holding its
+/// tool, so an upgrade never makes a rule more permissive; it never allows.
+/// Neither allocates.
+pub fn olderFxAliasOf(name: []const u8, permission_name: []const u8) bool {
+    if (name.len > max_alias_bytes or !core_types.isMcpToolName(name)) return false;
+    if (permission_name.len > max_alias_bytes and std.mem.eql(u8, name, permission_name[0..max_alias_bytes])) return true;
+    const kept = olderNumberedStart(name) orelse return false;
+    const room = max_alias_bytes - (name.len - kept);
+    return std.mem.eql(u8, name[0..kept], permission_name[0..@min(permission_name.len, room)]);
+}
+
+test "a name an older fx cut or numbered fits only the tools it could have named" {
+    const long = "mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool-names_send_message";
+    try std.testing.expect(olderFxAliasOf(long[0..64], long));
+    try std.testing.expect(!olderFxAliasOf(long[0..63], long));
+    try std.testing.expect(!olderFxAliasOf(long, long));
+    // A number took the room the cut left: `_2` follows the first 62 bytes.
+    const numbered = long[0..62] ++ "_2";
+    try std.testing.expect(olderFxAliasOf(numbered, long));
+    try std.testing.expect(!olderFxAliasOf(long[0..61] ++ "_2", long));
+    try std.testing.expect(olderFxAliasOf("mcp_fixture_get_item_2", "mcp_fixture_get_item"));
+    try std.testing.expect(olderFxAliasOf("mcp_fixture_get_item_12", "mcp_fixture_get_item"));
+    for ([_][]const u8{ "mcp_fixture_get_item_1", "mcp_fixture_get_item_02", "mcp_fixture_get_item", "mcp_fixture_get_item_", "mcp_fixture_get_items_2", "read_file_2" }) |name| {
+        errdefer std.debug.print("name: {s}\n", .{name});
+        try std.testing.expect(!olderFxAliasOf(name, "mcp_fixture_get_item"));
+    }
+}
+
+test "a hashed alias whose hex is all digits is no older numbered name, so it fits only its own tool" {
+    const server = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+    const alloc = std.testing.allocator;
+    // Found by a search: this tool's hex has no letter and starts with 1 to 9,
+    // as about one tool in 2,000 has, so it reads like `_` and a number.
+    const hashed = try hashedAliasOf(alloc, server, "tool_1054");
+    defer alloc.free(hashed);
+    try std.testing.expectEqualStrings("mcp_a-server-name-long-enough-that-an-older-fx-_5454970473835212", hashed);
+    const sibling = try permissionNameOf(alloc, server, "safe_read");
+    defer alloc.free(sibling);
+    try std.testing.expect(!olderFxAliasOf(hashed, sibling));
+    const own = try permissionNameOf(alloc, server, "tool_1054");
+    defer alloc.free(own);
+    try std.testing.expect(!olderFxAliasOf(hashed, own));
+    try std.testing.expect(!hasOlderFxAliasShape(hashed));
+}
+
+/// Checks that `name` fits none of a few tools as an older fx's name.
+fn expectNoOlderNameFits(name: []const u8) !void {
+    try std.testing.expect(!olderFxAliasOf(name, "mcp_fixture_echo"));
+    try std.testing.expect(!olderFxAliasOf(name, "mcp_a"));
+    try std.testing.expect(!olderFxAliasOf(name, "mcp_"));
+}
+
+test "a numbered name must keep more than mcp_ before its number" {
+    const digits = "mcp_" ++ @as([60]u8, @splat('2'));
+    try expectNoOlderNameFits(digits);
+    try expectNoOlderNameFits("mcp__2");
+    try expectNoOlderNameFits("mcp_2");
+    // At 64 bytes it could still be a tool's name cut short, so it fits only that tool.
+    try std.testing.expect(olderFxAliasOf(digits, digits ++ "_tool"));
+    try std.testing.expect(!hasOlderFxAliasShape("mcp__2"));
+    // One byte of the server is enough.
+    try std.testing.expect(olderFxAliasOf("mcp_a_2", "mcp_a"));
+    try std.testing.expect(hasOlderFxAliasShape("mcp_a_2"));
 }
 
 /// Whether server `server_name` could have given `name`: it is in the
@@ -802,6 +884,13 @@ fn fuzzAlias(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expect(std.mem.eql(u8, first, plain) != isHashedAlias(first));
     // The permission name is the identity's, whatever the alias is.
     try std.testing.expect(permissionNameIs(plain, server, tool));
+    // A hashed alias is a name fx gives now, never an older fx's numbered
+    // name, even when its hex is all digits, so a rule on it covers its own
+    // tool and no sibling that shares its start.
+    if (isHashedAlias(first)) {
+        try std.testing.expect(!hasOlderFxAliasShape(first));
+        try std.testing.expect(!olderFxAliasOf(first, plain));
+    }
 }
 
 pub fn tagsFor(alloc: Allocator, server_name: []const u8, tool_name: []const u8) ![]const []u8 {

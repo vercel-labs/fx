@@ -227,7 +227,7 @@ CI retries a failed end-to-end file once. A file that passes only on the retry g
 
 `scripts/detect-macos-need.sh` decides whether a change needs macOS. It runs the macOS checks when the change touches:
 
-- A Zig file with a macOS, BSD, or Linux code path
+- A Zig file's macOS, BSD, or Linux code: a changed line that picks a path by the build's OS (such as `builtin.os.tag == .macos`, `isDarwin()`, or `std.os.linux`) or imports a darwin file, or a changed line in or next to such code, in a function or struct it is or picks, or in a function that calls it. A file named for macOS, such as `darwin_pidinfo.zig`, counts whole, and so does a file that is not UTF-8 or whose brackets do not balance. A `.macos` passed as data, a comment, or a string does not count. `scripts/zig_platform_code.py` decides
 - `build.zig`
 - The macOS signing script
 - The native SDK addon

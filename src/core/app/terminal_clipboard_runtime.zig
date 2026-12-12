@@ -14,6 +14,7 @@ const image_commands = @import("../images/image_commands.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 
 const paste_event_denied_notice =
@@ -80,6 +81,21 @@ pub fn Runtime(comptime App: type) type {
 
             if (outcome == .denied and origin == .paste_event_image) {
                 try disablePasteEventsAfterDenial(app);
+                return;
+            }
+            // A masked key field may have opened while the terminal answered;
+            // nothing else writes to its line while it takes keys.
+            if (outcome == .image and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
+                debug_trace.logf(
+                    "clipboard",
+                    "clipboard image dropped bytes={d} reason=key_field_takes_keys",
+                    .{outcome.image.items.len},
+                );
+                try app.writeDomainNotice(.{
+                    .topic = "images",
+                    .tone = .neutral,
+                    .body = input_paste_runtime.key_field_image_notice,
+                }, true);
                 return;
             }
             // A menu or the model picker may have taken the composer while the

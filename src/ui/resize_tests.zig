@@ -4597,10 +4597,12 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\x1b[1\tmK", .drawn = "\\x1b[1 mK" },
         .{ .cell = "\x1b[1\x07mK", .drawn = "\\x1b[1\\x07mK" },
         .{ .cell = "\x1b[1\x1bmK", .drawn = "\\x1b[1\\x1bmK" },
+        .{ .cell = "\x1b[1\x7fmK", .drawn = "\\x1b[1\\x7fmK" },
         .{ .cell = "\x1b]8;;https://a\rb\x07K", .drawn = "\\x1b]8;;https://a\\x0db\\x07K" },
         .{ .cell = "\x1b]8;;https://a\tb\x1b\\K", .drawn = "\\x1b]8;;https://a b\\x1b\\K" },
         .{ .cell = "\x1b]8;;https://a\x1bcb\x07K", .drawn = "\\x1b]8;;https://a\\x1bcb\\x07K" },
         .{ .cell = "\x1b]8;;https://a\x00b\x1b\\K", .drawn = "\\x1b]8;;https://a\\x00b\\x1b\\K" },
+        .{ .cell = "\x1b]8;;https://a\x7fb\x1b\\K", .drawn = "\\x1b]8;;https://a\\x7fb\\x1b\\K" },
         .{ .cell = "\x1b[1\u{85}mK", .drawn = "\\x1b[1\\u{0085}mK" },
         .{ .cell = "\x1b[1\u{e4}mK", .drawn = "\\x1b[1\u{e4}mK" },
         .{ .cell = "\x1b]8;;https://a\u{9b}b\x1b\\K", .drawn = "\\x1b]8;;https://a\\u{009b}b\\x1b\\K" },
@@ -8321,7 +8323,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridNotContains(&h, "Commands ");
     try expectGridContains(&h, "commands");
     try expectGridNotContains(&h, "type to filter");
-    try expectGridContains(&h, "↓ 40 more");
+    try expectGridContains(&h, "↓ 41 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
@@ -8330,7 +8332,7 @@ test "slash main page renders title categories selection and a more row" {
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
-    try expectGridContains(&h, "↓ 38 more");
+    try expectGridContains(&h, "↓ 39 more");
 
     input.inputResetState().clearCurrent(alloc);
     try input.edit_state.input.appendSlice(alloc, "/permissions ");
@@ -14132,6 +14134,16 @@ const TornTopSink = struct {
     torn: bool,
     take: usize,
     writes: usize = 0,
+    /// The shadow when the frame's first write came, and that shadow fed
+    /// every byte of the frame: what the area's top row held before the
+    /// frame, and what the whole frame writes there (`deferredCutTop`).
+    before: ?vt_emulator.Grid = null,
+    painted: ?vt_emulator.Grid = null,
+
+    fn deinit(self: *TornTopSink) void {
+        if (self.before) |*grid| grid.deinit();
+        if (self.painted) |*grid| grid.deinit();
+    }
 
     fn sink(self: *TornTopSink) vt_emulator_frame_sink {
         return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = oweBytes };
@@ -14147,6 +14159,11 @@ const TornTopSink = struct {
         self.writes += 1;
         var taken = bytes.len;
         if (self.writes == 1) {
+            if (self.shell.shadow_vt) |shadow| {
+                self.before = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.painted = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.painted.?.feed(bytes) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+            }
             taken = @min(self.take, bytes.len);
             if (self.torn) {
                 var move_buf: [16]u8 = undefined;
@@ -14205,10 +14222,18 @@ test "a resumed fill whose deferred frames are cut inside the area's top row, th
             drafted = false;
         }
         var cut = TornTopSink{ .file = h.file, .shell = &h.shell, .top = h.shell.committed_frame_layout.transcript_area.top, .torn = tearing, .take = 3000 };
+        defer cut.deinit();
         h.shell.test_frame_sink = cut.sink();
         defer h.shell.test_frame_sink = null;
         try fillFrame(&h, &screen, &input, &approval);
-        if (deferredCutTop(h.last_frame.cut, h.shell.committed_frame_layout.transcript_area.top) == .top_row_torn) {
+        const torn = if (cut.before) |*before| deferredCutTop(
+            h.last_frame.cut,
+            h.shell.shadow_vt orelse return error.TestNoShadow,
+            before,
+            &cut.painted.?,
+            h.shell.committed_frame_layout.transcript_area.top,
+        ) == .top_row_torn else false;
+        if (torn) {
             torn_cuts += 1;
             if (try recoveryRunProven(&h) == 0) torn_unknown += 1;
         }
@@ -14707,8 +14732,8 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
     const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expect(h.last_frame.document_append_clear_rows != null);
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
-    try std.testing.expect(frame_cut.band_kept_by_paint);
-    try std.testing.expectEqual(top + 1, frame_cut.first_row_off_frame);
+    // The shadow proves the blank top row and no row under it.
+    try std.testing.expectEqual(@as(u16, 1), try recoveryRunProven(&h));
     try std.testing.expect(try fillRowBlank(&screen, top));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
@@ -14799,13 +14824,10 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     // them, so the endpoint is the view's end, not the old notice's end.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 56);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
-    try std.testing.expect(!frame_cut.band_kept_by_paint);
-    try std.testing.expectEqual(top + 2, frame_cut.first_row_off_frame);
     // The shadow proves the view's two rows, so the next append starts
-    // under them, at the first row off the frame.
-    try std.testing.expectEqual(frame_cut.first_row_off_frame, top + try recoveryRunProven(&h));
+    // under them.
+    try std.testing.expectEqual(@as(u16, 2), try recoveryRunProven(&h));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
@@ -15406,11 +15428,13 @@ test "a deferred frame cut anywhere in its paint, after the area grows back and 
     // (FXC-3312): before its paint, in its paint before it changed the
     // area's top row, inside that row after the paint changed it (the row is
     // then part old row, part view), and below it.
+    var painted = try deferredFramePainted(std.testing.allocator);
+    defer painted.deinit();
     var seen: std.EnumSet(DeferredCutTop) = .empty;
     var accept: usize = 0;
     while (accept <= 400) : (accept += 1) {
         errdefer std.debug.print("deferred frame cut after {d} bytes\n", .{accept});
-        seen.insert(try expectDeferredCutLandsRows(accept));
+        seen.insert(try expectDeferredCutLandsRows(accept, &painted));
     }
     try std.testing.expect(seen.eql(.full));
 }
@@ -15428,15 +15452,56 @@ fn recoveryRunProven(h: *Harness) !u16 {
 /// Where a cut deferred frame's bytes stopped, as the area's top row shows.
 const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, whole };
 
-fn deferredCutTop(frame_cut: ?render_engine.terminal_diff.FrameCut, area_top: u16) DeferredCutTop {
+/// Reads the area's top row in the shadow after the frame: the row the
+/// whole frame writes there (`painted`), the row the shadow held before the
+/// frame (`before`), or neither.
+fn deferredCutTop(
+    frame_cut: ?render_engine.terminal_diff.FrameCut,
+    shadow: *const vt_emulator.Grid,
+    before: *const vt_emulator.Grid,
+    painted: *const vt_emulator.Grid,
+    area_top: u16,
+) DeferredCutTop {
     const cut = frame_cut orelse return .whole;
     if (cut.phase != .paint) return .before_paint;
-    if (cut.first_row_off_frame > area_top) return .top_row_painted;
-    if (cut.band_kept_by_paint) return .top_row_unpainted;
+    if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, painted.*, area_top)) return .top_row_painted;
+    if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, before.*, area_top)) return .top_row_unpainted;
     return .top_row_torn;
 }
 
-fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
+/// Lands items 0 to 7, the last through a frame the terminal took none of,
+/// then types a draft that makes the area a row shorter: the next frame is
+/// the deferred one.
+fn setUpDeferredCut(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    try h.shell.initViewport(&h.metrics, 1);
+    try landItemsThroughFx(h, screen, input, approval);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "item 7\n", .unknown_raw);
+    var cut_init = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
+    h.shell.test_frame_sink = cut_init.sink();
+    try fillFrame(h, screen, input, approval);
+    h.shell.test_frame_sink = null;
+    for (0..60) |_| try input.insertionState().insertByte(h.alloc, 'k');
+}
+
+/// The shadow after the deferred frame of `setUpDeferredCut` when the
+/// terminal takes all of it. The caller owns the grid.
+fn deferredFramePainted(alloc: Allocator) !vt_emulator.Grid {
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try setUpDeferredCut(&h, &screen, &input, &approval);
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.cut != null) return error.TestDeferredFrameCut;
+    const shadow = h.shell.shadow_vt orelse return error.TestNoShadow;
+    return shadow.duplicate(alloc);
+}
+
+fn expectDeferredCutLandsRows(accept: usize, painted: *const vt_emulator.Grid) !DeferredCutTop {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -15446,16 +15511,10 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    try h.shell.initViewport(&h.metrics, 1);
-    try landItemsThroughFx(&h, &screen, &input, &approval);
-    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 7\n", .unknown_raw);
-    var cut_init = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
-    h.shell.test_frame_sink = cut_init.sink();
-    try fillFrame(&h, &screen, &input, &approval);
-    h.shell.test_frame_sink = null;
-
     // A draft makes the area a row shorter, and the deferred frame is cut.
-    for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
+    try setUpDeferredCut(&h, &screen, &input, &approval);
+    var before = try (h.shell.shadow_vt orelse return error.TestNoShadow).duplicate(alloc);
+    defer before.deinit();
     var cut_defer = PartialFrameSink{ .file = h.file, .accept = accept, .shell = &h.shell };
     h.shell.test_frame_sink = cut_defer.sink();
     try fillFrame(&h, &screen, &input, &approval);
@@ -15464,7 +15523,7 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     // The screen's top row stays the progress's next row until the paint
     // changes it, and no row is known there once it is half painted.
     const area_top = h.shell.committed_frame_layout.transcript_area.top;
-    const top = deferredCutTop(h.last_frame.cut, area_top);
+    const top = deferredCutTop(h.last_frame.cut, h.shell.shadow_vt orelse return error.TestNoShadow, &before, painted, area_top);
     switch (top) {
         .before_paint, .top_row_unpainted => try std.testing.expect(try recoveryRunProven(&h) > 0),
         .top_row_torn => try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h)),
@@ -15504,9 +15563,11 @@ test "the resumed fill's busy-frame law catches frames that change the screen bu
 test "a recovery that would scroll more rows than the flow has after its progress fails the frame" {
     // The planted bug plans one row more than the flow has after the
     // progress, which would push a row of no flow row into scrollback.
+    var painted = try deferredFramePainted(std.testing.allocator);
+    defer painted.deinit();
     screen_proof.test_plant_follows = .scroll_past_flow;
     defer screen_proof.test_plant_follows = .none;
-    try std.testing.expectError(error.FrameScrollPastFlow, expectDeferredCutLandsRows(0));
+    try std.testing.expectError(error.FrameScrollPastFlow, expectDeferredCutLandsRows(0, &painted));
 }
 
 test "the resumed fill's laws catch a screen proof that trusts every row" {
@@ -15883,11 +15944,17 @@ fn settleResetChain(run: *BusyTerminalRun, notice: u32, end: ResetChainEnd) !voi
         _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, live, .unknown_raw);
         try run.frame();
     }
+    // The states a failed chain prints: a history that was never written,
+    // and the state after the taller footer.
+    const Seen = struct { diag: transcript_runtime.TranscriptCommitDiagnostic, catchup: bool };
+    var stalled: ?Seen = null;
+    errdefer if (stalled) |seen| std.debug.print("never written: state {t} view {d} history {d} catch-up {}\n", .{ seen.diag.state, seen.diag.visual_offset, seen.diag.history_visual_offset, seen.catchup });
+    var after_footer: ?Seen = null;
+    errdefer if (after_footer) |seen| std.debug.print("after the taller footer: state {t} view {d} history {d} catch-up {}\n", .{ seen.diag.state, seen.diag.visual_offset, seen.diag.history_visual_offset, seen.catchup });
     var frames: usize = 0;
     while (!try fillWritten(h) or h.shell.hasOwedBytes()) : (frames += 1) {
         if (frames >= 60) {
-            const d = h.shell.transcriptCommitDiagnostic();
-            std.debug.print("never written: state {t} view {d} history {d} catch-up {}\n", .{ d.state, d.visual_offset, d.history_visual_offset, h.shell.historyCatchupPending() });
+            stalled = .{ .diag = h.shell.transcriptCommitDiagnostic(), .catchup = h.shell.historyCatchupPending() };
             // A taller footer then asks for the rows the history owes; the
             // scrollback check below says whether they are written twice.
             if (end == .live_rows_then_taller_footer) break;
@@ -15899,8 +15966,7 @@ fn settleResetChain(run: *BusyTerminalRun, notice: u32, end: ResetChainEnd) !voi
     if (end == .live_rows_then_taller_footer) {
         try run.growFooter(2 * @as(usize, h.shell.layout.cols));
         for (0..8) |_| try run.frame();
-        const d = h.shell.transcriptCommitDiagnostic();
-        std.debug.print("after the taller footer: state {t} view {d} history {d} catch-up {}\n", .{ d.state, d.visual_offset, d.history_visual_offset, h.shell.historyCatchupPending() });
+        after_footer = .{ .diag = h.shell.transcriptCommitDiagnostic(), .catchup = h.shell.historyCatchupPending() };
     }
     try capturePhysicalFrameInto(h, run.screen);
     try expectFillScrollbackIsStore(h, run.screen, &.{});
@@ -16059,4 +16125,267 @@ test "a reset that the terminal takes part of leaves the history at the view onc
 
 test "a reset that the terminal takes no byte of, then part of, leaves the history at the view once its tail goes out" {
     try expectResetLeavesHistoryAtView(&.{ .none, .part });
+}
+
+/// One step of a random chain. `depth` does nothing; it stays so that a
+/// seed keeps the chain it names.
+const ChainOp = enum { rows, long_row, cut, cut_zero, cut_cleanup_refused, resize, rewrite, footer_grow, footer_clear, busy, idle, depth };
+
+/// A 40x12 terminal with a pinned three-row notice and six rows, then, with
+/// `with_output`, eight lines of command output shown in full: the start of
+/// every chain. The caller owns `h`, `screen`, `input` and `approval`.
+const Chain = struct {
+    h: *Harness,
+    screen: *FillScrollback,
+    input: *InputRuntime,
+    approval: *approval_prompt.ApprovalPrompt,
+    tty: transcript_io.TestTty,
+    busy: ?usize = null,
+    next_row: usize = 0,
+    with_output: bool,
+    notice: u32 = 0,
+    pinned: bool = true,
+    cols: u16 = 40,
+
+    fn start(self: *Chain, rnd: std.Random) !void {
+        const h = self.h;
+        try h.shell.initViewport(&h.metrics, 1);
+        self.notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, h.alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+        for (0..6) |i| {
+            try self.row(rnd, i % 3 == 1);
+            if (i % 2 == 1) try self.frame();
+        }
+        if (self.with_output) {
+            const styles = commandOutputStyles();
+            for (0..8) |i| {
+                var line_buf: [32]u8 = undefined;
+                try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, styles, if (i % 3 == 2) .stderr else .stdout, try std.mem.print(&line_buf, "out line {d}\n", .{i}), true);
+            }
+            try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, styles, true);
+            _ = try h.shell.setTranscriptPresentationDepth(h.alloc, .full);
+            try self.row(rnd, false);
+        }
+        for (0..3) |_| try self.frame();
+    }
+
+    fn frame(self: *Chain) !void {
+        if (self.busy) |budget| {
+            self.tty.budget = budget;
+            self.h.shell.test_tty = &self.tty;
+            try self.h.shell.drainOwedBytes(&self.h.metrics);
+            self.tty.budget = budget;
+        } else self.h.shell.test_tty = null;
+        try fillFrame(self.h, self.screen, self.input, self.approval);
+    }
+
+    /// `row N`, and with `long` and no command output, a long tail.
+    fn row(self: *Chain, rnd: std.Random, long: bool) !void {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("row {d}", .{self.next_row});
+        self.next_row += 1;
+        if (long and !self.with_output) {
+            try w.writeByte(' ');
+            const n = rnd.intRangeAtMost(usize, 30, 110);
+            for (0..n) |i| try w.writeByte(@as(u8, 'a') + @as(u8, @intCast(i % 26)));
+        }
+        try w.writeByte('\n');
+        _ = try self.h.shell.appendRawTranscriptEntryClassified(self.h.alloc, w.buffered(), .unknown_raw);
+    }
+
+    /// Resizes the terminal, which does not reflow, and sends the redraw
+    /// whole: a cut on a resize's redraw ends fx by design.
+    fn resize(self: *Chain, cols: u16, rows: u16) !void {
+        self.cols = cols;
+        try self.screen.grid.resize(cols, rows);
+        try self.h.vt.resize(cols, rows);
+        try shell_runtime.applyResizeWithLayout(&self.h.shell, &self.h.metrics, layoutFor(cols, rows, 4), true);
+        const was = self.busy;
+        self.busy = null;
+        try self.frame();
+        self.busy = was;
+    }
+
+    fn step(self: *Chain, rnd: std.Random, op: ChainOp) !void {
+        const h = self.h;
+        switch (op) {
+            .rows => {
+                for (0..rnd.intRangeAtMost(usize, 1, 4)) |_| try self.row(rnd, false);
+                try self.frame();
+            },
+            .long_row => {
+                try self.row(rnd, true);
+                try self.frame();
+            },
+            .cut, .cut_zero, .cut_cleanup_refused => {
+                // A cut reset frame ends fx by design: a pending reset goes
+                // out whole first.
+                var guard: usize = 0;
+                while ((h.shell.terminal_reset_pending or h.shell.terminal_dimensions_invalid) and guard < 6) : (guard += 1) try self.frame();
+                for (0..rnd.intRangeAtMost(usize, 1, 3)) |_| try self.row(rnd, rnd.boolean());
+                var cut = PartialFrameSink{
+                    .file = h.file,
+                    .accept = if (op == .cut_zero) 0 else rnd.intRangeAtMost(usize, 0, 900),
+                    .shell = &h.shell,
+                    .block_cleanup = op == .cut_cleanup_refused,
+                };
+                h.shell.test_frame_sink = cut.sink();
+                defer h.shell.test_frame_sink = null;
+                try self.frame();
+            },
+            .resize => {
+                const sizes = [_][2]u16{ .{ 30, 12 }, .{ 40, 12 }, .{ 50, 12 }, .{ 40, 10 }, .{ 40, 14 }, .{ 34, 11 }, .{ 46, 13 } };
+                const size = sizes[rnd.uintLessThan(usize, sizes.len)];
+                try self.resize(size[0], size[1]);
+            },
+            // Rows in scrollback cannot change, so a rewrite comes only while
+            // no row is above the screen.
+            .rewrite => if (self.pinned and self.screen.rows.items.len == 0) {
+                const bodies = [_][]const u8{ "a\nb\nc", "longer line one\nlonger line two", "x", "one\ntwo\nthree\nfour\nfive", "a very long notice line that wraps past forty columns for sure\nb" };
+                try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, h.alloc, self.notice, .{ .topic = "t", .tone = .information, .body = bodies[rnd.uintLessThan(usize, bodies.len)] });
+                self.pinned = false;
+                try self.frame();
+            },
+            .footer_grow => {
+                for (0..rnd.intRangeAtMost(usize, 1, 2) * @as(usize, self.cols)) |_| try self.input.insertionState().insertByte(h.alloc, 'k');
+                try self.frame();
+            },
+            .footer_clear => {
+                self.input.inputResetState().clearCurrent(h.alloc);
+                try self.frame();
+            },
+            .busy => {
+                const budgets = [_]usize{ 1, 7, 64, 3000 };
+                self.busy = budgets[rnd.uintLessThan(usize, budgets.len)];
+            },
+            .idle => self.busy = null,
+            .depth => {},
+        }
+    }
+
+    /// An idle terminal, no draft, the notice back, three live rows, then
+    /// frames until every row is written; then scrollback and the screen
+    /// hold the store's rows once, in order, and every named row once.
+    fn settleAndCheck(self: *Chain) !void {
+        const h = self.h;
+        const alloc = h.alloc;
+        self.input.inputResetState().clearCurrent(alloc);
+        self.busy = null;
+        try self.frame();
+        if (self.pinned) {
+            try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, self.notice, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+            self.pinned = false;
+            try self.frame();
+        }
+        for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |live| {
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, live, .unknown_raw);
+            try self.frame();
+        }
+        var frames: usize = 0;
+        while (!try fillWritten(h) or h.shell.hasOwedBytes()) : (frames += 1) {
+            if (frames >= 60) return error.TestLiveRowsNeverWritten;
+            try h.shell.drainOwedBytes(&h.metrics);
+            try self.frame();
+        }
+        try capturePhysicalFrameInto(h, self.screen);
+        if (!self.with_output) return expectFillScrollbackIsStore(h, self.screen, &.{});
+        // The store's raw rows are not what the full transcript shows, so the
+        // check reads the shown rows: every named row once, in order, and as
+        // many rows in all as the flow has. A resize's replay writes every
+        // row again at the new width, so the counts agree.
+        var all = try self.screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+        defer freeFillRows(alloc, &all);
+        var shown = all.items.len;
+        while (shown > 0 and std.mem.trim(u8, all.items[shown - 1], " ").len == 0) shown -= 1;
+        try std.testing.expectEqual(@as(usize, h.shell.transcriptCommitDiagnostic().total_visual_rows), shown);
+        var next: usize = 0;
+        const names = self.next_row + 8 + 3;
+        for (all.items[0..shown]) |r| {
+            const text = std.mem.trim(u8, r, " ");
+            const is_name = std.mem.startsWith(u8, text, "row ") or std.mem.startsWith(u8, text, "out line ") or std.mem.startsWith(u8, text, "live ");
+            if (!is_name) continue;
+            var name_buf: [32]u8 = undefined;
+            const want = if (next >= names)
+                "<no more named rows>"
+            else if (next < 6)
+                try std.mem.print(&name_buf, "row {d}", .{next})
+            else if (next < 6 + 8)
+                try std.mem.print(&name_buf, "out line {d}", .{next - 6})
+            else if (next < self.next_row + 8)
+                try std.mem.print(&name_buf, "row {d}", .{next - 8})
+            else
+                (&[_][]const u8{ "live A", "live B", "live C" })[next - self.next_row - 8];
+            errdefer std.debug.print("named row {d}: shown [{s}], due [{s}]\n", .{ next, text, want });
+            try std.testing.expectEqualStrings(want, text);
+            next += 1;
+        }
+        try std.testing.expectEqual(names, next);
+    }
+};
+
+/// Runs the chain `seed` names: its start, `steps` random steps, then its
+/// settle and check. Returns how many of its reset replays ended on the
+/// transcript area's last row with a line feed of their own (FXC-3766).
+fn expectChainKeepsEveryRowOnce(seed: u64, steps: usize, with_output: bool) !usize {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = with_output };
+    defer h.shell.test_tty = null;
+    errdefer std.debug.print("chain seed {d} output {}\n", .{ seed, with_output });
+    try chain.start(rnd);
+    for (0..steps) |index| {
+        const op = rnd.enumValue(ChainOp);
+        errdefer std.debug.print("step {d} op {t}\n", .{ index, op });
+        try chain.step(rnd, op);
+    }
+    try chain.settleAndCheck();
+    return h.shell.test_replays_ending_on_area_bottom;
+}
+
+test "a resize that replays command output shown in full with its last row on the area's last row writes no row twice" {
+    // At 30x12 the full transcript's area is rows 1 to 10, the view's last
+    // row lands on row 10, and the flow ends with a line feed. The replay
+    // used to move down from the cursor, which stays on row 10, and so
+    // scrolled one row more than the frame counts above the screen; the
+    // next rows then wrote that row again (FXC-3766).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true };
+    try chain.start(prng.random());
+    for (0..2) |_| try chain.row(prng.random(), false);
+    try chain.frame();
+    try chain.resize(30, 12);
+    try std.testing.expectEqual(@as(usize, 1), h.shell.test_replays_ending_on_area_bottom);
+    try std.testing.expectEqual(screen.rows.items.len, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+    for (0..4) |_| try chain.row(prng.random(), false);
+    try chain.frame();
+    try chain.settleAndCheck();
+}
+
+test "random chains over command output shown in full keep every row once across their resize replays" {
+    // 65 of these seeds, 10000 and 10012 among them, doubled a row after a
+    // resize replay that ended on the area's last row (FXC-3766): 10000 at a
+    // step, 10012 only once its chain settled. The 200 chains reach that
+    // replay 215 times; the floor keeps the case from silently going away.
+    var replays: usize = 0;
+    for (0..200) |index| replays += try expectChainKeepsEveryRowOnce(10_000 + index, 16, true);
+    errdefer std.debug.print("replays ending on the area's last row: {d}\n", .{replays});
+    try std.testing.expect(replays >= 20);
 }

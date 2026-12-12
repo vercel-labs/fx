@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import io
@@ -8,7 +9,9 @@ import json
 import pathlib
 import re
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
@@ -20,49 +23,478 @@ def mismatch(name: str, kind: str = "control flow", which: str = "hash") -> str:
     return f"warning: /tmp/fx.bc: function {kind} change detected ({which} mismatch) {name} Hash = 1234"
 
 
+LINUX_JOB = "Stale-profile PGSO candidate (Linux arm64)"
 RETURN_PATH = "warning: /tmp/fx.bc: Profile in core.loop partially ignored, possibly due to the lack of a return path."
 
 
-class StaleProfileUseTests(unittest.TestCase):
-    def test_mismatched_records_within_the_share_pass_and_are_recorded(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        check("\n".join([mismatch("core.b"), mismatch("core.a", "basic block count", "counter"), RETURN_PATH, ""]))
-        self.assertEqual(("core.a", "core.b"), check.mismatched)
+def missing(name: str) -> str:
+    return f"warning: /tmp/fx.bc: no profile data available for function {name} Hash = 742261418966908927 up to 0 count discarded"
 
-    def test_the_line_llvm_writes_counts_as_a_mismatch(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=15512)
-        check(
+
+def records(mismatched=(), missing_names=(), exempt=()) -> stale.StaleRecords:
+    return stale.StaleRecords(frozenset(mismatched), frozenset(missing_names), frozenset(exempt))
+
+
+INSTRUMENTED_IR = (
+    'source_filename = "fx"\n'
+    '@"__profc_fx_Store(.{ .a = 1 }).load" = private global [3 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@"__profd_fx_Store(.{ .a = 1 }).load" = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 6074018186061122157, i64 382993475055910911, i64 sub (i64 ptrtoint (ptr @"__profc_fx_Store(.{ .a = 1 }).load" to i64)\n'
+    '@__profc_fx_norec = private global [2 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@__profd_fx_norec = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 -545198268052717695, i64 742261418966908927, i64 sub (i64 ptrtoint (ptr @__profc_fx_norec to i64)\n'
+    '@__profc_main = private global [2 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@__profd_main = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 -2624081020897602054, i64 742261418966908927, i64 sub (i64 ptrtoint (ptr @__profc_main to i64)\n'
+)
+
+
+class StaleWarningTests(unittest.TestCase):
+    def test_both_lines_llvm_writes_are_read_by_name(self) -> None:
+        # The lines LLVM 22 writes, the second only with -pgo-warn-missing-function.
+        stderr = "\n".join([
             "warning: /home/runner/work/_temp/fx-pgso-stale/candidate/fx.opt-size.bc: function control flow change detected"
-            " (hash mismatch) core.shared.text_utils.SecretSpans.nextBefore Hash = 925191747010082791 up to 19387263 count discarded"
+            " (hash mismatch) core.shared.text_utils.SecretSpans.nextBefore Hash = 925191747010082791 up to 19387263 count discarded",
+            missing("mem.Allocator.free__func_16513"),
+            mismatch("core.a", "basic block count", "counter"),
+            RETURN_PATH,
+        ])
+        mismatched, missing_names, rest = stale.split_stale_warnings(stderr)
+        self.assertEqual({"core.shared.text_utils.SecretSpans.nextBefore", "core.a"}, mismatched)
+        self.assertEqual({"mem.Allocator.free__func_16513"}, missing_names)
+        self.assertEqual(RETURN_PATH, rest)
+
+    def test_a_name_with_spaces_is_read_whole(self) -> None:
+        # Lines LLVM 22 wrote on the Dec 11 night's own commit.
+        spaced = (
+            "core.app.crash_panic.SimplePanic((function 'handle')).inactiveUnionField__func_2175",
+            "core.auth.subscription_session.Store(.{ .auth_file_name = &.{ ... }[0..(...)], .mutation_lock_file_name ="
+            " &.{ ... }[0..(...)], .trace_label = &.{ ... }[0..(...)] },error.InvalidChatGptAuthSession,"
+            "error.ChatGptOAuthUnavailable).load",
         )
-        self.assertEqual(("core.shared.text_utils.SecretSpans.nextBefore",), check.mismatched)
+        stderr = "\n".join(
+            [f"warning: /home/runner/work/_temp/fx-pgso-stale/ir/pgso/fx.bc: no profile data available for function {name}"
+             " Hash = 381145081723147342 up to 0 count discarded" for name in spaced]
+            + [mismatch("Store(.{ .a = 1 }).load")]
+        )
+        mismatched, missing_names, rest = stale.split_stale_warnings(stderr)
+        self.assertEqual(set(spaced), missing_names)
+        self.assertEqual({"Store(.{ .a = 1 }).load"}, mismatched)
+        self.assertEqual("", rest)
 
-    def test_a_mismatch_line_with_other_text_after_it_is_strict_stderr(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
-            check(mismatch("core.a") + " up to 12 count discarded and more")
+    def test_a_warning_with_other_text_after_it_is_strict_stderr(self) -> None:
+        for line in (mismatch("core.a") + " up to 12 count discarded and more", missing("core.b") + " extra"):
+            with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+                stale.stale_profile_use_stderr(line)
 
-    def test_a_share_past_the_limit_fails(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=10)
-        too_many = int(10 * stale.MAX_STALE_MISMATCH_SHARE) + 1
-        with self.assertRaisesRegex(PgsoError, f"{too_many} of 10 profiled functions no longer match"):
-            check("\n".join(mismatch(f"core.f{index}") for index in range(too_many)))
-
-    def test_exactly_the_limit_passes(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        check("\n".join(mismatch(f"core.f{index}") for index in range(int(100 * stale.MAX_STALE_MISMATCH_SHARE))))
-
-    def test_any_other_stderr_is_judged_by_the_strict_rule(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
+    def test_the_real_run_strips_only_record_warnings_then_applies_the_strict_rule(self) -> None:
+        stale.stale_profile_use_stderr("\n".join([mismatch("core.a"), missing("core.b"), RETURN_PATH, ""]))
         with self.assertRaisesRegex(PgsoError, "profile use wrote unexpected stderr: error: something broke"):
-            check(mismatch("core.a") + "\nerror: something broke")
+            stale.stale_profile_use_stderr(mismatch("core.a") + "\nerror: something broke")
         many_return_paths = "\n".join(RETURN_PATH.replace("core.loop", f"core.loop{index}") for index in range(pipeline.MAX_RETURN_PATH_WARNINGS + 1))
         with self.assertRaisesRegex(PgsoError, "lost part of their profile"):
-            check(many_return_paths)
+            stale.stale_profile_use_stderr(many_return_paths)
 
-    def test_an_empty_profile_is_refused(self) -> None:
+    def test_the_probe_applies_the_strict_rule_too(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+            stale.StaleRecords.from_probe(missing("core.b") + "\nerror: something broke")
+
+
+class TreatmentTests(unittest.TestCase):
+    def test_every_function_without_a_usable_record_is_treated_but_the_exempt(self) -> None:
+        # The nightly removes the startup-exempt functions' records on purpose,
+        # so they stay unprofiled, not cold.
+        found = stale.StaleRecords.from_probe(
+            "\n".join([mismatch("core.changed"), missing("core.renamed__func_7"), missing("core.startup_cold")]),
+            frozenset({"core.startup_cold"}),
+        )
+        self.assertEqual(("core.changed", "core.renamed__func_7"), found.unusable)
+
+    def test_a_renumbered_zig_generic_is_any_name_with_a_func_number(self) -> None:
+        for name in ("mem.Allocator.free__func_16513", "core.app.crash_panic.SimplePanic((function 'handle')).inactiveUnionField__func_2175",
+                     "Io.concurrent__func_402.TypeErased.start"):
+            self.assertTrue(stale.is_renumbered_generic(name), name)
+        for name in ("heap.ArenaAllocator.deinit", "core.func_table.lookup", "c.errno__func", "a__funcs_1"):
+            self.assertFalse(stale.is_renumbered_generic(name), name)
+
+    def test_the_share_counts_drift_and_leaves_renumbered_generics_apart(self) -> None:
+        found = records(
+            mismatched=("core.changed", "mem.free__func_9"),
+            missing_names=("core.new", "mem.free__func_12", "Io.print__func_27", "core.startup_cold"),
+            exempt=("core.startup_cold",),
+        )
+        # A mismatched generic changed its code, so it counts; a generic with
+        # no record only moved its number.
+        self.assertEqual(("Io.print__func_27", "mem.free__func_12"), found.renumbered)
+        self.assertEqual(("core.changed", "core.new", "mem.free__func_9"), found.drifted)
+        # Every one of them still gets a zero-count record.
+        self.assertEqual(("Io.print__func_27", "core.changed", "core.new", "mem.free__func_12", "mem.free__func_9"), found.unusable)
+        self.assertEqual(3 / 30, found.check_share(30))
+        many_renumbered = records(missing_names=[f"g__func_{index}" for index in range(50)])
+        self.assertEqual(0.0, many_renumbered.check_share(100))
+
+    def test_the_share_counts_records_that_do_not_fit_and_functions_with_none(self) -> None:
+        share = records(mismatched=("a",), missing_names=("b", "c"), exempt=("c",)).check_share(20)
+        self.assertEqual(2 / 20, share)
+        limit = int(100 * stale.MAX_STALE_MISMATCH_SHARE)
+        records(missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
+        with self.assertRaisesRegex(PgsoError, f"{limit + 1} of 100 profiled functions drifted"):
+            records(mismatched=["m"], missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
         with self.assertRaisesRegex(PgsoError, "no functions"):
-            stale.StaleProfileUse(profiled_functions=0)("")
+            records().check_share(0)
+
+    def fake_runs(self, stdout: str = "", stderr: str = ""):
+        calls = []
+
+        def run(argv, **options):
+            argv = list(map(str, argv))
+            calls.append((argv, options))
+            if "-o" in argv:
+                pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"BC\xc0\xde")
+            return types.SimpleNamespace(stdout=stdout, stderr=stderr)
+
+        return run, calls
+
+    def paths(self) -> pipeline.PipelinePaths:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        paths = pipeline.PipelinePaths.create(pathlib.Path(temp.name) / "out")
+        paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+        paths.bitcode.write_bytes(b"BC\xc0\xde unmarked")
+        return paths
+
+    def toolchain(self):
+        return types.SimpleNamespace(
+            opt=pathlib.Path("/llvm/bin/opt"), llvm_bin=pathlib.Path("/llvm/bin"), llvm_profdata=pathlib.Path("/llvm/bin/llvm-profdata"),
+            libllvm=pathlib.Path("/llvm/lib/libLLVM.so"), target="aarch64-linux",
+        )
+
+    def test_the_instrumented_module_gives_each_function_its_record_shape(self) -> None:
+        # Lines llvm-dis 22 printed for a module instrumented with the
+        # nightly's GENERATION_FLAGS.
+        instrumented = stale.InstrumentedFunctions.from_ir(INSTRUMENTED_IR.splitlines(keepends=True))
+        self.assertEqual("fx", instrumented.source_filename)
+        self.assertEqual(("fx;norec", 742261418966908927, 1), instrumented.record_name("norec"))
+        self.assertEqual(("fx;Store(.{ .a = 1 }).load", 382993475055910911, 2), instrumented.record_name("Store(.{ .a = 1 }).load"))
+        self.assertEqual(("main", 742261418966908927, 1), instrumented.record_name("main"))
+        self.assertIsNone(instrumented.record_name("gone"))
+
+    def test_each_treated_function_gets_a_record_of_zero_counts(self) -> None:
+        instrumented = stale.InstrumentedFunctions.from_ir(INSTRUMENTED_IR.splitlines(keepends=True))
+        text, unknown = stale.zero_records(("Store(.{ .a = 1 }).load", "gone", "norec"), instrumented)
+        self.assertEqual(["gone"], unknown)
+        self.assertEqual(
+            "# IR level Instrumentation Flag\n:ir\n\n"
+            "fx;Store(.{ .a = 1 }).load\n# Func Hash:\n382993475055910911\n# Num Counters:\n2\n# Counter Values:\n0\n0\n\n"
+            "fx;norec\n# Func Hash:\n742261418966908927\n# Num Counters:\n1\n# Counter Values:\n0\n\n",
+            text,
+        )
+
+    NIGHT_TEXT = (
+        # The head of the text llvm-profdata 22 wrote for the Dec 12 night's merged profile.
+        "# IR level Instrumentation Flag\n:ir\n:temporal_prof_traces\n# Num Temporal Profile Traces:\n1\n"
+        "# Temporal Profile Trace Stream Size:\n2\n# Weight:\n1\nfx;c.string.strchrnul,fx;mem.Allocator.free__func_871\n"
+        "fx;mem.Allocator.free__func_871\n# Func Hash:\n582517997505570919\n# Num Counters:\n2\n# Counter Values:\n2526\n2492\n\n"
+        "main\n# Func Hash:\n742261418966908927\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
+    )
+
+    def test_the_nights_text_profile_is_read_record_by_record(self) -> None:
+        self.assertEqual(
+            {
+                "fx;mem.Allocator.free__func_871": stale.NightRecord(582517997505570919, (2526, 2492)),
+                "main": stale.NightRecord(742261418966908927, (1,)),
+            },
+            stale.night_records(self.NIGHT_TEXT.splitlines()),
+        )
+
+    def test_crlf_text_reads_the_same(self) -> None:
+        self.assertEqual(stale.night_records(self.NIGHT_TEXT.splitlines()), stale.night_records(self.NIGHT_TEXT.replace("\n", "\r\n").split("\n")))
+
+    def test_text_that_cannot_be_read_whole_is_refused(self) -> None:
+        record = "fx;f__func_1\n# Func Hash:\n77\n# Num Counters:\n3\n# Counter Values:\n"
+        cases = {
+            "no function record": "",
+            "no function record ": "# IR level Instrumentation Flag\n:ir\n:temporal_prof_traces\n# Num Temporal Profile Traces:\n0\n",
+            "no function record  ": "hello\nworld\n\x00\xff garbage\n",
+            "1 of its 3 counter values": record + "5\n",
+            "cut short": record[: record.index("# Num Counters:")],
+            "cut short ": "main\n# Func Hash:\n1\n# Counter Values:\n1\n2\n3\n\n",
+            "counter value that is not a number": record + "5\n6\nmain\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n1\n",
+            "more than its 3 counter values": record + "5\n6\n7\n8\n",
+            "hash that is not a number": "main\n# Func Hash:\nabc\n# Num Counters:\n1\n# Counter Values:\n1\n",
+            "counter count that is not a number": "main\n# Func Hash:\n1\n# Num Counters:\n-\n# Counter Values:\n1\n",
+        }
+        for message, text in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(PgsoError, message.strip()):
+                stale.night_records(text.splitlines())
+
+    def generics(self, *records: tuple[str, int, tuple[int, ...]]) -> dict[str, list]:
+        grouped: dict[str, list] = {}
+        for name, function_hash, counts in records:
+            grouped.setdefault(stale.generic_base(name), []).append(stale.NightRecord(function_hash, counts))
+        return grouped
+
+    def test_a_renumbered_generic_takes_the_counts_of_the_one_matching_record(self) -> None:
+        night = self.generics(("fx;mem.free__func_9", 77, (5, 3)), ("fx;mem.alloc__func_9", 77, (8, 8)))
+        self.assertEqual(((5, 3), stale.UNIQUE), stale.generic_counts("fx;mem.free__func_12", 77, 2, night))
+
+    def test_several_matching_records_give_their_element_wise_maximum(self) -> None:
+        night = self.generics(("fx;mem.free__func_9", 77, (5, 0, 1)), ("fx;mem.free__func_10", 77, (2, 7, 1)), ("fx;mem.free__func_11", 77, (0, 0, 4)))
+        self.assertEqual(((5, 7, 4), stale.AMBIGUOUS), stale.generic_counts("fx;mem.free__func_12", 77, 3, night))
+
+    def test_no_matching_record_gives_zero_counts(self) -> None:
+        night = self.generics(("fx;mem.alloc__func_9", 77, (5, 3)))
+        self.assertEqual(((0, 0), stale.UNMATCHED), stale.generic_counts("fx;mem.free__func_12", 77, 2, night))
+        self.assertEqual(((0, 0), stale.UNMATCHED), stale.generic_counts("fx;mem.free__func_12", 77, 2, {}))
+
+    def test_a_record_with_another_hash_or_counter_count_is_never_copied(self) -> None:
+        night = self.generics(("fx;mem.free__func_9", 78, (5, 3)), ("fx;mem.free__func_10", 77, (9, 9, 9)))
+        self.assertEqual(((0, 0), stale.UNMATCHED), stale.generic_counts("fx;mem.free__func_12", 77, 2, night))
+        # With one fitting record among them, only that one counts.
+        night = self.generics(("fx;mem.free__func_9", 78, (50, 30)), ("fx;mem.free__func_10", 77, (90, 90, 90)), ("fx;mem.free__func_11", 77, (1, 2)))
+        self.assertEqual(((1, 2), stale.UNIQUE), stale.generic_counts("fx;mem.free__func_12", 77, 2, night))
+
+    def test_only_renumbered_generics_take_counts_and_the_rest_get_zeros(self) -> None:
+        instrumented = stale.InstrumentedFunctions("fx", {
+            stale.name_hash("fx;mem.free__func_12"): (77, 2),
+            stale.name_hash("fx;mem.alloc__func_13"): (77, 2),
+            stale.name_hash("fx;core.changed"): (5, 1),
+            stale.name_hash("fx;mem.calloc__func_14"): (77, 2),
+        })
+        night = {"fx;mem.free__func_9": stale.NightRecord(77, (5, 3)), "fx;mem.alloc__func_9": stale.NightRecord(77, (6, 6)), "fx;core.changed": stale.NightRecord(4, (9,))}
+        # free__func_12 is a renumbered generic; alloc__func_13 has a record
+        # that no longer fits, so its code changed and it stays at zero.
+        # calloc__func_14 has no night record of its base name, and
+        # gone__func_1 no instrumentation data.
+        renumbered = frozenset({"mem.free__func_12", "mem.calloc__func_14", "gone__func_1"})
+        text, unknown, found_by = stale.stale_records(
+            ("core.changed", "gone__func_1", "mem.alloc__func_13", "mem.calloc__func_14", "mem.free__func_12"), instrumented, renumbered=renumbered, night=night
+        )
+        self.assertEqual(["gone__func_1"], unknown)
+        self.assertEqual({"unique": 1, "ambiguous": 0, "unmatched": 1, "no_instrumentation": 1}, found_by)
+        # Every renumbered generic is counted once.
+        self.assertEqual(len(renumbered), sum(found_by.values()))
+        self.assertIn("fx;mem.calloc__func_14\n# Func Hash:\n77\n# Num Counters:\n2\n# Counter Values:\n0\n0\n\n", text)
+        self.assertIn("fx;mem.free__func_12\n# Func Hash:\n77\n# Num Counters:\n2\n# Counter Values:\n5\n3\n\n", text)
+        self.assertIn("fx;mem.alloc__func_13\n# Func Hash:\n77\n# Num Counters:\n2\n# Counter Values:\n0\n0\n\n", text)
+        self.assertIn("fx;core.changed\n# Func Hash:\n5\n# Num Counters:\n1\n# Counter Values:\n0\n\n", text)
+
+    def test_a_renumbered_generic_reads_the_nights_profile_as_text_and_leaves_no_copy(self) -> None:
+        paths = self.paths()
+        paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        paths.merged_profile.write_bytes(b"night")
+        run, calls = self.fake_runs()
+        ir = INSTRUMENTED_IR + (
+            '@"__profc_fx_mem.Allocator.free__func_12" = private global [3 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+            f'@"__profd_fx_mem.Allocator.free__func_12" = private global {{ i64, i64 }} {{ i64 {stale.name_hash("fx;mem.Allocator.free__func_12")}, i64 582517997505570919,\n'
+        )
+
+        def run_with_files(argv, **options):
+            argv = list(map(str, argv))
+            result = run(argv, **options)
+            if argv[0].endswith("llvm-dis"):
+                pathlib.Path(argv[-1]).write_text(ir)
+            elif "--text" in argv:
+                pathlib.Path(argv[-1]).write_text(self.NIGHT_TEXT)
+            elif "merge" in argv:
+                pathlib.Path(argv[-1]).write_bytes(b"merged")
+            return result
+
+        with mock.patch.object(stale, "run_checked", run_with_files), mock.patch.object(stale, "instrumentation_argv", lambda toolchain, paths: ("/llvm/bin/opt", str(paths.bitcode), "-o", str(paths.instrumented_bitcode))), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            paths.instrumented_bitcode.parent.mkdir(parents=True, exist_ok=True)
+            found = records(missing_names=("mem.Allocator.free__func_12", "Io.Writer.print__func_27"))
+            added, unknown, generics = stale.add_zero_records(self.toolchain(), paths, found)
+        self.assertEqual((1, ["Io.Writer.print__func_27"], {"unique": 1, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 1}), (added, unknown, generics))
+        self.assertEqual(len(found.renumbered), sum(generics.values()))
+        text_call, text_options = next((argv, options) for argv, options in calls if "--text" in argv)
+        self.assertEqual(["/llvm/bin/llvm-profdata", "merge", "--text", str(paths.merged_profile)], text_call[:4])
+        self.assertIs(True, text_options.get("require_empty_stderr"))
+        self.assertFalse((paths.logs / "stale-night-profile.proftext").exists())
+        self.assertIn("fx;mem.Allocator.free__func_12\n# Func Hash:\n582517997505570919\n# Num Counters:\n2\n# Counter Values:\n2526\n2492\n", (paths.logs / "stale-zero-records.proftext").read_text())
+
+    def test_the_records_are_merged_into_the_nights_profile_and_the_bitcode_is_untouched(self) -> None:
+        paths = self.paths()
+        paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        paths.merged_profile.write_bytes(b"night")
+        run, calls = self.fake_runs()
+
+        def run_with_listing(argv, **options):
+            result = run(argv, **options)
+            if str(argv[0]).endswith("llvm-dis"):
+                pathlib.Path(list(map(str, argv))[-1]).write_text(INSTRUMENTED_IR)
+            if "merge" in list(map(str, argv)):
+                pathlib.Path(list(map(str, argv))[-1]).write_bytes(b"merged")
+            return result
+
+        with mock.patch.object(stale, "run_checked", run_with_listing), mock.patch.object(stale, "instrumentation_argv", lambda toolchain, paths: ("/llvm/bin/opt", "-pgo-kind=pgo-instr-gen-pipeline", str(paths.bitcode), "-o", str(paths.instrumented_bitcode))):
+            paths.instrumented_bitcode.parent.mkdir(parents=True, exist_ok=True)
+            added, unknown, generics = stale.add_zero_records(self.toolchain(), paths, records(mismatched=("norec",), missing_names=("gone",)))
+        self.assertEqual((1, ["gone"], {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0}), (added, unknown, generics))
+        # No renumbered generic, so the night's profile is not read as text.
+        self.assertFalse(any("--text" in argv for argv, _ in calls))
+        merge = next(argv for argv, _ in calls if "merge" in argv)
+        self.assertEqual(["/llvm/bin/llvm-profdata", "merge"], merge[:2])
+        self.assertIn("fx;norec\n", (paths.logs / "stale-zero-records.proftext").read_text())
+        self.assertEqual(b"merged", paths.merged_profile.read_bytes())
+        self.assertEqual(b"BC\xc0\xde unmarked", paths.bitcode.read_bytes())
+        self.assertFalse(paths.instrumented_bitcode.exists())
+        self.assertFalse(paths.instrumented_bitcode.with_suffix(".ll").exists())
+
+    def test_nothing_is_added_when_every_record_fits(self) -> None:
+        paths = self.paths()
+        run, calls = self.fake_runs()
+        with mock.patch.object(stale, "run_checked", run):
+            self.assertEqual((0, [], {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0}), stale.add_zero_records(self.toolchain(), paths, records(missing_names=("x",), exempt=("x",))))
+        self.assertEqual([], calls)
+
+    def test_the_probe_runs_profile_use_naming_missing_records_and_keeps_no_bitcode(self) -> None:
+        paths = self.paths()
+        run, calls = self.fake_runs(stderr="\n".join([mismatch("core.b"), missing("core.a")]))
+        with mock.patch.object(stale, "run_checked", run), mock.patch.object(stale, "profile_use_argv", lambda toolchain, paths, output=None: ("/llvm/bin/opt", "--disable-vp", "-profile-file=p", "in.bc", "-o", str(output))):
+            found = stale.probe_profile_use(self.toolchain(), paths, frozenset())
+        argv = calls[0][0]
+        self.assertEqual(["/llvm/bin/opt", "-pgo-warn-missing-function", "--disable-vp"], argv[:3])
+        self.assertFalse(pathlib.Path(argv[argv.index("-o") + 1]).exists())
+        self.assertEqual(("core.a", "core.b"), found.unusable)
+
+
+class FidelityTests(unittest.TestCase):
+    def manifests(
+        self,
+        *,
+        stale_size: float,
+        night_size: float,
+        stale_sha: str = "a" * 40,
+        night_sha: str = "a" * 40,
+        night_source: str | None = None,
+        stale_profile: str = "c" * 64,
+        night_profile: str = "c" * 64,
+    ):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        (root / "night").mkdir()
+        built = {
+            "evidence": {
+                "source_sha": stale_sha,
+                "night": {"source_sha": night_sha, "profile_sha256": stale_profile},
+                "candidate": {"size": {"size_mib": stale_size}},
+                "profile_use": {"share": 0.001},
+            }
+        }
+        night = {
+            "evidence": {
+                "identity": {"source_sha": night_source or night_sha},
+                "profile": {"sha256": night_profile},
+                "artifacts": {"candidate": {"size": {"size_mib": night_size}}},
+            }
+        }
+        (root / "stale.json").write_text(json.dumps(built))
+        (root / "night" / "manifest.json").write_text(json.dumps(night))
+        return root / "stale.json", root / "night"
+
+    def test_a_candidate_within_the_gap_passes_and_one_past_it_fails(self) -> None:
+        self.assertIn("+0.040 MiB", stale.check_fidelity(*self.manifests(stale_size=7.83, night_size=7.79)))
+        with self.assertRaisesRegex(PgsoError, "past the 0.050 MiB"):
+            stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79))
+        # A smaller candidate past the gap fails too.
+        self.assertIn("-0.040 MiB", stale.check_fidelity(*self.manifests(stale_size=7.75, night_size=7.79)))
+        with self.assertRaisesRegex(PgsoError, r"\(-0\.090 MiB\).*past the 0.050 MiB"):
+            stale.check_fidelity(*self.manifests(stale_size=7.70, night_size=7.79))
+
+    def test_only_the_nights_own_commit_compares_and_says_so_apart_from_size(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "^wrong commit: the stale candidate was built from b{40}, not the night's source commit a{40}; .*sizes were not compared$"):
+            stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79, stale_sha="b" * 40))
+        with self.assertRaisesRegex(PgsoError, "^wrong night: "):
+            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_sha="b" * 40, night_sha="b" * 40, night_source="a" * 40))
+
+    def test_a_night_of_the_same_commit_with_another_profile_is_the_wrong_night(self) -> None:
+        # Two nights can build one commit: the profile tells them apart.
+        with self.assertRaisesRegex(
+            PgsoError, f"^wrong night: the stale candidate used the profile {'d' * 64}, but the night given has the profile {'c' * 64}; sizes not compared$"
+        ):
+            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_profile="d" * 64))
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeSize:
+    size_mib: float
+    preferred_headroom_met: bool = True
+
+
+class RunCandidateTests(unittest.TestCase):
+    def run_candidate(self, found: stale.StaleRecords, profiled_functions: int, target: str = "aarch64-linux", generics: dict | None = None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        night = types.SimpleNamespace(
+            profile=root / "merged.profdata", lists={}, source_sha="a" * 40, update_channel="dev", profile_sha256="c" * 64
+        )
+        toolchain = types.SimpleNamespace(platform=types.SimpleNamespace(read_control_identity=lambda *_: "control"))
+        candidate = types.SimpleNamespace(sha256="e" * 64, artifact=FakeSize(7.79), version_output="fx 0.0.0")
+        apply_profile = mock.Mock()
+        self.read_text = mock.Mock(return_value="core.startup_cold\n")
+        self.probe = mock.Mock(return_value=found)
+        with contextlib.ExitStack() as stack:
+            for name, value in {
+                "load_night_profile": mock.Mock(return_value=night),
+                "build_control": mock.Mock(),
+                "emit_bitcode": mock.Mock(return_value="b" * 64),
+                "copy_file": mock.Mock(),
+                "profiled_function_count": mock.Mock(return_value=profiled_functions),
+                "read_text": self.read_text,
+                "probe_profile_use": self.probe,
+                "add_zero_records": mock.Mock(return_value=(len(found.unusable), [], generics or {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0})),
+                "apply_profile": apply_profile,
+                "link_candidate": mock.Mock(),
+                "verify_candidate": mock.Mock(return_value=candidate),
+                "checkout_sha": mock.Mock(return_value="a" * 40),
+            }.items():
+                stack.enter_context(mock.patch.object(stale, name, value))
+            stack.enter_context(mock.patch.object(stale.Toolchain, "discover", return_value=toolchain))
+            arguments = types.SimpleNamespace(
+                output_dir=root / "out", profile_dir=root / "night", target=target, zig="zig", llvm_bin=root / "llvm"
+            )
+            try:
+                return stale.run_candidate(arguments), apply_profile
+            except PgsoError:
+                self.assertFalse(apply_profile.called, "a share past the limit must stop the run before profile use")
+                raise
+
+    def test_a_share_past_the_limit_fails_the_run(self) -> None:
+        drifted = records(missing_names=[f"f{index}" for index in range(11)])
+        with self.assertRaisesRegex(PgsoError, "11 of 100 profiled functions drifted"):
+            self.run_candidate(drifted, 100)
+
+    def test_only_a_target_with_startup_scenarios_uses_the_startup_lists(self) -> None:
+        # macOS trains no startup scenarios, so its night writes no startup
+        # lists, and its nightly passes none to profile use.
+        _, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100, target="aarch64-macos")
+        self.assertFalse(self.read_text.called)
+        self.assertEqual(frozenset(), self.probe.call_args.args[2])
+        self.assertIsNone(apply_profile.call_args.kwargs["opt_size_functions"])
+        self.assertIsNone(apply_profile.call_args.kwargs["no_outline_functions"])
+        _, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100, target="aarch64-linux")
+        self.assertEqual(frozenset({"core.startup_cold"}), self.probe.call_args.args[2])
+        self.assertIsNotNone(apply_profile.call_args.kwargs["opt_size_functions"])
+        self.assertIsNotNone(apply_profile.call_args.kwargs["no_outline_functions"])
+
+    def test_the_manifest_counts_zero_records_apart_from_copied_generic_counts(self) -> None:
+        found = records(missing_names=["f0", "g__func_1", "g__func_2", "g__func_3", "g__func_4"])
+        generics = {"unique": 2, "ambiguous": 1, "unmatched": 1, "no_instrumentation": 0}
+        manifest, _ = self.run_candidate(found, 100, generics=generics)
+        profile_use = json.loads(manifest.read_text())["evidence"]["profile_use"]
+        self.assertEqual(generics, profile_use["renumbered_generic_records"])
+        # f0 and the unmatched generic get zero counts.
+        self.assertEqual(2, profile_use["zero_records"])
+
+    def test_the_manifest_is_never_eligible(self) -> None:
+        manifest, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100)
+        self.assertTrue(apply_profile.called)
+        payload = json.loads(manifest.read_text())
+        self.assertIs(False, payload["eligible"])
+        self.assertEqual(0.01, payload["evidence"]["profile_use"]["share"])
+        self.assertEqual("c" * 64, payload["evidence"]["night"]["profile_sha256"])
 
 
 class NightlyPathTests(unittest.TestCase):
@@ -86,7 +518,7 @@ def night_artifact(root: pathlib.Path, *, target: str = "aarch64-linux", status:
     (root / "logs").mkdir()
     profile = b"profile bytes"
     (root / "profiles" / "merged.profdata").write_bytes(profile)
-    for name in stale.NIGHT_LISTS:
+    for name in stale.night_lists(target):
         (root / "logs" / name).write_text("core.main\n", encoding="utf-8")
     manifest = {
         "status": status,
@@ -110,7 +542,15 @@ class LoadNightProfileTests(unittest.TestCase):
         night = stale.load_night_profile(night_artifact(self.root), "aarch64-linux")
         self.assertEqual("a" * 40, night.source_sha)
         self.assertEqual("stable", night.update_channel)
-        self.assertEqual(set(stale.NIGHT_LISTS), set(night.lists))
+        self.assertEqual({"startup-exempt.txt", "startup-order.txt", "no-merge-functions.txt", "cold-rodata-exclude.txt"}, set(night.lists))
+
+    def test_a_macos_night_has_no_startup_lists(self) -> None:
+        # macOS trains no startup scenarios, so its night writes no startup
+        # lists, and the nightly applies its profile without them.
+        night = stale.load_night_profile(night_artifact(self.root, target="aarch64-macos"), "aarch64-macos")
+        self.assertEqual({"no-merge-functions.txt", "cold-rodata-exclude.txt"}, set(night.lists))
+        self.assertFalse(stale.has_startup_lists("aarch64-macos"))
+        self.assertTrue(stale.has_startup_lists("aarch64-linux"))
 
     def test_another_target_is_refused(self) -> None:
         with self.assertRaisesRegex(PgsoError, "for 'x86_64-linux', not 'aarch64-linux'"):
@@ -165,6 +605,33 @@ class FindNightProfileTests(unittest.TestCase):
             stale.find_night_profile("o/r", "aarch64-linux", api),
         )
 
+    def nights(self, conclusions: dict[int, dict[str, str]]):
+        def answer(path: str, key: str | None = None) -> object:
+            if "/workflows/" in path:
+                return {"workflow_runs": [{"id": run, "head_sha": f"{run}" * 4} for run in conclusions]}
+            run = int(path.split("/runs/")[1].split("/")[0])
+            if "/jobs" in path:
+                return {"jobs": [{"name": stale.TARGETS[target].aggregate_job, "conclusion": conclusion}
+                                 for target, conclusion in conclusions[run].items()]}
+            # Every night left candidate artifacts for both targets, as a
+            # night whose qualification failed or was skipped late can.
+            return {"artifacts": [
+                {"name": f"{check.artifact_prefix}{run}-attempt-1", "expired": False, "created_at": "2026-12-11T09:00:00Z"}
+                for check in stale.TARGETS.values()
+            ]}
+
+        return answer
+
+    def test_a_night_counts_only_for_a_target_whose_own_aggregate_passed(self) -> None:
+        # The Dec 11 night: Linux passed, the macOS aggregate was skipped.
+        api = self.nights({2: {"aarch64-linux": "success", "aarch64-macos": "skipped"}, 1: {"aarch64-linux": "success", "aarch64-macos": "success"}})
+        self.assertEqual(2, stale.find_night_profile("o/r", "aarch64-linux", api)["run_id"])
+        self.assertEqual({"run_id": 1, "head_sha": "1111", "artifact": "pgso-candidate-1-attempt-1"}, stale.find_night_profile("o/r", "aarch64-macos", api))
+        # And the other way round.
+        api = self.nights({2: {"aarch64-linux": "failure", "aarch64-macos": "success"}, 1: {"aarch64-linux": "success", "aarch64-macos": "success"}})
+        self.assertEqual(1, stale.find_night_profile("o/r", "aarch64-linux", api)["run_id"])
+        self.assertEqual(2, stale.find_night_profile("o/r", "aarch64-macos", api)["run_id"])
+
     def test_no_qualified_night_is_an_error(self) -> None:
         with self.assertRaisesRegex(PgsoError, "no qualified nightly profile"):
             stale.find_night_profile("o/r", "aarch64-linux", self.api({1: "failure"}, {}))
@@ -186,33 +653,48 @@ class AlreadyCheckedTests(unittest.TestCase):
 
         return answer
 
-    def checked(self, runs: dict[int, dict[str, str]], run_id: int = 99) -> bool:
-        return stale.already_checked("o/r", "abc", run_id, self.api(runs))
+    def checked(self, runs: dict[int, dict[str, str]], run_id: int = 99, target: str = "aarch64-linux") -> bool:
+        return stale.already_checked("o/r", "abc", run_id, target, api=self.api(runs))
 
     def test_a_run_that_built_and_reported_counts(self) -> None:
         for result in ("success", "failure"):
-            self.assertTrue(self.checked({1: {stale.STALE_CANDIDATE_JOB: result, stale.STALE_REPORT_JOB: "success"}}))
+            self.assertTrue(self.checked({1: {stale.TARGETS["aarch64-linux"].candidate_job: result, stale.STALE_REPORT_JOB: "success"}}))
 
     def test_a_run_that_ended_before_it_built_and_reported_does_not_count(self) -> None:
         # The decision failed, so nothing ran; the candidate was cancelled or
         # skipped; or the report failed, so no issue names the result.
         for jobs in (
-            {"Decide whether this commit needs a check": "failure", stale.STALE_CANDIDATE_JOB: "skipped", stale.STALE_REPORT_JOB: "skipped"},
-            {stale.STALE_CANDIDATE_JOB: "cancelled", stale.STALE_REPORT_JOB: "success"},
-            {stale.STALE_CANDIDATE_JOB: "failure", stale.STALE_REPORT_JOB: "failure"},
+            {"Decide whether this commit needs a check": "failure", stale.TARGETS["aarch64-linux"].candidate_job: "skipped", stale.STALE_REPORT_JOB: "skipped"},
+            {stale.TARGETS["aarch64-linux"].candidate_job: "cancelled", stale.STALE_REPORT_JOB: "success"},
+            {stale.TARGETS["aarch64-linux"].candidate_job: "failure", stale.STALE_REPORT_JOB: "failure"},
             {},
         ):
             self.assertFalse(self.checked({1: jobs}), jobs)
 
+    def test_each_target_reads_its_own_workflow_and_job(self) -> None:
+        macos = stale.TARGETS["aarch64-macos"]
+        paths = []
+
+        def answer(path: str, key: str | None = None) -> object:
+            paths.append(path)
+            if "/workflows/" in path:
+                return {"workflow_runs": [{"id": 1}]}
+            return {"jobs": [{"name": macos.candidate_job, "conclusion": "success"}, {"name": stale.STALE_REPORT_JOB, "conclusion": "success"}]}
+
+        self.assertTrue(stale.already_checked("o/r", "abc", 99, "aarch64-macos", api=answer))
+        self.assertIn("/workflows/pgso-stale-macos-arm64.yml/", paths[0])
+        # A Linux check of the same commit does not count for macOS.
+        self.assertFalse(self.checked({1: {LINUX_JOB: "success", stale.STALE_REPORT_JOB: "success"}}, target="aarch64-macos"))
+
     def test_the_current_run_does_not_count_itself(self) -> None:
-        self.assertFalse(self.checked({99: {stale.STALE_CANDIDATE_JOB: "success", stale.STALE_REPORT_JOB: "success"}}))
+        self.assertFalse(self.checked({99: {stale.TARGETS["aarch64-linux"].candidate_job: "success", stale.STALE_REPORT_JOB: "success"}}))
 
     def test_an_answer_that_cannot_be_read_means_check_again(self) -> None:
         def failing(path: str, key: str | None = None) -> object:
             raise PgsoError("gh api failed with status 502")
 
-        self.assertFalse(stale.already_checked("o/r", "abc", 99, failing))
-        self.assertFalse(stale.already_checked("o/r", "abc", 99, lambda path, key=None: {"unexpected": []}))
+        self.assertFalse(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=failing))
+        self.assertFalse(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=lambda path, key=None: {"unexpected": []}))
 
     def test_the_command_prints_only_the_answer(self) -> None:
         original = stale._gh_api
@@ -231,10 +713,145 @@ class AlreadyCheckedTests(unittest.TestCase):
 
     def test_the_workflow_decides_with_it_and_runs_when_it_fails(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn('python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID") || checked=false', text)
-        self.assertEqual(stale.STALE_CANDIDATE_JOB, re.search(r"stale-candidate:\n    name: (.+)\n", text).group(1))
+        self.assertIn('python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --target aarch64-linux) || checked=false', text)
+        self.assertEqual(stale.TARGETS["aarch64-linux"].candidate_job, re.search(r"stale-candidate:\n    name: (.+)\n", text).group(1))
         self.assertEqual(stale.STALE_REPORT_JOB, re.search(r"report:\n    name: (.+)\n", text).group(1))
 
+    def test_each_target_has_its_workflow_with_the_names_it_reads(self) -> None:
+        for target, check in stale.TARGETS.items():
+            text = (self.WORKFLOW.parent / check.workflow).read_text(encoding="utf-8")
+            self.assertEqual(check.candidate_job, re.search(r"stale-candidate:\n    name: (.+)\n", text).group(1), target)
+            self.assertEqual(stale.STALE_REPORT_JOB, re.search(r"report:\n    name: (.+)\n", text).group(1), target)
+            calls = {}
+            for call in text.split("python3 -m scripts.pgso.stale ")[1:]:
+                command, rest = re.split(r"\s", call, maxsplit=1)
+                calls[command] = rest.split("\n      - ")[0]
+            self.assertEqual({"already-checked", "find-profile", "candidate", "report"}, set(calls), target)
+            for command, call in calls.items():
+                self.assertIn(f"--target {target}", call, (target, command))
+
+
+
+WORKFLOWS = PGSO.parents[1] / ".github" / "workflows"
+
+
+def triggers(text: str) -> dict[str, list[str]]:
+    """The events under `on:`, each with its `paths:` entries."""
+    block = re.search(r"^on:\n((?:  .*\n|\n)+)", text, re.MULTILINE).group(1)
+    events: dict[str, list[str]] = {}
+    for line in block.splitlines():
+        if event := re.fullmatch(r"  ([a-z_]+):.*", line):
+            events[event.group(1)] = []
+            current = event.group(1)
+        elif path := re.fullmatch(r"      - (.+)", line):
+            events[current].append(path.group(1).strip('"'))
+    return events
+
+
+def permissions(text: str) -> dict[str, dict[str, str]]:
+    """Each `permissions:` block, under the workflow (`""`) or its job id."""
+    found: dict[str, dict[str, str]] = {}
+    job, in_jobs = "", False
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line == "jobs:":
+            in_jobs = True
+        elif in_jobs and (name := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)):
+            job = name.group(1)
+        if block := re.fullmatch(r"( *)permissions:(.*)", line):
+            indent, inline = len(block.group(1)), block.group(2).strip()
+            entries = {"": inline} if inline else {}
+            for entry in lines[index + 1:]:
+                if not entry.startswith(" " * (indent + 2)):
+                    break
+                key, _, value = entry.strip().partition(":")
+                entries[key] = value.strip()
+            found["" if indent == 0 else job] = entries
+    return found
+
+
+class StaleWorkflowRulesTests(unittest.TestCase):
+    def test_macos_runs_on_a_schedule_or_a_dispatch_never_a_pull_request(self) -> None:
+        # macOS runners are scarce, and the Linux check already covers pull requests.
+        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
+        self.assertEqual({"schedule": [], "workflow_dispatch": []}, triggers(text))
+
+    def test_linux_runs_on_pull_requests_only_for_the_pgso_paths(self) -> None:
+        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+        self.assertEqual(
+            {
+                "schedule": [],
+                "pull_request": ["scripts/pgso/**", "build.zig", ".github/workflows/pgso-stale-linux-arm64.yml"],
+                "workflow_dispatch": [],
+            },
+            triggers(text),
+        )
+
+    def test_only_the_report_job_may_write_and_only_issues(self) -> None:
+        for check in stale.TARGETS.values():
+            text = (WORKFLOWS / check.workflow).read_text(encoding="utf-8")
+            self.assertEqual(
+                {"": {"actions": "read", "contents": "read"}, "report": {"contents": "read", "issues": "write"}},
+                permissions(text),
+                check.workflow,
+            )
+
+    def test_the_rule_readers_see_a_planted_fault(self) -> None:
+        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
+        planted = text.replace("on:\n  schedule:\n", "on:\n  pull_request:\n  schedule:\n", 1)
+        self.assertIn("pull_request", triggers(planted))
+        planted = text.replace("permissions:\n  actions: read\n  contents: read\n", "permissions:\n  actions: read\n  contents: write\n", 1)
+        self.assertEqual("write", permissions(planted)[""]["contents"])
+        planted = text.replace("    runs-on: macos-15\n", "    runs-on: macos-15\n    permissions: write-all\n", 1)
+        self.assertEqual({"": "write-all"}, permissions(planted)["stale-candidate"])
+
+
+class NightlyNameTests(unittest.TestCase):
+    # The job that calls each target's PGSO workflow in the release dry run.
+    PGSO_WORKFLOWS = {"aarch64-linux": "pgso-linux-arm64.yml", "aarch64-macos": "pgso-macos-arm64.yml"}
+
+    def caller_job(self, workflow: str) -> str:
+        job = ""
+        for line in (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8").splitlines():
+            if name := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line):
+                job = name.group(1)
+            elif line.strip() == f"uses: ./.github/workflows/{workflow}":
+                return job
+        self.fail(f"{stale.NIGHTLY_WORKFLOW} does not call {workflow}")
+
+    def test_each_target_reads_the_aggregate_job_and_artifact_its_nightly_writes(self) -> None:
+        self.assertEqual(set(self.PGSO_WORKFLOWS), set(stale.TARGETS))
+        for target, workflow in self.PGSO_WORKFLOWS.items():
+            text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+            aggregate = re.search(r"^  aggregate:\n    name: (.+)\n", text, re.MULTILINE).group(1)
+            self.assertEqual(f"{self.caller_job(workflow)} / {aggregate}", stale.TARGETS[target].aggregate_job, target)
+            self.assertIn(f"name: {stale.TARGETS[target].artifact_prefix}${{{{ github.sha }}}}-attempt-", text, target)
+
+    def test_the_issue_titles_are_the_ones_people_watch(self) -> None:
+        self.assertEqual("Stale-profile PGSO check failed", stale.TARGETS["aarch64-linux"].issue_title)
+        self.assertEqual("Stale-profile PGSO check failed on macOS arm64", stale.TARGETS["aarch64-macos"].issue_title)
+
+
+class CommandTargetTests(unittest.TestCase):
+    def run_main(self, argv: list[str], name: str, answer: object):
+        with mock.patch.object(stale, name, return_value=answer) as called, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, stale.main(argv))
+        return called, out.getvalue()
+
+    def test_already_checked_asks_about_the_target_it_is_given(self) -> None:
+        argv = ["already-checked", "--repo", "o/r", "--sha", "a" * 40, "--run-id", "5"]
+        called, out = self.run_main(argv + ["--target", "aarch64-macos"], "already_checked", True)
+        called.assert_called_once_with("o/r", "a" * 40, 5, "aarch64-macos")
+        self.assertEqual("true\n", out)
+        called, _ = self.run_main(argv, "already_checked", False)
+        called.assert_called_once_with("o/r", "a" * 40, 5, "aarch64-linux")
+
+    def test_report_reports_on_the_target_it_is_given(self) -> None:
+        argv = ["report", "--repo", "o/r", "--result", "failure", "--run-url", "u", "--commit", "c"]
+        called, _ = self.run_main(argv + ["--target", "aarch64-macos"], "report", "opened an issue")
+        called.assert_called_once_with("failure", repo="o/r", run_url="u", commit="c", target="aarch64-macos")
+        called, _ = self.run_main(argv, "report", "opened an issue")
+        called.assert_called_once_with("failure", repo="o/r", run_url="u", commit="c", target="aarch64-linux")
 
 class GhApiTests(unittest.TestCase):
     def test_every_page_of_a_listing_is_joined(self) -> None:
@@ -254,32 +871,52 @@ class GhApiTests(unittest.TestCase):
         self.assertEqual([["api", "--paginate", "--slurp", "repos/o/r/actions/runs/1/jobs"]], calls)
 
 
+TITLE = stale.TARGETS["aarch64-linux"].issue_title
+
+
 class ReportTests(unittest.TestCase):
+    def test_each_target_reports_on_its_own_issue(self) -> None:
+        titles = [check.issue_title for check in stale.TARGETS.values()]
+        self.assertEqual(len(titles), len(set(titles)))
+        calls = []
+
+        def gh(args, stdin):
+            calls.append(list(args))
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([{"number": 7, "title": TITLE}])
+            return ""
+
+        # A macOS pass leaves the Linux issue open.
+        self.assertEqual("nothing to report", stale.report("success", repo="o/r", run_url="u", commit="c", target="aarch64-macos", gh=gh))
+        self.assertNotIn(["issue", "close", "7", "--repo", "o/r"], calls)
+        stale.report("failure", repo="o/r", run_url="u", commit="c", target="aarch64-macos", gh=gh)
+        self.assertIn(["issue", "create", "--repo", "o/r", "--title", stale.TARGETS["aarch64-macos"].issue_title, "--body-file", "-"], calls)
+
     def gh(self, open_issues: list[int]):
         calls: list[list[str]] = []
 
         def run(args, stdin):
             calls.append(list(args))
             if args[:2] == ["issue", "list"]:
-                return json.dumps([{"number": number, "title": stale.STALE_ISSUE_TITLE} for number in open_issues]
-                                  + [{"number": 99, "title": stale.STALE_ISSUE_TITLE + " (old)"}])
+                return json.dumps([{"number": number, "title": TITLE} for number in open_issues]
+                                  + [{"number": 99, "title": TITLE + " (old)"}])
             return ""
 
         return run, calls
 
     def test_a_failure_opens_the_issue_or_comments_on_it(self) -> None:
         gh, calls = self.gh([])
-        self.assertEqual("opened an issue", stale.report("failure", repo="o/r", run_url="u", commit="c", gh=gh))
-        self.assertIn(["issue", "create", "--repo", "o/r", "--title", stale.STALE_ISSUE_TITLE, "--body-file", "-"], calls)
+        self.assertEqual("opened an issue", stale.report("failure", repo="o/r", run_url="u", commit="c", target="aarch64-linux", gh=gh))
+        self.assertIn(["issue", "create", "--repo", "o/r", "--title", TITLE, "--body-file", "-"], calls)
         gh, calls = self.gh([7])
-        self.assertEqual("commented on #7", stale.report("failure", repo="o/r", run_url="u", commit="c", gh=gh))
+        self.assertEqual("commented on #7", stale.report("failure", repo="o/r", run_url="u", commit="c", target="aarch64-linux", gh=gh))
 
     def test_a_pass_closes_the_open_issue(self) -> None:
         gh, calls = self.gh([7])
-        self.assertEqual("closed #7", stale.report("success", repo="o/r", run_url="u", commit="c", gh=gh))
+        self.assertEqual("closed #7", stale.report("success", repo="o/r", run_url="u", commit="c", target="aarch64-linux", gh=gh))
         self.assertIn(["issue", "close", "7", "--repo", "o/r"], calls)
         gh, _ = self.gh([])
-        self.assertEqual("nothing to report", stale.report("success", repo="o/r", run_url="u", commit="c", gh=gh))
+        self.assertEqual("nothing to report", stale.report("success", repo="o/r", run_url="u", commit="c", target="aarch64-linux", gh=gh))
 
 
 if __name__ == "__main__":

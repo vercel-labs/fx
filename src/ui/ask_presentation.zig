@@ -248,6 +248,7 @@ pub const Runtime = struct {
                 .stdout_file = stdout_file,
                 .sync_updates_enabled = sync_updates_enabled,
                 .history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(alloc),
+                .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
             },
@@ -614,7 +615,6 @@ pub const Runtime = struct {
                     .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
                 else
                     null,
-                .presentation = if (self.no_color) .neutral else .styled,
             },
         );
 
@@ -1486,6 +1486,44 @@ test "ask presentation restarts below an outside prompt without repainting earli
     try std.testing.expect(std.mem.find(u8, restarted, "Run /help") == null);
 }
 
+fn askTestLayout(rows: u16, cols: u16) types.Layout {
+    return zeroFooterLayout(.{
+        .rows = rows,
+        .cols = cols,
+        .content_bottom = rows,
+        .divider_top_row = rows,
+        .input_row = rows,
+        .divider_bottom_row = rows,
+        .hint_row = rows,
+    });
+}
+
+test "fx ask under no_color proves the rows its neutral frames write, bold, dim and a link too" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-neutral-proof.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5", .effort = "high" }, true, output, askTestLayout(12, 64), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    try runtime.pushText("\x1b[1mbold\x1b[22m and \x1b[2mdim\x1b[22m\n\x1b]8;;https://example.com\x1b\\a link\x1b]8;;\x1b\\\n");
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+
+    // A reply taller than the screen then scrolls from the proven view.
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (1..31) |row| {
+        var line_buf: [32]u8 = undefined;
+        try reply.appendSlice(alloc, try std.mem.print(&line_buf, "plain-row-{d:0>2}\n", .{row}));
+    }
+    try runtime.pushText(reply.items);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    try runtime.finish();
+}
+
 test "ask presentation neutralizes thinking row styling under no_color" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1584,6 +1622,7 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
             .stdout_file = slave,
             .sync_updates_enabled = false,
             .history_reset_uses_ris = false,
+            .frame_presentation = .neutral,
             .layout = zeroFooterLayout(.{
                 .rows = 12,
                 .cols = 64,

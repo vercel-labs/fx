@@ -1,7 +1,7 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
-const link_rows = @import("../render_engine/link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
@@ -783,6 +783,16 @@ fn collectLogicalLinesWithFirstPrefix(
                 remaining = remaining[used..];
                 continue;
             }
+            // A first row of only zero-width characters, such as a combining
+            // mark before a break, goes with the break when more of the line
+            // follows it. A line of only such characters keeps its row
+            // (`display_width.zeroWidthRowsLen`).
+            if (line_rows == 0 and display_width.onlyZeroWidthCharacters(fragment) and
+                display_width.trimBreakWhitespace(remaining[used..]).len > 0)
+            {
+                remaining = remaining[used..];
+                continue;
+            }
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
             // The row takes the link back only when its first cell is in
@@ -810,6 +820,40 @@ fn collectLogicalLinesWithFirstPrefix(
             try writeRowPrefix(&row_buf.writer, styles);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
         }
+    }
+}
+
+// From #5639's deep review (FXC-4027): a line that starts with a combining
+// mark before a break drew the mark alone on a blank first row.
+test "a card line that starts with a zero-width character before a break draws no blank row" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Case = struct { text: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "\u{301} cd", .shown = "\u{2503} cd" },
+        .{ .text = "\u{301}  \u{302} \u{200b} cd", .shown = "\u{2503} cd" },
+        .{ .text = "ab\n\u{301} cd", .shown = "\u{2503} ab\n\u{2503} cd" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |filled| {
+        // The text has 2 columns: at 4 columns, or at 5 with the fill.
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        const cols: u16 = if (filled) 5 else 4;
+        const card = try buildUserPromptCard(alloc, case.text, &.{}, cols);
+        defer alloc.free(card);
+        const shown = try cardRowsText(alloc, card, cols, 8);
+        defer alloc.free(shown);
+        errdefer std.debug.print("text {f}, filled={}: {f}\n", .{ std.zig.fmtString(case.text), filled, std.zig.fmtString(shown) });
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqual(std.mem.count(u8, case.shown, "\n") + 1, countRows(card));
+    };
+    // A line of only zero-width characters keeps its row, as an empty line
+    // does.
+    resetCardStyles();
+    for ([_][]const u8{ "ab\n\u{301}\ncd", "ab\n\u{301}   \ncd", "ab\n\u{301} \u{302}   \ncd" }) |text| {
+        const card = try buildUserPromptCard(alloc, text, &.{}, 4);
+        defer alloc.free(card);
+        errdefer std.debug.print("text {f}: {f}\n", .{ std.zig.fmtString(text), std.zig.fmtString(card) });
+        try std.testing.expectEqual(@as(usize, 3), countRows(card));
     }
 }
 
@@ -907,7 +951,7 @@ test "current presentation removes the card background and accents only the rail
     const card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(card);
 
-    try std.testing.expect(std.mem.startsWith(u8, card, "\x1b[38;5;255m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
     try std.testing.expect(std.mem.endsWith(u8, card, "\x1b[0m\n"));
     try std.testing.expect(std.mem.find(u8, card, "\x1b[48;") == null);
     try std.testing.expect(std.mem.find(u8, card, "\x1b[K") == null);
@@ -922,8 +966,8 @@ test "current presentation uses a connected rail on every prompt row" {
     defer alloc.free(card);
 
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;255m┃\x1b[0m \x1b[1mline one\x1b[0m\n" ++
-            "\x1b[38;5;255m┃\x1b[0m \x1b[1mline two\x1b[0m\n",
+        shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mline one\x1b[0m\n" ++
+            shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mline two\x1b[0m\n",
         card,
     );
     try std.testing.expect(std.mem.find(u8, card, "❯") == null);
@@ -936,12 +980,12 @@ test "current presentation uses a theme-aware prompt rail" {
     setStyle(false, null);
     const dark_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(dark_card);
-    try std.testing.expect(std.mem.startsWith(u8, dark_card, "\x1b[38;5;255m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, dark_card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 
     setStyle(true, null);
     const light_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(light_card);
-    try std.testing.expect(std.mem.startsWith(u8, light_card, "\x1b[38;5;235m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, light_card, shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 }
 
 test "current presentation restores bold prompt text after skill tokens" {
@@ -964,7 +1008,7 @@ test "current presentation restores bold prompt text after skill tokens" {
     );
     defer alloc.free(card);
 
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[1m now") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[1m now") != null);
     try std.testing.expect(std.mem.endsWith(u8, card, "\x1b[0m\n"));
 }
 
@@ -990,7 +1034,7 @@ test "a prompt's control bytes show as escapes and never reach the terminal" {
     try std.testing.expect(std.mem.find(u8, card, "\x1b[31m") == null);
     try std.testing.expect(std.mem.find(u8, card, "\xc2\x9b") == null);
     try std.testing.expect(std.mem.find(u8, card, "task \\x1b]2;pwned\\x07 ") != null);
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[1m \\x1b[31mred\\u{009b}2J") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[1m \\x1b[31mred\\u{009b}2J") != null);
     try std.testing.expect(std.mem.find(u8, card, "line two") != null);
     try std.testing.expectEqual(@as(usize, 2), countRows(card));
 }
@@ -1430,7 +1474,7 @@ test "the message background starts off and a card draws its rail only" {
     const cols: u16 = 20;
     const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, cols, &.{});
     defer alloc.free(card);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m \x1b[1mhello\x1b[0m\n", card);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectUnfilledRow(&grid, 1);
@@ -1444,7 +1488,7 @@ test "with the message background on, the fill starts in the column after the ra
     const cols: u16 = 20;
     const card = try buildUserPromptCard(alloc, "hello", &.{}, cols);
     defer alloc.free(card);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectFilledCardRow(&grid, 1, .{ .indexed = 255 }, dark_fill_256);
@@ -2418,8 +2462,8 @@ test "a theme change never tears the fill of a card built on another thread" {
     };
 
     const rows = [_][]const u8{
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[32X\x1b[0m\n",
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[32X\x1b[0m\n",
+        shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[32X\x1b[0m\n",
+        shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[32X\x1b[0m\n",
     };
     var torn: usize = 0;
     for (0..20_000) |_| {
@@ -2447,7 +2491,7 @@ test "user card fill continues after a skill name" {
     const cols: u16 = 30;
     const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, cols, &tokens);
     defer alloc.free(card);
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[48;5;236m\x1b[1m now") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[48;5;236m\x1b[1m now") != null);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectFilledCardRow(&grid, 1, .{ .indexed = 255 }, dark_fill_256);

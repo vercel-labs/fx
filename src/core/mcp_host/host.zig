@@ -120,7 +120,8 @@ pub const Host = struct {
         return h;
     }
 
-    /// Stops every server and frees the host. A retired host counts as gone only once it is freed, so a caller that
+    /// Stops every server and frees the host. A retired host's servers count as gone once they stop, so other hosts
+    /// start theirs while its store cleanups still run; the host counts as gone only once it is freed, so a caller that
     /// waits for the retired hosts (`waitRetired`) never sees one whose memory is still allocated.
     pub fn destroy(h: *Host) void {
         const gpa = h.gpa;
@@ -133,7 +134,7 @@ pub const Host = struct {
             d.release.waitUncancelable(d.io);
         }
         gpa.destroy(h);
-        if (was_retired) runtime_mod.retireEnded();
+        if (was_retired) runtime_mod.retiredHostFreed();
         if (hold) |d| d.done.set(d.io);
     }
 
@@ -287,6 +288,44 @@ test "another thread reads the notes whole while reloads replace them" {
     try std.testing.expect(!reader.torn);
     try std.testing.expect(reader.reads > 0);
     try std.testing.expectEqual(@as(usize, 2), h.notesCount());
+}
+
+test "a cancel while a host's teardown waits for a caller to leave stays requested for the task that destroys it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    const h = try Host.create(alloc, io, &.{}, &env, .{ .client_version = "test", .credentials = .{ .detect = "" } }, .{});
+    // A caller is still inside the runtime, as one inside `statuses` is, so the teardown waits for it to leave.
+    _ = h.runtime.active.fetchAdd(1, .acq_rel);
+
+    const Destroy = struct {
+        /// Whether the cancel is still requested once the host is destroyed.
+        fn run(host: *Host) bool {
+            host.destroy();
+            std.testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    const Caller = struct {
+        /// Leaves the runtime once the teardown caught the cancel, or after a limit so the test ends; whether it
+        /// caught one.
+        fn leave(host: *Host, cancels: u32) bool {
+            const caught = runtime_mod.teardownCanceledSince(cancels, 10_000);
+            _ = host.runtime.active.fetchSub(1, .acq_rel);
+            return caught;
+        }
+    };
+    const cancels = runtime_mod.teardownCancels();
+    var destroying = try io.concurrent(Destroy.run, .{h});
+    var leaving = io.concurrent(Caller.leave, .{ h, cancels }) catch |err| {
+        _ = h.runtime.active.fetchSub(1, .acq_rel);
+        _ = destroying.cancel(io);
+        return err;
+    };
+    const still_requested = destroying.cancel(io);
+    try std.testing.expect(leaving.await(io));
+    try std.testing.expect(still_requested);
 }
 
 test "a retired host is counted as gone only after it is freed" {

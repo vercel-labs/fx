@@ -37,10 +37,7 @@ pub const TraceCounters = struct {
 pub const RetainedTranscriptBody = frame_retention.RetainedTranscriptBody;
 pub const TranscriptBodyDisposition = frame_retention.TranscriptBodyDisposition;
 
-pub const FramePresentation = enum {
-    styled,
-    neutral,
-};
+pub const FramePresentation = frame_surface.FramePresentation;
 
 pub const BuildFrameOptions = struct {
     plan: paint_plan.PaintPlan,
@@ -62,7 +59,6 @@ pub const BuildFrameOptions = struct {
     transcript_tail_painter: ?SurfacePainter = null,
     footer_painter: ?SurfacePainter = null,
     activity_painter: ?SurfacePainter = null,
-    presentation: FramePresentation = .styled,
     /// `terminal_diff.FrameCommitInput.keep_terminal_background`.
     keep_terminal_background: bool = false,
     trace_counters: ?*TraceCounters = null,
@@ -127,7 +123,7 @@ pub fn buildAndFlushFrame(
     defer surface.deinit();
 
     try paintFrameSurface(&surface, &movement, &options);
-    if (options.presentation == .neutral) surface.neutralizeFxOwnedPresentation();
+    if (shell.frame_presentation == .neutral) surface.neutralizeFxOwnedPresentation();
     _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
     try surface.validate();
@@ -411,6 +407,7 @@ const TestShell = struct {
     shadow: vt_emulator.Grid,
     shadow_vt: ?*vt_emulator.Grid,
     history_reset_uses_ris: bool = false,
+    frame_presentation: FramePresentation = .styled,
     recorded_invalidations: paint_plan.FrameInvalidationSet = paint_plan.FrameInvalidationSet.empty(),
     has_committed_frame: bool = false,
     committed_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
@@ -809,6 +806,7 @@ test "buildAndFlushFrame neutral presentation keeps repaint controls without sty
     var shell = try TestShell.init(std.testing.allocator, sink.sink());
     shell.bind();
     defer shell.deinit();
+    shell.frame_presentation = .neutral;
 
     var plan = testPlan();
     plan.synchronized_update = true;
@@ -822,7 +820,6 @@ test "buildAndFlushFrame neutral presentation keeps repaint controls without sty
         .plan = plan,
         .scroll_plan = testScrollPlan(0),
         .body_painter = .{ .ctx = &body, .paint = PaintCtx.painter },
-        .presentation = .neutral,
     });
 
     try std.testing.expect(result.is_committed());
