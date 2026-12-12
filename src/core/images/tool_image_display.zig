@@ -196,6 +196,9 @@ pub const Store = struct {
         const making = std.mem.print(&making_buf, "{s}" ++ making_suffix, .{self.dir_path}) catch return error.NameTooLong;
         try std.Io.Dir.createDirAbsolute(io, making, private_dir);
         var renamed = false;
+        // The make's own error is what the caller hears; a folder left
+        // under its making name is never read, and is the user's private
+        // folder in the temporary folder.
         defer if (!renamed) std.Io.Dir.cwd().deleteTree(io, making) catch {};
         const dir = try std.Io.Dir.openDirAbsolute(io, making, lock_open);
         errdefer dir.close(io);
