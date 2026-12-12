@@ -380,6 +380,7 @@ pub fn clampSteeringBannerRows(
 fn signInPickerOf(ctx: RenderContext) composer_menu.SignInPicker {
     return .{
         .open = ctx.auth_picker.active,
+        .full_transcript_shows = ctx.transcript_depth.active(),
         .key_in_composer = ctx.auth_picker.stage == .api_key and ctx.auth_picker.api_key_inline,
         .turn_running = ctx.stream.active,
         .turn_waits_for_sign_in = ctx.auth_picker_during_turn,

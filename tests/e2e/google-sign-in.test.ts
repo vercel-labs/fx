@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
@@ -41,6 +41,27 @@ const tmuxTest = test.skipIf(!HAS_TMUX);
 /** The composer's row: the last row that starts like one, below the sent prompts'. */
 const composerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
+/** Resolves once `path`, which grows as fx writes, holds `text`. The test's own timeout bounds the wait. */
+function fileHolds(path: string, text: string): Promise<void> {
+  const holds = () => readFileSync(path, "latin1").includes(text);
+  return new Promise((resolve) => {
+    let open = true;
+    const watcher = watch(path, () => {
+      if (open && holds()) stop();
+    });
+    const stop = () => {
+      open = false;
+      watcher.close();
+      resolve();
+    };
+    cleanups.push(() => {
+      if (open) watcher.close();
+    });
+    if (holds()) stop();
+  });
+}
+/** The full transcript's footer, which shows only while it covers the screen. */
+const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
 const CLIENT_ID = "test-google-client-id";
 const CLIENT_SECRET = "test-google-client-secret";
 const REQUIRED_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
@@ -1634,6 +1655,124 @@ tmuxTest(
     const shownAgain = await session.waitForPane((pane) => pane.includes("enter submits URL"), TIMEOUT);
     const entryRows = (pane: string) => pane.slice(pane.indexOf("Sign in with Google")).trimEnd();
     expect(entryRows(shownAgain)).toBe(entryRows(codeEntry));
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The Ctrl+O full transcript covers the sign-in picker as a turn does
+// (`composer_menu.SignInPicker.place`), so the transcript keeps its keys after
+// the turn ends under it, and no typed key reaches the code entry it hides.
+tmuxTest(
+  "TUI: the full transcript keeps Ctrl+O and typed keys from the Google code entry it hides after a turn ends under it",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-transcript-code-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const outputPath = join(home, "pane-output.bin");
+    writeFileSync(outputPath, "");
+    const google = startFakeGoogleOAuth({ email: "tui-transcript-code@example.com", sub: "sub-tui-transcript-code-1" });
+    cleanups.push(() => google.stop());
+
+    // Main starts a background child and ends its turn. The child's reply
+    // waits for the test, and its report then starts a turn of main's,
+    // whose reply waits for the test too.
+    let releaseChild!: () => void;
+    const childWaits = new Promise<void>((resolve) => (releaseChild = resolve));
+    cleanups.push(() => releaseChild());
+    let releaseReportTurn!: () => void;
+    const reportTurnWaits = new Promise<void>((resolve) => (releaseReportTurn = resolve));
+    cleanups.push(() => releaseReportTurn());
+    let reportTurnStarted!: () => void;
+    const reportTurnIsHeld = new Promise<void>((resolve) => (reportTurnStarted = resolve));
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("TRANSCRIPT_CODE_TASK")) {
+        if (body.includes("TRANSCRIPT_CODE_CHILD_DONE")) {
+          reportTurnStarted();
+          await reportTurnWaits;
+          return fakeGatewayFinalText("TRANSCRIPT_CODE_REPORT_DONE");
+        }
+        if (body.includes("call_transcript_code")) return fakeGatewayFinalText("TRANSCRIPT_CODE_FIRST_DONE");
+        return fakeGatewayToolCall("call_transcript_code", "subagent", {
+          request: { action: "message", agent: "worker", message: "TRANSCRIPT_CODE_CHILD" },
+        });
+      }
+      await childWaits;
+      return fakeGatewayFinalText("TRANSCRIPT_CODE_CHILD_DONE");
+    });
+    cleanups.push(() => gateway.stop());
+
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "test-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_AUTO_UPGRADE: "0",
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 34,
+    });
+    cleanups.push(() => session.kill());
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TRANSCRIPT_CODE_TASK start worker");
+    await session.waitForText("TRANSCRIPT_CODE_FIRST_DONE", TIMEOUT);
+
+    // Main is idle and the child is held: open the Google sign-in and its
+    // code entry.
+    await session.sendText("/provider");
+    await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("plan    · Sign in with Google (AI Ultra)"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("Browser didn't return? press tab to paste the callback URL"), TIMEOUT);
+    await session.sendKeys("Tab");
+    const codeEntry = await session.waitForPane(
+      (pane) => pane.includes("Paste the full callback URL from your browser") && pane.includes("enter submits URL"),
+      TIMEOUT,
+    );
+
+    // The child's report starts main's turn, which hides the sign-in, and
+    // Ctrl+O opens the full transcript over it.
+    releaseChild();
+    await reportTurnIsHeld;
+    await session.waitForPane((pane) => pane.includes("Working") && !pane.includes("Sign in with Google"), TIMEOUT);
+    await session.sendHexBytes(["0f"]);
+    await session.waitForPane((pane) => pane.includes(FULL_TRANSCRIPT_FOOTER), TIMEOUT);
+
+    // The turn ends while the transcript shows. fx reports the settled
+    // state (OSC 7501) in the step that ends the turn on screen.
+    session.startPaneOutputCapture(outputPath);
+    releaseReportTurn();
+    await fileHolds(outputPath, "\x1b]7501;state=done:app=fx\x1b\\");
+    await session.waitForText("TRANSCRIPT_CODE_REPORT_DONE", TIMEOUT);
+    expect(await session.capturePane()).toContain(FULL_TRANSCRIPT_FOOTER);
+
+    // A typed key goes past the hidden code entry, and Ctrl+O closes the
+    // transcript.
+    await session.sendLiteral("z");
+    await session.sendHexBytes(["0f"]);
+    const shownAgain = await session.waitForPane(
+      (pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER) && pane.includes("enter submits URL"),
+      TIMEOUT,
+    );
+    const entryRows = (pane: string) => pane.slice(pane.indexOf("Sign in with Google")).trimEnd();
+    expect(entryRows(shownAgain)).toBe(entryRows(codeEntry));
+
+    // The key went to the composer behind the entry, which shows it once
+    // Esc closes the sign-in.
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("Sign in with Google") && composerRow(pane) === "┃ z", TIMEOUT);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,

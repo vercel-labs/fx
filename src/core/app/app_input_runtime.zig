@@ -1463,10 +1463,10 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            // A prompt over the sign-in or key picker hides it, and so does a
-            // running turn that does not wait for the sign-in, so the picker
-            // sees none of its keys. A paste is never the picker's keys: the
-            // paste start below captures it whole.
+            // A prompt over the sign-in or key picker hides it, and so do the
+            // full transcript and a running turn that does not wait for the
+            // sign-in, so the picker sees none of its keys. A paste is never
+            // the picker's keys: the paste start below captures it whole.
             if (authPickerTakesAction(app, resolved)) return .done;
 
             if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
@@ -2922,8 +2922,9 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether the sign-in or key picker shows on `agent`'s screen, so
         /// it takes the keys and pastes. A prompt over it hides it, and so
-        /// does a turn that does not wait for it (`composer_menu.SignInPicker.place`);
-        /// the composer takes them then.
+        /// do the full transcript and a turn that does not wait for it
+        /// (`composer_menu.SignInPicker.place`); the transcript or the
+        /// composer takes them then.
         pub fn authPickerShows(app: *App, agent: *AppAgent) bool {
             return !modalPromptShows(app, agent) and composer_menus.signInPlace(app, agent) != .hidden;
         }
@@ -2934,7 +2935,7 @@ pub fn Runtime(comptime App: type) type {
         /// before the picker does. The open agent list covers the first
         /// three, as in `routeActiveModalInput`, and `/fork`'s question is
         /// on top of the footer's menu block (`composer_menu.Surface`).
-        pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
+        fn modalPromptShows(app: *App, agent: *AppAgent) bool {
             return decisionPromptShows(app, agent) or waitCardHoldsKeys(app, agent) or
                 composer_menus.top(app, agent) == .fork_question;
         }
@@ -15308,7 +15309,9 @@ test "app_input_runtime ctrl+j and ctrl+k preserve editor fallback behind full t
 
         try std.testing.expectEqualStrings(case.expected_input, app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
-        try std.testing.expect(!app.auth.pickerView().active);
+        // The transcript hides the picker (`composer_menu.SignInPicker.place`),
+        // so an edit it never saw leaves it open.
+        try std.testing.expect(app.auth.pickerView().active);
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
     }
 }
@@ -15894,6 +15897,102 @@ test "app_input_runtime a paste goes to the composer while a turn hides the sign
     defer app.deinit();
     try enterPendingTestSignIn(&app, alloc, true);
     app.agent().stream.active = true;
+    try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+    try std.testing.expect(!app.auth.signInCodeEntryActive());
+    try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+}
+
+/// Opens the Ctrl+O full transcript, which `sink` takes the screen of.
+fn openFullTranscriptForTest(app: *RoutingFakeApp, sink: std.Io.File) !void {
+    app.shell.stdout_file = sink;
+    try feedRoutingBytes(app, &.{ctrl_o_byte});
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+}
+
+test "app_input_runtime a typed key or Ctrl+C under the full transcript never reaches the sign-in entry it hides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-hides-sign-in.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openFullTranscriptForTest(&app, sink);
+        try entry.open(&app, alloc);
+
+        try feedRoutingBytes(&app, "z");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+
+        // Ctrl+C closes the transcript and leaves the entry open.
+        try feedRoutingBytes(&app, &.{3});
+
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("", entry.field(&app));
+
+        // The entry shows again and takes the next key.
+        try feedRoutingBytes(&app, "b");
+        try std.testing.expectEqualStrings("b", entry.field(&app));
+        try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "app_input_runtime Ctrl+O and the scroll keys reach the full transcript over a sign-in entry it hides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-keys-over-sign-in.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openFullTranscriptForTest(&app, sink);
+        try entry.open(&app, alloc);
+
+        app.shell.render_requests.clearReason(.modal);
+        try feedRoutingBytes(&app, "\x1b[5~");
+
+        try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(entry.stillOpen(&app));
+
+        try feedRoutingBytes(&app, &.{ctrl_o_byte});
+
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("", entry.field(&app));
+    }
+}
+
+test "app_input_runtime a paste under the full transcript never reaches the sign-in entry it hides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-paste-over-sign-in.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openFullTranscriptForTest(&app, sink);
+        try entry.open(&app, alloc);
+
+        try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+    }
+    // A sign-in that takes a code opens no code entry for a paste under the
+    // transcript.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try enterPendingTestSignIn(&app, alloc, true);
     try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
     try std.testing.expect(!app.auth.signInCodeEntryActive());
     try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);

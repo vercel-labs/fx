@@ -75,6 +75,9 @@ pub fn topOf(open: SurfaceSet) ?Surface {
 /// the keys go to.
 pub const SignInPicker = struct {
     open: bool,
+    /// The Ctrl+O full transcript covers the whole screen, the footer with
+    /// it.
+    full_transcript_shows: bool,
     /// The provider flow's key field, which the composer column shows in
     /// place of the picker.
     key_in_composer: bool,
@@ -96,7 +99,7 @@ pub const SignInPicker = struct {
     /// while a turn runs that does not wait for it, since that turn keeps
     /// its credential.
     pub fn place(self: SignInPicker) Place {
-        if (!self.open) return .hidden;
+        if (!self.open or self.full_transcript_shows) return .hidden;
         if (self.key_in_composer) return .composer;
         if (self.turn_running and !self.turn_waits_for_sign_in) return .hidden;
         return .menu_block;
@@ -226,6 +229,10 @@ pub fn Menus(comptime App: type) type {
             const View = @TypeOf(view);
             const picker: SignInPicker = .{
                 .open = view.active,
+                .full_transcript_shows = if (comptime @hasField(App, "terminal") and @hasDecl(@FieldType(App, "terminal"), "fullTranscriptScreenActive"))
+                    app.terminal.fullTranscriptScreenActive()
+                else
+                    false,
                 .key_in_composer = if (comptime @hasField(View, "api_key_inline"))
                     view.stage == .api_key and view.api_key_inline
                 else
@@ -257,7 +264,7 @@ test "the surface on top is the first open one in Surface's order" {
 }
 
 test "the sign-in picker takes the menu block unless the composer shows its key field or a turn runs that does not wait for it" {
-    const closed: SignInPicker = .{ .open = false, .key_in_composer = false, .turn_running = false, .turn_waits_for_sign_in = false };
+    const closed: SignInPicker = .{ .open = false, .full_transcript_shows = false, .key_in_composer = false, .turn_running = false, .turn_waits_for_sign_in = false };
     try std.testing.expectEqual(SignInPicker.Place.hidden, closed.place());
     var open = closed;
     open.open = true;
@@ -273,4 +280,19 @@ test "the sign-in picker takes the menu block unless the composer shows its key 
     // The key field takes the keys under any turn, so it shows there.
     key_field.turn_running = true;
     try std.testing.expectEqual(SignInPicker.Place.composer, key_field.place());
+}
+
+test "the full transcript hides the sign-in picker and its key field" {
+    for ([_]bool{ false, true }) |key_in_composer| {
+        for ([_]bool{ false, true }) |turn_waits_for_sign_in| {
+            const picker: SignInPicker = .{
+                .open = true,
+                .full_transcript_shows = true,
+                .key_in_composer = key_in_composer,
+                .turn_running = turn_waits_for_sign_in,
+                .turn_waits_for_sign_in = turn_waits_for_sign_in,
+            };
+            try std.testing.expectEqual(SignInPicker.Place.hidden, picker.place());
+        }
+    }
 }
