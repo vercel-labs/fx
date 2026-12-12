@@ -37,6 +37,7 @@ import {
   type FakeGatewayResponse,
 } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
+import { waitForCondition } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -102,13 +103,9 @@ afterAll(() => {
   }
 });
 
-async function waitForFile(path: string, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return true;
-    await Bun.sleep(10);
-  }
-  return existsSync(path);
+/** Whether `path` exists within `timeoutMs`. A `signal` that aborts ends the wait with its reason. */
+async function waitForFile(path: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  return waitForCondition(() => existsSync(path), timeoutMs, 10, signal);
 }
 
 async function waitForFileText(
@@ -352,6 +349,9 @@ function startAuthFixtureOnce(
   let callHold: { arrived: () => void; released: Promise<void> } | null = null;
   // The MCP server is down: its sessions are gone, and it refuses every new start.
   let down = false;
+  // `stop()` ends the barrier waits, so a test that ends while one holds leaves
+  // no wait polling its removed folder.
+  const stopBarrierWaits = new AbortController();
 
   // The answer that carries tokens; `tokenTypeJson` writes its `token_type` as raw text, which
   // JSON.stringify can't, since it never escapes a letter.
@@ -414,7 +414,8 @@ function startAuthFixtureOnce(
         }
         if (options.checkBarrierStartedPath && options.checkBarrierReleasePath && token === ACCESS_REFRESHED) {
           writeFileSync(options.checkBarrierStartedPath, "check-started");
-          if (!await waitForFile(options.checkBarrierReleasePath, options.checkBarrierMs ?? 20_000)) return new Response("", { status: 504 });
+          const released = await waitForFile(options.checkBarrierReleasePath, options.checkBarrierMs ?? 20_000, stopBarrierWaits.signal).catch(() => false);
+          if (!released) return new Response("", { status: 504 });
         }
         const refusedCall = options.refuseToolCalls === true && body.includes("\"tools/call\"");
         if (!validTokens.has(token) || refusedCall) {
@@ -594,7 +595,7 @@ function startAuthFixtureOnce(
         codeExchanges.push({ clientId: form.get("client_id"), clientSecret: form.get("client_secret"), authorization: request.headers.get("authorization") });
         if (options.codeBarrierStartedPath && options.codeBarrierReleasePath) {
           writeFileSync(options.codeBarrierStartedPath, "code-started");
-          if (!await waitForFile(options.codeBarrierReleasePath, 10_000)) {
+          if (!await waitForFile(options.codeBarrierReleasePath, 10_000, stopBarrierWaits.signal).catch(() => false)) {
             return Response.json({ error: "code barrier timed out" }, { status: 504 });
           }
         }
@@ -728,6 +729,7 @@ function startAuthFixtureOnce(
       return protectedToolCalls;
     },
     stop() {
+      stopBarrierWaits.abort();
       server.stop(true);
     },
   };

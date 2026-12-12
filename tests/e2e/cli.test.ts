@@ -10743,13 +10743,17 @@ describe("cli: credits", () => {
       mkdirSync(workspace);
       const tracePath = join(home, "title-trace.log");
       let titleSent = false;
+      // The test's end stops the title wait, so it does not poll a removed folder.
+      const stopTitleWait = new AbortController();
       const gateway = startFakeGateway([
         async () => {
-          const deadline = Date.now() + 10_000;
-          while (Date.now() < deadline) {
-            if (titleSent && existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=title_generation_done")) break;
-            await Bun.sleep(10);
-          }
+          // Reply once the title is done, or after 10 s, as before.
+          await waitForCondition(
+            () => titleSent && existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=title_generation_done"),
+            10_000,
+            10,
+            stopTitleWait.signal,
+          ).catch(() => false);
           return fakeGatewayFinalText("CATALOG_PASS_ASK");
         },
       ], {
@@ -10790,6 +10794,7 @@ describe("cli: credits", () => {
         expect(trace).not.toContain("reason=exit_no_wait");
         expect(Object.values(JSON.parse(readFileSync(join(home, ".fx", "token-pass.json"), "utf8")).teams)).toEqual(["has_pass"]);
       } finally {
+        stopTitleWait.abort();
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
