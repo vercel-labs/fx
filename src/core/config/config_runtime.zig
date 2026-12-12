@@ -464,6 +464,15 @@ pub const DetailedSettings = struct {
     additional_directories: ?[][]u8 = null,
     additional_directory_sources: ?[][]u8 = null,
 
+    /// Whether fx ignored the whole settings file of `layer` in this run,
+    /// as a diagnostic says, so none of its values apply.
+    pub fn ignoresLayer(self: *const DetailedSettings, layer: ConfigLayer) bool {
+        for (self.diagnostics) |diagnostic| {
+            if (diagnostic.layer == layer and diagnostic.ignoresFile()) return true;
+        }
+        return false;
+    }
+
     pub fn deinit(self: *DetailedSettings, alloc: Allocator) void {
         self.settings.deinit(alloc);
         self.permission_sources.deinit(alloc);
@@ -1683,9 +1692,7 @@ fn mergeDetailedSettingsLayer(
             .user_workspace => .user_workspace,
             else => .compiled_default,
         });
-        if (source == .user_workspace) {
-            incoming.update_channel = null;
-        }
+        if (source == .user_workspace) dropWorkspaceEntryUnread(&incoming);
         updateConfigSources(state.sources, incoming, source);
         if (incoming.has_permission_rules) {
             switch (permission_source) {
@@ -2288,6 +2295,27 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
     if (incoming.max_agent_steps) |value| target.max_agent_steps = value;
 }
 
+/// The settings a profile's workspace entry may hold but never sets: the
+/// update channel is fx's own, for every folder, and the status line's
+/// workspace switch says whether to show the folder at all. The merge drops
+/// them (`dropWorkspaceEntryUnread`, and the workspace parse leaves out
+/// `status_line.workspace`), so `fx config` names no workspace entry as their
+/// origin.
+const workspace_entry_unread_keys = [_][]const u8{ "update_channel", "status_line.workspace" };
+
+/// Whether a profile's workspace entry sets `key`, as the merge reads it.
+pub fn workspaceEntrySets(key: []const u8) bool {
+    for (workspace_entry_unread_keys) |unread| {
+        if (std.mem.eql(u8, key, unread)) return false;
+    }
+    return true;
+}
+
+fn dropWorkspaceEntryUnread(settings: *Settings) void {
+    settings.update_channel = null;
+    settings.statusline_workspace = null;
+}
+
 fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_value: std.json.Value, workspace_root: []const u8) !void {
     if (root_value != .object) return error.InvalidSettingsShape;
 
@@ -2299,7 +2327,7 @@ fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_va
 
     var override_settings = try parseSettingsValueForLayer(alloc, override_val, .profile_workspace, false);
     defer override_settings.deinit(alloc);
-    override_settings.update_channel = null;
+    dropWorkspaceEntryUnread(&override_settings);
     override_settings.context_limits.retag(.user_workspace);
     try mergeSettings(target, &override_settings, alloc);
 }
@@ -5348,6 +5376,62 @@ test "workspace statusline is global only in ordinary and detailed loads" {
     defer detailed.deinit(std.testing.allocator);
     try std.testing.expectEqual(true, detailed.settings.statusline_workspace.?);
     try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+}
+
+test "a workspace entry never sets the keys workspaceEntrySets refuses, in ordinary and detailed loads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const user_settings = try alloc.print(
+        "{{\"workspaces\":{{\"{s}\":{{\"update_channel\":\"dev\",\"status_line\":{{\"workspace\":false}},\"provider\":\"codex\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer alloc.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+
+    for (workspace_entry_unread_keys) |key| try std.testing.expect(!workspaceEntrySets(key));
+    try std.testing.expect(workspaceEntrySets("provider"));
+
+    var ordinary = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    defer ordinary.deinit(alloc);
+    try std.testing.expect(ordinary.update_channel == null);
+    try std.testing.expect(ordinary.statusline_workspace == null);
+    try std.testing.expect(std.meta.activeTag(ordinary.provider.?) == .codex);
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    try std.testing.expect(detailed.settings.update_channel == null);
+    try std.testing.expect(detailed.settings.statusline_workspace == null);
+    try std.testing.expect(std.meta.activeTag(detailed.settings.provider.?) == .codex);
+}
+
+test "ignoresLayer names a settings file fx ignores whole, and not one it reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"GATEWAY\",\"permission_mode\":\"bogus\"}\n");
+    var ignored = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer ignored.deinit(alloc);
+    try std.testing.expect(ignored.ignoresLayer(.user));
+    try std.testing.expect(!ignored.ignoresLayer(.project));
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"GATEWAY\"}\n");
+    var read_file = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer read_file.deinit(alloc);
+    try std.testing.expect(!read_file.ignoresLayer(.user));
 }
 
 test "ordinary and detailed loads agree on workspace overrides with legacy statusline containers" {

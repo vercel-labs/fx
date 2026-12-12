@@ -5802,6 +5802,50 @@ describe("cli: status", () => {
   );
 
   test(
+    "config get names no ignored settings file, and no workspace entry for a key it does not set, as an origin",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-origin-applied-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const rows: Array<{ settings: object; key: string; value: string }> = [
+          // fx ignores the whole file for the refused permission_mode, in every spelling.
+          { settings: { provider: "GATEWAY", permission_mode: "bogus" }, key: "provider", value: "gateway" },
+          { settings: { provider: "gateway", permission_mode: "bogus" }, key: "provider", value: "gateway" },
+          { settings: { effort: null, permission_mode: "bogus" }, key: "effort", value: "auto" },
+          { settings: { first_call_tool_choice: " Auto ", permission_mode: "bogus" }, key: "first_call_tool_choice", value: "auto" },
+          { settings: { update_channel: "STABLE", permission_mode: "bogus" }, key: "update_channel", value: "stable" },
+          { settings: { workspaces: { [cwd]: { provider: "GATEWAY", permission_mode: "bogus" } } }, key: "provider", value: "gateway" },
+          // A workspace entry never sets update_channel.
+          { settings: { workspaces: { [cwd]: { update_channel: "STABLE" } } }, key: "update_channel", value: "stable" },
+          { settings: { workspaces: { [cwd]: { update_channel: "stable" } } }, key: "update_channel", value: "stable" },
+        ];
+        for (const row of rows) {
+          writeFileSync(settingsPath, JSON.stringify(row.settings), { mode: 0o600 });
+          const get = await runFx(["config", "get", row.key, "--json"], { cwd, env });
+          expect([JSON.stringify(row.settings), get.code]).toEqual([JSON.stringify(row.settings), 0]);
+          expect(JSON.parse(get.stdout).entries).toEqual([{ key: row.key, value: row.value, origin: "default" }]);
+          const text = await runFx(["config", "get", "--show-origin", row.key], { cwd, env });
+          expect(text.stdout).toBe(`default\t${row.value}\n`);
+        }
+        // The same workspace entry still sets what it does read.
+        writeFileSync(settingsPath, JSON.stringify({ workspaces: { [cwd]: { provider: "GATEWAY" } } }), { mode: 0o600 });
+        const read = await runFx(["config", "get", "provider", "--json"], { cwd, env });
+        expect(JSON.parse(read.stdout).entries).toEqual([
+          { key: "provider", value: "gateway", origin: "workspace", file: "~/.fx/settings.json", workspace: cwd },
+        ]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "config get names the settings file as the origin of a value fx reads in another case, with spaces, or as null",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-origin-read-")));
