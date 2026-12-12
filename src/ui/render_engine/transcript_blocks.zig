@@ -4977,7 +4977,9 @@ test "a notice row that breaks at a space leaves an opener before it to the next
 /// The plain notice styles and the TUI's, which each notice-link test renders its notice in.
 const notice_link_test_styles = [_]Styles{
     .{},
-    .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
+    // A label style of its own, as the TUI's (`shellStyles`), so a style the
+    // label writes where it should not shows.
+    .{ .system_notice_text_style = "\x1b[38;5;250m", .notice_information_style = "\x1b[36m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
 };
 
 /// Renders a warning notice of `body` in `styles` at 20 columns and checks
@@ -6809,6 +6811,7 @@ test "a notice keeps a style that opens right before a line break for the text a
         var grid = try vt_emulator.Grid.init(alloc, cols, 12);
         defer grid.deinit();
         try grid.feed(fed);
+        _ = try expectPlainContinuationIndent(rendered, &grid);
 
         var drawn: std.ArrayList(vt_emulator.Cell) = .empty;
         defer drawn.deinit(alloc);
@@ -6860,6 +6863,7 @@ test "a notice row opens again the styles its text carries in" {
         var grid = try vt_emulator.Grid.init(alloc, case.cols, 6);
         defer grid.deinit();
         try grid.feed(fed);
+        _ = try expectPlainContinuationIndent(rendered, &grid);
 
         // `after` is the text the last row draws.
         var drawn: std.ArrayList(vt_emulator.Cell) = .empty;
