@@ -7990,6 +7990,16 @@ const ProviderAdmission = struct {
         }
         runtime_assistant_stream.publishTurnPhase(self.stream, .working);
     }
+
+    /// The request is about to send its first byte (`DeliveryCertainty.beginDelivery`). A host that refuses it
+    /// (`deliver_model_request`) cancels the turn, and the request sends nothing.
+    fn mayDeliver(raw: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const deliver = self.deps.deliver_model_request orelse return true;
+        if (deliver(self.deps.ctx, self.turn_id)) return true;
+        self.cancel_flag.store(true, .seq_cst);
+        return false;
+    }
 };
 
 fn pushTerminalProviderFailureStatus(
@@ -12319,6 +12329,7 @@ fn processQueuedPromptLoop(
                 .turn_id = turn_id,
                 .cancel_flag = config.cancel_flag,
             };
+            gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
                 .starts_user_turn = step == 0 and config.origin == .root,

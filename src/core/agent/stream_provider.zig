@@ -125,6 +125,8 @@ pub const Admission = struct {
 /// Core uses it to distinguish safe retries from potentially billed delivery.
 pub const DeliveryCertainty = struct {
     state: std.atomic.Value(State) = .init(.definitely_unsent),
+    /// Asked by `beginDelivery` each time the request is about to leave; false keeps it from leaving.
+    gate: ?DeliveryGate = null,
 
     pub const State = enum(u8) {
         definitely_unsent,
@@ -139,9 +141,26 @@ pub const DeliveryCertainty = struct {
         self.state.store(.possibly_sent, .seq_cst);
     }
 
+    /// The request is about to leave, right before its first byte: asks the gate, and when it lets the request
+    /// go, marks it as one that may have reached its provider. False when the gate refused; the caller then
+    /// sends nothing and ends the call as cancelled.
+    pub fn beginDelivery(self: *DeliveryCertainty) bool {
+        if (self.gate) |gate| {
+            if (!gate.may_send_fn(gate.context)) return false;
+        }
+        self.markPossiblySent();
+        return true;
+    }
+
     pub fn load(self: *const DeliveryCertainty) State {
         return self.state.load(.seq_cst);
     }
+};
+
+/// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
+pub const DeliveryGate = struct {
+    context: *anyopaque,
+    may_send_fn: *const fn (context: *anyopaque) bool,
 };
 
 /// Selects the layer that owns retries for a provider request.

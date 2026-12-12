@@ -2398,8 +2398,10 @@ fn streamGatewayCompletionCoreWithOptions(
         req.transfer_encoding = .{ .content_length = payload.len };
         var send_buf: [8192]u8 = undefined;
         debug_trace.eventf("gateway", "before_request_send", trace_ctx, "attempt={d} payload_bytes={d}", .{ attempt + 1, payload.len });
+        if (request.delivery) |delivery| {
+            if (!delivery.beginDelivery()) return error.Cancelled;
+        }
         request_body_possibly_sent = true;
-        if (request.delivery) |delivery| delivery.markPossiblySent();
         sendGatewayRequestBody(req, payload, &send_buf) catch |err| {
             debug_trace.eventf("gateway", "request_send_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
             markPooledConnectionClosing(req, request);

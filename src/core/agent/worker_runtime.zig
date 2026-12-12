@@ -1127,8 +1127,8 @@ pub const WorkerRuntime = struct {
     /// The prompts the person typed that a turn took as steering and that no model request has carried yet, by
     /// whether the session log keeps them (`pendingUserPromptsIn`). They outlive the turn that took them: a
     /// cancel can end it before its request, and the turn's history keeps the steering, so the next request,
-    /// of any turn, carries it. The exit counts them with the queue, and `admitModelRequest` clears them as a
-    /// request leaves. Guarded by `worker_mutex`.
+    /// of any turn, carries it. The exit counts them with the queue, and `deliverModelRequest` clears them as a
+    /// request's first byte is about to leave, from when it may reach the provider. Guarded by `worker_mutex`.
     steering_unsent: PendingUserPrompts = .{},
     /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
     test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
@@ -2845,19 +2845,32 @@ pub const WorkerRuntime = struct {
         self.steering_unsent.unrecorded += one.unrecorded;
     }
 
-    /// Whether turn `turn_id`'s model request may leave, asked once as it is about to. It clears the steering
-    /// no request carried yet (`steering_unsent`), which this request carries: in its own turn, or in the history
-    /// of the earlier turn that took it and ended first. False once the exit closed the queue and counted that
-    /// steering as unsent: the request must not leave, so no counted prompt reaches the model (R3.8).
+    /// Whether turn `turn_id`'s model request may go on to open its connection, asked once as the provider
+    /// admits it. False once the exit closed the queue and counted steering that no request carried: the
+    /// request would carry it, so it must not leave, and no counted prompt reaches the model (R3.8). It clears
+    /// nothing: a cancel before the first byte leaves the steering unsent (`deliverModelRequest`).
     pub fn admitModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.steering_unsent.total() == 0) return true;
-        if (self.exit_queue_closed) {
-            debug_trace.eventf("worker", "model_request_refused_for_exit", .{ .turn_id = turn_id }, "steering_unsent={d}", .{self.steering_unsent.total()});
-            return false;
-        }
+        return !self.refusedForExitLocked(turn_id, "admission");
+    }
+
+    /// Whether turn `turn_id`'s model request may send its first byte, asked each time an attempt is about to,
+    /// a retry's too. From then on the request may reach the provider, and it carries the steering no request
+    /// carried yet (`steering_unsent`): in its own turn, or in the history of the earlier turn that took it and
+    /// ended first. So the count drops it here, and only here. False, as in `admitModelRequest`, once the exit
+    /// counted that steering.
+    pub fn deliverModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.refusedForExitLocked(turn_id, "delivery")) return false;
         self.steering_unsent = .{};
+        return true;
+    }
+
+    fn refusedForExitLocked(self: *const WorkerRuntime, turn_id: u64, stage: []const u8) bool {
+        if (self.steering_unsent.total() == 0 or !self.exit_queue_closed) return false;
+        debug_trace.eventf("worker", "model_request_refused_for_exit", .{ .turn_id = turn_id }, "stage={s} steering_unsent={d}", .{ stage, self.steering_unsent.total() });
         return true;
     }
 
@@ -7822,6 +7835,7 @@ test "a steer whose turn a cancel ended before its request is counted by the exi
             .next_turn => {
                 try std.testing.expect(runtime.beginDirectProcessing(42));
                 try std.testing.expect(runtime.admitModelRequest(42));
+                try std.testing.expect(runtime.deliverModelRequest(42));
                 try std.testing.expectEqual(@as(usize, 0), runtime.closeQueueForExit().total());
             },
         }
@@ -7838,9 +7852,29 @@ test "the exit does not count steering that a model request already carried" {
     defer output.deinit();
     _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
     try std.testing.expect(runtime.admitModelRequest(41));
+    try std.testing.expect(runtime.deliverModelRequest(41));
 
     try std.testing.expectEqual(@as(usize, 0), runtime.closeQueueForExit().total());
     try std.testing.expect(runtime.admitModelRequest(41));
+    try std.testing.expect(runtime.deliverModelRequest(41));
+}
+
+test "a steer stays counted until a request's first byte, so a cancel after its admission leaves it counted" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    // The provider admits the request, and the first Ctrl+C cancels it while its connection opens.
+    try std.testing.expect(runtime.admitModelRequest(41));
+    runtime.finishProcessing();
+
+    // The second Ctrl+C exits: nothing carried the steer, so the exit counts it, and no request with it leaves.
+    try std.testing.expectEqual(@as(usize, 1), runtime.closeQueueForExit().unrecorded);
+    try std.testing.expect(!runtime.deliverModelRequest(41));
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {

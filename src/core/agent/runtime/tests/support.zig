@@ -268,6 +268,8 @@ pub const FakeGateway = struct {
     request_teams: std.ArrayList(?[]u8) = .empty,
     request_session_ids: std.ArrayList(?[]u8) = .empty,
     admitted_requests: usize = 0,
+    /// Requests whose first byte the turn let go (`DeliveryCertainty.beginDelivery`).
+    delivered_requests: usize = 0,
     observe_request: ?*const fn (agent_stream_provider.ModelRequest) anyerror!void = null,
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
@@ -385,7 +387,8 @@ pub const FakeGateway = struct {
             recordNetworkFailureEvidence(request, err);
             return err;
         }
-        request.delivery.markPossiblySent();
+        if (!request.delivery.beginDelivery()) return error.Cancelled;
+        self.delivered_requests += 1;
 
         if (completion.stream_error) |err| {
             recordNetworkFailureEvidence(request, err);
@@ -910,6 +913,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
     /// `exit_queue_left`.
     exit_closes_queue_before_admit: bool = false,
+    /// As `exit_closes_queue_before_admit`, as the first request is about to send its first byte: after its
+    /// admission, before it may reach the provider.
+    exit_closes_queue_before_delivery: bool = false,
     exit_count: worker_runtime.PendingUserPrompts = .{},
     exit_queue_left: ?usize = null,
     /// A host whose main loop holds mail for the turn in a hand-off until it
@@ -1081,6 +1087,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .settle_launch_effort = settleLaunchEffort,
             .model_catalog_failure = catalogFailure,
             .admit_model_request = if (self.steering_worker != null) admitWorkerModelRequest else null,
+            .deliver_model_request = if (self.steering_worker != null) deliverWorkerModelRequest else null,
             .take_steering_boundary = if (self.steering_worker != null)
                 takeWorkerSteeringBoundary
             else if (self.steering_messages.len > 0 or
@@ -1298,6 +1305,18 @@ pub const FakeAgentRuntimeDeps = struct {
             self.exit_count = worker.closeQueueForExit();
         }
         return worker.admitModelRequest(turn_id);
+    }
+
+    /// Asks `steering_worker` whether the request may send its first byte, as the app's callback does, after the
+    /// exit's close when `exit_closes_queue_before_delivery` asks for it.
+    fn deliverWorkerModelRequest(raw: *anyopaque, turn_id: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const worker = self.steering_worker.?;
+        if (self.exit_closes_queue_before_delivery and self.exit_queue_left == null) {
+            self.exit_queue_left = worker.queuedPromptCount();
+            self.exit_count = worker.closeQueueForExit();
+        }
+        return worker.deliverModelRequest(turn_id);
     }
 
     /// Takes steering from `steering_worker` and copies it into the turn's
