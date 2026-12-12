@@ -20,11 +20,12 @@
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
+//!      "const_strings": [[LINE, PUB, NAME, TEXT], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "fields": [[LINE, IN_TEST, [NAME, ...]], ...],    each @field call
 //!      "switches": [[LINE, IN_TEST, [NAME, ...]], ...],  each switch
-//!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
+//!      "calls": [[LINE, FN, CALLEE, [ARG, ...], START], ...],  only with --calls
 //!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX}                     only with --strings
@@ -35,8 +36,9 @@
 //! constants and variables in scope at that point, as
 //! ["import", PATH, FIELD...], ["str", BYTES], or ["other"]. A name reads
 //! as the value it is declared with: a var given a value later, a value from
-//! a labeled block or a function call, or a chain of more than 64 names
-//! reads as ["other"].
+//! a labeled block or a function call, or a chain of names that names
+//! itself reads as ["other"]; a chain of any other length is read whole,
+//! through parentheses and `comptime`.
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
@@ -51,11 +53,20 @@
 //! references. A quoted name, such as `@"wait"`, is held as Zig reads it, so
 //! it is the same name as `wait`.
 //!
+//! `const_strings` holds each top-level `const` whose value Zig reads as a
+//! string, in source order: the line it starts on, whether it is `pub` (1 or
+//! 0), its name as `decls` holds it, and its text, with escapes and a
+//! multiline string decoded, read through the constants it names as `eql`
+//! reads them. Its type, and any comment between its tokens, do not change
+//! what it holds. A value Zig builds, such as with `++` or a branch, is not
+//! held.
+//!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
 //! callee and each argument as their tokens joined, without the spaces and
-//! comments between them, each cut to its first 256 bytes. A call that
-//! zig fmt splits over several lines is one call. `functions` holds every
+//! comments between them, each cut to its first 256 bytes, and the byte its
+//! first token starts at. A call that zig fmt splits over several lines is
+//! one call. `functions` holds every
 //! named function, in source order: its first and last lines and its name.
 //!
 //! `starts` holds each call that starts a process (`startsProcess`): a std
@@ -76,9 +87,15 @@
 //! `.?`, parentheses, either branch of an `if`, and either side of an
 //! `orelse` or a `catch`, each as HEX; none for any other operand, such as
 //! a call. A call or an operand that zig fmt splits over lines, or that
-//! holds a comment, is one. A chain of branches or `++` of any length, nested
-//! either way, is read whole; a `++` keeps at most `max_joined` distinct
-//! joined names.
+//! holds a comment, is one. A chain of branches, constants, or `++` of any
+//! length, nested either way, is read whole. Each node of one argument's
+//! branches is read once, and each `++` once in a file, so constants that
+//! name each other end the walk, and each `++` gives the same names
+//! whichever call reads it first. A joined name longer than
+//! `max_name_bytes` is no name. A file with a `++` that can give more than
+//! `max_joined` distinct names, or whose joins build more than
+//! `max_joined_bytes`, has an error: a name past a limit is never dropped
+//! from a result that reads as whole.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -255,49 +272,59 @@ const Source = struct {
         return false;
     }
 
-    fn resolve(source: *const Source, written: Ast.Node.Index, depth: u8) Allocator.Error!Value {
-        // A chain of constants this long, or one that names itself, is not
-        // followed further.
-        if (depth > 64) return .other;
+    /// The value `written` names, through parentheses, `comptime`, and the
+    /// constants in scope, with the fields read on the way. It is read in a
+    /// loop, and each node once, so a chain of constants of any length is
+    /// read whole and one that names itself reads as `.other`.
+    fn resolve(source: *const Source, written: Ast.Node.Index) Allocator.Error!Value {
         const tree = &source.tree;
-        const node = ungrouped(tree, written);
-        switch (tree.nodeTag(node)) {
-            .identifier => {
-                const token = tree.nodeMainToken(node);
-                const decl = source.lookup(try source.name(token), token) orelse return .other;
-                const value = decl.value.unwrap() orelse return .other;
-                return source.resolve(value, depth + 1);
-            },
-            .field_access => {
-                const object, const field = tree.nodeData(node).node_and_token;
-                switch (try source.resolve(object, depth + 1)) {
-                    .import => |parts| {
-                        const longer = try source.gpa.alloc([]const u8, parts.len + 1);
-                        @memcpy(longer[0..parts.len], parts);
-                        longer[parts.len] = try source.name(field);
-                        return .{ .import = longer };
-                    },
-                    else => return .other,
-                }
-            },
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
-                // The file's imports were all decoded before any call is read.
-                const path = (importPath(source, node) catch return .other) orelse return .other;
-                const parts = try source.gpa.alloc([]const u8, 1);
-                parts[0] = path;
-                return .{ .import = parts };
-            },
-            .string_literal => {
-                const text = std.zig.string_literal.parseAlloc(source.gpa, tree.tokenSlice(tree.nodeMainToken(node))) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidLiteral => return .other,
-                };
-                return .{ .str = text };
-            },
-            .multiline_string_literal => return .{ .str = try multilineText(source, node) },
-            else => return .other,
-        }
+        var seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+        // The fields read on the way, the last one read first: `a.b.c` is c, b.
+        var fields: std.ArrayList([]const u8) = .empty;
+        var next = written;
+        const path = while (true) {
+            const node = withoutComptime(tree, next);
+            if ((try seen.getOrPut(source.gpa, node)).found_existing) return .other;
+            switch (tree.nodeTag(node)) {
+                .identifier => {
+                    const token = tree.nodeMainToken(node);
+                    const decl = source.lookup(try source.name(token), token) orelse return .other;
+                    next = decl.value.unwrap() orelse return .other;
+                },
+                .field_access => {
+                    const object, const field = tree.nodeData(node).node_and_token;
+                    try fields.append(source.gpa, try source.name(field));
+                    next = object;
+                },
+                .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
+                    // The file's imports were all decoded before any call is read.
+                    const import_path = importPath(source, node) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        // writeFacts gave the file an error for these before any name is read.
+                        error.NotOneString, error.BadEscape => return .other,
+                    };
+                    break import_path orelse return .other;
+                },
+                .string_literal => {
+                    if (fields.items.len > 0) return .other;
+                    const text = std.zig.string_literal.parseAlloc(source.gpa, tree.tokenSlice(tree.nodeMainToken(node))) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidLiteral => return .other,
+                    };
+                    return .{ .str = text };
+                },
+                .multiline_string_literal => {
+                    if (fields.items.len > 0) return .other;
+                    return .{ .str = try multilineText(source, node) };
+                },
+                else => return .other,
+            }
+        };
+        const parts = try source.gpa.alloc([]const u8, fields.items.len + 1);
+        parts[0] = path;
+        for (fields.items, 0..) |field, n| parts[parts.len - 1 - n] = field;
+        return .{ .import = parts };
     }
 };
 
@@ -341,15 +368,15 @@ fn multilineText(source: *const Source, node: Ast.Node.Index) Allocator.Error![]
 
 /// Declares each `const` or `var` that the destructuring statement `node`
 /// names, in scope up to token `last`, with the element of the value it
-/// takes: the one at its place in a list `.{ a, b }`, in parentheses or
-/// not, that has one element for each, and none otherwise, which reads as
-/// other.
+/// takes: the one at its place in a list `.{ a, b }`, through parentheses
+/// and `comptime`, that has one element for each, and none otherwise, which
+/// reads as other.
 fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenIndex) Allocator.Error!void {
     const tree = &source.tree;
     const destructure = tree.assignDestructure(node);
     const variables = destructure.ast.variables;
     var buffer: [2]Ast.Node.Index = undefined;
-    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, ungrouped(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
+    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, withoutComptime(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
     for (variables, 0..) |variable, index| {
         const decl = tree.fullVarDecl(variable) orelse continue;
         const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
@@ -469,6 +496,12 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         }
     }.lessThan);
 
+    const fields = fieldFacts(&source) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManyNames => return writeError(out, path, try gpa.print("a ++ in its @field names can give more than {d} names", .{max_joined})),
+        error.TooManyBytes => return writeError(out, path, try gpa.print("its @field names join to more than {d} bytes", .{max_joined_bytes})),
+    };
+
     try out.writeAll("{\"path\":");
     try writeHex(out, path);
     try out.writeAll(",\"error\":null,\"imports\":[");
@@ -509,14 +542,10 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         const node = nodeAt(i);
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        if (!isMemEql(try source.resolve(call.ast.fn_expr, 0))) continue;
+        if (!isMemEql(try source.resolve(call.ast.fn_expr))) continue;
         try calls.append(gpa, .{ source.line(tree.firstToken(node)), node });
     }
-    std.mem.sort(struct { u32, Ast.Node.Index }, calls.items, {}, struct {
-        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
-            return a[0] < b[0];
-        }
-    }.lessThan);
+    sortByLine(calls.items);
     for (calls.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
         const node = entry[1];
@@ -531,7 +560,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             while (at < values.items.len and values.items[at][0] <= high) : (at += 1) {
                 if (written > 0) try out.writeByte(',');
                 written += 1;
-                try writeValue(out, try source.resolve(values.items[at][1], 0));
+                try writeValue(out, try source.resolve(values.items[at][1]));
             }
         }
         try out.writeAll("]]");
@@ -577,6 +606,8 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             if (tree.nodeTag(type_expr) == .identifier) try field_names.put(gpa, type_expr, {});
         }
     }
+    try out.writeAll("],\"const_strings\":[");
+    try writeConstStrings(out, &source);
     try out.writeAll("],\"uses\":[");
     var uses: usize = 0;
     for (0..node_count) |i| {
@@ -593,7 +624,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }
     try out.writeByte(']');
     try writeStarts(gpa, out, &source);
-    try writeFields(gpa, out, &source);
+    try writeFields(out, fields);
     try writeSwitches(gpa, out, &source);
     if (wanted.calls) try writeCalls(gpa, out, &source);
     if (wanted.code) {
@@ -621,6 +652,29 @@ fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIn
         .public = proto.visib_token != null or isExport(tree, proto.extern_export_inline_token),
     };
     return .{ .token = null, .public = false };
+}
+
+/// Writes the items of `const_strings`: each top-level `const` whose value
+/// Zig reads as a string, as the file's comment says.
+fn writeConstStrings(out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var written: usize = 0;
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
+        const value = var_decl.ast.init_node.unwrap() orelse continue;
+        const text = switch (try source.resolve(value)) {
+            .str => |text| text,
+            .import, .other => continue,
+        };
+        if (written > 0) try out.writeByte(',');
+        written += 1;
+        try out.print("[{d},{d},", .{ source.line(tree.firstToken(decl)), @intFromBool(var_decl.visib_token != null) });
+        try writeHex(out, try source.name(var_decl.ast.mut_token + 1));
+        try out.writeByte(',');
+        try writeHex(out, text);
+        try out.writeByte(']');
+    }
 }
 
 fn isExport(tree: *const Ast, token: ?Ast.TokenIndex) bool {
@@ -651,11 +705,7 @@ fn writeCalls(gpa: Allocator, out: *Writer, source: *const Source) !void {
         if (tree.fullCall(&buffer, node) == null) continue;
         try calls.append(gpa, .{ source.line(tree.firstToken(node)), node });
     }
-    std.mem.sort(struct { u32, Ast.Node.Index }, calls.items, {}, struct {
-        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
-            return a[0] < b[0] or (a[0] == b[0] and @backingInt(a[1]) < @backingInt(b[1]));
-        }
-    }.lessThan);
+    sortByLine(calls.items);
     try out.writeAll(",\"calls\":[");
     for (calls.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
@@ -677,7 +727,7 @@ fn writeCalls(gpa: Allocator, out: *Writer, source: *const Source) !void {
             if (k > 0) try out.writeByte(',');
             try writeHex(out, try tokenText(gpa, tree, param));
         }
-        try out.writeAll("]]");
+        try out.print("],{d}]", .{tree.tokenStart(at)});
     }
     try out.writeAll("],\"functions\":[");
     for (functions.items, 0..) |function, n| {
@@ -712,7 +762,7 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         const node = nodeAt(i);
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const parts = switch (try source.resolve(call.ast.fn_expr, 0)) {
+        const parts = switch (try source.resolve(call.ast.fn_expr)) {
             .import => |parts| parts,
             else => continue,
         };
@@ -741,7 +791,7 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         const call = tree.fullCall(&buffer, node).?;
         var testing = false;
         for (call.ast.params) |param| {
-            switch (try source.resolve(param, 0)) {
+            switch (try source.resolve(param)) {
                 .import => |parts| if (parts.len >= 2 and std.mem.eql(u8, parts[0], "std") and std.mem.eql(u8, parts[1], "testing")) {
                     testing = true;
                 },
@@ -758,27 +808,40 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
     try out.writeByte(']');
 }
 
-/// Writes `,"fields":[...]`: each @field call and the field name it reads,
-/// as the file's comment says.
-fn writeFields(gpa: Allocator, out: *Writer, source: *const Source) !void {
+/// One @field call: the line of its first token, whether that token is in
+/// a top-level test, and the field names its second argument can give.
+const FieldFact = struct { line: u32, in_test: bool, names: []const []const u8 };
+
+/// Each @field call in source order, as the file's comment says.
+fn fieldFacts(source: *const Source) FieldError![]const FieldFact {
     const tree = &source.tree;
     var fields: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
     for (0..tree.nodes.len) |i| {
         const node = nodeAt(i);
         if (!isBuiltinCall(tree.nodeTag(node))) continue;
         if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) continue;
-        try fields.append(gpa, .{ source.line(tree.firstToken(node)), node });
+        try fields.append(source.gpa, .{ source.line(tree.firstToken(node)), node });
     }
     sortByLine(fields.items);
-    try out.writeAll(",\"fields\":[");
-    for (fields.items, 0..) |entry, n| {
-        if (n > 0) try out.writeByte(',');
+    var walk: FieldWalk = .{ .source = source };
+    const facts = try source.gpa.alloc(FieldFact, fields.items.len);
+    for (fields.items, facts) |entry, *fact| {
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, entry[1]).?;
         var names: std.ArrayList([]const u8) = .empty;
-        if (params.len == 2) try fieldNames(source, params[1], 0, &names);
-        try out.print("[{d},{d},", .{ entry[0], @intFromBool(source.inTest(tree.firstToken(entry[1]))) });
-        try writeNames(out, names.items);
+        if (params.len == 2) try fieldNames(&walk, params[1], &names);
+        fact.* = .{ .line = entry[0], .in_test = source.inTest(tree.firstToken(entry[1])), .names = names.items };
+    }
+    return facts;
+}
+
+/// Writes `,"fields":[...]` from `fieldFacts`.
+fn writeFields(out: *Writer, fields: []const FieldFact) Writer.Error!void {
+    try out.writeAll(",\"fields\":[");
+    for (fields, 0..) |fact, n| {
+        if (n > 0) try out.writeByte(',');
+        try out.print("[{d},{d},", .{ fact.line, @intFromBool(fact.in_test) });
+        try writeNames(out, fact.names);
         try out.writeByte(']');
     }
     try out.writeByte(']');
@@ -807,17 +870,38 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
     try out.writeByte(']');
 }
 
-/// The most distinct joined names one `++` keeps: each part can give several
-/// names, so the joined names of a long `++` could grow without end.
+/// The most distinct joined names one `++` can give. Each part can give
+/// several names, so the joined names of a long `++` could grow without end.
+/// A file with a `++` that can give more has an error, since the names it
+/// would drop could hold the one a rule looks for.
 const max_joined = 256;
 
-/// The most constants `fieldNames` follows from one argument, so a constant
-/// bound to itself, or a long chain of them, ends the walk.
-const max_constant_follows = 64;
+/// The longest joined name a `++` keeps. A join only makes a name longer,
+/// and no field is this long, so a longer name can never become one. The
+/// boundary tests check that every field name a rule looks for is shorter.
+const max_name_bytes = 1024;
 
-/// The most `++` that `fieldNames` reads inside a part of another `++`, such
-/// as one in a branch of an `if` that is itself a part.
-const max_cat_depth = 64;
+/// The most bytes the `++` joins of one file build: each name a join tries
+/// counts its bytes and one more, and a name too long to keep counts one.
+/// A graph of `++` whose names grow at each step could build without end,
+/// so a file that needs more has an error: the check neither stalls on it
+/// nor misses a name in it.
+const max_joined_bytes = 16 << 20;
+
+const FieldError = Allocator.Error || error{ TooManyNames, TooManyBytes };
+
+/// What `fieldNames` keeps for one file: the names of each `++` it read, so
+/// a `++` that many constants share is read once, and the bytes its joins
+/// built.
+const FieldWalk = struct {
+    source: *const Source,
+    joins: std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8) = .empty,
+    built: usize = 0,
+    /// `fieldLeaves`' own lists, cleared for each walk, so a file of many
+    /// calls does not keep one of each.
+    seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
+    pending: std.ArrayList(Ast.Node.Index) = .empty,
+};
 
 /// `node` without its parentheses and a `comptime` before it.
 fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
@@ -827,17 +911,34 @@ fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
 }
 
 /// Appends to `names` each field name `node` can give, as the file's
-/// comment says. A branch or a side is a node of its own in the tree, so
-/// the walk ends; `depth` counts only the `++` it reads inside a part of
-/// another.
-fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
-    if (depth > max_cat_depth) return;
+/// comment says.
+fn fieldNames(walk: *FieldWalk, node: Ast.Node.Index, names: *std.ArrayList([]const u8)) FieldError!void {
+    const source = walk.source;
+    var leaves: std.ArrayList(Ast.Node.Index) = .empty;
+    try fieldLeaves(walk, node, &leaves);
+    for (leaves.items) |leaf| {
+        if (source.tree.nodeTag(leaf) == .array_cat) {
+            try names.appendSlice(source.gpa, try joinedNames(walk, leaf));
+        } else if (try leafText(source, leaf)) |text| try names.append(source.gpa, text);
+    }
+}
+
+/// Appends to `leaves`, in source order, each value `node` can be that is
+/// not a branch: through parentheses, `comptime`, either branch of an `if`,
+/// either side of an `orelse` or a `catch`, and the constants they name.
+/// Each node is read once, so constants that name each other end the walk,
+/// and each branch is read however many constants the ones before it name.
+fn fieldLeaves(walk: *FieldWalk, node: Ast.Node.Index, leaves: *std.ArrayList(Ast.Node.Index)) Allocator.Error!void {
+    const source = walk.source;
     const tree = &source.tree;
-    var follows: usize = 0;
-    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    const seen = &walk.seen;
+    const pending = &walk.pending;
+    seen.clearRetainingCapacity();
+    pending.clearRetainingCapacity();
     try pending.append(source.gpa, node);
     while (pending.pop()) |next| {
         const inner = withoutComptime(tree, next);
+        if ((try seen.getOrPut(source.gpa, inner)).found_existing) continue;
         switch (tree.nodeTag(inner)) {
             .@"orelse", .@"catch" => {
                 const left, const right = tree.nodeData(inner).node_and_node;
@@ -849,28 +950,28 @@ fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *st
                 try pending.append(source.gpa, branches.then_expr);
             },
             .identifier => {
-                if (follows == max_constant_follows) continue;
                 const token = tree.nodeMainToken(inner);
                 const decl = source.lookup(try source.name(token), token) orelse continue;
-                follows += 1;
                 try pending.append(source.gpa, decl.value.unwrap() orelse continue);
             },
-            .array_cat => try joinedNames(source, inner, depth, names),
-            else => switch (try source.resolve(inner, 0)) {
-                .str => |text| try names.append(source.gpa, text),
-                else => {},
-            },
+            else => try leaves.append(source.gpa, inner),
         }
     }
 }
 
-/// Appends to `names` each name the `++` chain `node` can give: every name
-/// of each part joined in order, at most `max_joined` distinct ones. The
-/// chain is taken apart in a loop, nested either way, so its length and its
-/// nesting have no limit.
-fn joinedNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
+/// The string a leaf of `fieldLeaves` is, if it is one.
+fn leafText(source: *const Source, leaf: Ast.Node.Index) Allocator.Error!?[]const u8 {
+    return switch (try source.resolve(leaf)) {
+        .str => |text| text,
+        else => null,
+    };
+}
+
+/// The parts of the `++` chain `node` in order: `(a ++ b) ++ (c ++ d)` is
+/// a, b, c, d. It is taken apart in a loop, nested either way, so its length
+/// and its nesting have no limit.
+fn joinedParts(source: *const Source, node: Ast.Node.Index) Allocator.Error![]const Ast.Node.Index {
     const tree = &source.tree;
-    // Its parts in order: `(a ++ b) ++ (c ++ d)` is a, b, c, d.
     var parts: std.ArrayList(Ast.Node.Index) = .empty;
     var pending: std.ArrayList(Ast.Node.Index) = .empty;
     try pending.append(source.gpa, node);
@@ -881,23 +982,179 @@ fn joinedNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *s
             try pending.appendSlice(source.gpa, &.{ right, left });
         } else try parts.append(source.gpa, inner);
     }
+    return parts.items;
+}
+
+/// The names the `++` chain `root` can give: every name of each part joined
+/// in order. A part can name another `++` through constants, so the `++`
+/// are a graph, and its cycles are found as Tarjan's algorithm finds them,
+/// in a loop and not by recursion. A `++` on no cycle is read once, after
+/// the ones it names. The `++` of a cycle are read together until their
+/// names stop growing (`readCycle`). Each is read once in the file, and its
+/// names do not depend on the `@field` call that reached it first.
+fn joinedNames(walk: *FieldWalk, root: Ast.Node.Index) FieldError![]const []const u8 {
+    if (walk.joins.get(root)) |names| return names;
+    const gpa = walk.source.gpa;
+    var number: std.AutoHashMapUnmanaged(Ast.Node.Index, u32) = .empty;
+    var open: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+    var unread: std.ArrayList(Ast.Node.Index) = .empty;
+    var visits: std.ArrayList(JoinVisit) = .empty;
+    try visits.append(gpa, try startVisit(walk, root, &number, &open, &unread));
+    while (visits.items.len > 0) {
+        const top = &visits.items[visits.items.len - 1];
+        if (top.at < top.next.len) {
+            const next = top.next[top.at];
+            top.at += 1;
+            if (walk.joins.contains(next)) continue;
+            if (number.get(next)) |index| {
+                if (open.contains(next)) top.low = @min(top.low, index);
+                continue;
+            }
+            const visit = try startVisit(walk, next, &number, &open, &unread);
+            try visits.append(gpa, visit);
+            continue;
+        }
+        const done = visits.pop().?;
+        if (visits.items.len > 0) {
+            const parent = &visits.items[visits.items.len - 1];
+            parent.low = @min(parent.low, done.low);
+        }
+        if (done.low != done.index) continue;
+        const first = std.mem.findScalarLast(Ast.Node.Index, unread.items, done.join).?;
+        const members = try gpa.dupe(Ast.Node.Index, unread.items[first..]);
+        unread.shrinkRetainingCapacity(first);
+        for (members) |member| _ = open.remove(member);
+        if (members.len == 1 and std.mem.findScalar(Ast.Node.Index, done.next, done.join) == null) {
+            try walk.joins.put(gpa, done.join, try joinOnce(walk, done.join));
+        } else try readCycle(walk, members);
+    }
+    return walk.joins.get(root).?;
+}
+
+/// One `++` that `joinedNames` is reading: the `++` its parts name, the next
+/// of them to read, and the numbers Tarjan's algorithm keeps for it.
+const JoinVisit = struct {
+    join: Ast.Node.Index,
+    next: []const Ast.Node.Index,
+    at: usize = 0,
+    index: u32,
+    low: u32,
+};
+
+fn startVisit(
+    walk: *FieldWalk,
+    join: Ast.Node.Index,
+    number: *std.AutoHashMapUnmanaged(Ast.Node.Index, u32),
+    open: *std.AutoHashMapUnmanaged(Ast.Node.Index, void),
+    unread: *std.ArrayList(Ast.Node.Index),
+) Allocator.Error!JoinVisit {
+    const gpa = walk.source.gpa;
+    const index: u32 = number.count();
+    try number.put(gpa, join, index);
+    try open.put(gpa, join, {});
+    try unread.append(gpa, join);
+    var next: std.ArrayList(Ast.Node.Index) = .empty;
+    for (try joinedParts(walk.source, join)) |part| {
+        var leaves: std.ArrayList(Ast.Node.Index) = .empty;
+        try fieldLeaves(walk, part, &leaves);
+        for (leaves.items) |leaf| {
+            if (walk.source.tree.nodeTag(leaf) == .array_cat) try next.append(gpa, leaf);
+        }
+    }
+    return .{ .join = join, .next = next.items, .index = index, .low = index };
+}
+
+/// Reads the `++` of one cycle, which name each other through constants.
+/// Each starts with no names; each pass, in the order of the nodes in the
+/// file, adds to each the names its parts give from what the others have,
+/// until a pass adds none. So every `++` of the cycle has the same names
+/// whichever one a `@field` call named. A `++` that would get more than
+/// `max_joined` names is an error, never a result, so the passes end, and
+/// `max_joined_bytes` bounds their work.
+fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
+    const gpa = walk.source.gpa;
+    std.mem.sort(Ast.Node.Index, members, {}, struct {
+        fn lessThan(_: void, a: Ast.Node.Index, b: Ast.Node.Index) bool {
+            return @backingInt(a) < @backingInt(b);
+        }
+    }.lessThan);
+    for (members) |member| try walk.joins.put(gpa, member, &.{});
+    var grew = true;
+    while (grew) {
+        grew = false;
+        for (members) |member| {
+            const had = walk.joins.get(member).?;
+            const found = try joinOnce(walk, member);
+            var names: std.ArrayList([]const u8) = .empty;
+            try names.appendSlice(gpa, had);
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            for (had) |name| try seen.put(gpa, name, {});
+            for (found) |name| {
+                if ((try seen.getOrPut(gpa, name)).found_existing) continue;
+                if (names.items.len == max_joined) return error.TooManyNames;
+                try names.append(gpa, name);
+            }
+            if (names.items.len == had.len) continue;
+            grew = true;
+            try walk.joins.put(gpa, member, names.items);
+        }
+    }
+}
+
+/// The names of `join` once each `++` its parts name is read. More than
+/// `max_joined` distinct ones is an error.
+fn joinOnce(walk: *FieldWalk, join: Ast.Node.Index) FieldError![]const []const u8 {
+    const gpa = walk.source.gpa;
     var joined: std.ArrayList([]const u8) = .empty;
-    try joined.append(source.gpa, "");
-    for (parts.items) |part| {
-        var values: std.ArrayList([]const u8) = .empty;
-        try fieldNames(source, part, depth + 1, &values);
+    try joined.append(gpa, "");
+    var text: std.ArrayList(u8) = .empty;
+    for (try joinedParts(walk.source, join)) |part| {
+        const values = try partNames(walk, part);
         var longer: std.ArrayList([]const u8) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
-        for (joined.items) |first| for (values.items) |last| {
-            if (longer.items.len == max_joined) break;
-            const name = try std.mem.concat(source.gpa, u8, &.{ first, last });
-            if ((try seen.getOrPut(source.gpa, name)).found_existing) continue;
-            try longer.append(source.gpa, name);
+        for (joined.items) |first| for (values) |last| {
+            const length = first.len + last.len;
+            const kept = length <= max_name_bytes;
+            walk.built += if (kept) length + 1 else 1;
+            if (walk.built > max_joined_bytes) return error.TooManyBytes;
+            if (!kept) continue;
+            text.clearRetainingCapacity();
+            try text.appendSlice(gpa, first);
+            try text.appendSlice(gpa, last);
+            const found = try seen.getOrPut(gpa, text.items);
+            if (found.found_existing) continue;
+            if (longer.items.len == max_joined) return error.TooManyNames;
+            found.key_ptr.* = try gpa.dupe(u8, text.items);
+            try longer.append(gpa, found.key_ptr.*);
         };
         joined = longer;
-        if (joined.items.len == 0) return;
+        if (joined.items.len == 0) break;
     }
-    try names.appendSlice(source.gpa, joined.items);
+    return joined.items;
+}
+
+/// Each distinct name one part of a `++` can give. A part that names a `++`
+/// of the cycle being read gets the names that `++` has so far.
+fn partNames(walk: *FieldWalk, part: Ast.Node.Index) FieldError![]const []const u8 {
+    const source = walk.source;
+    var leaves: std.ArrayList(Ast.Node.Index) = .empty;
+    try fieldLeaves(walk, part, &leaves);
+    var values: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (leaves.items) |leaf| {
+        var single: [1][]const u8 = undefined;
+        const names: []const []const u8 = if (source.tree.nodeTag(leaf) == .array_cat)
+            walk.joins.get(leaf) orelse &.{}
+        else if (try leafText(source, leaf)) |text| blk: {
+            single[0] = text;
+            break :blk &single;
+        } else &.{};
+        for (names) |name| {
+            if ((try seen.getOrPut(source.gpa, name)).found_existing) continue;
+            try values.append(source.gpa, name);
+        }
+    }
+    return values.items;
 }
 
 /// Appends to `names` each name a switch's operand can end in, as the

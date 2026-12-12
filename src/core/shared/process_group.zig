@@ -39,6 +39,10 @@
 //! owner may still signal that pid. scripts/check-process-door-boundary.sh refuses a
 //! start anywhere else.
 //!
+//! No child gets the `fx mcp call` access that an outer fx's command gave
+//! this fx, whether it has an environment of its own or gets fx's
+//! (`withoutInheritedBridgeNames`).
+//!
 //! `run` runs a child the way `std.process.run` does, but in a process group
 //! of its own, so nothing the child starts outlives the run: when the run
 //! ends, after the child exits, a time limit, a cancel, or an error, fx kills
@@ -64,6 +68,7 @@ const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
 const signal_disposition = @import("signal_disposition.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -222,7 +227,10 @@ pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError
 /// wasm starts no process, and its word is too short to pack one.
 const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
 
-fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer environment_arena.deinit();
+    const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
     const leads_group = if (options.pgid) |group| group == 0 else false;
     const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (leads_group) .group else .process;
     // A supervisor and a launcher make their own session; a group of their
@@ -325,7 +333,10 @@ pub const Outlives = enum {
 /// helper's is not: its owner, `src/mcp/io/process.zig` `tell`, sends SIGKILL
 /// to its pid, and a reaped pid can belong to another process by then, while
 /// an unreaped zombie keeps its pid.
-pub fn spawnOutliving(io: std.Io, options: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
+pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
+    var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer environment_arena.deinit();
+    const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
     try takeStart();
     defer endStart();
     debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});
@@ -333,6 +344,65 @@ pub fn spawnOutliving(io: std.Io, options: std.process.SpawnOptions, why: Outliv
     const child = try std.process.spawn(io, options);
     if (why == .mcp_owner) if (child.id) |pid| keepOutliving(&outliving, pid, why);
     return child;
+}
+
+/// `options`, with none of the `fx mcp call` access that an outer fx's
+/// command gave this fx, when fx's environment holds the bridge's names, as
+/// when such a command started this fx. A child with no environment of its
+/// own gets a copy of fx's without them. A child with one of its own, such
+/// as a copy of fx's that a caller changed, loses each name whose value is
+/// fx's own, in a copy, so the caller's map stays as it is. No child of fx
+/// needs an outer fx's access; a command that the bridge registered keeps
+/// the socket and token of this fx's own bridge, which are never the outer
+/// ones. Both copies are made in `arena`. When fx's environment holds the
+/// names and cannot be read, the child does not start (`RULES.md` R4.2).
+/// When it holds neither name, `options` is unchanged, so a start pays
+/// nothing.
+fn withoutInheritedBridgeNames(arena: std.mem.Allocator, options: std.process.SpawnOptions) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
+    return withoutBridgeNamesOf(arena, options, io_mod.cloneEnvironMap);
+}
+
+/// `withoutInheritedBridgeNames`, with fx's environment read by `readOwn`,
+/// so a test can make the read fail.
+fn withoutBridgeNamesOf(
+    arena: std.mem.Allocator,
+    options: std.process.SpawnOptions,
+    comptime readOwn: fn (std.mem.Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map,
+) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
+    const own_socket = io_mod.getenv(child_env.bridge_socket_name);
+    const own_token = io_mod.getenv(child_env.bridge_token_name);
+    if (own_socket == null and own_token == null) return options;
+    // Made in `arena` only when the child's environment changes, so a start
+    // that keeps its options allocates nothing.
+    var environment: std.process.Environ.Map = undefined;
+    if (options.environ_map) |given| {
+        const socket_inherited = holdsValue(given, child_env.bridge_socket_name, own_socket);
+        const token_inherited = holdsValue(given, child_env.bridge_token_name, own_token);
+        if (!socket_inherited and !token_inherited) return options;
+        environment = try given.clone(arena);
+        if (socket_inherited) _ = environment.swapRemove(child_env.bridge_socket_name);
+        if (token_inherited) _ = environment.swapRemove(child_env.bridge_token_name);
+    } else {
+        environment = readOwn(arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                debug_trace.logf("process_group", "child not started: fx's environment holds the fx mcp call names and was not read err={s}", .{@errorName(err)});
+                return error.AccessDenied;
+            },
+        };
+        child_env.removeBridgeNames(&environment);
+    }
+    const kept = try arena.create(std.process.Environ.Map);
+    kept.* = environment;
+    var without = options;
+    without.environ_map = kept;
+    return without;
+}
+
+/// Whether `environment` gives `name` the value `own`, which fx inherited.
+fn holdsValue(environment: *const std.process.Environ.Map, name: []const u8, own: ?[]const u8) bool {
+    const value = environment.get(name) orelse return false;
+    return std.mem.eql(u8, value, own orelse return false);
 }
 
 /// The most owners `spawnOutliving` keeps at once, with room for owners that
@@ -900,6 +970,160 @@ fn recordListing(pid: std.posix.pid_t) void {
     std.posix.sigaction(.HUP, null, &hup_action);
     seen_hup = hup_action.handler.handler;
     seen_pid.store(pid, .seq_cst);
+}
+
+/// Puts the `fx mcp call` access of an outer fx's command, and one other
+/// name, in this process's environment and in fx's view of it, as when an
+/// outer fx's command started this fx. `restore` takes them away.
+const OuterAccess = struct {
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const kept_name = "PROCESS_DOOR_TEST_KEPT";
+    view: std.process.Environ.Map,
+
+    fn set() !OuterAccess {
+        if (c.setenv(child_env.bridge_socket_name, "/tmp/fx-mcp-outer/s", 1) != 0) return error.SetenvFailed;
+        if (c.setenv(child_env.bridge_token_name, "outer-token", 1) != 0) return error.SetenvFailed;
+        if (c.setenv(kept_name, "kept", 1) != 0) return error.SetenvFailed;
+        var view = try io_mod.cloneEnvironMap(std.testing.allocator);
+        errdefer view.deinit();
+        try view.put(child_env.bridge_socket_name, "/tmp/fx-mcp-outer/s");
+        try view.put(child_env.bridge_token_name, "outer-token");
+        try view.put(kept_name, "kept");
+        return .{ .view = view };
+    }
+
+    fn restore(self: *OuterAccess) void {
+        io_mod.resetEnvironForTest();
+        self.view.deinit();
+        _ = c.unsetenv(child_env.bridge_socket_name);
+        _ = c.unsetenv(child_env.bridge_token_name);
+        _ = c.unsetenv(kept_name);
+    }
+};
+
+const show_access = "printf '%s|%s|%s' \"$FX_MCP_CALL_SOCKET\" \"$FX_MCP_CALL_TOKEN\" \"$PROCESS_DOOR_TEST_KEPT\"";
+
+test "a child with no environment of its own gets none of the fx mcp call access fx inherited, and the rest" {
+    if (comptime !can_start) return error.SkipZigTest;
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    io_mod.setEnvironMap(&outer.view);
+
+    const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access } });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqualStrings("||kept", result.stdout);
+}
+
+test "a child that outlives fx gets none of the fx mcp call access fx inherited" {
+    if (comptime !can_start) return error.SkipZigTest;
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    io_mod.setEnvironMap(&outer.view);
+
+    const io = std.testing.io;
+    var child = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore }, .mcp_stop_helper);
+    var buffer: [256]u8 = undefined;
+    var reader = child.stdout.?.reader(io, &buffer);
+    const seen = try reader.interface.allocRemaining(std.testing.allocator, .limited(256));
+    defer std.testing.allocator.free(seen);
+    _ = try child.wait(io);
+    try std.testing.expectEqualStrings("||kept", seen);
+}
+
+test "a child given a changed copy of fx's environment gets none of the fx mcp call access fx inherited, and the rest" {
+    if (comptime !can_start) return error.SkipZigTest;
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    io_mod.setEnvironMap(&outer.view);
+    // As `fx mod add` gives git and `fx doctor` gives gh: fx's environment and a name of the caller's own.
+    var given = try io_mod.cloneEnvironMap(std.testing.allocator);
+    defer given.deinit();
+    try given.put("PROCESS_DOOR_TEST_GIVEN", "given");
+
+    const result = try run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", show_access ++ "; printf '|%s' \"$PROCESS_DOOR_TEST_GIVEN\"" },
+        .environ_map = &given,
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqualStrings("||kept|given", result.stdout);
+    // The child got a copy: the caller's map still holds what it put there.
+    try std.testing.expectEqualStrings("outer-token", given.get(child_env.bridge_token_name).?);
+}
+
+test "a command given this fx's own fx mcp call access keeps it, though fx inherited an outer fx's" {
+    if (comptime !can_start) return error.SkipZigTest;
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    io_mod.setEnvironMap(&outer.view);
+    // As the bridge gives a command it registered: this fx's own socket and token.
+    var given = try io_mod.cloneEnvironMap(std.testing.allocator);
+    defer given.deinit();
+    try given.put(child_env.bridge_socket_name, "/tmp/fx-mcp-own/s");
+    try given.put(child_env.bridge_token_name, "own-token");
+
+    const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = &given });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-own/s|own-token|kept", result.stdout);
+}
+
+test "a child loses an outer fx's mcp call token that fx inherited without the socket" {
+    if (comptime !can_start) return error.SkipZigTest;
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    _ = outer.view.swapRemove(child_env.bridge_socket_name);
+    if (OuterAccess.c.unsetenv(child_env.bridge_socket_name) != 0) return error.UnsetenvFailed;
+    io_mod.setEnvironMap(&outer.view);
+    var given = try io_mod.cloneEnvironMap(std.testing.allocator);
+    defer given.deinit();
+
+    for ([_]?*const std.process.Environ.Map{ null, &given }) |environment| {
+        const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = environment });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqualStrings("||kept", result.stdout);
+    }
+}
+
+test "a start whose own environment holds none of the fx mcp call values fx inherited allocates nothing" {
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    io_mod.setEnvironMap(&outer.view);
+    // As the bridge gives a command it registered: an environment of its own with this fx's own socket.
+    var given = std.process.Environ.Map.init(std.testing.allocator);
+    defer given.deinit();
+    try given.put(child_env.bridge_socket_name, "/tmp/fx-mcp-own/s");
+    const options: std.process.SpawnOptions = .{ .argv = &.{"/bin/true"}, .environ_map = &given };
+    // Every allocation fails, so a start that keeps its options passes only when it allocates nothing.
+    const kept = try withoutBridgeNamesOf(std.testing.failing_allocator, options, io_mod.cloneEnvironMap);
+    try std.testing.expect(kept.environ_map.? == &given);
+}
+
+test "a child with no environment of its own does not start when fx's environment holds the fx mcp call names and cannot be read" {
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    io_mod.setEnvironMap(&outer.view);
+    const unreadable = struct {
+        fn read(_: std.mem.Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map {
+            return error.EnvironmentUnavailable;
+        }
+    }.read;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: std.process.SpawnOptions = .{ .argv = &.{"/bin/true"} };
+    try std.testing.expectError(error.AccessDenied, withoutBridgeNamesOf(arena, options, unreadable));
+
+    // With neither name in fx's environment, a start reads nothing and keeps its options.
+    _ = outer.view.swapRemove(child_env.bridge_socket_name);
+    _ = outer.view.swapRemove(child_env.bridge_token_name);
+    const kept = try withoutBridgeNamesOf(arena, options, unreadable);
+    try std.testing.expect(kept.environ_map == null);
 }
 
 test "a run lists its group and takes a default ending signal while it runs, then gives both back" {

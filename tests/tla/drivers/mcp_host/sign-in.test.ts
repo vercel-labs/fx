@@ -11,7 +11,7 @@ import { BUN, checkAnswers, cliLogin, fixture, fxEnv, probe, redemptions, save, 
 import { Shell } from "./shell";
 import { checkTrace, type TraceRecord } from "./trace";
 
-const { stdoutFrames } = await targetModule("render-lab/tape.ts");
+const { readWholeStdoutFrames } = await targetModule("render-lab/tape.ts");
 
 /** Whether the credential store holds a login for `web`: the model's `saved`. */
 function storeHoldsLogin(f: Fixture): boolean {
@@ -183,14 +183,19 @@ test("contract: a login asked for again while one waits is that login: the same 
   const records: TraceRecord[] = [];
   const tapePath = join(f.base, "shell.fxtape");
   // Once the transcript has linked a sign-in page n + 1 times, the addresses
-  // those links open, each once: a repaint writes a link again.
+  // those links open, each once: a repaint writes a link again. fx is still
+  // writing the tape, so it is read whole. fx writes each frame to the tape
+  // after the terminal, so the tape is read again until it holds a link for
+  // each one shown.
   const addresses = async (n: number) => {
     const deadline = Date.now() + 20_000;
     for (;;) {
       const shown = (await shell.tui.captureFullScrollback()).match(/Didn't open\? Open the sign-in page\./g)?.length ?? 0;
       if (shown > n) {
-        const written = Buffer.concat(stdoutFrames(tapePath).map((frame: { payload: Uint8Array }) => frame.payload)).toString("utf8");
-        return [...new Set([...written.matchAll(/\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\/g)].map((m) => m[1]!))];
+        const frames = await readWholeStdoutFrames(tapePath, Math.max(0, deadline - Date.now()));
+        const written = Buffer.concat(frames.map((frame: { payload: Uint8Array }) => frame.payload)).toString("utf8");
+        const links = [...written.matchAll(/\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\/g)].map((m) => m[1]!);
+        if (links.length >= shown) return [...new Set(links)];
       }
       if (Date.now() > deadline) throw new Error(`timed out waiting for sign-in link ${n + 1}`);
       await Bun.sleep(100);

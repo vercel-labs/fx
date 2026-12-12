@@ -21,6 +21,7 @@ const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 
 pub const PasteCaptureTarget = struct {
     owner: paste_framing.Owner,
@@ -109,6 +110,12 @@ test "pasted image slash removes only a prefix before a captured path" {
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
 /// share it.
 pub const no_text_notice = "this prompt doesn't take pasted text";
+
+/// The notices for clipboard text or an image that ends after a masked key
+/// field opened: it is dropped, never held, so it can neither mix with the
+/// key nor land in the draft after it, and the person pastes again.
+pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
+pub const key_field_image_notice = "image not attached while the key field is open; paste again";
 
 /// The notice for a sign-in paste longer than its entry takes.
 pub fn secretTooLongNotice(owner: paste_framing.Owner) []const u8 {
@@ -203,18 +210,21 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// The capture target for a paste that starts now: whichever prompt or
         /// the auth code entry owns input, otherwise the composer.
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
-            const owner: paste_framing.Owner = if (agent.question_prompt.isActive())
+            // The open agent list covers the prompts of the agent it shows
+            // (`composer_menu.Surface.agents`), so they take no paste.
+            const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
-            else if (agent.approval_prompt.isAmending())
+            else if (prompt_shows and agent.approval_prompt.isAmending())
                 .approval_amendment
-            else if (agent.approval_prompt.isActive())
+            else if (prompt_shows and agent.approval_prompt.isActive())
                 .decision_prompt
             else if (forkMenuAsking(agent) or folderQuestionShows(agent))
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
                 // After the code entry: a subagent's card can be lent while it is open.
-            else if (waitCardActive(agent))
+            else if (prompt_shows and waitCardActive(agent))
                 .decision_prompt
             else if (authPickerEntryActive(app))
                 .auth_picker
@@ -306,8 +316,24 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn handleActivePasteByte(app: *App, byte: u8) !void {
-            try app.input_runtime.paste.consumeByte(app.alloc, byte);
+            const paste = &app.input_runtime.paste;
+            const in_suffix = paste.afterEndMarker();
+            try paste.consumeByte(app.alloc, byte);
+            if (comptime !has_launch_cursor) return;
+            // A reply that the terminal still owes fx's launch queries can come
+            // right after a paste's end: it stays dropped, as the whole suffix
+            // does, but it is not input the person typed (`owed_replies.zig`).
+            const owed = &app.terminal_input_runtime.terminal_launch_cursor.owed;
+            if (!owed.any() or !paste.afterEndMarker()) return;
+            if (!in_suffix) return owed.restart();
+            const reply_len = owed.take(byte);
+            if (reply_len > 0) paste.noteSuffixReply(reply_len);
         }
+
+        const has_launch_cursor = blk: {
+            if (!@hasField(App, "terminal_input_runtime")) break :blk false;
+            break :blk @hasField(@FieldType(App, "terminal_input_runtime"), "terminal_launch_cursor");
+        };
 
         pub fn settlePasteDeliveryEpoch(app: *App, agent: *AppAgent, max_input_len: usize) !bool {
             const finish = switch (app.input_runtime.paste.settleDeliveryEpoch()) {
@@ -328,6 +354,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     "input",
                     "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker",
                     .{ @tagName(owner), finish.dropped_suffix_bytes },
+                );
+            }
+            if (finish.reply_bytes > 0) {
+                debug_trace.logf(
+                    "input",
+                    "paste suffix replies dropped owner={s} bytes={d} reason=owed_launch_reply",
+                    .{ @tagName(owner), finish.reply_bytes },
                 );
             }
             try finishPaste(app, agent, max_input_len);
@@ -373,6 +406,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
+            // A composer paste that began before a key field opened would end
+            // in the field's line, which nothing else writes while the field
+            // takes keys (`provider_picker_runtime.keyFieldTakesKeys`).
+            if (app.input_runtime.paste.owner == .composer and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
+                return dropComposerPasteOverKeyField(app);
+            }
             // A sign-in paste with nowhere to go is dropped with one notice,
             // whatever it holds: too long, unsupported, or control bytes.
             if (app.input_runtime.paste.owner == .auth_picker and !captureTakesText(app, .auth_picker)) {
@@ -572,6 +611,21 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
+        /// Drops a composer paste that ends while a key field takes keys, and
+        /// says so. The paste's bytes are zeroed, as they may hold the key.
+        fn dropComposerPasteOverKeyField(app: *App) !void {
+            const paste = &app.input_runtime.paste;
+            debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
+            paste.beginHandling();
+            paste.finishSecretHandled();
+            app.shell.render_requests.request(.footer);
+            try app.writeDomainNotice(.{
+                .topic = "input",
+                .tone = .neutral,
+                .body = key_field_paste_notice,
+            }, true);
+        }
+
         fn dropAuthPickerPaste(app: *App) !void {
             const paste = &app.input_runtime.paste;
             debug_trace.logf("input", "sign-in paste dropped bytes={d} reason=no_key_field", .{paste.carried_bytes});
@@ -731,10 +785,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                         token,
                     ) catch |err| switch (err) {
                         error.OutOfMemory => return err,
-                        error.ImageTooLarge => blk: {
-                            try reportImageTooLarge(app);
-                            break :blk null;
-                        },
                         else => null,
                     };
                     if (maybe_img) |img| {
@@ -884,15 +934,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 structured_start + stage.replacement.items.len,
             );
             if (image_count > 0) app.input_runtime.picker.resetFilePickerIndex();
-        }
-
-        fn reportImageTooLarge(app: *App) !void {
-            if (comptime !@hasDecl(App, "writeDomainNotice")) return error.ImageTooLarge;
-            try app.writeDomainNotice(.{
-                .topic = "images",
-                .tone = .@"error",
-                .body = image_attachments.image_too_large_notice,
-            }, true);
         }
 
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {

@@ -7,9 +7,13 @@
 
 const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
 const regex = @import("../../core/regex/regex.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const managed_execution = @import("../../core/execution/managed_execution.zig");
+const sandbox_runner = @import("../../core/runner/runner.zig");
+const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -36,12 +40,19 @@ pub const Input = struct {
     label: []u8 = &.{},
     id: []u8 = &.{},
     until: []u8 = &.{},
+    every: []u8 = &.{},
+    every_ms: i64 = 0,
+    prompt: []u8 = &.{},
+    raw_args_json: []u8 = &.{},
 
     fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.command);
         alloc.free(self.label);
         alloc.free(self.id);
         alloc.free(self.until);
+        alloc.free(self.every);
+        alloc.free(self.prompt);
+        alloc.free(self.raw_args_json);
         self.* = undefined;
     }
 };
@@ -54,18 +65,41 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const action_text = decoder.requiredString(args, "action") catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action = std.meta.stringToEnum(Action, action_text) orelse
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"action\" must be start, list, or stop") };
-    const command = (decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
+    const command_raw = (decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
+    const command = if (tool_args.isNullPlaceholderText(command_raw)) "" else command_raw;
     const label = (decoder.optionalString(args, "label") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const id = (decoder.optionalString(args, "id") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const until_raw = (decoder.optionalString(args, "until") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const until = if (until_raw.len == 0 or tool_args.isNullPlaceholderText(until_raw)) "" else until_raw;
+    const every_opt = decoder.optionalString(args, "every") catch |err| return .{ .failure = try decoder.takeFailure(err) };
+    const every_present = every_opt != null and !tool_args.isNullPlaceholderText(every_opt.?);
+    const every_raw = if (every_present) std.mem.trim(u8, every_opt.?, " \t\r\n") else "";
+    const prompt_raw = (decoder.optionalString(args, "prompt") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
+    const prompt = if (tool_args.isNullPlaceholderText(prompt_raw)) "" else prompt_raw;
+
+    var every_ms: i64 = 0;
+    const has_command = std.mem.trim(u8, command, " \t\r\n").len > 0;
+    const has_prompt = std.mem.trim(u8, prompt, " \t\r\n").len > 0;
+
     switch (action) {
         .start => {
-            if (std.mem.trim(u8, command, " \t\r\n").len == 0)
-                return .{ .failure = try ctx.allocator.dupe(u8, "monitor start requires a command") };
-            if (command.len > monitor.saved.max_command_bytes)
+            if (has_command and has_prompt)
+                return .{ .failure = try ctx.allocator.dupe(u8, "monitor start takes either command or prompt, not both.") };
+            if (!has_command and !has_prompt)
+                return .{ .failure = try ctx.allocator.dupe(u8, "monitor start requires command, or every with prompt.") };
+            if (has_prompt and !every_present)
+                return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"prompt\" requires \"every\".") };
+            if (has_prompt and until.len > 0)
+                return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"until\" is only for command monitors, not reminders.") };
+            if (every_present) {
+                every_ms = monitor.schedule.parseEvery(every_raw) catch
+                    return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"every\" must be a whole number and s, m, h, or d between 30s and 30d, such as 5m or 1d.") };
+            }
+            if (has_command and command.len > monitor.saved.max_command_bytes)
                 // A restart note holds the whole command, so a longer one belongs in a script.
                 return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) };
+            if (has_prompt and prompt.len > monitor.schedule.max_prompt_bytes)
+                return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"prompt\" is longer than {d} bytes.", .{monitor.schedule.max_prompt_bytes}) };
             if (until.len > 0) {
                 if (until.len > regex.max_pattern_bytes)
                     return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) };
@@ -79,12 +113,16 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     }
     const input = try ctx.allocator.create(Input);
     errdefer ctx.allocator.destroy(input);
-    input.* = .{ .action = action };
+    input.* = .{ .action = action, .every_ms = every_ms };
     errdefer input.deinit(ctx.allocator);
-    input.command = try ctx.allocator.dupe(u8, command);
-    input.label = try cleanLabel(ctx.allocator, ctx.scratch_allocator, if (label.len > 0) label else command);
+    input.command = try ctx.allocator.dupe(u8, if (has_command) command else "");
+    const default_label = if (has_command) command else prompt;
+    input.label = try cleanLabel(ctx.allocator, ctx.scratch_allocator, if (label.len > 0) label else default_label);
     input.id = try ctx.allocator.dupe(u8, id);
     input.until = try ctx.allocator.dupe(u8, until);
+    input.every = try ctx.allocator.dupe(u8, if (every_present) every_raw else "");
+    input.prompt = try ctx.allocator.dupe(u8, if (has_prompt) prompt else "");
+    input.raw_args_json = try ctx.allocator.dupe(u8, if (has_prompt) args_json else "");
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
 
@@ -163,7 +201,7 @@ fn cleanLabel(alloc: Allocator, scratch: Allocator, raw: []const u8) Allocator.E
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
     const registry = ctx.monitors orelse return .{
-        .failure = try ctx.allocator.dupe(u8, "monitor is not available here: only the terminal UI's main agent runs monitors."),
+        .failure = try ctx.allocator.dupe(u8, "monitor is not available here: only terminal UI instances run monitors."),
     };
     return switch (input.action) {
         .start => callStart(ctx, registry, input),
@@ -176,6 +214,8 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
     if (registry.count() >= monitor.max_monitors) return .{
         .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
     };
+    if (input.prompt.len > 0) return callStartReminder(ctx, registry, input);
+    if (input.every.len > 0) return callStartScheduledCommand(ctx, registry, input);
     // A monitor is a shell run that returns at once and keeps running, so a
     // cancel of this turn leaves it running (`shell.zig` `withoutSteeringYield`).
     const shell_args = try shellArguments(ctx.allocator, .{ .action = "run", .command = input.command, .yield_time_ms = 0 });
@@ -230,6 +270,130 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
             ) };
         },
     }
+}
+
+fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const interval_ms = monitor.effectiveIntervalMs(input.every_ms);
+    const next_run_ms = io_mod.milliTimestamp() +| interval_ms;
+    const mon_id = registry.addReminder(
+        ctx.allocator,
+        input.label,
+        input.prompt,
+        input.every,
+        interval_ms,
+        next_run_ms,
+        if (input.raw_args_json.len > 0) input.raw_args_json else null,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManyMonitors => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
+        error.InvalidUntil, error.UntilTooLong => return .{ .failure = try ctx.allocator.dupe(u8, "monitor reminder failed to register.") },
+    };
+    defer ctx.allocator.free(mon_id);
+    debug_trace.logf("monitor", "event=start kind=reminder id={s} every={s} prompt_bytes={d}", .{ mon_id, input.every, input.prompt.len });
+    return .{ .success = try fmt_rt.allocPrint(
+        ctx.allocator,
+        "Monitor {s} ({s}) started as a reminder every {s} (first reminder in {s}), up to {d} events. Stop it with action=stop and id={s}.",
+        .{ mon_id, input.label, input.every, input.every, monitor.max_events, mon_id },
+    ) };
+}
+
+fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const runtime = ctx.managed_executions orelse return .{
+        .failure = try ctx.allocator.dupe(u8, "monitor is not available here: no execution runtime."),
+    };
+    const authority = switch (ctx.execution_authority orelse return .{
+        .failure = try ctx.allocator.dupe(u8, "monitor scheduled command requires execution authority."),
+    }) {
+        .run_command => |cmd_auth| cmd_auth,
+        else => return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command requires command execution authority.") },
+    };
+    const fp = managed_execution.admittedFingerprint(authority);
+    // Reuse the execution authority for recurring launches only when the
+    // scheduled cadence was disclosed and bound during admission (`vercel-labs/fx/92`).
+    if (fp.monitor_kind != .scheduled or fp.monitor_every == null or !std.mem.eql(u8, fp.monitor_every.?, input.every)) {
+        return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused: execution authority was not approved for this schedule.") };
+    }
+    var sandbox_copy: ?sandbox_runner.Launch = null;
+    if (fp.placement != .local) {
+        const policy = ctx.sandbox_policy orelse return .{
+            .failure = try ctx.allocator.dupe(u8, "monitor scheduled command cannot run: sandbox placement unavailable."),
+        };
+        const placed = policy.place(ctx.scratch_allocator, ctx.workspace_root, fp.command, null, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused by sandbox policy.") },
+        };
+        if (placed.placement != fp.placement) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused: sandbox placement changed.") };
+        }
+        if (placed.launch) |launch| {
+            sandbox_copy = try sandbox_runner.duplicateLaunch(launch, ctx.scratch_allocator);
+        }
+    }
+    const epoch = shell_snapshot.processOwner().approvalEpoch();
+    const run_cfg: monitor.RunConfigInput = .{
+        .cwd = fp.resolved_cwd,
+        .environment = fp.environment,
+        .authority = authority,
+        .sandbox = if (sandbox_copy) |*sb| sb else null,
+        .identity = ctx.program_identity,
+        .command_artifact_dir = ctx.command_artifact_dir,
+        .shell_grant_epoch = epoch,
+    };
+
+    var exec_id_buf: [64]u8 = undefined;
+    const exec_id = runtime.generatedId(&exec_id_buf) catch |err|
+        return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor scheduled command could not start: {s}", .{@errorName(err)}) };
+    var prepared = runtime.startCaptured(ctx.allocator, .{
+        .execution_id = exec_id,
+        .command = input.command,
+        .cwd = run_cfg.cwd,
+        .environment = run_cfg.environment,
+        .authority = run_cfg.authority,
+        .sandbox = run_cfg.sandbox,
+        .identity = run_cfg.identity,
+        .max_output_bytes = monitor.max_unread_output_bytes,
+        .timeout_ms = monitor.runTimeoutMs(),
+        .command_artifact_dir = run_cfg.command_artifact_dir,
+        .replay_capability = ctx.session_child_capability,
+        .yield_time_ms = 0,
+        .cancel_flag = ctx.cancel_flag,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor scheduled command could not start: {s}", .{@errorName(err)}) },
+    };
+    defer prepared.deinit(ctx.allocator);
+    // Give back any output already captured so the monitor loop reads run 1 whole.
+    runtime.cancelDelivery(exec_id, prepared.reservation_id) catch {};
+
+    const interval_ms = monitor.effectiveIntervalMs(input.every_ms);
+    const next_run_ms = io_mod.milliTimestamp() +| interval_ms;
+    const until_opt: ?[]const u8 = if (input.until.len > 0) input.until else null;
+    const mon_id = registry.addScheduledCommand(
+        ctx.allocator,
+        exec_id,
+        input.label,
+        input.command,
+        input.every,
+        interval_ms,
+        next_run_ms,
+        until_opt,
+        run_cfg,
+    ) catch |err| {
+        stopQuietly(ctx, exec_id);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooManyMonitors => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
+            error.InvalidUntil => .{ .failure = try invalidUntilMessage(ctx.allocator, ctx.scratch_allocator, input.until, regex.diagnose(input.until) orelse .{ .kind = .other, .offset = 0, .len = 0 }) },
+            error.UntilTooLong => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) },
+        };
+    };
+    defer ctx.allocator.free(mon_id);
+    debug_trace.logf("monitor", "event=start kind=scheduled_command id={s} every={s} command_bytes={d}", .{ mon_id, input.every, input.command.len });
+    return .{ .success = try fmt_rt.allocPrint(
+        ctx.allocator,
+        "Monitor {s} ({s}) started, running every {s} (first run started now, 60s timeout per run). Events arrive only when output or exit code changes, up to {d} events. Stop it with action=stop and id={s}.",
+        .{ mon_id, input.label, input.every, monitor.max_events, mon_id },
+    ) };
 }
 
 /// Watches command `id` for `first_look_ms`. Returns the failure text when it
@@ -292,6 +456,7 @@ fn endedText(alloc: Allocator, output: []const u8, ended: monitor.event.Ended) A
         .signal => |number| try fmt_rt.allocPrint(alloc, "it was killed by signal {d}", .{number}),
         .until => try alloc.dupe(u8, "until matched"),
         .event_limit => try fmt_rt.allocPrint(alloc, "it reached {d} events", .{monitor.max_events}),
+        .policy_denied => |reason| try alloc.dupe(u8, reason),
         .unknown => try alloc.dupe(u8, "it is no longer running"),
     };
     defer alloc.free(how);
@@ -315,6 +480,11 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
     const kept = registry.removeKeeping(input.id) orelse return .{
         .failure = try fmt_rt.allocPrint(ctx.allocator, "No monitor has id {s}. Use action=list to see them.", .{input.id}),
     };
+    if (kept.exec_id.len == 0) {
+        registry.freeKept(kept);
+        debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
+        return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
+    }
     const shell_args = shellArguments(ctx.allocator, .{ .action = "stop", .session_id = kept.exec_id }) catch |err| {
         registry.restore(kept);
         return err;
@@ -405,7 +575,8 @@ pub fn validate(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) to
 }
 
 pub fn isCapturedCommand(erased: tool_dispatch.ToolInput) bool {
-    return erased.as(Input).action == .start;
+    const input = erased.as(Input);
+    return input.action == .start and input.command.len > 0;
 }
 
 pub fn isProcessLocal(_: tool_dispatch.ToolInput) bool {
@@ -522,8 +693,8 @@ test "a command too long for the restart record is refused" {
 }
 
 test "start and stop name what they need, and list needs nothing" {
-    try expectRefused("{\"action\":\"start\"}", "requires a command");
-    try expectRefused("{\"action\":\"start\",\"command\":\"  \"}", "requires a command");
+    try expectRefused("{\"action\":\"start\"}", "requires command, or every with prompt");
+    try expectRefused("{\"action\":\"start\",\"command\":\"  \"}", "requires command, or every with prompt");
     try expectRefused("{\"action\":\"stop\"}", "requires the id");
     try expectRefused("{\"action\":\"watch\"}", "start, list, or stop");
     try expectRefused("[]", "must be an object");
@@ -531,6 +702,32 @@ test "start and stop name what they need, and list needs nothing" {
     defer list.deinit(std.testing.allocator);
     try std.testing.expect(readsOnly(list));
     try std.testing.expect(!isCapturedCommand(list));
+
+    // A reminder (`every` + `prompt`) is not a captured command, requires `every`,
+    // refuses `until`, and enforces the 4,096-byte prompt cap.
+    const rem = try testDecode("{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Triage CVEs\"}");
+    defer rem.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Action.start, rem.as(Input).action);
+    try std.testing.expectEqualStrings("1d", rem.as(Input).every);
+    try std.testing.expectEqualStrings("Triage CVEs", rem.as(Input).prompt);
+    try std.testing.expectEqualStrings("", rem.as(Input).command);
+    try std.testing.expect(!isCapturedCommand(rem));
+    try std.testing.expect(!readsOnly(rem));
+
+    const sched = try testDecode("{\"action\":\"start\",\"every\":\"5m\",\"command\":\"curl -fs https://example.com\",\"until\":\"DOWN\"}");
+    defer sched.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("5m", sched.as(Input).every);
+    try std.testing.expectEqualStrings("curl -fs https://example.com", sched.as(Input).command);
+    try std.testing.expectEqualStrings("DOWN", sched.as(Input).until);
+    try std.testing.expect(isCapturedCommand(sched));
+
+    try expectRefused("{\"action\":\"start\",\"every\":\"5m\",\"command\":\"echo hi\",\"prompt\":\"remind\"}", "either command or prompt");
+    try expectRefused("{\"action\":\"start\",\"prompt\":\"remind\"}", "requires \"every\"");
+    try expectRefused("{\"action\":\"start\",\"every\":\"5m\",\"prompt\":\"remind\",\"until\":\"x\"}", "not reminders");
+    try expectRefused("{\"action\":\"start\",\"every\":\"10s\",\"command\":\"echo hi\"}", "30s and 30d");
+    try expectRefused("{\"action\":\"start\",\"every\":\"\",\"command\":\"echo hi\"}", "30s and 30d");
+    const long_prompt = text_utils.repeat("p", monitor.schedule.max_prompt_bytes + 1);
+    try expectRefused("{\"action\":\"start\",\"every\":\"5m\",\"prompt\":\"" ++ long_prompt ++ "\"}", "longer than 4096 bytes");
 }
 
 test "a monitor without a registry says where it works" {
@@ -668,7 +865,6 @@ test "start returns actionable rewrite guidance for backreferences and common sy
 
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;
-    const managed_execution = @import("../../core/execution/managed_execution.zig");
     const command_admission = @import("../../core/permissions/command_admission.zig");
     const alloc = std.testing.allocator;
     var runtime = managed_execution.Runtime.init(alloc);

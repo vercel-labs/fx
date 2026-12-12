@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
 import {
   assertPaneContains,
   assertSingleFooter,
@@ -202,7 +202,7 @@ describe("tui: render record/replay", () => {
         await session.waitForText(draft, 5_000);
       }
 
-      const frames = readTapeFrames(launched.tapePath);
+      const frames = await readWholeTape(launched.tapePath, TIMEOUT);
       let previous_input_index = -1;
       for (const byte of ["w", "h", "y"]) {
         const input_index = frames.findIndex(
@@ -257,9 +257,7 @@ describe("tui: render record/replay", () => {
       await session.waitForText("x", 5_000);
 
       const stdout = Buffer.concat(
-        readTapeFrames(launched.tapePath)
-          .filter((frame) => frame.kind === 1)
-          .map((frame) => frame.payload),
+        (await readWholeStdoutFrames(launched.tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString("binary");
       expect(stdout).not.toContain("\x1b[?2026h");
       expect(stdout).not.toContain("\x1b[?2026l");
@@ -338,7 +336,7 @@ describe("tui: render record/replay", () => {
       await session.waitForText("auth: fx needs access", 5_000);
       expect((await session.captureFullScrollback()).replace(/\s+/g, " ")).toContain(authNotice);
 
-      const stdin = readTapeFrames(launched.tapePath)
+      const stdin = (await readWholeTape(launched.tapePath, TIMEOUT))
         .filter((frame) => frame.kind === 2)
         .map((frame) => frame.payload.toString("binary"))
         .join("");
@@ -397,8 +395,9 @@ describe("tui: render record/replay", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      if (!exited) failures.push("recorded session did not exit");
+      // The checks below read the tape, which is whole only once fx has
+      // exited; this throws when fx has not exited within 5 s.
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       assertNoPostFrameScrollSplits(launched.tapePath, failures);
@@ -444,8 +443,7 @@ describe("tui: render record/replay", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      if (!exited) failures.push("recorded session did not exit");
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       expect(failures).toEqual([]);

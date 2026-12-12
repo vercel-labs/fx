@@ -347,14 +347,16 @@ describe("Ctrl+O full detail", () => {
       expectInOrder(live, [
         ["┃ Try the blocked route"],
         ["Blocked by the content filter · retrying (try 2)"],
-        [`    gateway · ${MODEL} · content filter · no gen ID returned`],
+        [`    gateway · ${MODEL} · content filter`],
         ["Connection lost · retrying (try 3)"],
-        [`    gateway · ${MODEL} · interrupted · no gen ID returned`],
+        [`    gateway · ${MODEL} · interrupted`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
         ["Turn ·"],
       ]);
       expect(live.filter((row) => row.includes("recovered on try"))).toHaveLength(1);
+      // A call with no gen ID leaves it out.
+      expect(live.filter((row) => row.includes("gen ID"))).toEqual([]);
       expect(live.some((row) => row.includes("Error ·"))).toBe(false);
       await session.kill();
       session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
@@ -380,7 +382,7 @@ describe("Ctrl+O full detail", () => {
       textReply("Answered after the crash.", 40, 3, genId(10)),
     ]);
     const retryRow = /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/;
-    const hintRow = `    gateway · ${MODEL} · unavailable · server asked to wait 1 s · no gen ID returned`;
+    const hintRow = `    gateway · ${MODEL} · unavailable · server asked to wait 1 s`;
     let session: Session | undefined;
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
@@ -570,7 +572,7 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
-  test.skipIf(!tmuxAvailable())("a call with no gen ID says so, and a step with only tools shows its call line alone before them", async () => {
+  test.skipIf(!tmuxAvailable())("a call with no gen ID leaves it out, and a step with only tools shows its call line alone before them", async () => {
     const env = setup([toolOnlyStep("run_1", "printf quiet", genId(5)), anonymousReply("Answered without an ID.")]);
     let session: Session | undefined;
     try {
@@ -583,9 +585,13 @@ describe("Ctrl+O full detail", () => {
         [MODEL, "in 50", "out 6", genId(5)],
         ["Ran", "printf quiet"],
         ["Answered without an ID."],
-        [MODEL, "in 7", "out 2", "no gen ID"],
+        [MODEL, "in 7", "out 2"],
         ["Turn ·"],
       ]);
+      // The call line ends at its tokens: nothing stands for the missing ID.
+      expect(rows.filter((row) => row.includes(MODEL) && row.includes("in 7"))).toHaveLength(1);
+      expect(rows.find((row) => row.includes(MODEL) && row.includes("in 7"))).toMatch(/ · out 2$/);
+      expect(rows.filter((row) => row.includes("gen ID"))).toEqual([]);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -593,20 +599,21 @@ describe("Ctrl+O full detail", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("a detail row cut before a word too long for any row ends at its last word", async () => {
-    const env = setup([anonymousReply("Answered without an ID.")]);
+    const env = setup([textReply("Answered with an ID.", 7, 2, genId(11))]);
     const tapePath = join(env.home, "detail.fxtape");
     let session: Session | undefined;
     try {
       // With color the detail rows are gray, so fx writes their spaces too;
       // without it, a space at a row's end is never written on any build.
       session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, NO_COLOR: undefined, FX_RECORD: tapePath });
-      await ask(session, "Answer without an ID", "Answered without an ID.");
-      // At 11 columns a detail row has 7 columns after its 4-column indent.
-      // "gen ID " fills them, and "returned" is longer than any row, so the
-      // row must end at "ID", not in the space before the long word.
-      await session.resizeWindow(11, 70);
+      await ask(session, "Answer with an ID", "Answered with an ID.");
+      // At 12 columns a detail row has 8 columns after its 4-column indent.
+      // The call line's "out 2 · " fills them, and its gen ID is longer than
+      // any row, so the row must end at the "·", not in the space before the
+      // long word.
+      await session.resizeWindow(12, 70);
       await session.sendHexBytes(["0f"]);
-      await session.waitForPane((pane) => pane.includes("gen ID") && pane.includes("returne"), TIMEOUT);
+      await session.waitForPane((pane) => pane.includes("out 2 ·") && pane.includes("gen_01JC"), TIMEOUT);
       await session.sendHexBytes(["1b"]);
       await session.resizeWindow(120, 70);
       await session.waitForComposer(TIMEOUT);
@@ -615,9 +622,9 @@ describe("Ctrl+O full detail", () => {
 
       // The tape is whole only after fx exits. fx draws the row from its
       // indent, with spaces or a move to column 5, and each time the byte
-      // after "gen ID" starts an escape, not a space.
+      // after "out 2 ·" starts an escape, not a space.
       const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
-      const after = [...drawn.matchAll(/(?: {4}|\x1b\[\d+;5H)gen ID(.)/gs)].map((match) => match[1]);
+      const after = [...drawn.matchAll(/(?: {4}|\x1b\[\d+;5H)out 2 ·(.)/gs)].map((match) => match[1]);
       expect(after.length).toBeGreaterThan(0);
       expect(after.filter((next) => next !== "\x1b")).toEqual([]);
     } finally {
@@ -852,4 +859,52 @@ describe("Ctrl+O full detail", () => {
       env.cleanup();
     }
   }, 180_000);
+
+  test.skipIf(!tmuxAvailable())("calls whose arguments nest 300 levels deep open in Ctrl+O, live and after a resume, without a crash", async () => {
+    // Past the 256 levels std.json can write back. The arguments stream in as
+    // text, as a provider sends them, since an event that nests this deep is
+    // refused before it is read.
+    const nested = `${'{"a":'.repeat(300)}1${"}".repeat(300)}`;
+    const calls = [
+      { id: "deep_read", name: "read_file", input: `{"path":"a.txt","deep":${nested}}` },
+      { id: "deep_run", name: "toolbox", input: `{"run":"edit_file","arguments":${nested}}` },
+    ];
+    const deepStep = fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: "Calling with deep arguments." },
+      ...calls.flatMap((call) => [
+        { type: "tool-input-start", id: call.id, toolName: call.name },
+        { type: "tool-input-delta", id: call.id, delta: call.input },
+        { type: "tool-input-end", id: call.id },
+        { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input },
+      ]),
+      finish("tool-calls", 40, 8, genId(50)),
+    ]);
+    const env = setup([deepStep, textReply("DEEP_ARGUMENTS_DONE", 60, 4, genId(51))]);
+    const order = [["┃ Call with deep arguments"], ["Calling with deep arguments."], ["DEEP_ARGUMENTS_DONE"], ["Turn ·"]];
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await ask(session, "Call with deep arguments", "DEEP_ARGUMENTS_DONE");
+      const live = await fullDetail(session);
+      expectNoClutter(live);
+      expectInOrder(live, order);
+      // Each call's rows keep the text that streamed in, shown as text.
+      expectInOrder(live, [
+        ["Calling with deep arguments."],
+        ["arguments:"],
+        ['{"path":"a.txt","deep":{"a":{"a":'],
+        ["arguments:"],
+        ['{"run":"edit_file","arguments":{"a":{"a":'],
+        ["DEEP_ARGUMENTS_DONE"],
+      ]);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      const resumed = await fullDetail(session);
+      expectNoClutter(resumed);
+      expectInOrder(resumed, order);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
 });

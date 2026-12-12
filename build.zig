@@ -112,6 +112,29 @@ pub fn build(b: *std.Build) void {
     attachColdBlobs(b, exe.root_module);
     b.installArtifact(exe);
 
+    // A single-threaded build that reaches the gateway's cancel watcher must
+    // not compile, because the watcher runs beside its request
+    // (`spawn_gateway_cancel_watcher` in src/gateway/client.zig). This step
+    // builds one that reaches it and expects that refusal, so a change that
+    // drops the refusal fails the step.
+    const watcher_check = b.addObject(.{
+        .name = "single-threaded-watcher-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/single_threaded_watcher_check.zig"),
+            .target = target,
+            .optimize = .debug,
+            .single_threaded = true,
+        }),
+    });
+    watcher_check.root_module.addImport("build_options", build_options.createModule());
+    watcher_check.root_module.addImport("fuzz_corpus", fuzz_corpus);
+    watcher_check.root_module.addImport("fuzz_seed", fuzz_seed);
+    _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
+    attachColdBlobs(b, watcher_check.root_module);
+    watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
+    const watcher_check_step = b.step("check-single-threaded-watcher", "Check that a single-threaded build refuses the gateway's cancel watcher");
+    watcher_check_step.dependOn(&watcher_check.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -197,9 +220,13 @@ pub fn build(b: *std.Build) void {
 
     const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
     test_fx_step.dependOn(&run_exe_tests.step);
+    // The unit tests run threaded, so they cannot see the refusal; each unit
+    // test run builds the check beside them.
+    test_fx_step.dependOn(&watcher_check.step);
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&watcher_check.step);
     test_step.dependOn(&run_session_manager_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_manager_hook_surface_tests.step);
@@ -475,7 +502,32 @@ pub fn build(b: *std.Build) void {
         pgso_ir_step.dependOn(&missing_artifact.step);
     }
 
+    addTestCompileStep(b, exe, test_step);
     refuseTestRunsWithTmux(b);
+}
+
+/// `test-compile` compiles fx and every unit test binary that `test` runs, for
+/// the build's target, and runs none of them. Each test binary gets a twin
+/// with the same root module and filters that nothing runs or installs, so
+/// Zig analyzes it with -fno-emit-bin: an error in code for that target fails
+/// the step, and no LLVM pass or link runs. Linux CI runs it for the macOS
+/// targets (.github/workflows/ci.yml), since a Run step of a macOS binary
+/// fails on Linux.
+fn addTestCompileStep(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    const step = b.step("test-compile", "Compile fx and every unit test binary that `test` runs, without running or linking them");
+    step.dependOn(&b.addExecutable(.{ .name = exe.name, .root_module = exe.root_module }).step);
+    for (test_step.dependencies.items) |dependency| {
+        if (dependency.cast(std.Build.Step.Run)) |run| {
+            const tests = run.producer orelse std.debug.panic("test-compile: the test step runs '{s}', which is not a built binary", .{dependency.name});
+            step.dependOn(&b.addTest(.{ .name = tests.name, .root_module = tests.root_module, .filters = tests.filters }).step);
+        } else if (dependency.cast(std.Build.Step.Compile)) |compile| {
+            // A compile that `test` checks itself, such as the single-threaded
+            // watcher check, which expects its compile error.
+            step.dependOn(&compile.step);
+        } else {
+            std.debug.panic("test-compile: no compile-only form for the test step's '{s}'", .{dependency.name});
+        }
+    }
 }
 
 fn addWasmArtifact(

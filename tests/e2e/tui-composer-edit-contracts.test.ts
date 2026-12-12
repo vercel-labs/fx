@@ -74,6 +74,7 @@ async function startFx(
   duplicateReview = false,
   traceScopes?: string,
   tapePath?: (root: string) => string,
+  extraEnv: Record<string, string> = {},
 ): Promise<TmuxSession> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-edit-contracts-")));
   const home = join(root, "home");
@@ -172,6 +173,7 @@ async function startFx(
       FX_TRACE_SCOPES: traceScopes,
       FX_RECORD: tapePath?.(root!),
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      ...extraEnv,
     },
     width: 112,
     height: 32,
@@ -1580,6 +1582,30 @@ tmuxTest(
 );
 
 tmuxTest(
+  "typed C1 controls never reach the terminal and still reach the model",
+  async () => {
+    let tape = "";
+    const active = await startFx(true, 1, false, undefined, (dir) => (tape = join(dir, "composer.fxtape")));
+    const typed = "pre\u0085post\u009b31m ok";
+
+    // One key at a time, as a person types, so no key reaches fx as a paste.
+    for (const key of Array.from(typed)) await active.sendLiteralText(key);
+    await active.waitForPane((pane) => composerContains(pane, "prepost31m ok"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe(typed);
+    const written = readFileSync(tape);
+    expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
+    for (const control of ["\u0085", "\u009b"]) {
+      expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
+    }
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "typed paste lookalikes remain literal",
   async () => {
     const active = await startFx(true);
@@ -1850,6 +1876,57 @@ test(
     expect(screen).not.toContain("type=read");
     expect(screen).not.toContain("5522");
     expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+const KEY_FIELD_IMAGE_NOTICE = "image not attached while the key field is open; paste again";
+
+function hexBytes(text: string): string[] {
+  return [...Buffer.from(text, "latin1")].map((byte) => byte.toString(16).padStart(2, "0"));
+}
+
+// fx sends its OSC 5522 request into tmux, which keeps it, so the test types
+// the terminal's reply into the pane as Ghostty and kitty send it over SSH.
+tmuxTest(
+  "Ctrl+V over SSH: an image the terminal sends after a /provider key field opened stays out of the key line, and the key stays masked",
+  async () => {
+    const active = await startFx(true, 1, false, undefined, undefined, {
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+    });
+    await active.sendKeys("C-v");
+    await active.sendHexBytes(hexBytes("\x1b[?5522;2$y"));
+
+    await active.sendLiteralText("/provider vercel api-key ");
+    await active.waitForPane((pane) => pane.includes("new · paste a key"), TIMEOUT);
+    await active.sendKeys("Down");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("Paste or type a key") && pane.includes("enter saves"), TIMEOUT);
+    await active.sendLiteralText("zq7kx");
+    await active.waitForPane((pane) => pane.includes("\u2022".repeat(5)), TIMEOUT);
+
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK\x1b\\"));
+    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`));
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
+    const answered = await active.waitForPane(
+      (pane) => pane.includes(KEY_FIELD_IMAGE_NOTICE) || pane.includes("[Image"),
+      TIMEOUT,
+    );
+    expect(answered).toContain(KEY_FIELD_IMAGE_NOTICE);
+
+    // Keys typed after the reply still go to the masked field.
+    await active.sendLiteralText("wv");
+    const typed = await active.waitForPane((pane) => pane.includes("\u2022".repeat(7)), TIMEOUT);
+    expect(typed).toMatch(/^┃ \/provider vercel api-key\s*$/m);
+    expect(typed).toContain("enter saves");
+    expect(typed).not.toContain("[Image");
+    expect(typed).not.toContain("zq7kx");
+
+    await active.sendKeys("Escape");
+    const closed = await active.waitForPane((pane) => !pane.includes("enter saves"), TIMEOUT);
+    expect(closed).not.toContain("[Image");
+    expect(closed).not.toContain("zq7kxwv");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
   },
   TIMEOUT,
 );

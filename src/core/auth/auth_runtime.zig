@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
 const credentials = @import("credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const gemini_api_key = @import("gemini_api_key.zig");
 const google_oauth = @import("google_oauth.zig");
@@ -133,6 +134,9 @@ pub const CredentialFailure = struct {
     source: credentials.Source,
     reason: CredentialFailureReason,
     damaged_google_session: bool = false,
+    /// Why the gateway endpoint setting or its key file cannot be used,
+    /// which names its own fix.
+    cause: ?gateway_endpoint.LoadError = null,
 
     pub fn retryable(self: CredentialFailure) bool {
         return self.reason == .temporary_unavailable;
@@ -147,6 +151,11 @@ pub fn classifyCredentialFailure(
     source: credentials.Source,
     err: anyerror,
 ) CredentialFailure {
+    if (gateway_endpoint.asLoadError(err)) |cause| return .{
+        .source = source,
+        .reason = .invalid_storage,
+        .cause = cause,
+    };
     return .{
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
@@ -178,6 +187,8 @@ pub fn classifyCredentialFailure(
             error.GoogleOAuthUnavailable,
             error.GoogleClientNotConfigured,
             error.KeychainReadFailed,
+            error.KeychainReadTimedOut,
+            error.KeychainReplyTooLarge,
             error.PrivateStatePermissionsUnsupported,
             error.HomeNotSet,
             error.UserNotSet,
@@ -311,7 +322,7 @@ pub fn refreshCredentialForAccount(
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
 ) !?credentials.Credential {
-    if (!credentials.sourceRefreshable(source)) return null;
+    if (!credentials.sourceRenewsAfterRejection(source)) return null;
 
     if (mode != .stored and source == .google_subscription) {
         if (expected_account_id) |expected| {
@@ -439,6 +450,12 @@ fn loadCredentialForRefresh(
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
 ) !?credentials.Credential {
+    // The key file is all there is: a reload or a stored read reads it
+    // again, and nothing can make a new key or needs one before a refusal.
+    if (source == credentials.gateway_endpoint_source and gateway_endpoint.isSet()) return switch (mode) {
+        .reload, .stored => credentials.loadSource(alloc, transport, host.unavailable_secret_store, source),
+        .if_needed, .force => null,
+    };
     return switch (source) {
         .fx_login => switch (mode) {
             .if_needed, .reload => credentials.loadFxLoginCredential(alloc, transport),
@@ -464,7 +481,7 @@ fn loadCredentialForRefresh(
     };
 }
 
-pub const CredentialPreparationError = Allocator.Error || error{
+pub const CredentialPreparationError = Allocator.Error || gateway_endpoint.LoadError || error{
     CredentialStorageUnavailable,
     CredentialTemporarilyUnavailable,
     CredentialRefreshPersistenceUncertain,
@@ -635,6 +652,7 @@ test "requested credential source follows provider authority" {
 }
 
 pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError {
+    if (failure.cause) |cause| return cause;
     return switch (failure.reason) {
         .invalid_credential => null,
         .invalid_storage => error.CredentialStorageUnavailable,
@@ -645,6 +663,7 @@ pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError 
 }
 
 pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
+    if (gateway_endpoint.failureText(err)) |text| return text;
     return switch (err) {
         error.CredentialStorageUnavailable => "Saved credential storage is unavailable. Check the saved credential, then retry.",
         error.CredentialTemporarilyUnavailable => "Credential refresh is temporarily unavailable. Retry shortly.",
@@ -666,6 +685,7 @@ pub fn preparationFailureText(alloc: Allocator, provider: model_provider.Provide
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
+    if (gateway_endpoint.failureText(err)) |text| return std.mem.concat(alloc, u8, &.{ label, ": ", text });
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
@@ -902,20 +922,31 @@ pub const ApiKeySaveResult = union(enum) {
     saved: SavedApiKey,
     gateway_refused,
     gateway_unavailable,
+    store_unsupported_for_keychain,
     store_failed,
     reload_failed,
     gemini_saved: SavedApiKey,
+    gemini_store_unsupported_for_keychain,
     gemini_store_failed,
     gemini_reload_failed,
 };
 
+/// The caller's provider choice generation when the person pressed Enter on
+/// a key, and whether they asked the save to switch to its provider.
+pub const ApiKeySaveTicket = struct {
+    choice_generation: u64,
+    switch_provider: bool,
+};
+
 pub const SavedApiKey = struct {
+    /// Whether the save made the key the live credential. A save that a newer
+    /// provider choice replaced only stores it, so it cancels no preparation
+    /// and replaces no credential that choice made (R4.7).
+    adopted: bool = true,
     /// Whether the live credential changed.
-    changed: bool,
-    /// The caller's provider choice generation from when the person asked
-    /// this save to switch to its provider, or null when it only stores the
-    /// key. The caller switches only while that generation is still current.
-    switch_generation: ?u64 = null,
+    changed: bool = false,
+    /// Whether the caller should switch to the key's provider.
+    switch_provider: bool = false,
 };
 
 /// The save does a gateway round trip and a key-store write, either of which can
@@ -925,9 +956,11 @@ pub const SavedApiKey = struct {
 pub const ApiKeySaveOutcome = union(enum) {
     gateway_refused,
     gateway_unavailable,
+    store_unsupported_for_keychain,
     store_failed,
     reload_failed,
     loaded: credentials.Credential,
+    gemini_store_unsupported_for_keychain,
     gemini_store_failed,
     gemini_reload_failed,
     gemini_loaded: credentials.Credential,
@@ -962,6 +995,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
             }
             deps.store(deps.ctx, alloc, key) catch |err| {
                 debug_trace.logf("auth", "api key save failed step=store err={s}", .{@errorName(err)});
+                if (err == error.StoredKeyUnsupportedForKeychain) return .store_unsupported_for_keychain;
                 return .store_failed;
             };
             const loaded = deps.loader(deps.ctx, alloc, .stored_key) catch |err| {
@@ -979,6 +1013,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
         .google => {
             deps.store_gemini(deps.ctx, alloc, key) catch |err| {
                 debug_trace.logf("auth", "gemini api key save failed step=store err={s}", .{@errorName(err)});
+                if (err == error.StoredKeyUnsupportedForKeychain) return .gemini_store_unsupported_for_keychain;
                 return .gemini_store_failed;
             };
             const loaded = deps.loader(deps.ctx, alloc, .gemini_api_key) catch |err| {
@@ -1793,6 +1828,13 @@ pub const ProviderPreparation = struct {
             if (self.credential == null) return;
         }
         if (self.cancel_requested.load(.seq_cst)) return;
+        // A sign-in such as a saved login's team goes to no Gateway address
+        // while the gateway endpoint is set, so neither the credits lookup
+        // nor the catalog request starts.
+        if (self.input.target() == .gateway and !self.host_managed and credentials.gatewayEndpointRefuses(self.credential.?.source)) {
+            self.failure = error.GatewayEndpointInUse;
+            return;
+        }
         const access: credentials.CatalogAccess = if (self.host_managed)
             .host_managed
         else
@@ -3020,8 +3062,9 @@ pub const Runtime = struct {
     api_key_returns_to_root: bool = false,
     api_key_target: ApiKeyTarget = .gateway,
     api_key_save: ApiKeySaveRuntime = .{},
-    /// The running save's `SavedApiKey.switch_generation`.
-    api_key_save_switch_generation: ?u64 = null,
+    /// The running save's ticket, or null when its caller keeps no provider
+    /// choice generation.
+    api_key_save_ticket: ?ApiKeySaveTicket = null,
     inventory_refresh_task: ?*InventoryRefreshTask = null,
     prompt_credential_refresh_task: ?*PromptCredentialRefreshTask = null,
     /// Refreshes a prompt stopped waiting for, still running. Each still saves
@@ -3128,7 +3171,7 @@ pub const Runtime = struct {
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
         storage.api_key_save = .{};
-        storage.api_key_save_switch_generation = null;
+        storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
         storage.prompt_credential_refresh_task = null;
         storage.abandoned_prompt_refreshes = .empty;
@@ -4171,8 +4214,8 @@ pub const Runtime = struct {
     /// Hands the entered key to a worker and pops the stage immediately. The key
     /// store write can block for seconds on a locked keychain, and the gateway
     /// check is a network round trip; neither may run on the event loop.
-    /// `switch_generation` comes back in the saved result (`SavedApiKey`).
-    pub fn beginApiKeySave(self: *Self, alloc: Allocator, switch_generation: ?u64) ApiKeySaveStart {
+    /// `takeApiKeySaveResult` reads `ticket` when the save finishes.
+    pub fn beginApiKeySave(self: *Self, alloc: Allocator, ticket: ?ApiKeySaveTicket) ApiKeySaveStart {
         const start = self.beginApiKeySaveWithDeps(alloc, .{
             .ctx = self,
             .target = self.api_key_target,
@@ -4181,7 +4224,7 @@ pub const Runtime = struct {
             .store_gemini = storeGeminiSecret,
             .loader = loadRuntimeCredentialSource,
         });
-        if (start == .started) self.api_key_save_switch_generation = switch_generation;
+        if (start == .started) self.api_key_save_ticket = ticket;
         return start;
     }
 
@@ -4213,37 +4256,58 @@ pub const Runtime = struct {
     }
 
     /// Applies a finished save on the main thread. Adopting the credential here
-    /// keeps `selected_credential` off the worker.
-    pub fn takeApiKeySaveResult(self: *Self, alloc: Allocator) ?ApiKeySaveResult {
+    /// keeps `selected_credential` off the worker. `choice_generation` is the
+    /// caller's provider choice generation now: a save whose ticket names an
+    /// older one only stores its key.
+    pub fn takeApiKeySaveResult(self: *Self, alloc: Allocator, choice_generation: ?u64) ?ApiKeySaveResult {
         var outcome = self.api_key_save.take(alloc) orelse return null;
-        const switch_generation = self.api_key_save_switch_generation;
-        self.api_key_save_switch_generation = null;
+        const ticket = self.api_key_save_ticket;
+        self.api_key_save_ticket = null;
+        const current = ticketCurrent(ticket, choice_generation);
+        const switch_provider = current and ticket != null and ticket.?.switch_provider;
         return switch (outcome) {
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
+            .store_unsupported_for_keychain => .store_unsupported_for_keychain,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
+            .gemini_store_unsupported_for_keychain => .gemini_store_unsupported_for_keychain,
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
             .loaded => |*credential| blk: {
                 var owned = credential.*;
                 outcome = .reload_failed;
                 defer owned.deinit(alloc);
+                if (!current) {
+                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    break :blk .{ .saved = .{ .adopted = false } };
+                }
                 break :blk .{ .saved = .{
                     .changed = self.adoptCredential(alloc, &owned),
-                    .switch_generation = switch_generation,
+                    .switch_provider = switch_provider,
                 } };
             },
             .gemini_loaded => |*credential| blk: {
                 var owned = credential.*;
                 outcome = .gemini_reload_failed;
                 defer owned.deinit(alloc);
+                if (!current) {
+                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    break :blk .{ .gemini_saved = .{ .adopted = false } };
+                }
                 break :blk .{ .gemini_saved = .{
                     .changed = self.adoptCredential(alloc, &owned),
-                    .switch_generation = switch_generation,
+                    .switch_provider = switch_provider,
                 } };
             },
         };
+    }
+
+    /// A save with no ticket keeps no generation, so it always adopts.
+    fn ticketCurrent(ticket: ?ApiKeySaveTicket, choice_generation: ?u64) bool {
+        const asked = ticket orelse return true;
+        const now = choice_generation orelse return false;
+        return asked.choice_generation == now;
     }
 
     pub fn popPickerStage(self: *Self, alloc: Allocator) bool {
@@ -4530,7 +4594,13 @@ pub const Runtime = struct {
     ) !?bool {
         var credential = (try loader(ctx, alloc, source)) orelse return null;
         defer credential.deinit(alloc);
-        if (credential.source != source) return error.CredentialSourceMismatch;
+        if (credential.source != source) {
+            // While the gateway endpoint is set, every Gateway source loads
+            // as its key, so another Gateway sign-in waits until the setting
+            // is removed and the choice reads as unavailable.
+            if (credential.source == credentials.gateway_endpoint_source and gateway_endpoint.isSet()) return null;
+            return error.CredentialSourceMismatch;
+        }
         return self.adoptCredential(alloc, &credential);
     }
 
@@ -5158,6 +5228,7 @@ fn makeTestCredential(
 const ApiKeySaveFixture = struct {
     validation: api_key_validator.Result = .accepted,
     fail_store: bool = false,
+    unsupported_for_keychain: bool = false,
     fail_load: bool = false,
     /// Holds the worker inside `store` so a test can observe the in-flight
     /// window without racing it.
@@ -5207,6 +5278,7 @@ const ApiKeySaveFixture = struct {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
         if (self.gate) |gate| while (!gate.load(.seq_cst)) {};
         self.store_calls += 1;
+        if (self.unsupported_for_keychain) return error.StoredKeyUnsupportedForKeychain;
         if (self.fail_store) return error.StoredKeyWriteFailed;
     }
 
@@ -5220,6 +5292,7 @@ const ApiKeySaveFixture = struct {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
         if (self.gate) |gate| while (!gate.load(.seq_cst)) {};
         self.store_calls += 1;
+        if (self.unsupported_for_keychain) return error.StoredKeyUnsupportedForKeychain;
         if (self.fail_store) return error.TestStoreFailed;
     }
 
@@ -7040,7 +7113,7 @@ test "an api key save runs off the event loop and is reaped" {
     try std.testing.expect(!runtime.apiKeyEntryActive());
 
     const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
+        if (runtime.takeApiKeySaveResult(alloc, null)) |value| break value;
     };
     try std.testing.expect(result == .saved);
     try std.testing.expectEqual(@as(usize, 1), fixture.validate_calls);
@@ -7088,21 +7161,43 @@ test "auth runtime saves and reloads through its injected secret store" {
     defer runtime.deinit(alloc);
 
     try enterTestApiKey(&runtime, alloc, "host-port-test-value");
-    const switch_generation: u64 = 7;
-    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, switch_generation));
+    const ticket: ApiKeySaveTicket = .{ .choice_generation = 7, .switch_provider = true };
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, ticket));
 
     const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
+        if (runtime.takeApiKeySaveResult(alloc, ticket.choice_generation)) |value| break value;
     };
 
-    try std.testing.expect(result == .saved);
-    try std.testing.expectEqual(@as(?u64, switch_generation), result.saved.switch_generation);
-    try std.testing.expectEqual(@as(?u64, null), runtime.api_key_save_switch_generation);
+    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .changed = true, .switch_provider = true } }, result);
+    try std.testing.expectEqual(@as(?ApiKeySaveTicket, null), runtime.api_key_save_ticket);
     try std.testing.expectEqual(@as(usize, 1), fixture.validate_calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.load_calls);
     try std.testing.expectEqual(credentials.Source.stored_key, runtime.credentialSource().?);
     try std.testing.expectEqualStrings("loaded-key", runtime.apiKey().?);
+}
+
+test "a key save that a newer provider choice replaced stores the key and adopts nothing" {
+    const alloc = std.testing.allocator;
+    var fixture: ApiKeySaveFixture = .{};
+    var runtime = Runtime.init(
+        fixture.validator(),
+        oauth_transport.unavailable_provider,
+        fixture.secretStore(),
+    );
+    defer runtime.deinit(alloc);
+
+    try enterTestApiKey(&runtime, alloc, "host-port-test-value");
+    const ticket: ApiKeySaveTicket = .{ .choice_generation = 7, .switch_provider = true };
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, ticket));
+
+    const result = while (true) {
+        if (runtime.takeApiKeySaveResult(alloc, ticket.choice_generation + 1)) |value| break value;
+    };
+
+    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
+    try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+    try std.testing.expectEqual(@as(?credentials.Source, null), runtime.credentialSource());
 }
 
 test "an empty api key entry starts no save worker" {
@@ -7138,11 +7233,11 @@ test "a second key submitted mid-save is refused, not silently dropped" {
     try std.testing.expectEqual(ApiKeySaveStart.busy, runtime.beginApiKeySaveWithDeps(alloc, deps));
     // The refused key is wiped rather than leaked or left in the entry buffer.
     try std.testing.expectEqual(@as(usize, 0), runtime.api_key_input.capacity);
-    try std.testing.expect(runtime.takeApiKeySaveResult(alloc) == null);
+    try std.testing.expect(runtime.takeApiKeySaveResult(alloc, null) == null);
 
     gate.store(true, .seq_cst);
     const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
+        if (runtime.takeApiKeySaveResult(alloc, null)) |value| break value;
     };
     try std.testing.expect(result == .saved);
     // Exactly one save ran: the second key never reached the store.
@@ -7216,16 +7311,7 @@ test "api key stage zeroes its allocation on every exit path" {
         });
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
-        const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = .{ .changed = true } },
-            .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
-            .store_failed => .store_failed,
-            .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
-            .gemini_store_failed => .gemini_store_failed,
-            .gemini_reload_failed => .gemini_reload_failed,
-        };
+        const result = apiKeySaveResultForTest(outcome);
         try std.testing.expect(result == .gateway_unavailable);
         try std.testing.expectEqual(@as(usize, 0), fixture.store_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
@@ -7248,16 +7334,7 @@ test "api key stage zeroes its allocation on every exit path" {
         });
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
-        const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = .{ .changed = true } },
-            .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
-            .store_failed => .store_failed,
-            .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
-            .gemini_store_failed => .gemini_store_failed,
-            .gemini_reload_failed => .gemini_reload_failed,
-        };
+        const result = apiKeySaveResultForTest(outcome);
         try std.testing.expect(result == .saved);
         try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
@@ -7280,16 +7357,7 @@ test "api key stage zeroes its allocation on every exit path" {
         });
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
-        const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = .{ .changed = true } },
-            .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
-            .store_failed => .store_failed,
-            .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
-            .gemini_store_failed => .gemini_store_failed,
-            .gemini_reload_failed => .gemini_reload_failed,
-        };
+        const result = apiKeySaveResultForTest(outcome);
         try std.testing.expect(result == .gateway_refused);
         try std.testing.expectEqual(@as(usize, 0), fixture.store_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
@@ -7312,16 +7380,7 @@ test "api key stage zeroes its allocation on every exit path" {
         });
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
-        const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = .{ .changed = true } },
-            .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
-            .store_failed => .store_failed,
-            .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
-            .gemini_store_failed => .gemini_store_failed,
-            .gemini_reload_failed => .gemini_reload_failed,
-        };
+        const result = apiKeySaveResultForTest(outcome);
         try std.testing.expect(result == .store_failed);
         try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
@@ -7344,16 +7403,7 @@ test "api key stage zeroes its allocation on every exit path" {
         });
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
-        const result: ApiKeySaveResult = switch (outcome) {
-            .loaded => .{ .saved = .{ .changed = true } },
-            .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
-            .store_failed => .store_failed,
-            .reload_failed => .reload_failed,
-            .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
-            .gemini_store_failed => .gemini_store_failed,
-            .gemini_reload_failed => .gemini_reload_failed,
-        };
+        const result = apiKeySaveResultForTest(outcome);
         try std.testing.expect(result == .reload_failed);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
     }
@@ -7927,6 +7977,47 @@ test "team preparation fetches credits in parallel with the model catalog" {
     }
 }
 
+test "team preparation sends a saved login nowhere while the gateway endpoint is set" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+
+    var catalog: PreparationTestCatalog = .{};
+    catalog.release.store(true, .release);
+    var credits: PreparationTestCredits = .{ .remaining = "79.92906" };
+    credits.release.store(true, .release);
+    var candidate: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "login-token"),
+        .source = .fx_login,
+        .team_id = try alloc.dupe(u8, "team_tp"),
+        .team_slug = try alloc.dupe(u8, "tp-team"),
+    };
+    defer candidate.deinit(alloc);
+
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .team = .{ .index = 0, .activate_gateway = false } },
+        .catalog_provider = catalog.provider(),
+        .credits_provider = credits.provider(),
+        .models_path = "/coding-agent/v1/models",
+        .candidate = candidate,
+    });
+    while (true) {
+        if (runtime.takeProviderPreparation()) |task| {
+            defer task.deinit();
+            try std.testing.expectEqual(@as(?anyerror, error.GatewayEndpointInUse), task.failure);
+            break;
+        }
+        // Yielding is best-effort while waiting for the worker thread to finish.
+        std.Thread.yield() catch {};
+    }
+    // Neither the credits lookup nor the catalog request started.
+    try std.testing.expect(!credits.entered.load(.acquire));
+    try std.testing.expect(!catalog.entered.load(.acquire));
+}
+
 test "team preparation cancels a slow credits lookup at its wait budget" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -7988,7 +8079,7 @@ test "google api key save stores off the event loop without gateway validation" 
     try std.testing.expect(!runtime.apiKeyEntryActive());
 
     const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
+        if (runtime.takeApiKeySaveResult(alloc, null)) |value| break value;
     };
     try std.testing.expectEqual(ApiKeySaveResult{ .gemini_saved = .{ .changed = true } }, result);
     try std.testing.expectEqual(@as(usize, 0), fixture.validate_calls);
@@ -8015,7 +8106,7 @@ test "google api key save failure keeps any earlier active credential" {
     }));
 
     const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc)) |value| break value;
+        if (runtime.takeApiKeySaveResult(alloc, null)) |value| break value;
     };
     try std.testing.expectEqual(ApiKeySaveResult.gemini_store_failed, result);
     try std.testing.expectEqual(credentials.Source.gemini_api_key, runtime.credentialSource().?);
@@ -8072,6 +8163,21 @@ test "the start retry hands its dropped sign-out count to the main thread once" 
     try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
 }
 
+fn apiKeySaveResultForTest(outcome: ApiKeySaveOutcome) ApiKeySaveResult {
+    return switch (outcome) {
+        .loaded => .{ .saved = .{ .changed = true } },
+        .gateway_refused => .gateway_refused,
+        .gateway_unavailable => .gateway_unavailable,
+        .store_unsupported_for_keychain => .store_unsupported_for_keychain,
+        .store_failed => .store_failed,
+        .reload_failed => .reload_failed,
+        .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
+        .gemini_store_unsupported_for_keychain => .gemini_store_unsupported_for_keychain,
+        .gemini_store_failed => .gemini_store_failed,
+        .gemini_reload_failed => .gemini_reload_failed,
+    };
+}
+
 test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISABLE_KEYCHAIN=1" {
     const native_secret_store = @import("../hosts/native_secret_store.zig");
     const alloc = std.testing.allocator;
@@ -8111,4 +8217,138 @@ test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISAB
     }
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
     try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+}
+
+test "performApiKeySave maps StoredKeyUnsupportedForKeychain for gateway and google and wipes the key" {
+    const sentinel = "fxsentinel-k4-keychain-unsupported-secret";
+    inline for (.{
+        .{ .target = ApiKeyTarget.gateway, .expected = ApiKeySaveResult.store_unsupported_for_keychain },
+        .{ .target = ApiKeyTarget.google, .expected = ApiKeySaveResult.gemini_store_unsupported_for_keychain },
+    }) |case| {
+        var backing: [16384]u8 = @splat(0xa5);
+        var fixed = std.heap.FixedBufferAllocator.init(&backing);
+        const alloc = fixed.allocator();
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        var fixture: ApiKeySaveFixture = .{ .unsupported_for_keychain = true };
+        try enterTestApiKey(&runtime, alloc, sentinel);
+
+        var outcome = performApiKeySave(alloc, runtime.api_key_input.items, .{
+            .ctx = @ptrCast(&fixture),
+            .target = case.target,
+            .validator = fixture.validator(),
+            .store = ApiKeySaveFixture.store,
+            .store_gemini = ApiKeySaveFixture.store,
+            .loader = ApiKeySaveFixture.load,
+        });
+        defer outcome.deinit(alloc);
+        runtime.exitApiKeyStage(alloc, .saved);
+
+        try std.testing.expectEqual(case.expected, apiKeySaveResultForTest(outcome));
+        try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+        try std.testing.expectEqual(@as(usize, 0), fixture.load_calls);
+        try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
+    }
+}
+
+test "a gateway endpoint failure keeps its cause and says its own fix" {
+    const failure = classifyCredentialFailure(credentials.gateway_endpoint_source, error.GatewayEndpointKeyFileInsecure);
+    try std.testing.expectEqual(@as(?gateway_endpoint.LoadError, error.GatewayEndpointKeyFileInsecure), failure.cause);
+    try std.testing.expect(!failure.retryable());
+    try std.testing.expect(!failure.requiresSignIn());
+    const text = gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?;
+    try std.testing.expectEqualStrings(text, preparationFailureNotice(preparationError(failure).?).?);
+    const snapshot: StatusSnapshot = .{ .failure = failure };
+    try std.testing.expectEqualStrings(text, snapshot.missingHelp(.cli).?);
+}
+
+test "the gateway endpoint key is read again from its file after a refusal, and only a reload or a stored read reads it" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    const writeKey = struct {
+        fn run(dir: std.Io.Dir, key: []const u8) !void {
+            const file = try dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+            defer file.close(io_mod.getIo());
+            try file.writeStreamingAll(io_mod.getIo(), key);
+        }
+    }.run;
+    try writeKey(tmp.dir, "vck_first\n");
+    const source = credentials.gateway_endpoint_source;
+    const transport = oauth_transport.unavailable_provider;
+
+    // Without the setting, an API key is never read again.
+    try std.testing.expect(!credentials.sourceRenewsAfterRejection(source));
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .reload, null, "vck_first") == null);
+
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(credentials.sourceRenewsAfterRejection(source));
+    try std.testing.expect(!credentials.sourceRefreshable(source));
+    // Nothing is read before a refusal, and nothing can make a new key.
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .if_needed, null, null) == null);
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .force, null, "vck_first") == null);
+    // A stored read of the key the gateway refused is no replacement.
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .stored, null, "vck_first") == null);
+
+    try writeKey(tmp.dir, "vck_second\n");
+    var reloaded = (try refreshCredentialForAccount(transport, alloc, source, .reload, null, null)).?;
+    defer reloaded.deinit(alloc);
+    try std.testing.expectEqualStrings("vck_second", reloaded.token);
+    try std.testing.expectEqual(source, reloaded.source);
+    var stored = (try refreshCredentialForAccount(transport, alloc, source, .stored, null, "vck_first")).?;
+    defer stored.deinit(alloc);
+    try std.testing.expectEqualStrings("vck_second", stored.token);
+
+    // A key file that can no longer be used fails the read; nothing stands in.
+    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", .fromMode(0o644), .{});
+    try std.testing.expectError(error.GatewayEndpointKeyFileInsecure, refreshCredentialForAccount(transport, alloc, source, .reload, null, null));
+}
+
+test "choosing another Gateway sign-in while the gateway endpoint is set keeps the endpoint key and does not fail" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    {
+        const file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), "vck_endpoint\n");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect((try runtime.selectSource(alloc, credentials.gateway_endpoint_source)).?);
+    for ([_]credentials.Source{ .fx_login, .stored_key, .vercel_oidc_token }) |other| {
+        try std.testing.expect(try runtime.selectSource(alloc, other) == null);
+        try std.testing.expectEqual(credentials.gateway_endpoint_source, runtime.credentialSource().?);
+        try std.testing.expectEqualStrings("vck_endpoint", runtime.apiKey().?);
+    }
 }

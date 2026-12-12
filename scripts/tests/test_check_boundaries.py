@@ -8,6 +8,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from scripts import check_boundaries
+from scripts import check_boundaries, zig_facts, zig_text
 from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -30,10 +31,12 @@ FRONT_DOORS = {
     "compactor": ("src/core/compactor", "compactor.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
     "hooks": ("src/hooks", "hooks.zig"),
+    "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
     "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
+    "transcript-derived": ("src/ui/transcript/derived", "derived.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
@@ -85,6 +88,17 @@ NAMED_FILES = (
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
 )
+# The files and folders the reach rules ban, each of which must be in the
+# tree; a folder gets a placeholder file.
+NO_REACH_PLACES = tuple(
+    dict.fromkeys(
+        place
+        for rules in check_boundaries.RULES.values()
+        for rule in rules
+        if isinstance(rule, check_boundaries.NoReach)
+        for place in (*rule.banned, *rule.step_banned)
+    )
+)
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
 # writes it, the name of the file, and the name shown.
@@ -125,6 +139,44 @@ RIGHT_NESTED_CAT = "".join(f'"{part}" ++ (' for part in ["agent_", "turn_"] + ["
 # the same empty name twice: 2^300 joinings, two of them distinct.
 REPEATED_CAT = '(if (c) "x" else "agent_turn_settings")' + ' ++ (if (c) "" else "")' * 300
 
+def in_sources(path: str, sources: str | tuple[str, ...]) -> bool:
+    """Whether `path` is one of a rule's sources or inside one of them."""
+    return any(check_boundaries.inside(path, place) for place in ((sources,) if isinstance(sources, str) else sources))
+
+
+def test_only_declarations(facts: zig_facts.Facts) -> set[str]:
+    """The names of the file's private top-level declarations that only its
+    tests reach: some code uses one, and each use of it outside its own body
+    is in a test or in another such declaration, a fixture or a helper of the
+    tests, as `check_test_sleeps.parts_in_test_code` reads test code. The set
+    grows from the tests, so two declarations that use only each other are
+    not in it. A use is a name Zig's parser reads, so a method called as
+    `self.helper()` is no use. It reads lines, not bytes: the tree passes zig
+    fmt, which puts each top-level declaration on lines of its own."""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for first, last, is_test, public, name in facts.decls:
+        if not is_test and not public and name is not None:
+            spans.setdefault(name, []).append((first, last))
+
+    def within(line: int, held: list[tuple[int, int]]) -> bool:
+        return any(first <= line <= last for first, last in held)
+
+    held = [(first, last) for first, last, _ in facts.tests]
+    found: set[str] = set()
+    grew = True
+    while grew:
+        grew = False
+        for name, own in spans.items():
+            if name in found:
+                continue
+            others = [line for line, used in facts.uses if used == name and not within(line, own)]
+            if others and all(within(line, held) for line in others):
+                found.add(name)
+                held += own
+                grew = True
+    return found
+
+
 class Repo:
     """A repository with the boundary checks and the files a case writes."""
 
@@ -142,6 +194,9 @@ class Repo:
             shutil.copy(check, self.path / "scripts" / check.name)
         self.write({name: "" for name in NAMED_FILES})
         self.write({f"{folder}/{door}": "" for folder, door in FRONT_DOORS.values()})
+        self.write({place if place.endswith(".zig") else f"{place}/placeholder.zig": "" for place in NO_REACH_PLACES})
+        # The toolbox rule's constant, which its module must declare.
+        self.write({"src/core/tooling/toolbox.zig": 'pub const tool_name = "toolbox";\n'})
 
     def write(self, files: dict[str, str | bytes]) -> None:
         """Writes each file; a name the file system refuses skips the case."""
@@ -327,12 +382,21 @@ class BoundaryCheckTests(unittest.TestCase):
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
         # mods-store reads the files it names without git, so it has no git
-        # error to show.
-        for name in ("agents", "recovery", "toolbox"):
+        # error to show. The #5561 deep review: the reach, door and start
+        # rules needed their named files before git was asked.
+        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "request-door", "session-log-writer", "thread-start", "worker-wait"):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_outside_a_repository_a_file_listed_before_a_folder_shows_git_s_error(self) -> None:
+        # The #5671 deep review: in a rule's list, a missing file before a
+        # folder was named before git was asked for the folder.
+        shutil.rmtree(self.repo.path / ".git")
+        with self.assertRaises(check_boundaries.CheckError) as raised:
+            check_boundaries.Tree(self.repo.path).sources(("src/core/gone.zig", "src"))
+        self.assertIn("git ls-files failed", str(raised.exception))
 
     def test_a_check_runs_in_a_repository_whose_folder_name_ends_in_a_line_break(self) -> None:
         # The callers' command substitution dropped the line break and
@@ -381,6 +445,18 @@ class BoundaryCheckTests(unittest.TestCase):
         result = self.repo.check("mods-store")
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
+
+    def test_a_place_a_reach_rule_bans_that_is_gone_fails_the_check(self) -> None:
+        # The #5542 deep review: a banned file or folder that moved left the
+        # rule nothing to guard, and it passed.
+        for name, gone in (("agents", "src/core/terminal"), ("agents", "src/main.zig"), ("session-store", "src/core/session/libfx_journal.zig")):
+            with self.subTest(name, gone=gone):
+                repo = Repo(self)
+                target = repo.path / gone
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+                result = repo.check(name)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(f"boundary check: {gone} is named in a boundary rule but is not in the tree".encode(), result.stderr)
 
     def test_a_module_folder_or_front_door_that_is_gone_fails_the_check(self) -> None:
         # The test-review of #4220: a rule about a module that moved checked
@@ -791,12 +867,25 @@ class ScanTests(unittest.TestCase):
                     result = repo.check(name)
                     self.assertEqual(1, result.returncode, result.stderr)
                     self.assertIn(f"\n{folder}/plan.zig:{text.count(chr(10))}: {shown}\n".encode(), result.stderr)
-            # Code in the test or after it on that line is the test's. The
-            # test starts at a byte, so text of many bytes for each character
-            # before it moves it on no further.
+            # Code after the test on its last line is the module's too (the
+            # deep review of #5368: under `// zig fmt: off`, a test's span
+            # that ran to the end of its last line hid it).
+            for text, shown in (
+                ('const std = @import("std");\ntest "t" { _ = std.Io; } const io = std.Io;\n', 'test "t" { _ = std.Io; } const io = std.Io;'),
+                ('test "t" {} var late: u8 = 0;\n', 'test "t" {} var late: u8 = 0;'),
+            ):
+                with self.subTest(name, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({f"{folder}/plan.zig": text})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"\n{folder}/plan.zig:{text.count(chr(10))}: {shown}\n".encode(), result.stderr)
+            # Code in the test is the test's. The test starts at a byte, so
+            # text of many bytes for each character before it moves it on no
+            # further.
             for text in (
-                'const std = @import("std");\ntest "t" { _ = std.Io; } const io = std.Io;\n',
-                'test "t" {} var late: u8 = 0;\n',
+                'const std = @import("std");\ntest "t" { _ = std.Io; }\n',
                 'const std = @import("std");\nconst s = "' + "\u00e9" * 30 + '"; test "t" { _ = std.Io; }\n',
             ):
                 with self.subTest(name, text=text):
@@ -1106,6 +1195,11 @@ class ScanTests(unittest.TestCase):
                     f"    _ = @field(w, {RIGHT_NESTED_CAT});\n"
                     f"    _ = @field(w, {REPEATED_CAT});\n"
                     "}\n"
+                    # A constant with a quoted name, as Zig reads the name.
+                    'const @"quoted name" = "agent_turn_settings";\n'
+                    "fn byQuoted(w: anytype) void {\n"
+                    '    _ = @field(w, @"quoted name");\n'
+                    "}\n"
                 ),
             }
         )
@@ -1120,7 +1214,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (55, 56, 57, 61, 62, 64, 70, 71, 72, 73, 74):
+        for line in (55, 56, 57, 61, 62, 64, 70, 71, 72, 73, 74, 78):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
         for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"speed.zig:65:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
@@ -1418,6 +1512,21 @@ class SessionStoreTests(unittest.TestCase):
                     "}\n"
                     # The names in a string are text, not code.
                     'const words = "extern @extern( durable_sessions has_v2_session_store";\n'
+                    # An optional's payload, a quoted name, and a labeled switch.
+                    "fn forms(app: anytype, ptr: anytype) void {\n"
+                    "    switch (ptr.sink.?) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    switch (app.@"sink") {\n'
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    blk: switch (app.sink) {\n"
+                    "        inline else => |x| break :blk x,\n"
+                    "    }\n"
+                    "}\n"
+                    # The store picks named by a string, which @field takes.
+                    'const by_field = @field(runtime_profile.host, "durable_sessions");\n'
+                    'const by_name = @field(server, "has_v2_session_store");\n'
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1436,7 +1545,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83, 89, 92, 95, 99, 100):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
@@ -1593,6 +1702,238 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertIn(b"src/gateway/client.zig:2:     _ = try client.request(.GET, uri, .{});", result.stderr)
         self.assertNotIn(b"client.zig:5:", result.stderr)
         self.assertNotIn(b"client.zig:9:", result.stderr)
+
+    def test_a_call_or_a_pattern_beside_a_test_on_its_line_is_the_module_s(self) -> None:
+        # The deep review of #5368: a door scan took a test's whole first and
+        # last lines as the test's, so a call before the test on its first
+        # line, or after it on its last, went unchecked.
+        request = "_ = try client.request(.GET, uri, .{});"
+        for text in (
+            f'fn open(client: *Client) !void {{ {request} }} test "t" {{}}\n',
+            f'test "t" {{}} fn late(client: *Client) !void {{ {request} }}\n',
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/gateway/client.zig": text})
+                result = repo.check("request-door")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"src/gateway/client.zig:1: {text.rstrip()}".encode(), result.stderr)
+        repo = Repo(self)
+        repo.write({"src/gateway/client.zig": f'test "t" {{ {request} }}\n'})
+        result = repo.check("request-door")
+        self.assertEqual(0, result.returncode, result.stderr)
+        # A rule's line patterns read the code outside the tests the same way.
+        # The deep review of #5398: `orderedRemove` is a call the rule also
+        # finds by its name, so a write that only a line pattern finds and one
+        # through a local name, which only the alias patterns find, each check
+        # the line view's test spans on their own.
+        remove = "var removed = shell.notebook.entries.orderedRemove(index); _ = &removed;"
+        assign = "shell.notebook.entries.items[0].kind = .text;"
+        alias = "const entries = shell.notebook.entries.items; entries[0].kind = .text;"
+        self.assertFalse(any(re.search(pattern, alias) for pattern in check_boundaries.TRANSCRIPT_WRITE_PATTERNS))
+        for write in (remove, assign, alias):
+            for text, code in (
+                (f'fn drop(shell: *S, index: usize) void {{ {write} }} test "t" {{}}\n', 1),
+                (f'test "t" {{}} fn drop(shell: *S, index: usize) void {{ {write} }}\n', 1),
+                (f'test "t" {{ {write} }}\n', 0),
+            ):
+                with self.subTest(text=text):
+                    repo = Repo(self)
+                    repo.write({"src/ui/transcript/painter.zig": text})
+                    result = repo.check("transcript-write")
+                    self.assertEqual(code, result.returncode, result.stderr)
+
+    def test_each_declaration_a_door_scan_lists_is_a_private_one_that_only_tests_use(self) -> None:
+        # The deep review of #5354: a listed declaration that is gone, made
+        # pub, or used by production code would let its rule pass code it
+        # must check, and the checker itself only needs the file to exist.
+        # The deep review of #5398: a Scan's `allowed_in` names the same kind
+        # of test helper, such as the indexer rule's `runGitForTest`. The deep
+        # review of #5480: each entry must also still allow something its rule
+        # finds, as a door scan's `allowed_in` entries must.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if isinstance(rule, check_boundaries.DoorScan):
+                    field, run = "allowed_decls", check_boundaries.door_scan
+                elif isinstance(rule, check_boundaries.Scan):
+                    field, run = "allowed_in", check_boundaries.scan
+                else:
+                    continue
+                listed = getattr(rule, field)
+                if not listed:
+                    continue
+                read = zig_facts.read(ROOT, sorted({path for path, _ in listed}))
+                for index, (path, decl) in enumerate(listed):
+                    with self.subTest(name, path=path, decl=decl):
+                        self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
+                        facts = read[path]
+                        found = [entry for entry in facts.decls if entry[4] == decl and not entry[2]]
+                        self.assertTrue(found, f"{path} declares no {decl} at its top level")
+                        self.assertFalse(any(entry[3] for entry in found), f"{path}: {decl} is pub")
+                        self.assertIn(decl, test_only_declarations(facts), f"{path}: {decl} is unused, or code outside the tests uses it")
+                        rest = tuple(entry for at, entry in enumerate(listed) if at != index)
+                        unlisted = dataclasses.replace(rule, sources=(path,), **{field: rest})
+                        self.assertTrue(run(tree, unlisted), f"{path}: the rule finds nothing that the entry for {decl} allows")
+                        checked += 1
+        self.assertGreater(checked, 3)
+
+    def test_a_test_only_declaration_is_private_and_used_only_by_tests(self) -> None:
+        # The deep review of #5398: the real-tree check above trusts this
+        # helper, so each way a declaration can fail it is tested here.
+        for source, expected in (
+            # A helper that only a test calls, and one that only it calls.
+            ('fn inner() void {}\nfn helper() void {\n    inner();\n}\ntest "t" {\n    helper();\n}\n', {"inner", "helper"}),
+            # A helper that calls itself is still the test's.
+            ('fn walk(n: u8) void {\n    if (n > 0) walk(n - 1);\n}\ntest "t" {\n    walk(2);\n}\n', {"walk"}),
+            # Production code uses it, so it and what it alone reaches are not.
+            ('fn inner() void {}\nfn helper() void {\n    inner();\n}\nfn run() void {\n    helper();\n}\ntest "t" {\n    helper();\n}\n', set()),
+            # Code outside the file can reach it.
+            ('pub fn helper() void {}\ntest "t" {\n    helper();\n}\n', set()),
+            ('export fn helper() void {}\ntest "t" {\n    helper();\n}\n', set()),
+            # Nothing uses it.
+            ('fn helper() void {}\ntest "t" {}\n', set()),
+            # Two declarations that use only each other.
+            ('fn ping() void {\n    pong();\n}\nfn pong() void {\n    ping();\n}\ntest "t" {}\n', set()),
+            # Two tests use it, or only the second test does.
+            ('fn helper() void {}\ntest "a" {\n    helper();\n}\ntest "b" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\ntest "a" {}\ntest "b" {\n    helper();\n}\n', {"helper"}),
+            # A comment or a string that names it is no use: one in production
+            # code leaves it the tests', and one in a test does not make it theirs.
+            ('fn helper() void {}\nfn run() void {\n    // helper();\n}\ntest "t" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\nfn run() void {\n    _ = "helper";\n}\ntest "t" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\ntest "t" {\n    // helper();\n}\n', set()),
+            ('fn helper() void {}\ntest "t" {\n    _ = "helper";\n}\n', set()),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(expected, test_only_declarations(zig_facts.read_text(source)))
+
+    def test_each_function_a_door_scan_allows_is_in_its_file(self) -> None:
+        # The deep reviews of #5398 and #5442: a listed function that is gone,
+        # renamed, or no longer does what the rule guards leaves an entry that
+        # lets a later function of that name pass. So each entry must still
+        # allow something the rule finds in its file: the rule, with only that
+        # entry left out, finds code there. An empty name allows the file's
+        # code that no function holds.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if not isinstance(rule, check_boundaries.DoorScan) or not rule.allowed_in:
+                    continue
+                read = zig_facts.read(ROOT, sorted({path for path, _ in rule.allowed_in}), calls=True)
+                for index, (path, function) in enumerate(rule.allowed_in):
+                    with self.subTest(name, path=path, function=function):
+                        self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
+                        if function:
+                            functions = read[path].functions or ()
+                            self.assertIn(function, {named for _first, _last, named in functions}, f"{path} has no function {function}")
+                        unlisted = dataclasses.replace(rule, sources=(path,), allowed_in=tuple(entry for at, entry in enumerate(rule.allowed_in) if at != index))
+                        self.assertTrue(check_boundaries.door_scan(tree, unlisted), f"{path}: the rule finds nothing that the entry for {function or 'code outside its functions'} allows")
+                        checked += 1
+        self.assertGreater(checked, 100)
+
+    def test_each_function_the_process_door_excepts_still_starts_a_process(self) -> None:
+        # The deep review of #5442: an exception whose function is gone or no
+        # longer starts a process lets a later start in a function of that
+        # name pass, so each one must still allow a start the rule finds. Each
+        # check leaves out only its own entry, so a second copy of an entry
+        # fails it, as an entry that nothing needs does.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if not isinstance(rule, check_boundaries.StartDoor) or not rule.exceptions:
+                    continue
+                for index, (path, function, _reason) in enumerate(rule.exceptions):
+                    with self.subTest(name, path=path, function=function):
+                        self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
+                        unlisted = dataclasses.replace(rule, sources=(path,), exceptions=tuple(entry for at, entry in enumerate(rule.exceptions) if at != index))
+                        self.assertTrue(check_boundaries.start_door(tree, unlisted), f"{path}: {function} starts no process the rule finds")
+                        checked += 1
+        self.assertGreater(checked, 0)
+
+    def test_each_place_a_rule_allows_still_holds_what_the_rule_finds(self) -> None:
+        # From #5480's ship gate (FXC-3783): an `allowed` file or folder, or an
+        # import path or module name a rule allows, that holds nothing its rule
+        # finds lets later code there pass. Each must be listed once, be inside
+        # the rule's sources, and hold something the rule finds with only that
+        # entry left out, but the doors below, which a rule allows on purpose
+        # because they are the code it protects. `std` is every file's own and
+        # is not checked.
+        doors = {
+            # GatewayRouting's own file: the rule makes it the one place that
+            # sets a request's routing.
+            ("gateway-routing", "Scan", "src/core/config/model_capabilities.zig"),
+            # The session store below Session.writeHeld: its log writer
+            # appends the lines that writeHeld lets through.
+            ("session-log-writer", "DoorScan", "src/core/session_manager"),
+            # The field's owner, as in the same rule's Scan of the field.
+            ("turn-settings", "FieldSwitchScan", "src/core/agent/worker_runtime.zig"),
+            # The mod store's three files may import each other.
+            ("mods-store", "OwnImports", "src/core/mods/store.zig"),
+        }
+        run = {
+            check_boundaries.Scan: check_boundaries.scan,
+            check_boundaries.DoorScan: check_boundaries.door_scan,
+            check_boundaries.FieldSwitchScan: check_boundaries.field_switch_scan,
+            check_boundaries.StartDoor: check_boundaries.start_door,
+        }
+        tree = check_boundaries.Tree(ROOT)
+        idle = set()
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                kind = type(rule).__name__
+                if type(rule) in run:
+                    self.assertEqual(len(set(rule.allowed)), len(rule.allowed), f"{name}: {kind} lists an allowed place twice")
+                    for index, place in enumerate(rule.allowed):
+                        self.assertTrue(in_sources(place, rule.sources), f"{name}: {kind} allows {place}, which is outside the rule's sources")
+                        rest = tuple(entry for at, entry in enumerate(rule.allowed) if at != index)
+                        sources = (place,) if place.endswith(".zig") else place
+                        if not run[type(rule)](tree, dataclasses.replace(rule, sources=sources, allowed=rest)):
+                            idle.add((name, kind, place))
+                        checked += 1
+                elif isinstance(rule, check_boundaries.OwnImports):
+                    self.assertEqual(len(set(rule.paths)), len(rule.paths), f"{name}: {kind} lists an import path twice")
+                    for index, path in enumerate(rule.paths):
+                        rest = tuple(entry for at, entry in enumerate(rule.paths) if at != index)
+                        if not check_boundaries.own_imports(tree, dataclasses.replace(rule, paths=rest)):
+                            idle.add((name, kind, path))
+                        checked += 1
+                    for module in sorted(rule.names - {"std"}):
+                        if not check_boundaries.own_imports(tree, dataclasses.replace(rule, names=rule.names - {module})):
+                            idle.add((name, kind, module))
+                        checked += 1
+        self.assertGreater(checked, 20)
+        # A door that holds code the rule finds no longer needs its place here.
+        self.assertEqual(doors, idle)
+
+    def test_each_front_door_is_imported_from_outside_its_module(self) -> None:
+        # From #5512's ship gate (FXC-3808): a front door that no file outside
+        # its module imports is stale, as an allowed place that holds nothing
+        # its rule finds is: the module moved or lost its callers, and its rule
+        # guards a door that nothing uses. Imports are read as the front-door
+        # rule reads them, as written and as the file they really are, and the
+        # test roots, which import every file with tests, do not count.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if isinstance(rule, check_boundaries.FrontDoor):
+                    module, door = rule.folder, f"{rule.folder}/{rule.door}"
+                elif isinstance(rule, check_boundaries.NameFrontDoor):
+                    module, door = rule.module, rule.module
+                else:
+                    continue
+                sources = tree.files(".", f":(exclude){module}", f":(exclude){check_boundaries.UNIT_TEST_LIST}", f":(exclude){check_boundaries.FUZZ_ROOT}")
+                tree.load(sources)
+                with self.subTest(name, door=door):
+                    imported = any(door in found.paths() for source in sources for found in tree.imports(source))
+                    self.assertTrue(imported, f"{name}: no file outside the module imports its front door {door}")
+                checked += 1
+        self.assertGreater(checked, 10)
 
     def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
         repo = Repo(self)
@@ -1994,6 +2335,53 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertEqual(code, result.returncode, result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_the_rule_needs_the_constant_it_names(self) -> None:
+        # The #5542 deep review: a renamed constant left the rule nothing to
+        # match, and it passed.
+        # The #5561 deep review: a function of that name, or the constant
+        # with another text, passed too.
+        for text in (
+            'pub const name = "toolbox";\n',
+            'const tool_name = "toolbox";\n',
+            'test "tool_name" {}\n',
+            'pub fn tool_name() []const u8 {\n    return "toolbox";\n}\n',
+            'export fn tool_name() void {}\n',
+            'pub const tool_name = "other";\n',
+            'pub var tool_name = "toolbox";\n',
+            # The #5671 deep review: a line match read the text in a comment
+            # or in the type, not the value Zig gives the constant.
+            'pub const tool_name: // = "toolbox";\n[]const u8 = "other";\n',
+            'pub const tool_name: struct {\n    const x = "toolbox";\n} = .{};\n',
+            'export const tool_name = "toolbox";\n',
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b'src/core/tooling/toolbox.zig does not declare pub const tool_name = "toolbox" that a boundary rule names', result.stderr)
+
+    def test_the_rule_takes_the_constant_with_a_type_or_over_lines(self) -> None:
+        for text in (
+            'pub const tool_name: []const u8 = "toolbox";\n',
+            'pub const tool_name =\n    "toolbox";\n',
+            # The #5671 deep review: Zig gives each of these the value
+            # "toolbox", and a line match refused them.
+            'pub const built = true; pub const tool_name = "toolbox";\n',
+            'pub const tool_name = // comment\n    "toolbox";\n',
+            'pub const tool_name: []const u8 = "toolbox" // comment\n;\n',
+            'pub const @"tool_name" = "toolbox";\n',
+            'pub const tool_name =\n    \\\\toolbox\n;\n',
+            'pub const tool_name = "\\x74oolbox";\n',
+            'pub const tool_name: if (@sizeOf(u8) == 1) []const u8 else void = "toolbox";\n',
+            'const name = "toolbox";\npub const tool_name = name;\n',
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_the_rule_needs_toolbox_zig(self) -> None:
         repo = Repo(self)
         (repo.path / "src" / "core" / "tooling" / "toolbox.zig").unlink()
@@ -2054,6 +2442,313 @@ class SameLineTestTests(unittest.TestCase):
         for line in (1, 2, 3):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"new.zig:4:", result.stderr)
+
+
+WORKER_RUNTIME = "fn fastMode(self: *W) bool {\n    return self.agent_turn_settings.fast_mode;\n}\n"
+
+
+def lines_of(text: str, needle: str) -> list[int]:
+    return [n for n, line in enumerate(text.splitlines(), 1) if needle in line]
+
+
+class ConstantWalkTests(unittest.TestCase):
+    """The constants and ++ an @field argument names, which form a graph
+    (#5169's review): each branch is read however many constants the ones
+    before it name, a cycle ends, a ++ shared by many constants is read
+    once, and a file whose joins grow too large is an error, not a miss."""
+
+    def test_a_later_branch_is_read_after_many_or_cyclic_constants(self) -> None:
+        text = (
+            'const target = "agent_turn_settings";\n'
+            "const loop = loop;\n"
+            + "".join(f'const c{i} = "x";\n' for i in range(65))
+            + 'const k0 = "x";\n'
+            + "".join(f"const k{i} = k{i - 1};\n" for i in range(1, 65))
+            + "fn f(w: anytype, c: bool) void {\n"
+            + "    _ = @field(w, " + " else ".join(f"if (c) c{i}" for i in range(65)) + " else target); // if chain\n"
+            + "    _ = @field(w, " + " orelse ".join(f"c{i}" for i in range(65)) + " orelse target); // orelse chain\n"
+            + "    _ = @field(w, if (c) k64 else target); // deep constant\n"
+            + "    _ = @field(w, if (c) loop else target); // cyclic constant\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in lines_of(text, "@field"):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
+    def test_the_session_store_rule_reads_a_branch_after_a_cyclic_constant(self) -> None:
+        text = 'const loop = loop;\nconst target = "v2";\nfn f(s: anytype, c: bool) void {\n    _ = @field(s, if (c) loop else target);\n}\n'
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": text,
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        result = repo.check("session-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/acp/new.zig:4: ", result.stderr)
+
+    def test_a_cycle_through_a_join_ends_and_keeps_its_other_names(self) -> None:
+        text = (
+            'const a = (if (c) "" else a) ++ (if (c) "" else a);\n'
+            'const b = (if (c) "agent_turn_settings" else b) ++ "";\n'
+            "// Each pass makes its names longer, until max_name_bytes.\n"
+            'const g = (if (c) "agent_turn_settings" else g) ++ (if (c) "" else g);\n'
+            "fn f(w: anytype) void {\n"
+            '    _ = @field(w, a ++ "agent_turn_settings");\n'
+            "    _ = @field(w, b);\n"
+            "    _ = @field(w, g);\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (6, 7, 8):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
+    def test_the_joins_of_a_cycle_give_the_same_names_whichever_is_read_first(self) -> None:
+        joins = (
+            "const flag = true;\n"
+            'const n = (if (flag) "agent_turn_settings" else t) ++ "";\n'
+            'const t = (if (flag) n else "q") ++ "";\n'
+        )
+        files = {
+            f"src/core/session/{first}_first.zig": joins
+            + "fn f(w: anytype) void {\n"
+            + f"    _ = @field(w, {first});\n"
+            + f"    _ = @field(w, {second});\n"
+            + "}\n"
+            for first, second in (("n", "t"), ("t", "n"))
+        }
+        # A decoy that reads n inside another join, first.
+        files["src/core/session/decoy_first.zig"] = (
+            joins + 'fn f(w: anytype) void {\n    _ = @field(w, n ++ "z");\n    _ = @field(w, t);\n}\n'
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, **files})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for path in files:
+            for line in (5, 6) if "decoy" not in path else (6,):
+                self.assertIn(f"{path}:{line}: ".encode(), result.stderr)
+
+    def test_a_wide_join_graph_is_read_once_for_each_join(self) -> None:
+        # d64 names d63 twice, d63 names d62 twice, and so on: 2**64 paths.
+        text = (
+            'const d0 = "";\n'
+            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 65))
+            + "fn f(w: anytype) void {\n"
+            + '    _ = @field(w, d64 ++ "agent_turn_settings");\n'
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(f"src/core/session/speed.zig:{lines_of(text, '@field')[0]}: ".encode(), result.stderr)
+
+    def test_a_long_plain_join_is_read_without_an_error(self) -> None:
+        # Its one name grows past max_name_bytes, which no field reaches.
+        text = (
+            "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, " + " ++ ".join(['"a"'] * 6000) + ");\n"
+            + '    _ = @field(w, "agent_turn_settings");\n'
+            + "}\n"
+            # 256 names of 600 bytes joined to each other: 65536 names too long
+            # to keep, each of which costs one byte of the budget.
+            + "const half = "
+            + " ++ ".join([f'(if (c) "{"a" * 75}" else "{"b" * 75}")'] * 8)
+            + ";\n"
+            + "fn g(w: anytype) void {\n    _ = @field(w, half ++ half);\n}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:3: ", result.stderr)
+
+    def test_a_file_whose_joins_build_too_much_is_an_error(self) -> None:
+        # Eight two-way parts give 256 names, and each "a" after them makes
+        # all 256 one byte longer, so each step builds more than the last.
+        text = (
+            "const c = true;\n"
+            "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 8 + ['"a"'] * 1000) + ");\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig: its @field names join to more than 16777216 bytes", result.stderr)
+
+def decoys(count: int, last: str) -> str:
+    """An `if` chain of `count` other names, then `last` in its final else."""
+    return " else ".join(f'if (flag) "d{i}"' for i in range(count)) + f" else {last}"
+
+
+class CappedJoinTests(unittest.TestCase):
+    """A ++ that could give more names than zig_facts keeps fails the check
+    (vercel-labs/fx/85, RULES.md R4.2): the names past the cap could hold the
+    one a rule looks for, so a capped result never reads as whole."""
+
+    def cyclic_decoys(self, name: str) -> str:
+        # n fills with 256 decoys before t, later in the file, gives the name:
+        # flag picks t, so Zig reads no cycle.
+        return (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "{name}" else n) ++ "";\n'
+        )
+
+    def assert_capped(self, result: subprocess.CompletedProcess[bytes], path: str) -> None:
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertIn(f"{path}: a ++ in its @field names can give more than 256 names".encode(), result.stderr)
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_turn_settings_check(self) -> None:
+        text = self.cyclic_decoys("agent_turn_settings") + "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_session_store_check(self) -> None:
+        text = self.cyclic_decoys("v2") + "fn f(s: anytype) void {\n    _ = @field(s, n);\n}\n"
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": text,
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        self.assert_capped(repo.check("session-store"), "src/acp/new.zig")
+
+    def test_a_full_cycle_member_is_read_again_when_a_later_one_gives_a_name(self) -> None:
+        # t gives only the field name: its way back to n joins n's names to
+        # one too long to keep. So n, full after the first pass, must be
+        # read again, and it then has 257 names.
+        text = (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "agent_turn_settings" else (n ++ "{"x" * 1100}")) ++ "";\n'
+            "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_join_with_more_names_than_the_cap_fails_the_check(self) -> None:
+        text = (
+            "const flag = true;\n"
+            + "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, (" + decoys(300, '"agent_turn_settings"') + ') ++ "");\n'
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_every_field_name_a_rule_looks_for_is_shorter_than_a_dropped_join(self) -> None:
+        # zig_facts drops a joined name longer than max_name_bytes, which is
+        # safe only while no rule looks for a name that long.
+        source = zig_text.read(ROOT / "scripts" / "zig_facts.zig")
+        limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
+        names = [
+            name
+            for rules in check_boundaries.RULES.values()
+            for rule in rules
+            if isinstance(rule, check_boundaries.FieldSwitchScan)
+            for name in rule.fields
+        ]
+        self.assertTrue(names)
+        for name in names:
+            self.assertLess(len(name.encode()), limit, name)
+
+
+class ResolveWalkTests(unittest.TestCase):
+    """zig_facts reads a name through the constants in scope in a loop, each
+    node once (#5169's review, follow-up 1): a chain of any length is read
+    whole, `comptime` is read through, and a name that names itself ends."""
+
+    def test_a_process_start_through_many_constants_or_comptime_is_found(self) -> None:
+        text = (
+            'const std = comptime @import("std");\n'
+            "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 70))
+            + "const loop = loop.spawn;\n"
+            + "fn start(io: std.Io) !void {\n"
+            + '    _ = try p69.spawn(io, .{ .argv = &.{"x"} });\n'
+            + '    _ = try std.process.run(gpa, io, .{ .argv = &.{"x"} });\n'
+            + "    _ = try loop(io);\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/run.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        result = repo.check("process-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        first = text.splitlines().index("fn start(io: std.Io) !void {") + 2
+        self.assertIn(f'src/tools/run.zig:{first}: _ = try p69.spawn(io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertIn(f'src/tools/run.zig:{first + 1}: _ = try std.process.run(gpa, io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
+
+
+class QuotedNameTests(unittest.TestCase):
+    """zig_facts reads a quoted name as the name it spells, as Zig does, so a
+    constant declared one way and named the other is the same constant."""
+
+    def test_a_quoted_constant_named_plain_and_a_plain_one_named_quoted_are_found(self) -> None:
+        text = (
+            'const @"quoted_alias" = "agent_turn_settings";\n'
+            'const plain_alias = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, quoted_alias);\n"
+            '    _ = @field(w, @"plain_alias");\n'
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (4, 5):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
+
+class DestructureTests(unittest.TestCase):
+    """zig_facts reads a destructured value through `comptime`, as it reads
+    a constant's (#5518's review): `const a, const b = comptime .{ x, y };`
+    binds a to x and b to y."""
+
+    def test_a_field_name_and_a_process_start_through_a_comptime_destructure_are_found(self) -> None:
+        text = (
+            'const std = @import("std");\n'
+            "fn f(w: anytype, io: std.Io) !void {\n"
+            '    const p, const k = comptime .{ std.process, "agent_turn_settings" };\n'
+            "    _ = @field(w, k);\n"
+            '    _ = try p.spawn(io, .{ .argv = &.{"x"} });\n'
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": WORKER_RUNTIME,
+                "src/core/session/speed.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        fields = repo.check("turn-settings")
+        self.assertEqual(1, fields.returncode, fields.stderr)
+        self.assertIn(b"src/core/session/speed.zig:4: ", fields.stderr)
+        starts = repo.check("process-door")
+        self.assertEqual(1, starts.returncode, starts.stderr)
+        self.assertIn(b'src/core/session/speed.zig:5: _ = try p.spawn(io, .{ .argv = &.{"x"} });', starts.stderr)
 
 
 if __name__ == "__main__":

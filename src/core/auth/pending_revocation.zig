@@ -22,13 +22,14 @@
 //! retry them.
 //!
 //! Codex and Grok keep theirs in a private file in the profile folder, next to
-//! their logins. The fx login keeps its in the macOS Keychain when its login is
-//! there, and MCP logins keep theirs where their credential store is
-//! (`mcpPlace`), each with a marker file that holds no token, so that a start
-//! with nothing kept reads no Keychain item; otherwise in a private profile
-//! file. Each source's record changes only under its own lock file, which is
-//! held for one read and one write but never across a request to the
-//! provider.
+//! their logins. The fx login, Google, and MCP logins keep theirs in the macOS
+//! Keychain when their login's store is there (`Place.of`, `mcpPlace`), each
+//! with a marker file that holds no token, so that a start with nothing kept
+//! reads no Keychain item; otherwise in a private profile file. On a Keychain
+//! install, an existing plaintext record merges into the Keychain and is removed
+//! only after the Keychain write is verified. Each source's record changes only
+//! under its own lock file, which is held for one read and one write but never
+//! across a request to the provider.
 //!
 //! The fx that sends a sign-out leases it for as long as that can take, so
 //! another fx's retry at the same time does not send it again. A sender whose
@@ -47,6 +48,7 @@ const leased_lock = @import("../shared/leased_lock.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const oauth = @import("oauth.zig");
+const google_session = @import("google_session.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
@@ -66,7 +68,7 @@ pub const Source = enum {
         return switch (self) {
             .codex => .{ .record = "chatgpt-revocations.json", .lock = "chatgpt-revocations.lock", .label = "Codex kept sign-outs" },
             .grok => .{ .record = "grok-revocations.json", .lock = "grok-revocations.lock", .label = "Grok kept sign-outs" },
-            .google => .{ .record = "google-revocations.json", .lock = "google-revocations.lock", .label = "Google kept sign-outs" },
+            .google => .{ .record = "google-revocations.json", .lock = "google-revocations.lock", .label = "Google kept sign-outs", .keychain_marker = "google-revocations.keychain" },
             .fx_login => .{ .record = "auth-revocations.json", .lock = "auth-revocations.lock", .label = "fx login kept sign-outs", .keychain_marker = "auth-revocations.keychain" },
             .mcp => .{ .record = "mcp-revocations.json", .lock = "mcp-revocations.lock", .label = "MCP kept sign-outs", .keychain_marker = "mcp-revocations.keychain" },
         };
@@ -490,6 +492,28 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
     _ = try native_keychain.deleteOAuthPendingRevocations(alloc);
 }
 
+/// Google logins' record, in its own Keychain item.
+const google_keychain_backend: KeychainBackend = .{
+    .load_fn = googleKeychainLoad,
+    .store_fn = googleKeychainStore,
+    .delete_fn = googleKeychainDelete,
+};
+
+fn googleKeychainLoad(_: ?*anyopaque, alloc: Allocator) anyerror!?[]u8 {
+    return native_keychain.loadGooglePendingRevocations(alloc) catch |err| switch (err) {
+        error.KeychainItemNotFound => null,
+        else => err,
+    };
+}
+
+fn googleKeychainStore(_: ?*anyopaque, value: []const u8) anyerror!void {
+    return native_keychain.storeGooglePendingRevocations(value);
+}
+
+fn googleKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
+    _ = try native_keychain.deleteGooglePendingRevocations(alloc);
+}
+
 /// MCP logins' record, in its own Keychain item.
 const mcp_keychain_backend: KeychainBackend = .{
     .load_fn = mcpKeychainLoad,
@@ -529,14 +553,38 @@ pub const Place = struct {
     parent: ?std.Io.Dir = null,
 
     pub fn selectUsesKeychain(source: Source, os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-        return source == .fx_login and native_keychain.mayUseKeychainFor(os_tag, disable_switch);
+        return switch (source) {
+            .fx_login => oauth_session.selectStoresInKeychain(os_tag, disable_switch),
+            .google => google_session.selectStoresInKeychain(os_tag, disable_switch),
+            .codex, .grok, .mcp => false,
+        };
+    }
+
+    fn keychainBackendFor(source: Source) ?KeychainBackend {
+        return switch (source) {
+            .fx_login => native_keychain_backend,
+            .google => google_keychain_backend,
+            .mcp => mcp_keychain_backend,
+            .codex, .grok => null,
+        };
+    }
+
+    /// Resolves a source's store location from whether its login's store uses
+    /// the Keychain.
+    pub fn ofWithLoginInKeychain(source: Source, login_in_keychain: bool) Place {
+        if (!login_in_keychain) return .{ .source = source };
+        return .{ .source = source, .keychain = keychainBackendFor(source) };
     }
 
     pub fn of(source: Source) Place {
         // libfx hosts keep logins themselves; the Keychain code is macOS-only.
         if (comptime host_target.is_wasm) return .{ .source = source };
-        const in_keychain = source == .fx_login and oauth_session.storesInKeychain();
-        return .{ .source = source, .keychain = if (in_keychain) native_keychain_backend else null };
+        const login_in_keychain = switch (source) {
+            .fx_login => oauth_session.storesInKeychain(),
+            .google => google_session.storesInKeychain(),
+            .codex, .grok, .mcp => false,
+        };
+        return ofWithLoginInKeychain(source, login_in_keychain);
     }
 
     /// The profile folder, or null when there is none and `open` is `.existing`.
@@ -566,12 +614,72 @@ pub const Place = struct {
         var fx_dir = (try self.openProfile(.existing)) orelse return false;
         defer fx_dir.close();
         const files = self.source.files();
-        const name = if (self.keychain != null) files.keychain_marker else files.record;
-        var current = (try session_presence.openCurrent(fx_dir.dir, name)) orelse return false;
-        current.file.close(io_mod.getIo());
-        return true;
+        if (self.keychain != null and try fileExistsInDir(fx_dir.dir, files.keychain_marker)) {
+            return true;
+        }
+        return fileExistsInDir(fx_dir.dir, files.record);
     }
 };
+
+fn fileExistsInDir(dir: std.Io.Dir, name: []const u8) !bool {
+    if (name.len == 0) return false;
+    var current = (try session_presence.openCurrent(dir, name)) orelse return false;
+    current.file.close(io_mod.getIo());
+    return true;
+}
+
+/// Merges an unmigrated plaintext file record into the Keychain list, preserving
+/// oldest-first order by `saved_at_ms` without duplicating entries already in
+/// the Keychain. Consumes `legacy`.
+fn mergeLegacyIntoKeychain(alloc: Allocator, source: Source, keychain: *List, legacy: *List) !void {
+    const dropped = @max(keychain.dropped, legacy.dropped);
+    var telling = keychain.telling;
+    if (telling == null) {
+        if (legacy.telling) |held| {
+            if (held.count <= dropped) telling = held;
+        }
+    }
+    var merged: List = .{
+        .dropped = dropped,
+        .telling = telling,
+    };
+    errdefer merged.deinit(alloc);
+
+    var ki: usize = 0;
+    var li: usize = 0;
+    while (ki < keychain.entries.items.len or li < legacy.entries.items.len) {
+        if (li < legacy.entries.items.len and keychain.find(legacy.entries.items[li].refresh_token) != null) {
+            li += 1;
+            continue;
+        }
+        const take_keychain = if (ki >= keychain.entries.items.len)
+            false
+        else if (li >= legacy.entries.items.len)
+            true
+        else
+            keychain.entries.items[ki].saved_at_ms <= legacy.entries.items[li].saved_at_ms;
+
+        const entry = if (take_keychain) blk: {
+            const item = keychain.entries.items[ki];
+            ki += 1;
+            break :blk item;
+        } else blk: {
+            const item = legacy.entries.items[li];
+            li += 1;
+            break :blk item;
+        };
+        if (merged.find(entry.refresh_token) != null) continue;
+        var copy = try entry.clone(alloc);
+        errdefer copy.deinit(alloc);
+        try merged.entries.append(alloc, copy);
+    }
+    while (merged.entries.items.len > max_entries) {
+        debug_trace.logf("auth", "kept sign-out dropped reason=limit source={t} limit={d}", .{ source, max_entries });
+        merged.dropOldest(alloc);
+    }
+    keychain.deinit(alloc);
+    keychain.* = merged;
+}
 
 /// A source's record, read and written under its lock.
 const Mutation = struct {
@@ -582,6 +690,10 @@ const Mutation = struct {
     stamp_ms: i64,
     /// Set by `load` when it dropped a record it could not read.
     dropped_unreadable: bool = false,
+    /// Set by `load` when a plaintext record exists on disk while this source
+    /// uses the Keychain, so `save` verifies the Keychain write and removes the
+    /// plaintext file afterward.
+    legacy_file_present: bool = false,
 
     fn begin(place: Place, open: Open) !?Mutation {
         var fx_dir = (try place.openProfile(open)) orelse return null;
@@ -607,8 +719,22 @@ const Mutation = struct {
     /// dropped sign-out; a record that cannot be read now returns the error,
     /// so nothing overwrites it.
     fn load(self: *Mutation, alloc: Allocator) !List {
-        const bytes = (self.readRecord(alloc) catch |err| switch (err) {
-            error.InsecureKeptSignOuts, error.StreamTooLong => return self.dropUnreadable(err),
+        if (self.place.keychain) |keychain| {
+            var list = try self.loadKeychainList(alloc, keychain);
+            errdefer list.deinit(alloc);
+            var legacy = (try self.loadLegacyFileList(alloc)) orelse return list;
+            defer legacy.deinit(alloc);
+            self.legacy_file_present = true;
+            try mergeLegacyIntoKeychain(alloc, self.place.source, &list, &legacy);
+            return list;
+        }
+        return (try self.loadFileList(alloc)) orelse .{};
+    }
+
+    fn loadKeychainList(self: *Mutation, alloc: Allocator, keychain: KeychainBackend) !List {
+        self.restamp();
+        const bytes = (keychain.load_fn(keychain.context, alloc) catch |err| switch (err) {
+            error.StreamTooLong => return self.dropUnreadable(err),
             else => return err,
         }) orelse return .{};
         defer secret.zeroAndFree(alloc, bytes);
@@ -618,17 +744,29 @@ const Mutation = struct {
         };
     }
 
+    fn loadLegacyFileList(self: *Mutation, alloc: Allocator) !?List {
+        const bytes = (self.readFileRecord(alloc) catch |err| switch (err) {
+            error.InsecureKeptSignOuts, error.StreamTooLong => return self.dropUnreadable(err),
+            else => return err,
+        }) orelse return null;
+        defer secret.zeroAndFree(alloc, bytes);
+        return parse(alloc, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return self.dropUnreadable(err),
+        };
+    }
+
+    fn loadFileList(self: *Mutation, alloc: Allocator) !?List {
+        return self.loadLegacyFileList(alloc);
+    }
+
     fn dropUnreadable(self: *Mutation, err: anyerror) List {
         debug_trace.logf("auth", "kept sign-outs dropped reason=unreadable source={t} err={s}", .{ self.place.source, @errorName(err) });
         self.dropped_unreadable = true;
         return .{ .dropped = 1 };
     }
 
-    fn readRecord(self: *Mutation, alloc: Allocator) !?[]u8 {
-        if (self.place.keychain) |keychain| {
-            self.restamp();
-            return keychain.load_fn(keychain.context, alloc);
-        }
+    fn readFileRecord(self: *Mutation, alloc: Allocator) !?[]u8 {
         var current = (try session_presence.openCurrent(self.fx_dir.dir, self.place.source.files().record)) orelse return null;
         defer current.file.close(io_mod.getIo());
         const stat = current.stat;
@@ -637,6 +775,13 @@ const Mutation = struct {
         // comes straight from `alloc`.
         var wiping: secret.Wiping = .init(alloc);
         return try io_mod.readFileToEnd(wiping.allocator(), &current.file, max_record_bytes + 1);
+    }
+
+    fn verifyKeychainWrite(self: *Mutation, alloc: Allocator, keychain: KeychainBackend, expected: []const u8) !void {
+        self.restamp();
+        const persisted = (try keychain.load_fn(keychain.context, alloc)) orelse return error.KeptSignOutsKeychainWriteMismatch;
+        defer secret.zeroAndFree(alloc, persisted);
+        if (!std.mem.eql(u8, expected, persisted)) return error.KeptSignOutsKeychainWriteMismatch;
     }
 
     /// Writes `list`, or removes the record when it keeps nothing and has no
@@ -648,7 +793,14 @@ const Mutation = struct {
         if (self.place.keychain) |keychain| {
             self.restamp();
             try keychain.store_fn(keychain.context, text);
+            if (self.legacy_file_present) {
+                try self.verifyKeychainWrite(alloc, keychain, text);
+            }
             try io_mod.durableReplaceVerified(alloc, &self.fx_dir, self.place.source.files().keychain_marker, "1\n");
+            if (self.legacy_file_present) {
+                try self.deleteFile(self.place.source.files().record);
+                self.legacy_file_present = false;
+            }
             return;
         }
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, self.place.source.files().record, text);
@@ -658,7 +810,12 @@ const Mutation = struct {
         if (self.place.keychain) |keychain| {
             self.restamp();
             try keychain.delete_fn(keychain.context, alloc);
-            return self.deleteFile(self.place.source.files().keychain_marker);
+            try self.deleteFile(self.place.source.files().keychain_marker);
+            if (self.legacy_file_present) {
+                try self.deleteFile(self.place.source.files().record);
+                self.legacy_file_present = false;
+            }
+            return;
         }
         try self.deleteFile(self.place.source.files().record);
     }
@@ -797,7 +954,7 @@ fn endDroppedAt(alloc: Allocator, place: Place, lease: Lease, end: DroppedEnd) !
     defer mutation.deinit();
     var list = try mutation.load(alloc);
     defer list.deinit(alloc);
-    if (!list.endTelling(lease, end) and !mutation.dropped_unreadable) return;
+    if (!list.endTelling(lease, end) and !mutation.dropped_unreadable and !mutation.legacy_file_present) return;
     try mutation.save(alloc, &list);
 }
 
@@ -806,7 +963,7 @@ fn forgetAt(alloc: Allocator, place: Place, refresh_token: []const u8) !void {
     defer mutation.deinit();
     var list = try mutation.load(alloc);
     defer list.deinit(alloc);
-    if (!list.remove(alloc, refresh_token) and !mutation.dropped_unreadable) return;
+    if (!list.remove(alloc, refresh_token) and !mutation.dropped_unreadable and !mutation.legacy_file_present) return;
     try mutation.save(alloc, &list);
 }
 
@@ -909,7 +1066,7 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
         // The dropped count stays in the record, held for this retry, so an
         // fx that dies before its caller tells it leaves it for the next one.
         claimed.dropped = list.claimDropped(alloc, lease, now_ms);
-        if (changed or claimed.dropped != 0) try mutation.save(alloc, &list);
+        if (changed or claimed.dropped != 0 or mutation.legacy_file_present) try mutation.save(alloc, &list);
         break :blk claimed;
     };
     defer kept.deinit(alloc);
@@ -992,7 +1149,7 @@ fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, released: Releas
         entry.lease = null;
         changed = true;
     }
-    if (!changed and !mutation.dropped_unreadable) return;
+    if (!changed and !mutation.dropped_unreadable and !mutation.legacy_file_present) return;
     try mutation.save(alloc, &list);
 }
 
@@ -1695,6 +1852,244 @@ test "pending revocation backend selection uses profile file when FX_DISABLE_KEY
     try testing.expect(mcpPlace("/Users/example", true).keychain == null);
 }
 
+test "google kept sign-outs select Keychain on macOS with switch off and profile file with switch on" {
+    try testing.expect(Place.selectUsesKeychain(.google, .macos, null));
+    try testing.expect(Place.selectUsesKeychain(.google, .macos, "0"));
+    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "1"));
+    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "true"));
+    try testing.expect(!Place.selectUsesKeychain(.google, .linux, null));
+    try testing.expectEqualStrings("google-revocations.keychain", Source.google.files().keychain_marker);
+
+    const kc = Place.ofWithLoginInKeychain(.google, true);
+    try testing.expect(kc.keychain != null);
+    try testing.expectEqual(google_keychain_backend.load_fn, kc.keychain.?.load_fn);
+    try testing.expectEqual(google_keychain_backend.store_fn, kc.keychain.?.store_fn);
+    try testing.expectEqual(google_keychain_backend.delete_fn, kc.keychain.?.delete_fn);
+    try testing.expect(Place.ofWithLoginInKeychain(.google, false).keychain == null);
+    try testing.expect(Place.ofWithLoginInKeychain(.codex, true).keychain == null);
+    try testing.expect(Place.ofWithLoginInKeychain(.grok, true).keychain == null);
+}
+
+fn expectNoTokenInDir(dir: std.Io.Dir, needle: []const u8) !void {
+    var iter = dir.iterate();
+    while (try iter.next(io_mod.getIo())) |entry| {
+        if (entry.kind == .directory) {
+            var child = try dir.openDir(io_mod.getIo(), entry.name, .{ .iterate = true, .follow_symlinks = false });
+            defer child.close(io_mod.getIo());
+            try expectNoTokenInDir(child, needle);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+        const data = try dir.readFileAlloc(io_mod.getIo(), entry.name, testing.allocator, .limited(1024 * 1024));
+        defer testing.allocator.free(data);
+        try testing.expect(std.mem.find(u8, data, needle) == null);
+    }
+}
+
+test "google kept sign-outs migrate plaintext google-revocations.json into Keychain without losing entries" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const file_place = testPlace(&tmp, .google);
+    try keepAt(testing.allocator, file_place, .{ .refresh_token = "1//fxsentinel-k8-legacy-a" }, 10, null);
+    try keepAt(testing.allocator, file_place, .{ .refresh_token = "1//fxsentinel-k8-legacy-b" }, 20, null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+
+    var keychain: MemoryKeychain = .{};
+    defer keychain.deinit();
+    const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+    // A retry whose provider refuses still migrates the plaintext record into the Keychain.
+    var fake: FakeRevoker = .{ .refuse = &.{"1//fxsentinel-k8-legacy-a"} };
+    defer fake.deinit();
+    const outcome = try retryAt(testing.allocator, kc_place, 30, fake.revoker(), null);
+    try testing.expect(outcome.failed);
+    try testing.expectEqual(@as(usize, 0), outcome.revoked);
+    try testing.expect(keychain.value != null);
+    try testing.expect(std.mem.find(u8, keychain.value.?, "1//fxsentinel-k8-legacy-a") != null);
+    try testing.expect(std.mem.find(u8, keychain.value.?, "1//fxsentinel-k8-legacy-b") != null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+    // Leak sweep: no refresh token remains in any file under temp HOME after migration.
+    try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-legacy-");
+}
+
+test "google migration keeps every entry across crashes at each step and removes plaintext only after verified write" {
+    const legacy_a = "1//fxsentinel-k8-crash-a";
+    const legacy_b = "1//fxsentinel-k8-crash-b";
+    const kc_c = "1//fxsentinel-k8-crash-c";
+
+    // Step 1: Keychain write fails -> plaintext file stays intact, no marker written.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_b }, 20, null);
+
+        var keychain: MemoryKeychain = .{ .fail_store = true };
+        defer keychain.deinit();
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+        try testing.expectError(error.KeychainWriteFailed, keepAt(testing.allocator, kc_place, .{ .refresh_token = kc_c }, 30, null));
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+        try expectKept(file_place, &.{ legacy_a, legacy_b });
+    }
+
+    // Step 2: Keychain read-back verification mismatches -> plaintext stays intact, no marker written.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+
+        var keychain: MemoryKeychain = .{ .corrupt_readback = true };
+        defer keychain.deinit();
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+        try testing.expectError(error.KeptSignOutsKeychainWriteMismatch, keepAt(testing.allocator, kc_place, .{ .refresh_token = legacy_b }, 20, null));
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+        try expectKept(file_place, &.{legacy_a});
+    }
+
+    // Step 3: Kill after verified Keychain write and before marker write -> next run merges
+    // idempotently without losing entries or double-counting drops, writes marker, deletes plaintext.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeRecord(
+            &tmp,
+            "google-revocations.json",
+            "{\"version\":1,\"entries\":[{\"saved_at_ms\":10,\"refresh_token\":\"" ++ legacy_a ++ "\"},{\"saved_at_ms\":20,\"refresh_token\":\"" ++ legacy_b ++ "\"}],\"dropped\":2}\n",
+            0o600,
+        );
+        var keychain: MemoryKeychain = .{};
+        defer keychain.deinit();
+        // Simulate state right after verified Keychain store, before marker and before plaintext delete.
+        keychain.value = try testing.allocator.dupe(
+            u8,
+            "{\"version\":1,\"entries\":[{\"saved_at_ms\":10,\"refresh_token\":\"" ++ legacy_a ++ "\"},{\"saved_at_ms\":20,\"refresh_token\":\"" ++ legacy_b ++ "\"},{\"saved_at_ms\":30,\"refresh_token\":\"" ++ kc_c ++ "\"}],\"dropped\":2}\n",
+        );
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+        var fake: FakeRevoker = .{ .refuse = &.{legacy_a} };
+        defer fake.deinit();
+        const outcome = try retryAt(testing.allocator, kc_place, 40, fake.revoker(), null);
+        try testing.expect(outcome.failed);
+        try testing.expectEqual(@as(u32, 2), outcome.dropped);
+        try expectKept(kc_place, &.{ legacy_a, legacy_b, kc_c });
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+        try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-crash-");
+    }
+
+    // Step 4: Kill after marker write and before plaintext delete -> next run merges idempotently
+    // and deletes plaintext, keeping every entry in oldest-first order.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+        try writeRecord(&tmp, "google-revocations.keychain", "1\n", 0o600);
+
+        var keychain: MemoryKeychain = .{};
+        defer keychain.deinit();
+        keychain.value = try testing.allocator.dupe(
+            u8,
+            "{\"version\":1,\"entries\":[{\"saved_at_ms\":25,\"refresh_token\":\"" ++ kc_c ++ "\"}]}\n",
+        );
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+        var fake: FakeRevoker = .{ .refuse = &.{legacy_a} };
+        defer fake.deinit();
+        const outcome = try retryAt(testing.allocator, kc_place, 30, fake.revoker(), null);
+        try testing.expect(outcome.failed);
+        try expectKept(kc_place, &.{ legacy_a, kc_c });
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+        try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-crash-");
+    }
+
+    // Step 5: Legacy entries all expired on retry -> clear removes Keychain, marker, and plaintext.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+
+        var keychain: MemoryKeychain = .{};
+        defer keychain.deinit();
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+        var fake: FakeRevoker = .{};
+        defer fake.deinit();
+        const outcome = try retryAt(testing.allocator, kc_place, 10 + max_age_ms + 1, fake.revoker(), null);
+        try testing.expectEqual(@as(usize, 0), outcome.revoked);
+        try testing.expect(!outcome.failed);
+        try testing.expect(keychain.value == null);
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+        try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-crash-");
+    }
+}
+
+test "google kept sign-out on Keychain writes zero tokens to temp HOME and wipes migrated heap buffers" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const sentinel = "1//fxsentinel-k8-leak-sweep-secret";
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var keychain: MemoryKeychain = .{};
+    defer keychain.deinit();
+    const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+    // Fresh keep directly to Keychain: zero token bytes anywhere under temp HOME.
+    try keepAt(testing.allocator, kc_place, .{ .refresh_token = sentinel }, 100, null);
+    try testing.expect(keychain.value != null);
+    try testing.expect(std.mem.find(u8, keychain.value.?, sentinel) != null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+    try expectNoTokenInDir(tmp.dir, sentinel);
+
+    // Migrating a 1200-byte plaintext token wipes every heap buffer freed along the way.
+    var tmp_mig = testing.tmpDir(.{ .iterate = true });
+    defer tmp_mig.cleanup();
+    var long: [1200]u8 = @splat('g');
+    const mark = "GOOGLE_MIGRATE_MARK";
+    @memcpy(long[0..mark.len], mark);
+    try keepAt(testing.allocator, testPlace(&tmp_mig, .google), .{ .refresh_token = &long }, 10, null);
+
+    var kc_mig: MemoryKeychain = .{};
+    defer kc_mig.deinit();
+    const mig_place: Place = .{ .source = .google, .keychain = kc_mig.backend(), .parent = tmp_mig.dir };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = mark };
+    try keepAt(scan.allocator(), mig_place, .{ .refresh_token = "1//second-token" }, 20, null);
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp_mig, "google-revocations.json"));
+    try expectNoTokenInDir(tmp_mig.dir, mark);
+    try scan.expectWiped();
+}
+
+test "with FX_DISABLE_KEYCHAIN=1 google kept sign-outs stay in google-revocations.json" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const place = Place.of(.google);
+    try testing.expect(place.keychain == null);
+    try keepAt(alloc, place, .{ .refresh_token = "1//fxsentinel-k8-file-mode" }, 10, null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+    try expectKept(place, &.{"1//fxsentinel-k8-file-mode"});
+}
+
 test "a sign-out a live fx is sending is left to it until its lease ends" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1899,6 +2294,7 @@ const MemoryKeychain = struct {
     value: ?[]u8 = null,
     loads: usize = 0,
     fail_store: bool = false,
+    corrupt_readback: bool = false,
 
     fn backend(self: *MemoryKeychain) KeychainBackend {
         return .{ .context = self, .load_fn = load, .store_fn = store, .delete_fn = delete };
@@ -1912,6 +2308,7 @@ const MemoryKeychain = struct {
         const self: *MemoryKeychain = @ptrCast(@alignCast(context.?));
         self.loads += 1;
         const value = self.value orelse return null;
+        if (self.corrupt_readback and value.len > 1) return try alloc.dupe(u8, value[0 .. value.len - 1]);
         return try alloc.dupe(u8, value);
     }
 

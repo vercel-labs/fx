@@ -101,6 +101,10 @@ pub const FrameCommitInput = struct {
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: FrameTerminalTransition = .none,
     prepared_movement: ?*const PreparedTerminalMovement = null,
+    /// The frame keeps the background the terminal has, as the shadow records
+    /// it, instead of giving it the theme's: a read of the terminal's own
+    /// background waits to ask (`theme_monitor.Monitor.keepsTerminalBackground`).
+    keep_terminal_background: bool = false,
     sink: FrameSink,
     metrics: *Metrics,
 };
@@ -114,21 +118,10 @@ pub const FrameCut = struct {
     /// append, in the append's leading move and clear (no document byte, so
     /// none of its rows, but a band clear may have erased rows), inside its
     /// document, in the scroll that moves the view after it, or in the paint.
-    /// Every row the document wrote before the cut is whole, and so is every
-    /// row above `first_row_off_frame` once the paint began.
+    /// Every row the document wrote before the cut is whole.
     phase: enum { before_document_append, document_clear, document_append, after_document_append, paint },
-    /// The first row whose cells differ from the frame's, or one past the
-    /// last row.
-    first_row_off_frame: u16,
-    /// Whether every row of the plan's transcript band holds the cells it
-    /// held before the paint began: the paint changed none of them.
-    band_kept_by_paint: bool,
     /// The rows the terminal scrolled while it took the frame's bytes.
     scrolled_rows: u16,
-    /// Whether the band's top row holds the cells the row `scrolled_rows`
-    /// lower held when the frame began: the frame only moved it up. A row
-    /// with no row to compare with counts as written.
-    top_kept_by_frame: bool,
 };
 
 pub const TerminalMovementSegment = struct {
@@ -571,7 +564,7 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
         themeForeground() == input.previous.default_foreground and
-        themeBackground() == input.previous.default_background)
+        frameBackground(input) == input.previous.default_background)
     {
         debug_trace.logf(
             "frame_commit",
@@ -844,6 +837,12 @@ fn composeWireFrame(
     try wire_frame.writer.writeAll(movement.bytes[movement.sync_prefix_offset..]);
 
     if (!repaint_window.isEmpty()) {
+        // The link the terminal holds: the model's until the first band,
+        // which closes it, and none after that, since a band leaves no link
+        // open. Neither model takes the band bytes, so each band gets it
+        // from here, and a close goes out only while a link is open
+        // (FXC-3804).
+        var held_link = previous_for_diff.current_style.hyperlink_id;
         if (full_repaint) {
             var clear_baseline = try cloneAuthoritativeShadow(
                 input.surface.alloc,
@@ -862,19 +861,21 @@ fn composeWireFrame(
                     const clear_start = wire_frame.written().len;
                     try writeBandClears(&wire_frame.writer, row, row);
                     try clear_baseline.feed(wire_frame.written()[clear_start..]);
-                    try vt_emulator.Grid.diffBand(clear_baseline, target.*, row, row, &wire_frame.writer);
+                    try vt_emulator.Grid.diffBandHoldingLink(clear_baseline, target.*, row, row, held_link, &wire_frame.writer);
+                    held_link = 0;
                 }
             }
         } else {
             for (repaint_window.ranges()) |range| {
-                try vt_emulator.Grid.diffBand(previous_for_diff.*, target.*, range.top, range.bottom, &wire_frame.writer);
+                try vt_emulator.Grid.diffBandHoldingLink(previous_for_diff.*, target.*, range.top, range.bottom, held_link, &wire_frame.writer);
+                held_link = 0;
             }
         }
     }
 
     const foreground = themeForeground();
     try writeThemeForeground(&wire_frame.writer, foreground, colorAfterReset(movement.reset, foreground, input.previous.default_foreground));
-    const background = themeBackground();
+    const background = frameBackground(input);
     try writeThemeBackground(&wire_frame.writer, background, colorAfterReset(movement.reset, background, input.previous.default_background));
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
@@ -907,6 +908,13 @@ pub fn themeBackground() ?u24 {
     if (!vt_emulator.colors_enabled) return null;
     const rgb = shared_theme.current().background orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// The background a frame gives the terminal: the theme's, or the one the
+/// terminal has while the frame keeps it.
+fn frameBackground(input: FrameCommitInput) ?u24 {
+    if (input.keep_terminal_background) return input.previous.default_background;
+    return themeBackground();
 }
 
 /// Gives the terminal the theme's background when it differs from the one
@@ -1107,6 +1115,43 @@ test "a frame with a background theme sets the terminal's background, and a them
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
 }
 
+test "a frame that keeps the terminal's background draws its cells and sets no background" {
+    // A read of the terminal's own background waits to ask, so the frame
+    // leaves the terminal its color (`theme_monitor.Monitor.keepsTerminalBackground`).
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const holly = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{});
+    const osc11 = "\x1b]11;#0b3d0b\x1b\\";
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("holly");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+
+    shared_theme.activate(holly);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target, .keep_terminal_background = true })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "hi") != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11") == null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
+
+    // With no cell to change, a frame that still keeps it sends nothing.
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target, .keep_terminal_background = true });
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
+
+    // Once the read's query is out, a frame gives the terminal the theme's
+    // background, also with no cell to change.
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc11) != null);
+    try std.testing.expectEqual(@as(?u24, 0x0b3d0b), shadow.default_background);
+}
+
 test "a RIS frame to a theme without colors gives back the background and text color fx set" {
     const alloc = std.testing.allocator;
     const saved = shared_theme.current();
@@ -1229,11 +1274,9 @@ fn recoverPartialFrame(
         input.surface.alloc,
         input.previous,
         target,
-        input.surface.plan.transcript_band,
         wire_frame,
         cut_write,
         frame_movement_segments.document_append.skip,
-        frame_movement_segments.movement_end,
     ) catch |err| {
         // Only running out of memory, or bytes fx itself got wrong, stop the
         // shadow from following what the terminal took. Without the shadow
@@ -1261,10 +1304,7 @@ fn recoverPartialFrame(
             .after_document_append
         else
             .paint,
-        .first_row_off_frame = shadow_cut.first_row_off_frame,
-        .band_kept_by_paint = shadow_cut.band_kept_by_paint,
         .scrolled_rows = shadow_cut.scrolled_rows,
-        .top_kept_by_frame = shadow_cut.top_kept_by_frame,
     };
     // A cut inside the history append is a partial write like any other:
     // the rows that scrolled are counted from the bytes the terminal took
@@ -1295,16 +1335,6 @@ fn recoverPartialFrame(
         accepted_write.document_append_committed,
         cut,
     );
-}
-
-/// The first row where `shadow` differs from the frame `target`, or one past
-/// the last row.
-fn firstRowOffFrame(shadow: vt_emulator.Grid, target: vt_emulator.Grid) u16 {
-    var row: u16 = 1;
-    while (row <= target.rows) : (row += 1) {
-        if (!vt_emulator.Grid.rowsMatch(shadow, target, row)) return row;
-    }
-    return target.rows + 1;
 }
 
 /// What the terminal got from a cut frame: its first `frame_taken` bytes,
@@ -1355,78 +1385,38 @@ fn cutWrite(
 /// What a cut frame left in the shadow (`FrameCut`).
 const ShadowCut = struct {
     cursor_row: u16,
-    first_row_off_frame: u16,
-    band_kept_by_paint: bool,
     scrolled_rows: u16,
-    top_kept_by_frame: bool,
 };
 
 /// Makes the shadow what the terminal got from a cut frame (`CutWrite`):
-/// the frame's first bytes, fed to a clone at the frame's size, then the
+/// the frame's first bytes, fed to a clone at `target`'s size, then the
 /// recovery bytes of its cleanup. Returns the cursor's row where the frame's
-/// bytes ended, the first row off `target`, the rows the bytes scrolled, and
-/// what they did to the rows of `band`: whether the paint, the bytes from
-/// `paint_start`, changed any of them, and whether the band's top row only
-/// moved up by the scrolled rows. A terminal that took none of the frame
-/// holds what it held, at its old size, so only a cleanup reaches the
-/// shadow.
+/// bytes ended and the rows the bytes scrolled. A terminal that took none of
+/// the frame holds what it held, at its old size, so only a cleanup reaches
+/// the shadow.
 fn shadowAfterCut(
     alloc: Allocator,
     authoritative: *vt_emulator.Grid,
     target: *const vt_emulator.Grid,
-    band: paint_plan.FrameBand,
     wire: []const u8,
     cut_write: CutWrite,
     skip: ?WireSkip,
-    paint_start: usize,
 ) !ShadowCut {
     if (consumeShadowTestFault(.cut_feed)) return error.OutOfMemory;
     if (cut_write.frame_taken == 0) {
         const cut_row = authoritative.cursor_row;
         try authoritative.feed(cut_write.recovery());
-        return .{
-            .cursor_row = cut_row,
-            .first_row_off_frame = firstRowOffFrame(authoritative.*, target.*),
-            .band_kept_by_paint = true,
-            .scrolled_rows = 0,
-            .top_kept_by_frame = true,
-        };
+        return .{ .cursor_row = cut_row, .scrolled_rows = 0 };
     }
     var fed = try cloneAuthoritativeShadow(alloc, authoritative, target.cols, target.rows);
     errdefer fed.deinit();
-    var at_start = try fed.duplicate(alloc);
-    defer at_start.deinit();
     var stats: vt_emulator.FeedStats = .{};
-    const before_paint = @min(paint_start, cut_write.frame_taken);
-    try feedWithSkip(&fed, wire, 0, before_paint, skip, &stats);
-    var unpainted: ?vt_emulator.Grid = null;
-    defer if (unpainted) |*grid| grid.deinit();
-    if (cut_write.frame_taken > before_paint) {
-        unpainted = try fed.duplicate(alloc);
-        try feedWithSkip(&fed, wire, before_paint, cut_write.frame_taken, skip, &stats);
-    }
+    try feedWithSkip(&fed, wire, 0, cut_write.frame_taken, skip, &stats);
     const cut_row = fed.cursor_row;
     try fed.feed(cut_write.recovery());
     authoritative.deinit();
     authoritative.* = fed;
-    return .{
-        .cursor_row = cut_row,
-        .first_row_off_frame = firstRowOffFrame(authoritative.*, target.*),
-        .band_kept_by_paint = if (unpainted) |grid| bandKept(grid, authoritative.*, band) else true,
-        .scrolled_rows = stats.scroll_rows,
-        .top_kept_by_frame = band.isEmpty() or vt_emulator.Grid.rowsMatchAt(at_start, band.top +| stats.scroll_rows, authoritative.*, band.top),
-    };
-}
-
-/// Whether every row of `band` in `after` holds the cells it held in
-/// `before`. An empty band has no row to change.
-fn bandKept(before: vt_emulator.Grid, after: vt_emulator.Grid, band: paint_plan.FrameBand) bool {
-    if (band.isEmpty()) return true;
-    var row = band.top;
-    while (row <= band.bottom) : (row += 1) {
-        if (!vt_emulator.Grid.rowsMatch(before, after, row)) return false;
-    }
-    return true;
+    return .{ .cursor_row = cut_row, .scrolled_rows = stats.scroll_rows };
 }
 
 fn retry_result(
@@ -2543,6 +2533,7 @@ const TestFrameCommitOptions = struct {
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    keep_terminal_background: bool = false,
 };
 
 fn flush_test_frame(
@@ -2575,6 +2566,7 @@ fn flush_test_frame(
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
         .prepared_movement = options.prepared_movement,
+        .keep_terminal_background = options.keep_terminal_background,
         .sink = sink.frameSink(),
         .metrics = &metrics,
     });
@@ -2602,6 +2594,196 @@ test "append pending wrap real sink preserves occupied last cell in history" {
     try physical.feed(seed);
     try physical.feed(sink.bytes.items);
     try std.testing.expectEqualStrings("A\nB\nC\n12345678\nX\n", physical.history.items);
+}
+
+test "an append after a full row writes no link close while no link is open" {
+    // FXC-3787: restoring the occupied last cell before the append closed a
+    // link with none open, once for each append after a full row.
+    const alloc = std.testing.allocator;
+    const painter = @import("../transcript/painter.zig");
+    const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
+    const seed = "A\r\nB\r\nC\r\n12345678";
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, 14, raw.len, true);
+    defer prepared.deinit(alloc);
+    try std.testing.expect(prepared.start_pending_wrap);
+    const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = 8, .start_pending_wrap = prepared.start_pending_wrap };
+    var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+    defer movement.deinit(alloc);
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flush_test_frame(&previous, &sink, .{ .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
+    try std.testing.expect(result.is_committed());
+    // Neither the screen nor the append holds a link.
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]8;") == null);
+}
+
+/// The OSC 8 closes and the closes written with no link open in `bytes`,
+/// for a terminal that holds a link before them when `link_open`.
+fn countLinkCloses(bytes: []const u8, link_open: bool) struct { all: usize, lone: usize } {
+    var open = link_open;
+    var all: usize = 0;
+    var lone: usize = 0;
+    var rest = bytes;
+    while (std.mem.find(u8, rest, "\x1b]8;")) |at| {
+        const body_and_rest = rest[at + "\x1b]8;".len ..];
+        const end = std.mem.find(u8, body_and_rest, "\x1b\\") orelse break;
+        const body = body_and_rest[0..end];
+        const semicolon = std.mem.findScalar(u8, body, ';') orelse body.len;
+        if (semicolon + 1 >= body.len) {
+            all += 1;
+            if (!open) lone += 1;
+            open = false;
+        } else {
+            open = true;
+        }
+        rest = body_and_rest[end + "\x1b\\".len ..];
+    }
+    return .{ .all = all, .lone = lone };
+}
+
+test "a full repaint closes a link the terminal holds once, before its first row" {
+    // FXC-3804: each row of a full repaint started from the link the
+    // terminal held before the frame, so every row after the first closed it
+    // again with no link open.
+    const alloc = std.testing.allocator;
+    const painter = @import("../transcript/painter.zig");
+    const open = "\x1b]8;;https://example.com\x1b\\";
+    for ([_][]const u8{ "X", "\x1b[32mX\x1b[0m" }) |suffix| {
+        errdefer std.debug.print("suffix {any}\n", .{suffix});
+        // A row one column short of the edge, so the append needs no wrap
+        // restore, and the screen ends in an open link.
+        const seed = "A\r\nB\r\nC\r\n123456" ++ open;
+        const prefix = "A\nB\nC\n123456";
+        const raw = try std.mem.concat(alloc, u8, &.{ prefix, suffix, "\nY\nZ\nW\n" });
+        defer alloc.free(raw);
+        var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer previous.deinit();
+        try previous.feed(seed);
+        var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, prefix.len, raw.len, true);
+        defer prepared.deinit(alloc);
+        try std.testing.expect(!prepared.start_pending_wrap);
+        const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = previous.cursor_col, .start_pending_wrap = prepared.start_pending_wrap };
+        var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+        defer movement.deinit(alloc);
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        const result = try flush_test_frame(&previous, &sink, .{ .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(result.full_repaint);
+        const closes = countLinkCloses(sink.bytes.items, true);
+        try std.testing.expectEqual(@as(usize, 1), closes.all);
+        try std.testing.expectEqual(@as(usize, 0), closes.lone);
+        // The terminal shows what the model says, links too.
+        var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer physical.deinit();
+        try physical.feed(seed);
+        try physical.feed(sink.bytes.items);
+        try std.testing.expect(physical.sameVisibleState(previous));
+    }
+}
+
+test "a diff frame of two bands closes a link the terminal holds once" {
+    // FXC-3804: the second band started from the link the terminal held
+    // before the frame, which the first band had closed.
+    const alloc = std.testing.allocator;
+    const open = "\x1b]8;;https://example.com\x1b\\";
+    const seed = "r1\r\nr2\r\nr3\r\nr4" ++ open;
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    const plan = testPlan();
+    var surface = try makeSurface(alloc, previous, plan);
+    defer surface.deinit();
+    // The rows between the two bands keep what they show, as a kept band
+    // in the middle of a frame does.
+    var window = paint_plan.FrameRepaintWindow{};
+    try window.set.append(.{ .reason = .owned_band_change, .top = 2, .bottom = 2 });
+    try window.set.append(.{ .reason = .owned_band_change, .top = 4, .bottom = 4 });
+    var metrics: Metrics = .{};
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = window,
+        .synchronized_update = true,
+        .history_reset_uses_ris = false,
+        .paste_events_enabled = true,
+        .scroll_plan = frame_scroll_plan.merge(plan.layout.rows, 1, 0, 0),
+        .document_append = .{},
+        .terminal_transition = .none,
+        .prepared_movement = null,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    const closes = countLinkCloses(sink.bytes.items, true);
+    try std.testing.expectEqual(@as(usize, 1), closes.all);
+    try std.testing.expectEqual(@as(usize, 0), closes.lone);
+    var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer physical.deinit();
+    try physical.feed(seed);
+    try physical.feed(sink.bytes.items);
+    try std.testing.expect(physical.sameVisibleState(previous));
+}
+
+test "a diff frame of two bands keeps a held style on its later band while it closes a held link once" {
+    // From #5528's gate: the later band took the frame's held bold as its
+    // pen once its link was 0, so its first bold cell wrote no SGR, though
+    // the first band had reset the terminal's style.
+    const alloc = std.testing.allocator;
+    const open = "\x1b]8;;https://example.com\x1b\\";
+    const seed = "r1\r\nr2\r\nr3\r\nr4\x1b[1m" ++ open;
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    const plan = testPlan();
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, previous);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(plan.transcript_band.top, 1, "hi", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(4, 1, "\x1b[1mYG", .footer, .same_owner);
+    surface.cursor_target = .{ .row = plan.footer_band.top, .col = 1, .visible = true };
+    var window = paint_plan.FrameRepaintWindow{};
+    try window.set.append(.{ .reason = .owned_band_change, .top = 2, .bottom = 2 });
+    try window.set.append(.{ .reason = .owned_band_change, .top = 4, .bottom = 4 });
+    var metrics: Metrics = .{};
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = window,
+        .synchronized_update = true,
+        .history_reset_uses_ris = false,
+        .paste_events_enabled = true,
+        .scroll_plan = frame_scroll_plan.merge(plan.layout.rows, 1, 0, 0),
+        .document_append = .{},
+        .terminal_transition = .none,
+        .prepared_movement = null,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    errdefer std.debug.print("frame {f}\n", .{std.zig.fmtString(sink.bytes.items)});
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    const closes = countLinkCloses(sink.bytes.items, true);
+    try std.testing.expectEqual(@as(usize, 1), closes.all);
+    try std.testing.expectEqual(@as(usize, 0), closes.lone);
+    var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer physical.deinit();
+    try physical.feed(seed);
+    try physical.feed(sink.bytes.items);
+    for ([_]u16{ 1, 2 }) |col| {
+        const cell = physical.cellAt(4, col).?;
+        try std.testing.expect(previous.cellAt(4, col).?.style.flags.bold);
+        try std.testing.expect(cell.style.flags.bold);
+        try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+    }
+    try std.testing.expect(physical.sameVisibleState(previous));
 }
 
 test "append pending wrap sink boundary controls and accepted prefixes" {

@@ -54,13 +54,15 @@ class EqlCall:
 @dataclass(frozen=True)
 class Call:
     """One call: the line of its first token, the innermost function it is
-    in ("" outside one), and its callee and each argument as their tokens
-    joined, without spaces or comments, each cut to its first 256 bytes."""
+    in ("" outside one), its callee and each argument as their tokens
+    joined, without spaces or comments, each cut to its first 256 bytes,
+    and the byte its first token starts at."""
 
     line: int
     function: str
     callee: str
     args: tuple[str, ...]
+    start: int
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,10 @@ class Facts:
     # test, whether code outside the file can reach it (`pub` or `export`),
     # and its name, or None.
     decls: tuple[tuple[int, int, bool, bool, str | None], ...] = ()
+    # Each top-level `const` whose value Zig reads as a string: the line it
+    # starts on, whether it is `pub`, its name, and its text, decoded (see
+    # zig_facts.zig's `const_strings`).
+    const_strings: tuple[tuple[int, bool, str, str], ...] = ()
     # Each reference to a name that a top-level declaration declares, as its
     # line and the name; a field's name or a name after a dot is not one.
     uses: tuple[tuple[int, str], ...] = ()
@@ -274,6 +280,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
                 for number, in_test, values in entry["eql"]
             ),
             decls=tuple((first, last, bool(is_test), bool(public), None if name is None else text(name)) for first, last, is_test, public, name in entry["decls"]),
+            const_strings=tuple((number, bool(public), text(name), text(value)) for number, public, name, value in entry["const_strings"]),
             uses=tuple((number, text(name)) for number, name in entry["uses"]),
             starts=tuple(
                 StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
@@ -282,8 +289,8 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             fields=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["fields"]),
             switches=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["switches"]),
             calls=tuple(
-                Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
-                for number, function, callee, args in entry["calls"]
+                Call(number, text(function), text(callee), tuple(text(arg) for arg in args), start)
+                for number, function, callee, args, start in entry["calls"]
             )
             if "calls" in entry
             else None,

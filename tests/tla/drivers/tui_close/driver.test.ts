@@ -24,10 +24,12 @@
 // Each run checks the tty mode, the alternate screen, the clean record of a
 // request in flight, the session's turn (committed, marked closed, or none),
 // and the exit status: 128 + the signal for a signal, 0 for main's end and a
-// deadline cut. It also checks two rules no end state shows: the time from the
-// exit's start (the trace's `event=exit_begun`, or the signal for a close) to
-// fx's end is within the budget (ExitWithinBudget), and the MCP server fx runs
-// as a child is gone once fx ended (ChildrenStopped).
+// deadline cut. It also checks three rules no end state shows: the time from
+// the exit's start (the trace's `event=exit_begun`, or the signal for a close)
+// to fx's end is within the budget (ExitWithinBudget), the MCP server fx runs
+// as a child is gone once fx ended (ChildrenStopped), and an exit whose
+// session saved a turn ends with its resume line once, however it ends
+// (LastWords).
 //
 // Every reachable model state must be a run's start, a run's end, a state
 // between them, or listed with the reason the driver cannot reach it. A state
@@ -39,7 +41,8 @@
 // Needs tmux, Java with tla2tools.jar, and a built fx (FX_TLA_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -95,6 +98,7 @@ function closePhase(s: Model): ClosePhase | null {
 // exit running, nothing cut, the request held at the gateway.
 function exitPhase(s: Model): ExitPhase | null {
   if (s.phase !== "exit" || s.stage !== "c_release" || s.claim !== "running" || s.cstage !== "none" || s.blocked) return null;
+  if (s.holder !== "main" || s.words !== "full" || s.hstage !== "none") return null;
   if (s.screen !== "normal" || !s.closerUp) return null;
   if (s.endCause !== "user" || s.kids !== "running") return null;
   if (s.worker === "running" && s.req === "running") return "shut_turn";
@@ -210,6 +214,10 @@ function ownReason(s: Model): string | null {
   if (!s.closerUp) return "the closer thread did not start; design c needs it, and only a failed thread creation leaves it out";
   if (s.loopBlocked) return "the event loop is blocked; the flag is not visible from outside, and design c's exit never waits on the loop";
   if (s.kids === "ended") return "the MCP server ended on its own; the runs' server never does";
+  if (s.phase === "exit" && (s.stage === "c_words" || s.stage === "c_begin")) return "the exit's first steps before it begins (the lift of the resume request, the count, the kept last words); no test hold pauses main there, and the closer cannot see the exit yet";
+  if (s.inExit && !s.exitOn) return "an exit that never began; the TUI always begins its exit, and closer.finishExit from open, for a host with no beginExit, has its closer unit test";
+  if (s.claim === "close" || s.hstage !== "none") return "a close fx starts on its own thread during the exit (closer.claimClose); no TUI exit does it, and the closer unit tests check it";
+  if (s.holder === "other") return "an exit quit from a subagent's or another instance's screen; tests/e2e/tui-resume.test.ts and tui-host-switch.test.ts cut those";
   if (s.exitOn && s.endCause === "error") return "a run error in the event loop; no run makes the loop fail without a test-only hook, and a failed start begins no exit";
   if (s.exitOn && s.endCause === "user" && s.kids === "none") return "an exit with no child running; the driver's runs keep an MCP server running";
   if (s.phase === "exit" && s.stage === "c_release" && s.screen === "alt") return "an exit from the full-transcript screen; the driver types /exit at the composer";
@@ -239,26 +247,12 @@ function within<T>(event: Promise<T>, label: string): Promise<T> {
   return Promise.race([event, expired]);
 }
 
-function waitForFile(path: string): Promise<void> {
-  if (existsSync(path)) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const dir = join(path, "..");
-    const signal = AbortSignal.timeout(TIMEOUT);
-    const watcher = watch(dir, () => {
-      if (existsSync(path)) {
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", () => {
-      watcher.close();
-      reject(new Error(`timed out waiting for ${path} (exists=${existsSync(path)})`));
-    });
-    if (existsSync(path)) {
-      watcher.close();
-      resolve();
-    }
-  });
+// Polls for the file rather than watch its folder: Bun can report a file's
+// creation and no event for a write right after it.
+async function waitForFile(path: string): Promise<void> {
+  if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
+    throw new Error(`timed out after ${TIMEOUT} ms waiting for ${path} (exists=${existsSync(path)})`);
+  }
 }
 
 // Whether a process still runs. A zombie has ended: its parent has not read
@@ -333,7 +327,7 @@ function exitBegun(trace: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-type Real = Observed & { elapsedMs: number | null; child: "none" | "stopped" | "left"; ttyText: string };
+type Real = Observed & { elapsedMs: number | null; child: "none" | "stopped" | "left"; ttyText: string; resumeLines: number };
 
 // One real run: fx under a wrapper that records the tty mode and the exit status
 // once fx has ended. The pane stays open so the screen can be read afterwards.
@@ -446,6 +440,7 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
     let child: Real["child"] = "none";
     if (existsSync(mcpPid)) child = (await gone(Number(readFileSync(mcpPid, "utf8").trim()), CHILD_GRACE_MS)) ? "stopped" : "left";
     const ttyText = readFileSync(ttyAfter, "utf8");
+    const scrollback = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
     return {
       tty: enabledTtyFlags(ttyText).length === 3 ? "cooked" : "raw",
       screen: alternateScreenOn(session) ? "alt" : "normal",
@@ -455,6 +450,7 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
       elapsedMs: begun === null ? null : Math.round(endedAt - begun),
       child,
       ttyText,
+      resumeLines: scrollback.split("Resume this session with:\nfx --resume ").length - 1,
     };
   } finally {
     await session.kill();
@@ -533,6 +529,9 @@ test.skipIf(!isTmux())("every reachable close and exit of design-c is run or lis
     // A failed start starts no server.
     const wantChild = phase === START_ERROR ? "none" : "stopped";
     if (real.child !== wantChild) failures.push(`${key}: the MCP server is ${real.child}, want ${wantChild} (ChildrenStopped)`);
+    // LastWords: the exit with a turn saved its session, so each end of it
+    // names that session once. A close from the event loop is no exit.
+    if (phase === "shut_turn" && real.resumeLines !== 1) failures.push(`${key}: the resume line shows ${real.resumeLines} times, want once (LastWords)`);
   }
 
   const listed = [...verdicts].filter(([, verdict]) => verdict.kind === "listed").map(([id, verdict]) => ({ id, reason: (verdict as any).reason, vars: state(id) }));

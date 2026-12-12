@@ -3,9 +3,11 @@
   "intentional_exclusions": {
     "ci-shards.test.ts": "The suite validates the E2E shard planner rather than fx runtime behavior.",
     "context-limits-live.test.ts": "The suite requires a real model credential and live provider responses.",
+    "file-wait-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "notifications.test.ts": "Sound-related tests are prohibited on the production training host.",
     "preloaded-libraries.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior.",
     "tmux-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
+    "trace-report.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "tui-agent.test.ts": "The suite requires a real model credential and is not deterministic.",
     "tui-command-permissions.test.ts": "The file contains a sound scenario and cannot be run safely as a whole.",
     "tui-direct-write-audit.test.ts": "The suite validates a repository audit tool rather than the candidate runtime.",
@@ -14,8 +16,7 @@
     "tui-render-lab.test.ts": "The suite validates render-lab infrastructure and owns separate native opt-in scenarios.",
     "tui-render-live-stress.test.ts": "The suite requires a real model credential and explicit live stress opt-in.",
     "web-fetch-live.test.ts": "The suite requires explicit live-network opt-in.",
-    "web-search-live.test.ts": "The suite requires a real model credential and live provider responses.",
-    "zig-build.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior."
+    "web-search-live.test.ts": "The suite requires a real model credential and live provider responses."
   },
   "defaults": {
     "cwd": "tests/e2e",
@@ -166,6 +167,7 @@
     {"name": "verify-google-provider", "argv": ["bun", "test", "--max-concurrency", "1", "./google-provider.test.ts"], "test_file": "google-provider.test.ts", "requires_tmux": false},
     {"name": "verify-google-sign-in", "argv": ["bun", "test", "--max-concurrency", "1", "./google-sign-in.test.ts"], "test_file": "google-sign-in.test.ts"},
     {"name": "verify-agent-profile-escalation", "argv": ["bun", "test", "--max-concurrency", "1", "./agent-profile-escalation.test.ts"], "test_file": "agent-profile-escalation.test.ts", "requires_tmux": false},
-    {"name": "verify-tui-slow-terminal", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-slow-terminal.test.ts"], "test_file": "tui-slow-terminal.test.ts"}
+    {"name": "verify-tui-slow-terminal", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-slow-terminal.test.ts"], "test_file": "tui-slow-terminal.test.ts"},
+    {"name": "verify-gateway-endpoint", "argv": ["bun", "test", "--max-concurrency", "1", "./gateway-endpoint.test.ts"], "test_file": "gateway-endpoint.test.ts", "requires_tmux": false}
   ]
 }

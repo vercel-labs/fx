@@ -19,7 +19,11 @@ concurrency:
   # Adding some other label starts a run that skips the check, so it gets its
   # own group instead of cancelling a check in progress.
   group: tla-mods-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:tla-mods' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  # A newer push to main waits for the running run instead of cancelling it,
+  # as in ci.yml, so main gets a finished result; GitHub keeps only the
+  # newest waiting run, and a replaced waiting run uses no runner. A pull
+  # request's newer push still cancels its running run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -43,8 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           tests/tla/mods/check.sh
 
@@ -78,7 +81,6 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           bun tests/tla/drivers/mods/driver.ts --self-check

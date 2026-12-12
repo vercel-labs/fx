@@ -214,6 +214,9 @@ const SelectionOptions = struct {
     instruction_files: context_contract.InstructionFiles = .filesystem,
     /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?context_contract.InstructionFilter = null,
+    /// Asked before each instruction file outside the workspace loads. Null
+    /// loads none of them.
+    outside_read_policy: ?context_contract.InstructionReadPolicy = null,
     context_limits: context_limits.Values = .{},
 };
 
@@ -267,14 +270,9 @@ const SelectionScratch = struct {
 
         var notice: std.Io.Writer.Allocating = .init(self.arena);
         defer notice.deinit();
-        try notice.writer.print("[context] project instructions action=omitted reason={s} source=\"", .{reason.label()});
-        const source_truncated = try writeBoundedOmissionSource(&notice.writer, source);
-        try notice.writer.writeAll("\"");
-        if (source_truncated) {
-            const digest = omissionSourceDigest(source);
-            try notice.writer.print(" source_bytes={d} source_sha256={s}", .{ source.len, digest });
-        }
-        try notice.writer.writeAll("; repair=");
+        try notice.writer.writeAll("fx left out the project instructions in \"");
+        _ = try writeBoundedOmissionSource(&notice.writer, source);
+        try notice.writer.print("\" ({s}); ", .{omissionReasonWords(reason)});
         try writeOmissionRepair(&notice.writer, reason);
         try self.addNotice(try notice.toOwnedSlice());
     }
@@ -285,12 +283,15 @@ const SelectionScratch = struct {
 };
 
 fn gatherProjectContext(alloc: Allocator, input: InitialContextInput) context_contract.ProviderError!ProviderContext {
-    const home: ?[]const u8 = switch (input.instruction_files) {
+    return gatherProjectContextWithHome(alloc, input, instructionHome(input.instruction_files));
+}
+
+fn instructionHome(files: context_contract.InstructionFiles) ?[]const u8 {
+    return switch (files) {
         .filesystem => io_mod.homeDir(),
         .host => |host_files| host_files.home,
         .host_unreadable, .none => null,
     };
-    return gatherProjectContextWithHome(alloc, input, home);
 }
 
 fn gatherProjectContextWithHome(
@@ -311,6 +312,14 @@ fn gatherProjectContextWithHome(
 }
 
 fn selectApplicableProjectContext(alloc: Allocator, input: LaterContextInput) context_contract.ProviderError!ProviderContext {
+    return selectApplicableProjectContextWithHome(alloc, input, instructionHome(input.instruction_files));
+}
+
+fn selectApplicableProjectContextWithHome(
+    alloc: Allocator,
+    input: LaterContextInput,
+    home: ?[]const u8,
+) context_contract.ProviderError!ProviderContext {
     return selectProjectContext(alloc, .{
         .workspace_root = input.workspace_root,
         .targets = input.targets,
@@ -319,9 +328,11 @@ fn selectApplicableProjectContext(alloc: Allocator, input: LaterContextInput) co
         .remind_sources = input.remind_sources,
         .attached_omissions = input.omissions,
         .attached_omission_summary = input.omission_summary,
+        .home = home,
         .initial = false,
         .instruction_files = input.instruction_files,
         .instruction_filter = input.instruction_filter,
+        .outside_read_policy = input.outside_read_policy,
         .context_limits = input.context_limits,
     });
 }
@@ -367,29 +378,17 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
 
     var usable: std.ArrayList(*RuleCandidate) = .empty;
     if (rule_files) |files| {
+        const home = try canonicalHome(arena, &scratch, options, files);
         if (options.initial) {
-            if (options.home) |home| {
-                const canonical_home: ?[]const u8 = switch (files) {
-                    .filesystem => io_mod.realpathAlloc(arena, home) catch |err| blk: {
-                        if (err == error.OutOfMemory) return error.OutOfMemory;
-                        try scratch.addOmission(home, .home_unavailable);
-                        break :blk null;
-                    },
-                    // Host homes are validated, normalized absolute host paths.
-                    .host => home,
-                };
-                if (canonical_home) |home_root| {
-                    global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
-                    // The profile rule may link to instructions shared elsewhere in home.
-                    global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
-                    if (pathing.pathInside(home_root, options.workspace_root)) {
-                        try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
-                    } else {
-                        try scratch.addOmission(options.workspace_root, .home_outside_workspace);
-                    }
+            if (home) |home_root| {
+                global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
+                // The profile rule may link to instructions shared elsewhere in home.
+                global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
+                if (pathing.pathInside(home_root, options.workspace_root)) {
+                    try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
+                } else {
+                    try scratch.addOmission(options.workspace_root, .home_outside_workspace);
                 }
-            } else {
-                try scratch.addOmission("HOME", .home_unavailable);
             }
 
             if (std.Io.Dir.path.isAbsolute(options.workspace_root)) {
@@ -405,10 +404,11 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         }
 
         for (options.targets) |target| {
-            try collectTargetCandidates(arena, &scratch, options, target);
+            try collectTargetCandidates(arena, &scratch, options, files, home, target);
         }
 
         for (scratch.candidates.items) |*candidate| {
+            if (!outsideReadAllowed(options, candidate.*)) continue;
             // Launch ancestors are found only at the initial gather, so they load at session start.
             const load_reason: context_contract.InstructionLoadReason = if (candidate.class == .ancestor) .session_start else .nested_traversal;
             switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null)) {
@@ -536,6 +536,17 @@ fn renderRuleReminders(alloc: Allocator, root: []const u8, sources: []const []co
     return out.toOwnedSlice();
 }
 
+/// A rule file outside the workspace that a target reaches loads only when the
+/// read policy allows this agent to read it, and the policy is asked before
+/// fx touches the file. A refused file is skipped like a missing one, so
+/// nothing about it, not even whether it exists, reaches the model. Without a
+/// policy none of them loads.
+fn outsideReadAllowed(options: SelectionOptions, candidate: RuleCandidate) bool {
+    if (candidate.class != .target or pathing.pathInside(options.workspace_root, candidate.source)) return true;
+    const policy = options.outside_read_policy orelse return false;
+    return policy.allows(policy.context, candidate.source);
+}
+
 /// Asks the caller's instruction filter whether `path` may load. A "no" records a `hook_denied`
 /// omission for it and returns false. With no filter every file may load, and nothing is read.
 fn mayLoadInstruction(
@@ -595,10 +606,68 @@ fn collectLaunchAncestorCandidates(
     }
 }
 
+/// The home folder as `files` names it, or null when it is unknown. Only the
+/// session-start selection reports an unknown home, so it is reported once.
+fn canonicalHome(
+    arena: Allocator,
+    scratch: *SelectionScratch,
+    options: SelectionOptions,
+    files: RuleFiles,
+) !?[]const u8 {
+    const home = options.home orelse {
+        if (options.initial) try scratch.addOmission("HOME", .home_unavailable);
+        return null;
+    };
+    return switch (files) {
+        .filesystem => io_mod.realpathAlloc(arena, home) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (options.initial) try scratch.addOmission(home, .home_unavailable);
+            return null;
+        },
+        // Host homes are validated, normalized absolute host paths.
+        .host => home,
+    };
+}
+
+/// The last folder a target's walk for rules reaches.
+const WalkTop = struct {
+    folder: []const u8,
+    /// False for the workspace root, whose rules the instructions already hold.
+    loads_own_rules: bool,
+};
+
+/// A target inside the workspace walks up to the workspace root. A target
+/// outside it walks up to the root of its own git repository, so work in
+/// another checkout follows that repository's rules. The walk never reaches
+/// the home folder, as launch ancestors stop before it, so a dotfiles
+/// repository there gives no rules. A host reads only `AGENTS.md` files and
+/// cannot see a repository root, and a caller without a read policy cannot
+/// check that fx may read the files, so their outside targets get none.
+fn targetWalkTop(
+    arena: Allocator,
+    options: SelectionOptions,
+    files: RuleFiles,
+    home: ?[]const u8,
+    endpoint: []const u8,
+) !?WalkTop {
+    if (pathing.pathInside(options.workspace_root, endpoint)) {
+        return .{ .folder = options.workspace_root, .loads_own_rules = false };
+    }
+    if (files != .filesystem or options.outside_read_policy == null) return null;
+    const repository = try pathing.repositoryRoot(arena, endpoint) orelse return null;
+    if (home) |home_root| {
+        const below_home = pathing.pathInside(home_root, repository) and !std.mem.eql(u8, repository, home_root);
+        if (pathing.pathInside(home_root, endpoint) and !below_home) return null;
+    }
+    return .{ .folder = repository, .loads_own_rules = true };
+}
+
 fn collectTargetCandidates(
     arena: Allocator,
     scratch: *SelectionScratch,
     options: SelectionOptions,
+    files: RuleFiles,
+    home: ?[]const u8,
     target: context_contract.ApplicableTarget,
 ) !void {
     const raw_endpoint = switch (target.kind) {
@@ -614,14 +683,16 @@ fn collectTargetCandidates(
         try scratch.addOmission(if (target.path.len > 0) target.path else "(empty target)", .unsafe_target);
         return;
     }
-    if (!pathing.pathInside(options.workspace_root, endpoint)) return;
+    const top = try targetWalkTop(arena, options, files, home, endpoint) orelse return;
 
     try scratch.addRankingEndpoint(endpoint);
     var current: ?[]const u8 = endpoint;
     while (current) |scope| : (current = std.Io.Dir.path.dirname(scope)) {
-        if (std.mem.eql(u8, scope, options.workspace_root)) break;
-        if (!pathing.pathInside(options.workspace_root, scope)) break;
+        const at_top = std.mem.eql(u8, scope, top.folder);
+        if (at_top and !top.loads_own_rules) break;
+        if (!pathing.pathInside(top.folder, scope)) break;
         if (!try appendRuleCandidate(arena, scratch, scope, .target, options.delivered_sources)) break;
+        if (at_top) break;
     }
 }
 
@@ -948,12 +1019,9 @@ fn appendOmissionSummaryNotice(scratch: *SelectionScratch) !void {
 
     var notice: std.Io.Writer.Allocating = .init(scratch.arena);
     defer notice.deinit();
-    try notice.writer.print(
-        "[context] project instructions action=omitted summary: {d} additional records; reasons=\"",
-        .{actionable_count},
-    );
-    try writeOmissionReasonCounts(&notice.writer, scratch.omission_summary.reason_counts, true);
-    try notice.writer.print("\" records_sha256={s}; repair=review the listed omission reasons", .{digest});
+    try notice.writer.print("fx left out {d} more project instruction files (", .{actionable_count});
+    try writeOmissionReasonWordCounts(&notice.writer, scratch.omission_summary.reason_counts);
+    try notice.writer.writeAll(")");
     try scratch.addNotice(try notice.toOwnedSlice());
 }
 
@@ -968,6 +1036,38 @@ fn writeOmissionReasonCounts(
         if (count == 0 or (actionable_only and reason == .home_outside_workspace)) continue;
         if (wrote_any) try writer.writeAll(", ");
         try writer.print("{s}:{d}", .{ reason.label(), count });
+        wrote_any = true;
+    }
+}
+
+/// Why a project instruction file was left out, as a notice for a person
+/// says it. The model reads `OmissionReason.label` instead.
+fn omissionReasonWords(reason: context_contract.OmissionReason) []const u8 {
+    return switch (reason) {
+        .home_unavailable => "HOME is not available",
+        .home_outside_workspace => "the workspace is not below HOME",
+        .unsafe_target => "not a safe local path",
+        .unreadable => "fx can't read it",
+        .oversized => "too large",
+        .non_regular => "not a regular file",
+        .symlink => "a symlink",
+        .selection_cap => "too many files apply",
+        .host_unreadable => "the host can't read instruction files",
+        .hook_denied => "a hook left it out",
+    };
+}
+
+/// "a symlink: 2, too large: 1", for the reasons a person can act on.
+fn writeOmissionReasonWordCounts(
+    writer: *std.Io.Writer,
+    counts: [@typeInfo(context_contract.OmissionReason).@"enum".field_names.len]usize,
+) !void {
+    var wrote_any = false;
+    for (counts, 0..) |count, index| {
+        const reason: context_contract.OmissionReason = @fromBackingInt(@intCast(index));
+        if (count == 0 or reason == .home_outside_workspace) continue;
+        if (wrote_any) try writer.writeAll(", ");
+        try writer.print("{s}: {d}", .{ omissionReasonWords(reason), count });
         wrote_any = true;
     }
 }
@@ -1049,12 +1149,11 @@ fn appendProjectInstructionLimitMarker(
     );
     var notice: std.Io.Writer.Allocating = .init(scratch.arena);
     defer notice.deinit();
-    try notice.writer.writeAll("[context] project instruction file \"");
+    try notice.writer.writeAll("Project instructions in \"");
     try model_context_encoding.writeScalar(&notice.writer, source);
-    try notice.writer.print(
-        "\" truncated: observed={d} bytes effective={d} bytes source={s}; override with --context-limit project_instruction_file_bytes=BYTES|off",
-        .{ observed_bytes, limit.effectiveBytes(), limit.source.label() },
-    );
+    try notice.writer.print("\" were cut: the file is {d} bytes, over ", .{observed_bytes});
+    try context_limits.writeLimit(&notice.writer, .project_instruction_file_bytes, limit.effectiveBytes(), "bytes", limit.source);
+    try context_limits.writeChangeHint(&notice.writer, .project_instruction_file_bytes);
     try scratch.addNotice(try notice.toOwnedSlice());
 }
 
@@ -1150,10 +1249,14 @@ fn capProjectInstructionsTotal(
     if (capped.written().len > 0) try capped.writer.writeAll("\n\n");
     try capped.writer.writeAll(marker);
 
-    try scratch.addNotice(try arena.print(
-        "[context] project instructions omitted {d} source(s) ({s}): observed={d} bytes effective={d} bytes source={s}; override with --context-limit project_instructions_total_bytes=BYTES|off",
-        .{ omitted_count, omitted_names.written(), observed_bytes, effective_limit, limit.source.label() },
-    ));
+    var notice: std.Io.Writer.Allocating = .init(arena);
+    try notice.writer.print(
+        "fx left out {d} project instruction file{s} ({s}): together the files are {d} bytes, over ",
+        .{ omitted_count, if (omitted_count == 1) "" else "s", omitted_names.written(), observed_bytes },
+    );
+    try context_limits.writeLimit(&notice.writer, .project_instructions_total_bytes, effective_limit, "bytes", limit.source);
+    try context_limits.writeChangeHint(&notice.writer, .project_instructions_total_bytes);
+    try scratch.addNotice(try notice.toOwnedSlice());
     return try capped.toOwnedSlice();
 }
 
@@ -1281,8 +1384,9 @@ test "project instruction file cap keeps a line-safe prefix and reports source f
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "PROJECT-ONE") != null);
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "project_instruction_file_bytes") != null);
     try std.testing.expectEqual(@as(usize, 2), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "effective=12 bytes") != null);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "source=workspace settings") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "\" were cut: the file is ") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], " bytes, over 12 bytes, the project_instruction_file_bytes limit set in this workspace's settings; change it with --context-limit project_instruction_file_bytes=BYTES|off") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "effective=") == null);
 }
 
 test "project instruction file cap bounds retained memory across large candidates" {
@@ -1333,7 +1437,7 @@ test "project instruction file cap bounds retained memory across large candidate
         @as(usize, 8),
         std.mem.count(u8, context.modelVisibleBytes(), "<context_limit name=\"project_instruction_file_bytes\""),
     );
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "observed=131072 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "the file is 131072 bytes, over 64 bytes") != null);
 }
 
 test "project instruction limit notices encode untrusted source paths" {
@@ -1967,7 +2071,7 @@ test "equal-depth disjoint target scopes render by canonical source path" {
     try std.testing.expect(a_index < z_index);
 }
 
-test "later external targets are evaluated without context or non-workspace rules" {
+test "a later target outside the workspace and outside any repository gets no rules" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1975,17 +2079,21 @@ test "later external targets are evaluated without context or non-workspace rule
     try writeTestFile(tmp.dir, "work/AGENTS.md", "RULE_WORKSPACE");
     try writeTestFile(tmp.dir, "external/AGENTS.md", "RULE_MUST_NOT_ATTACH");
     try writeTestFile(tmp.dir, "external/file.txt", "external");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
     defer alloc.free(workspace);
     const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/file.txt");
     defer alloc.free(target);
 
-    var context = try selectApplicableProjectContext(alloc, .{
+    var read_policy: TestReadPolicy = .{};
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
-    });
+        .outside_read_policy = read_policy.policy(),
+    }, home);
     defer context.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
@@ -1999,7 +2107,7 @@ test "later external targets are evaluated without context or non-workspace rule
     try std.testing.expectEqual(@as(usize, 0), context.notices.len);
 }
 
-test "later added-root targets are evaluated without loading added instructions" {
+test "a later added-root target outside any repository gets no rules" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2007,6 +2115,8 @@ test "later added-root targets are evaluated without loading added instructions"
     try writeTestFile(tmp.dir, "work/AGENTS.md", "RULE_WORKSPACE");
     try writeTestFile(tmp.dir, "shared/AGENTS.md", "ADDED_ROOT_SENTINEL");
     try writeTestFile(tmp.dir, "shared/nested/file.txt", "shared");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
     const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
     defer alloc.free(primary);
     const shared = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "shared");
@@ -2021,7 +2131,8 @@ test "later added-root targets are evaluated without loading added instructions"
         .active = true,
     }};
 
-    var context = try selectApplicableProjectContext(alloc, .{
+    var read_policy: TestReadPolicy = .{};
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = primary,
         .access_scope = .{
             .primary_directory = primary,
@@ -2030,7 +2141,8 @@ test "later added-root targets are evaluated without loading added instructions"
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
-    });
+        .outside_read_policy = read_policy.policy(),
+    }, home);
     defer context.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
@@ -2039,6 +2151,175 @@ test "later added-root targets are evaluated without loading added instructions"
     try std.testing.expectEqual(@as(usize, 0), context.notices.len);
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "ADDED_ROOT_SENTINEL") == null);
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "target outside workspace") == null);
+}
+
+test "a later target in another repository gets its rules from the repository root down to its folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, "code/api/AGENTS.md", "RULE_API");
+    // A linked worktree marks its root with a `.git` file.
+    try writeTestFile(tmp.dir, "code/front/.git", "gitdir: /elsewhere/.git/worktrees/front\n");
+    try writeTestFile(tmp.dir, "code/front/AGENTS.md", "RULE_FRONT_ROOT");
+    try writeTestFile(tmp.dir, "code/front/site/AGENTS.md", "RULE_FRONT_SITE");
+    try writeTestFile(tmp.dir, "code/front/site/app.ts", "");
+    try writeTestFile(tmp.dir, "code/front/lib/AGENTS.md", "RULE_FRONT_LIB_MUST_NOT_ATTACH");
+    try writeTestFile(tmp.dir, "code/AGENTS.md", "RULE_ABOVE_REPOSITORY_MUST_NOT_ATTACH");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
+    defer alloc.free(workspace);
+    const front = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front");
+    defer alloc.free(front);
+    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
+    defer alloc.free(target);
+    var read_policy: TestReadPolicy = .{};
+
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+        .outside_read_policy = read_policy.policy(),
+    }, home);
+    defer context.deinit(alloc);
+
+    const visible = context.modelVisibleBytes();
+    const root_block = try alloc.print("<" ++ scoped_rules_tag ++ " from=\"{s}/AGENTS.md\" scope=\"{s}\">\nRULE_FRONT_ROOT\n", .{ front, front });
+    defer alloc.free(root_block);
+    const site_block = try alloc.print("<" ++ scoped_rules_tag ++ " from=\"{s}/site/AGENTS.md\" scope=\"{s}/site\">\nRULE_FRONT_SITE\n", .{ front, front });
+    defer alloc.free(site_block);
+    const root_index = std.mem.find(u8, visible, root_block) orelse return error.TestExpectedEqual;
+    const site_index = std.mem.find(u8, visible, site_block) orelse return error.TestExpectedEqual;
+    try std.testing.expect(root_index < site_index);
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_FRONT_LIB_MUST_NOT_ATTACH") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_ABOVE_REPOSITORY_MUST_NOT_ATTACH") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_API") == null);
+    try std.testing.expectEqual(@as(usize, 2), context.delivered_sources.len);
+}
+
+const TestReadPolicy = struct {
+    /// A path that ends with this is not readable; empty allows every path.
+    denied_suffix: []const u8 = "",
+    asked: usize = 0,
+
+    fn allows(context: *anyopaque, path: []const u8) bool {
+        const self: *TestReadPolicy = @ptrCast(@alignCast(context));
+        self.asked += 1;
+        return self.denied_suffix.len == 0 or !std.mem.endsWith(u8, path, self.denied_suffix);
+    }
+
+    fn policy(self: *TestReadPolicy) context_contract.InstructionReadPolicy {
+        return .{ .context = self, .allows = allows };
+    }
+};
+
+fn writeSiblingRepositoryFixture(dir: std.Io.Dir) !void {
+    try writeTestFile(dir, "code/api/AGENTS.md", "RULE_API");
+    try writeTestFile(dir, "code/front/.git/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(dir, "code/front/AGENTS.md", "RULE_FRONT_ROOT");
+    try writeTestFile(dir, "code/front/site/AGENTS.md", "RULE_FRONT_SITE");
+    try writeTestFile(dir, "code/front/site/app.ts", "");
+}
+
+test "a rule file in another repository that the read policy refuses leaves no trace, whatever it holds" {
+    const alloc = std.testing.allocator;
+    // A blank file, rules, an invalid UTF-8 file, and a path that is not there
+    // must all look the same once refused: the check runs before fx touches it.
+    const refused_contents = [_]?[]const u8{ "", "RULE_FRONT_SITE", "\xff\xfe not utf-8", null };
+    for (refused_contents) |refused| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        try writeSiblingRepositoryFixture(tmp.dir);
+        if (refused) |content| {
+            try writeTestFile(tmp.dir, "code/front/site/AGENTS.md", content);
+        } else {
+            try tmp.dir.deleteFile(io_mod.getIo(), "code/front/site/AGENTS.md");
+        }
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
+        defer alloc.free(workspace);
+        const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
+        defer alloc.free(target);
+        const front = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front");
+        defer alloc.free(front);
+        var read_policy: TestReadPolicy = .{ .denied_suffix = "front/site/AGENTS.md" };
+
+        var context = try selectApplicableProjectContextWithHome(alloc, .{
+            .workspace_root = workspace,
+            .targets = &.{.{ .path = target, .kind = .file }},
+            .delivered_sources = &.{},
+            .evaluated_endpoints = &.{},
+            .outside_read_policy = read_policy.policy(),
+        }, home);
+        defer context.deinit(alloc);
+
+        const expected = try alloc.print("<" ++ scoped_rules_tag ++ " from=\"{s}/AGENTS.md\" scope=\"{s}\">\nRULE_FRONT_ROOT\n</" ++ scoped_rules_tag ++ ">", .{ front, front });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, context.modelVisibleBytes());
+        try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
+        try std.testing.expectEqual(@as(usize, 0), context.notices.len);
+        try std.testing.expectEqual(@as(usize, 2), read_policy.asked);
+    }
+}
+
+test "without a read policy a later target in another repository gets no rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeSiblingRepositoryFixture(tmp.dir);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
+    defer alloc.free(workspace);
+    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
+    defer alloc.free(target);
+
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+    }, home);
+    defer context.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
+    try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
+}
+
+test "a repository at the home folder itself gives no rules to a later target below it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTestFile(tmp.dir, "work/AGENTS.md", "RULE_WORKSPACE");
+    try writeTestFile(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(tmp.dir, "AGENTS.md", "RULE_HOME_MUST_NOT_ATTACH");
+    try writeTestFile(tmp.dir, "notes/AGENTS.md", "RULE_NOTES_MUST_NOT_ATTACH");
+    try writeTestFile(tmp.dir, "notes/todo.md", "");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(workspace);
+    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "notes/todo.md");
+    defer alloc.free(target);
+
+    var read_policy: TestReadPolicy = .{};
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+        .outside_read_policy = read_policy.policy(),
+    }, home);
+    defer context.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
+    try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
 }
 
 const FakeInstructionHost = struct {
@@ -2270,8 +2551,10 @@ test "host workspace without instruction file access reports the omission once" 
         context.modelVisibleBytes(),
     );
     try std.testing.expectEqual(@as(usize, 1), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "reason=host cannot read instruction files") != null);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "repair=add readFile to the host workspace adapter") != null);
+    try std.testing.expectEqualStrings(
+        "fx left out the project instructions in \"/workspace/AGENTS.md\" (the host can't read instruction files); add readFile to the host workspace adapter",
+        context.notices[0],
+    );
 
     var later = try selectApplicableProjectContext(alloc, .{
         .workspace_root = "/workspace",
@@ -2319,7 +2602,7 @@ test "host instruction reads apply the file limit and report truncation" {
     try std.testing.expect(std.mem.find(u8, visible, "PROJECT-TWO") == null);
     try std.testing.expect(std.mem.find(u8, visible, "observed_bytes=\"24\" effective_bytes=\"12\"") != null);
     try std.testing.expectEqual(@as(usize, 1), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "effective=12 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "the file is 24 bytes, over 12 bytes") != null);
     // The prompt names the file relative to the workspace; the user notice keeps the full path.
     try std.testing.expect(std.mem.find(u8, visible, "source_file=\"AGENTS.md\"") != null);
     try std.testing.expect(std.mem.find(u8, context.notices[0], "/workspace/AGENTS.md") != null);
@@ -2646,8 +2929,8 @@ test "hosts without instruction files skip home probes and still report carried-
         "<project-rules-omitted from=\"https://example.test/context.txt\" reason=\"unsafe target\" />",
     ) != null);
     try std.testing.expectEqual(@as(usize, 1), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "home unavailable") == null);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "unsafe target") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "HOME is not available") == null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "(not a safe local path)") != null);
 }
 
 test "HOME availability failures and non-ancestor diagnostics stay explicit" {
@@ -2828,9 +3111,9 @@ test "project omission consequences bound oversized sources independently of the
         try std.testing.expectEqual(@as(usize, 1), context.notices.len);
         try std.testing.expect(context.notices[0].len < 4096);
         try std.testing.expect(std.mem.find(u8, context.notices[0], "REMOTE_URI_TAIL_SENTINEL") == null);
-        try std.testing.expect(std.mem.find(u8, context.notices[0], "source_bytes=262144") != null);
-        try std.testing.expect(std.mem.find(u8, context.notices[0], "action=omitted") != null);
-        try std.testing.expect(std.mem.find(u8, context.notices[0], "reason=unsafe target") != null);
+        try std.testing.expect(std.mem.startsWith(u8, context.notices[0], "fx left out the project instructions in \""));
+        try std.testing.expect(std.mem.find(u8, context.notices[0], "...\" (not a safe local path); ") != null);
+        try std.testing.expect(std.mem.find(u8, context.notices[0], "source_bytes=") == null);
     }
 }
 
@@ -2883,8 +3166,10 @@ test "project omission consequences stay bounded across many sources" {
         var notice_bytes: usize = 0;
         for (context.notices) |notice| notice_bytes += notice.len;
         try std.testing.expect(notice_bytes < 64 * 1024);
-        try std.testing.expect(std.mem.find(u8, context.notices[context.notices.len - 1], "96 additional") != null);
-        try std.testing.expect(std.mem.find(u8, context.notices[context.notices.len - 1], "records_sha256=") != null);
+        try std.testing.expectEqualStrings(
+            "fx left out 96 more project instruction files (not a safe local path: 96)",
+            context.notices[context.notices.len - 1],
+        );
     }
 }
 
@@ -2899,10 +3184,9 @@ test "project omission notices dedupe and explain selection and emergency size f
 
     try std.testing.expectEqual(@as(usize, 2), scratch.omissions.items.len);
     try std.testing.expectEqual(@as(usize, 2), scratch.notices.items.len);
-    try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "action=omitted") != null);
-    try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "reason=selection cap") != null);
+    try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "fx left out the project instructions in \"/work/deep/AGENTS.md\" (too many files apply); ") != null);
     try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "reduce applicable AGENTS.md files") != null);
-    try std.testing.expect(std.mem.find(u8, scratch.notices.items[1], "reason=oversized rule file") != null);
+    try std.testing.expect(std.mem.find(u8, scratch.notices.items[1], "\"/work/AGENTS.md\" (too large); ") != null);
     try std.testing.expect(std.mem.find(u8, scratch.notices.items[1], "smaller than 67108864 bytes") != null);
 }
 

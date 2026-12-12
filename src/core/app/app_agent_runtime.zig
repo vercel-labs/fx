@@ -414,7 +414,12 @@ pub fn Runtime(comptime App: type) type {
         /// A subagent turn's live tool authority: every tool call is decided
         /// against the child's admission, resolved fresh for each call.
         fn childLiveToolAuthority(run: *agents.ChildRun) runtime_deps.LiveToolAuthorityProvider {
-            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction };
+            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction, .permission_mode_fn = childLivePermissionMode };
+        }
+
+        fn childLivePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
+            const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
+            return subagent_execution.livePermissionModeFor(run.authority_resolver, run.child_id, userPermissionMode(run), alloc);
         }
 
         /// The permission mode a turn on the child decides its tools with when
@@ -1018,6 +1023,32 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        pub fn instructionReadAllowed(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            path: []const u8,
+            permission_mode: PermissionMode,
+            local_grants: []const PermissionGrant,
+            live_authority: ?agent_runtime.LiveToolAuthority,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !bool {
+            const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            const admission = ctx.admissionInputWithLiveAuthority(live_authority);
+            // The answer holds nothing of the list, so the copy ends with the check.
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
+            return tool_admission.instructionReadAllowed(admission, arena, path, permission_mode, grants);
+        }
+
         pub fn requestPreparedFileMutationPermissionSync(
             app: *App,
             agent: *AppAgent,
@@ -1139,6 +1170,25 @@ pub fn Runtime(comptime App: type) type {
             gateway_chat_url: []const u8,
         ) !?[]const u8 {
             return tool_runtime.checkToolAvailability(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+        }
+
+        pub fn mcpPermissionForCall(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            call: ToolCall,
+            advertised_dynamic_tool_names: []const []const u8,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !?types.McpPermission {
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            return tool_admission.mcpPermissionForCall(ctx.admissionInput(), arena, call);
         }
 
         pub fn permissionTargetForCall(
@@ -1734,7 +1784,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
-            const capabilities = deps.available_model_capabilities(deps.ctx, job.model);
+            const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
@@ -1762,12 +1812,14 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested);
+            // A hosted child's hooks report its own live mode, as its turns' do.
+            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
             // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
             if (comptime !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
-            user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
@@ -1796,7 +1848,7 @@ pub fn Runtime(comptime App: type) type {
                 .compactor = .{
                     .history = job.history,
                     .append_messages = session_runtime.appendHistoryChatMessages,
-                    .size = agent_runtime.compactionSize(&agent.session.agent, capabilities, settings.auto_compact_percent, job.provider, job.model),
+                    .size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model),
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
@@ -1914,7 +1966,7 @@ pub fn Runtime(comptime App: type) type {
                 error.Failed => error.ProviderFailed,
                 error.ReceiverRestarting => error.ReceiverRestarting,
             };
-            return switch (app_agents_runtime.waitForCompletion(&completion, cancel, turn.workerRuntime())) {
+            return switch (app_agents_runtime.waitForCompletion(&completion)) {
                 .completed => .completed,
                 .cancelled => error.Cancelled,
                 .failed => error.ProviderFailed,
@@ -2302,11 +2354,23 @@ fn formatWebSearchAction(arena: Allocator, call: ToolCall, state: ToolActionStat
 }
 
 fn formatMissingSpecToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8, name: []const u8) ![]const u8 {
+    const shown = try arena.print("{f}", .{text_utils.terminalSafe(name)});
     return switch (state) {
-        .active => formatToolActionValue(arena, "Working", name),
-        .completed => formatToolActionValue(arena, "Completed", name),
-        .denied => formatToolActionValue(arena, denied_label.?, name),
+        .active => formatToolActionValue(arena, tool_presentation.unknown_tool_active_label, shown),
+        .completed => formatToolActionValue(arena, tool_presentation.unknown_tool_completed_label, shown),
+        .denied => formatToolActionValue(arena, denied_label.?, shown),
     };
+}
+
+test "a tool fx doesn't have says so in words, with its name terminal-safe" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const active = try formatMissingSpecToolAction(arena, .active, null, "frob\x1b[2Jnicate");
+    try std.testing.expect(std.mem.find(u8, active, "Trying a tool fx doesn't have:") != null);
+    try std.testing.expect(std.mem.find(u8, active, "frob\\x1b[2Jnicate") != null);
+    try std.testing.expect(std.mem.find(u8, active, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.find(u8, active, "Working") == null);
 }
 
 fn formatInvalidArgsToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8) ![]const u8 {
@@ -2692,7 +2756,7 @@ const FakeApp = struct {
         return if (std.mem.eql(u8, name, self.mcp_name)) self.mcp_tool_name else null;
     }
 
-    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access) bool {
+    fn fakeHasTool(raw: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
         self.mcp_has_tool_calls += 1;
         return std.mem.eql(u8, name, self.mcp_name);
@@ -2700,7 +2764,7 @@ const FakeApp = struct {
 
     fn fakeCallTool(raw: *anyopaque, arena: Allocator, name: []const u8, _: []const u8, _: usize, _: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
         const self: *FakeApp = @ptrCast(@alignCast(raw));
-        if (!fakeHasTool(raw, name, .unrestricted)) return null;
+        if (!fakeHasTool(raw, name, .unrestricted, null)) return null;
         return .{ .model_output = try arena.dupe(u8, self.mcp_result) };
     }
 
@@ -3093,7 +3157,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expectEqual(&app.agent().change_tracker, ctx.tracker.?);
     const child_ctx = Runtime(FakeApp).childToolContext(ctx);
     try std.testing.expect(child_ctx.tracker == null);
-    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted));
+    try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted, null));
 
     const result = try ctx.mcp_call_tool.?(
         ctx.mcp_ctx.?,
@@ -3412,7 +3476,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     try std.testing.expect(std.mem.find(u8, active, "⏺") == null);
     try std.testing.expect(std.mem.find(u8, active, "▸") == null);
     try std.testing.expect(std.mem.find(u8, active, "Running") != null);
-    try std.testing.expect(std.mem.find(u8, active, "\x1b[38;5;252mzig\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, active, shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, active, " build") != null);
 
     const completed = try app.describeToolActionCompleted(app.agent(), arena, run_call);
@@ -3421,12 +3485,12 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     try std.testing.expect(std.mem.find(u8, completed, "⏺") == null);
     try std.testing.expect(std.mem.find(u8, completed, "▸") == null);
     try std.testing.expect(std.mem.find(u8, completed, "Ran") != null);
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;252mzig\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, completed, " build") != null);
 
     const denied = try app.describeToolActionDenied(app.agent(), arena, run_call, "Denied");
     try std.testing.expect(std.mem.find(u8, denied, "Denied") != null);
-    try std.testing.expect(std.mem.find(u8, denied, "\x1b[38;5;252mzig\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, denied, shared_theme.fx_dark.syntax.function_style ++ "zig\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, denied, " build") != null);
 
     const malformed_registered: ToolCall = .{
@@ -3436,12 +3500,12 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     };
     const malformed_completed = try app.describeToolActionCompleted(app.agent(), arena, malformed_registered);
     try std.testing.expectEqualStrings(
-        "● Completed\x1b[0m \x1b[38;5;245mtool call\x1b[0m",
+        "● Completed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "tool call\x1b[0m",
         malformed_completed,
     );
     const malformed_denied = try app.describeToolActionDenied(app.agent(), arena, malformed_registered, "Denied");
     try std.testing.expectEqualStrings(
-        "● Denied\x1b[0m \x1b[38;5;245mtool call\x1b[0m",
+        "● Denied\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "tool call\x1b[0m",
         malformed_denied,
     );
 
@@ -3465,13 +3529,13 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     // whatever its alias spells, and in every state.
     const mcp_call: ToolCall = .{ .id = "mcp", .name = "mcp_lookup", .arguments_json = "{}" };
     app.mcp_tool_name = .{ .server = "fixture", .tool = "lookup" };
-    try std.testing.expectEqualStrings("● Using\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp_call));
-    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp_call));
+    try std.testing.expectEqualStrings("● Using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp_call));
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp_call));
     const ended = [_]struct { label: []const u8, line: []const u8 }{
-        .{ .label = "Failed", .line = "● Couldn't use\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m" },
-        .{ .label = "Cancelled", .line = "● Cancelled using\x1b[0m \x1b[38;5;245mFixture to lookup\x1b[0m" },
-        .{ .label = "Denied", .line = "● Didn't use\x1b[0m \x1b[38;5;245mFixture to lookup · denied\x1b[0m" },
-        .{ .label = "Safety caution", .line = "● Didn't use\x1b[0m \x1b[38;5;245mFixture to lookup · safety caution\x1b[0m" },
+        .{ .label = "Failed", .line = "● Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m" },
+        .{ .label = "Cancelled", .line = "● Cancelled using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup\x1b[0m" },
+        .{ .label = "Denied", .line = "● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup · denied\x1b[0m" },
+        .{ .label = "Safety caution", .line = "● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to lookup · safety caution\x1b[0m" },
     };
     for (ended) |case| try std.testing.expectEqualStrings(case.line, try app.describeToolActionDenied(app.agent(), arena, mcp_call, case.label));
 
@@ -3479,11 +3543,11 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     // and a name that is no alias stays as it is.
     app.mcp_tool_name = null;
     const guessed: ToolCall = .{ .id = "guessed", .name = "mcp_fixture_echo", .arguments_json = "{}" };
-    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, guessed));
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, guessed));
     const unsure: ToolCall = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" };
-    try std.testing.expectEqualStrings("● Didn't use\x1b[0m \x1b[38;5;245man MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
+    try std.testing.expectEqualStrings("● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "an MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
     const mcp_action = try app.describeToolActionCompleted(app.agent(), arena, mcp_call);
-    try std.testing.expectEqualStrings("● Completed\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m", mcp_action);
+    try std.testing.expectEqualStrings("● Used a tool fx doesn't have:\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "mcp_lookup\x1b[0m", mcp_action);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
@@ -3556,15 +3620,15 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
     // An MCP tool's run reads as a direct call of it already, and a name fx
     // doesn't hold keeps toolbox's own row, which names it.
     const mcp: ToolCall = .{ .id = "mcp", .name = "toolbox", .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}" };
-    try std.testing.expectEqualStrings("● Using\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
-    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
-    try std.testing.expectEqualStrings("● Couldn't use\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
+    try std.testing.expectEqualStrings("● Using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
+    try std.testing.expectEqualStrings("● Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
     // An open of an MCP tool names it the same way.
     const open: ToolCall = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\"}" };
-    try std.testing.expectEqualStrings("● Opened\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
+    try std.testing.expectEqualStrings("● Opened\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
     const unknown: ToolCall = .{ .id = "unknown", .name = "toolbox", .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}" };
-    try std.testing.expectEqualStrings("● Running\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
-    try std.testing.expectEqualStrings("● Failed\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));
+    try std.testing.expectEqualStrings("● Running\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
+    try std.testing.expectEqualStrings("● Failed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));
 }
 
 test "app agent runtime bounds a large multiline run command activity" {
@@ -3583,7 +3647,11 @@ test "app agent runtime bounds a large multiline run command activity" {
         .arguments_json = arguments_json,
     });
 
-    try std.testing.expect(label.len <= 180);
+    // The command keeps its 120-byte bound; the rest is the label and the
+    // escapes that color the command's first word over the tool text.
+    const theme = shared_theme.fx_dark;
+    const decoration = "● Running\x1b[0m ".len + 2 * theme.tool_stdout_style.len + theme.syntax.function_style.len + "\x1b[39m\x1b[0m".len;
+    try std.testing.expect(label.len <= decoration + 120);
     try std.testing.expect(std.mem.findScalar(u8, label, '\n') == null);
     try std.testing.expect(std.mem.find(u8, label, "...") != null);
 }
@@ -3652,10 +3720,10 @@ test "subagent labels show named request and reply" {
     };
 
     const active = try app.describeToolAction(app.agent(), arena, subagent_call);
-    try std.testing.expectEqualStrings("● reviewer working\x1b[0m \x1b[38;5;245m· Check replay\x1b[0m", active);
+    try std.testing.expectEqualStrings("● reviewer working\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "· Check replay\x1b[0m", active);
 
     const completed = try app.describeToolActionCompleted(app.agent(), arena, subagent_call);
-    try std.testing.expectEqualStrings("● sent to reviewer\x1b[0m \x1b[38;5;245m· Check replay\x1b[0m", completed);
+    try std.testing.expectEqualStrings("● sent to reviewer\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "· Check replay\x1b[0m", completed);
 }
 
 test "app agent runtime refreshes enabled project context through registry" {
@@ -4887,23 +4955,23 @@ test "app agent runtime highlights shell command rows over the tool text base" {
     // The label and untokenized command text keep the muted tool-text base,
     // while the command verb and quoted string pick up syntax palette colors
     // and return to the base after their closes.
-    try std.testing.expect(std.mem.startsWith(u8, completed, "● Ran\x1b[0m \x1b[38;5;245m"));
+    try std.testing.expect(std.mem.startsWith(u8, completed, "● Ran\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style));
     try std.testing.expect(std.mem.find(
         u8,
         completed,
-        "\x1b[38;5;252mprintf\x1b[39m\x1b[38;5;245m",
+        shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m" ++ shared_theme.fx_dark.tool_stdout_style,
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
         completed,
-        "\x1b[38;5;250m'hello world'\x1b[39m\x1b[38;5;245m",
+        shared_theme.fx_dark.syntax.string_style ++ "'hello world'\x1b[39m" ++ shared_theme.fx_dark.tool_stdout_style,
     ) != null);
     try std.testing.expect(std.mem.endsWith(u8, completed, "\x1b[0m"));
     // The pipe and the command after it take the keyword color, the flag the
     // number color; plain bytes are intact beneath the styling.
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;252m|\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;252mwc\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, completed, "\x1b[38;5;250m-c\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.operator_style ++ "|\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.function_style ++ "wc\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, completed, shared_theme.fx_dark.syntax.number_style ++ "-c\x1b[39m") != null);
 }
 
 test "app agent runtime formats shell run labels for remote, isolated, local, and unplaced calls" {
@@ -4979,7 +5047,7 @@ test "a fetch's status names its URL without a password or a credential's value 
             };
             for (lines, labels) |line, label| {
                 errdefer std.debug.print("{s} {s} =>\n{f}\n", .{ call.name, case.url, text_utils.terminalSafe(line) });
-                try std.testing.expectEqualStrings(try arena.print("● {s}\x1b[0m \x1b[38;5;245m{s}\x1b[0m", .{ label, case.shown }), line);
+                try std.testing.expectEqualStrings(try arena.print("● {s}\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "{s}\x1b[0m", .{ label, case.shown }), line);
             }
         }
     }

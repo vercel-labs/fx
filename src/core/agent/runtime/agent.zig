@@ -102,9 +102,10 @@ pub const Agent = struct {
     /// Plain value state: no allocation, no deinit work.
     request_token_calibration: ?RequestTokenCalibrationState = null,
     /// Estimated tokens of the last request's instructions and tool
-    /// definitions, which compaction cannot shrink. Manual compaction sizes
-    /// its result with it.
-    request_fixed_tokens: ?usize = null,
+    /// definitions, which compaction cannot shrink, and the provider and
+    /// model it went to, since each measures them its own way. Manual
+    /// compaction sizes its result with it. Plain value state.
+    request_fixed_tokens: ?RequestFixedTokensState = null,
     /// A request size limit learned from a provider rejection, kept for later
     /// requests to the same provider and model (`model_provider.routeKey`)
     /// in this conversation. Plain value state.
@@ -198,7 +199,7 @@ pub const Agent = struct {
     /// any that waited before.
     pub fn requestCompaction(self: *Agent, model: []const u8) void {
         var requested: RequestedCompaction = .{};
-        if (model.len <= max_request_calibration_model_bytes) {
+        if (model.len <= max_requested_compaction_model_bytes) {
             @memcpy(requested.model[0..model.len], model);
             requested.model_len = model.len;
         }
@@ -318,6 +319,31 @@ pub const Agent = struct {
         self.request_byte_limit = state;
     }
 
+    /// Records the fixed part of the last request to `route`
+    /// (`model_provider.routeKey`), or forgets it when the request measured
+    /// none. An empty or oversized route forgets it too.
+    pub fn storeRequestFixedTokens(self: *Agent, route: []const u8, tokens: ?usize) void {
+        const value = tokens orelse {
+            self.request_fixed_tokens = null;
+            return;
+        };
+        if (route.len == 0 or route.len > model_provider.max_route_key_bytes) {
+            self.request_fixed_tokens = null;
+            return;
+        }
+        var state = RequestFixedTokensState{ .route_len = route.len, .tokens = value };
+        @memcpy(state.route[0..route.len], route);
+        self.request_fixed_tokens = state;
+    }
+
+    /// The fixed part the last request measured, when it went to the
+    /// provider labeled `provider_label` and its `model`.
+    pub fn requestFixedTokens(self: *const Agent, provider_label: []const u8, model: []const u8) ?usize {
+        const state = self.request_fixed_tokens orelse return null;
+        if (!model_provider.routeKeyMatches(state.route[0..state.route_len], provider_label, model)) return null;
+        return state.tokens;
+    }
+
     /// Records the calibration of `route` (`model_provider.routeKey`) for
     /// later turns: providers that name the same model count tokens their own
     /// way. An empty or oversized route clears instead of storing a value
@@ -338,18 +364,23 @@ pub const Agent = struct {
         self.request_token_calibration = state;
     }
 
-    /// Restores the calibration a resumed conversation saved, when this
-    /// process has none in memory. Walks `history` oldest to newest: a turn
-    /// request to `route` that reported its input tokens sets it, and a
-    /// compaction clears it, as the request loop does when it installs one.
-    /// A request made before that compaction sets nothing, even in a turn
-    /// the compaction kept or in the turn it ran in.
+    /// Restores the calibration the conversation saved for `route`, when
+    /// this process has none in memory for it: on a resume, and when the
+    /// conversation comes back to a provider and model it left. One for
+    /// another route says nothing about this one, so it goes. Walks `history`
+    /// oldest to newest: a turn request to `route` that reported its input
+    /// tokens sets it, and a compaction clears it, as the request loop does
+    /// when it installs one. A request made before that compaction sets
+    /// nothing, even in a turn the compaction kept or in the turn it ran in.
     pub fn restoreRequestTokenCalibration(
         self: *Agent,
         history: []const types.HistoryTurn,
         route: []const u8,
     ) void {
-        if (self.request_token_calibration != null) return;
+        if (self.request_token_calibration) |*calibration| {
+            if (std.mem.eql(u8, calibration.routeSlice(), route)) return;
+        }
+        self.request_token_calibration = null;
         var compactions: usize = 0;
         // Turns the newest summary kept from before it, still to pass.
         var kept_left: usize = 0;
@@ -478,8 +509,8 @@ pub const Agent = struct {
 };
 
 /// A `/compact` that waits for the next message, and the model it was typed on.
-pub const RequestedCompaction = struct {
-    model: [max_request_calibration_model_bytes]u8 = undefined,
+const RequestedCompaction = struct {
+    model: [max_requested_compaction_model_bytes]u8 = undefined,
     /// 0 when the model id was too long to keep.
     model_len: usize = 0,
 
@@ -488,7 +519,13 @@ pub const RequestedCompaction = struct {
     }
 };
 
-pub const RequestByteLimitState = struct {
+const RequestFixedTokensState = struct {
+    route: [model_provider.max_route_key_bytes]u8 = undefined,
+    route_len: usize = 0,
+    tokens: usize = 0,
+};
+
+const RequestByteLimitState = struct {
     route: [model_provider.max_route_key_bytes]u8 = undefined,
     route_len: usize = 0,
     bytes: usize = 0,
@@ -498,9 +535,9 @@ pub const RequestByteLimitState = struct {
     }
 };
 
-const max_request_calibration_model_bytes: usize = durable_model.max_bytes;
+const max_requested_compaction_model_bytes: usize = durable_model.max_bytes;
 
-pub const RequestTokenCalibrationState = struct {
+const RequestTokenCalibrationState = struct {
     route: [model_provider.max_route_key_bytes]u8 = undefined,
     route_len: usize = 0,
     cost: runtime_prompt_context.RequestTokenCalibration = .{
@@ -536,6 +573,22 @@ test "request calibration and size limit keep a route of 300 and 1024 bytes and 
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
     agent.lowerRequestByteLimit(too_long_route, 4000);
     try std.testing.expectEqual(@as(?usize, null), agent.requestByteLimit(too_long_route));
+}
+
+test "the fixed request size keeps a route of the longest length and an empty or longer route forgets it" {
+    var agent: Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    const longest_model = text_utils.repeat("m", model_provider.max_route_key_bytes - "gateway\x00".len);
+    const longest_route = "gateway\x00" ++ longest_model;
+    agent.storeRequestFixedTokens(longest_route, 1200);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.requestFixedTokens("gateway", longest_model));
+
+    // An empty route, and one past the longest, forget what was kept.
+    agent.storeRequestFixedTokens("", 900);
+    try std.testing.expectEqual(@as(?RequestFixedTokensState, null), agent.request_fixed_tokens);
+    agent.storeRequestFixedTokens(longest_route, 1200);
+    agent.storeRequestFixedTokens(longest_route ++ "m", 900);
+    try std.testing.expectEqual(@as(?RequestFixedTokensState, null), agent.request_fixed_tokens);
 }
 
 test "Agent request token calibration survives startTurn and dies with cleared history" {
@@ -612,6 +665,17 @@ test "a resumed Agent takes its calibration from the last saved turn request for
     var elsewhere: Agent = .{};
     defer elsewhere.deinit(alloc);
     elsewhere.restoreRequestTokenCalibration(&history, "codex\x00fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), elsewhere.request_token_calibration);
+
+    // Back on the first provider after another one measured its own, the
+    // conversation takes the first's calibration from its history again.
+    elsewhere.storeRequestTokenCalibration("codex\x00fixture/model", .{ .request = other, .exact_input_tokens = 7 });
+    elsewhere.restoreRequestTokenCalibration(&history, fixture_route);
+    const back = elsewhere.request_token_calibration orelse return error.TestExpectedCalibration;
+    try std.testing.expectEqualStrings(fixture_route, back.routeSlice());
+    try std.testing.expectEqual(@as(usize, 90), back.cost.exact_input_tokens);
+    // And a route with no saved call of its own has none.
+    elsewhere.restoreRequestTokenCalibration(&history, "gateway\x00third/model");
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), elsewhere.request_token_calibration);
 }
 
@@ -867,11 +931,11 @@ test "a restored history compacts only when it is due and measures its own fixed
     defer agent.deinit(alloc);
 
     agent.requestCompaction("fixture/model");
-    agent.request_fixed_tokens = 1200;
+    agent.storeRequestFixedTokens(fixture_route, 1200);
     const saved = [_]types.HistoryTurn{menuTurn(.{})};
     try agent.restoreHistory(alloc, &saved);
     try std.testing.expect(agent.requested_compaction == null);
-    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestFixedTokens("gateway", "fixture/model"));
 
     // An empty history drops the request too, and says so.
     agent.requestCompaction("fixture/model");
@@ -879,10 +943,10 @@ test "a restored history compacts only when it is due and measures its own fixed
     try std.testing.expect(agent.requested_compaction == null);
 
     // With no request pending, nothing is dropped and nothing is traced.
-    agent.request_fixed_tokens = 1200;
+    agent.storeRequestFixedTokens(fixture_route, 1200);
     try agent.restoreHistory(alloc, &saved);
     try agent.restoreHistory(alloc, &.{});
-    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestFixedTokens("gateway", "fixture/model"));
 
     debug_trace.shutdown();
     const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
@@ -896,16 +960,23 @@ test "a cleared conversation measures its own fixed request part, and a compacti
     const alloc = std.testing.allocator;
     var agent: Agent = .{};
     defer agent.deinit(alloc);
-    agent.request_fixed_tokens = 1200;
+    agent.storeRequestFixedTokens(fixture_route, 1200);
 
     // A compaction goes on with the same instructions and tools.
     agent.dropHistory(alloc);
-    try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.requestFixedTokens("gateway", "fixture/model"));
+
+    // Another provider that names the same model measures its own.
+    try std.testing.expectEqual(@as(?usize, null), agent.requestFixedTokens("codex", "fixture/model"));
+    try std.testing.expectEqual(@as(?usize, null), agent.requestFixedTokens("gateway", "other/model"));
+    agent.storeRequestFixedTokens(fixture_route, null);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestFixedTokens("gateway", "fixture/model"));
+    agent.storeRequestFixedTokens(fixture_route, 1200);
 
     // `/clear`, `/new`, and loading another session start a conversation
     // whose instructions and tools can differ.
     agent.clearHistory(alloc);
-    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestFixedTokens("gateway", "fixture/model"));
 }
 
 test "a resumed conversation sends the menu its history saved, and the newest change note counts as told (D103)" {
@@ -1100,7 +1171,7 @@ test "Agent history restore is transactional" {
         .assistant = @constCast("response"),
     } }};
     agent.requestCompaction("fixture/model");
-    agent.request_fixed_tokens = 1200;
+    agent.storeRequestFixedTokens(fixture_route, 1200);
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
@@ -1111,12 +1182,12 @@ test "Agent history restore is transactional" {
     // The old conversation goes on, so its pending `/compact` and its
     // measured fixed part stay.
     try std.testing.expect(agent.requested_compaction != null);
-    try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.requestFixedTokens("gateway", "fixture/model"));
 
     try agent.restoreHistory(alloc, &replacement);
     try std.testing.expectEqualStrings("new", agent.history.items[0].assistant.user.text);
     try std.testing.expect(agent.requested_compaction == null);
-    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestFixedTokens("gateway", "fixture/model"));
 }
 
 test "Agent checkpoint restores only into a fresh owner" {

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, exitStatus, frameFacts, measureResizes, owedFrameTails, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
 import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -263,58 +263,49 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
   const SYNC_END = "\x1b[?2026l";
   const CURSOR_PROBE = "\x1b[?2026h\x1b7\x1b[1G\x1b[?6n\x1b[2G\x1b[?6n\x1b8\x1b[?2026l";
   const screen = (rows: string[]) => `${SYNC_START}\x1b[H\x1b[2J${rows.join("\r\n")}${SYNC_END}`;
-  function record(kind: number, payload: Buffer): Buffer {
+  const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
+  const PROGRESS_REPORT = "\x1b]9;4;";
+  const TAPE_START_MS = 1_000_000;
+  function record(kind: number, payload: Buffer, deltaMs = 1): Buffer {
     const head = Buffer.alloc(9);
-    head.writeInt32LE(1, 0);
+    head.writeInt32LE(deltaMs, 0);
     head.writeUInt8(kind, 4);
     head.writeUInt32LE(payload.length, 5);
     return Buffer.concat([head, payload]);
-  }
-  function factsOf(afterTheStraddle: string, straddledEnd = `\r\nold size row${SYNC_END}`) {
-    const dir = mkdtempSync(join(tmpdir(), "fx-live-shown-"));
-    try {
-      const header = Buffer.alloc(5 + 2 + 2 + 8 + 1);
-      header.write("FXTP\x01", 0, "latin1");
-      header.writeUInt16LE(40, 5);
-      header.writeUInt16LE(6, 7);
-      const resize = Buffer.alloc(4);
-      resize.writeUInt16LE(30, 0);
-      resize.writeUInt16LE(6, 2);
-      const tape = join(dir, "t.fxtape");
-      writeFileSync(tape, Buffer.concat([
-        header,
-        record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
-        record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jold size row`)),
-        record(3, resize),
-        record(1, Buffer.from(straddledEnd)),
-        record(1, Buffer.from(afterTheStraddle)),
-        record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
-      ]));
-      return frameFacts(tape, join(dir, "frames"));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
-
-  function factsOfRecords(records: Buffer[]) {
-    const dir = mkdtempSync(join(tmpdir(), "fx-live-shown-"));
-    try {
-      const header = Buffer.alloc(5 + 2 + 2 + 8 + 1);
-      header.write("FXTP\x01", 0, "latin1");
-      header.writeUInt16LE(40, 5);
-      header.writeUInt16LE(6, 7);
-      const tape = join(dir, "t.fxtape");
-      writeFileSync(tape, Buffer.concat([header, ...records]));
-      return frameFacts(tape, join(dir, "frames"));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   }
   function resizeRecord(): Buffer {
     const resize = Buffer.alloc(4);
     resize.writeUInt16LE(30, 0);
     resize.writeUInt16LE(6, 2);
     return record(3, resize);
+  }
+  function withTape<T>(records: Buffer[], read: (tape: string, dir: string) => T): T {
+    const dir = mkdtempSync(join(tmpdir(), "fx-live-shown-"));
+    try {
+      const header = Buffer.alloc(5 + 2 + 2 + 8 + 1);
+      header.write("FXTP\x01", 0, "latin1");
+      header.writeUInt16LE(40, 5);
+      header.writeUInt16LE(6, 7);
+      header.writeBigInt64LE(BigInt(TAPE_START_MS), 9);
+      const tape = join(dir, "t.fxtape");
+      writeFileSync(tape, Buffer.concat([header, ...records]));
+      return read(tape, dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  function factsOfRecords(records: Buffer[]) {
+    return withTape(records, (tape, dir) => frameFacts(tape, join(dir, "frames")));
+  }
+  function factsOf(afterTheStraddle: string, straddledEnd = `\r\nold size row${SYNC_END}`) {
+    return factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jold size row`)),
+      resizeRecord(),
+      record(1, Buffer.from(straddledEnd)),
+      record(1, Buffer.from(afterTheStraddle)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+    ]);
   }
   // A busy terminal can take the first bytes of a sequence in one write and
   // the rest in the next, so a frame starts and ends in fx's output stream,
@@ -342,6 +333,154 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
       record(1, Buffer.from(`\r\nold size row${SYNC_END}`)),
       record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
     ])).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+  });
+
+  test("a frame whose start is split across a resize straddles it", () => {
+    for (const cut of [1, 3, 5, SYNC_START.length - 1]) {
+      expect(factsOfRecords([
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+        record(1, Buffer.from(SYNC_START.slice(0, cut))),
+        resizeRecord(),
+        record(1, Buffer.from(`${SYNC_START.slice(cut)}\x1b[H\x1b[2Jold size row${SYNC_END}`)),
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+      ])).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+    }
+  });
+
+  test("a frame whose start is split across a resize straddles it, also when its body takes more writes", () => {
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(SYNC_START.slice(0, 3))),
+      resizeRecord(),
+      record(1, Buffer.from(`${SYNC_START.slice(3)}\x1b[H\x1b[2Jold size row`)),
+      record(1, Buffer.from(`\r\nold size row${SYNC_END}`)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+    ])).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+  });
+
+  test("a resize just before a frame's first byte does not straddle it", () => {
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      resizeRecord(),
+      record(1, Buffer.from(screen(["history", "no prompt here"]))),
+    ])).toMatchObject({ shown: true, hidden: 1, straddled: 0 });
+  });
+
+  test("a cut frame's cleanup split between its RECOVERY_START and its SYNC_END ends no frame", () => {
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jcut frame`)),
+      record(1, Buffer.from(RECOVERY_START)),
+      record(1, Buffer.from(`${SYNC_END}\x1b[?25h`)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+    ])).toMatchObject({ shown: true, hidden: 0, straddled: 0 });
+  });
+
+  test("a cut frame's cleanup whose RECOVERY_START is split across writes ends no frame", () => {
+    for (let cut = 1; cut < RECOVERY_START.length; cut++) {
+      const cleanup = `${RECOVERY_START}${SYNC_END}\x1b[?25h`;
+      expect(factsOfRecords([
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+        record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jcut frame${cleanup.slice(0, cut)}`)),
+        record(1, Buffer.from(cleanup.slice(cut))),
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      ])).toMatchObject({ shown: true, hidden: 0, straddled: 0 });
+    }
+  });
+
+  test("a progress report split across writes counts once, at the time of the write that finishes it", () => {
+    // Writes at 1, 2, 3 and 4 ms after the tape's start: a report finished
+    // at 2 ms, one split from 2 to 3 ms, and one whole at 4 ms. The frames
+    // and a cut frame's cleanup around them are not reports.
+    const report = `${PROGRESS_REPORT}1;50\x1b\\`;
+    const records = [
+      record(1, Buffer.from(`${SYNC_START}x${report.slice(0, 2)}`)),
+      record(1, Buffer.from(`${report.slice(2)}${SYNC_END}y${report.slice(0, 4)}`)),
+      record(1, Buffer.from(`${report.slice(4)}${RECOVERY_START}${SYNC_END}`)),
+      record(1, Buffer.from(`${SYNC_START}z${report}${SYNC_END}`)),
+    ];
+    withTape(records, (tape) => {
+      expect(progressSent(tape, TAPE_START_MS, TAPE_START_MS + 4)).toBe(3);
+      expect(progressSent(tape, TAPE_START_MS + 3, TAPE_START_MS + 4)).toBe(2);
+      expect(progressSent(tape, TAPE_START_MS + 4, TAPE_START_MS + 4)).toBe(1);
+      expect(progressSent(tape, TAPE_START_MS, TAPE_START_MS + 1)).toBe(0);
+    });
+  });
+
+  test("random streams, cut into random writes with resizes between them, match a whole-stream reference (20000 cases)", () => {
+    let seed = 5374;
+    const rand = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+      return (seed >>> 16) % n;
+    };
+    // How often the cases reach each edge, so a weak generator cannot pass.
+    const seen = { straddled: 0, cleanup: 0, resizeInsideMark: 0, resizeAtFrameEnd: 0, recoveryBeforeStart: 0 };
+    const marks = { sync_start: SYNC_START, sync_end: SYNC_END, recovery_start: RECOVERY_START, progress: PROGRESS_REPORT } as const;
+    const pieces = [SYNC_START, SYNC_END, RECOVERY_START, PROGRESS_REPORT, "\x1b", "[", "?", "2026", "x", "\x18", "]8;;", "\r\n", "\xfc"];
+    const rank = { resize: 0, write: 1, mark: 2 } as const;
+    for (let c = 0; c < 20000; c++) {
+      let stream = "";
+      for (let i = rand(14); i > 0; i--) stream += pieces[rand(pieces.length)];
+      // Records in order: writes of 0..13 bytes, with a resize before any of
+      // them, as fx records them; `owner[i]` is the record of stream byte i.
+      const records: { index: number; deltaMs: number; kind: number; payload: Buffer }[] = [];
+      const expected: OutputEvent[] = [];
+      const owner: number[] = [];
+      const resizes: number[] = [];
+      for (let at = 0; at < stream.length || rand(3) === 0;) {
+        if (rand(4) === 0) {
+          records.push({ index: records.length + 1, deltaMs: 1, kind: 3, payload: Buffer.alloc(4) });
+          expected.push({ type: "resize", at, record: records.length });
+          resizes.push(at);
+          if (at >= stream.length) break;
+          continue;
+        }
+        const bytes = stream.slice(at, at + rand(14));
+        records.push({ index: records.length + 1, deltaMs: 1, kind: 1, payload: Buffer.from(bytes, "latin1") });
+        expected.push({ type: "write", at, end: at + bytes.length, record: records.length });
+        for (let i = 0; i < bytes.length; i++) owner.push(records.length);
+        at += bytes.length;
+        if (at >= stream.length && bytes.length === 0) break;
+      }
+      for (const [mark, bytes] of Object.entries(marks) as [keyof typeof marks, string][]) {
+        for (let i = stream.indexOf(bytes); i !== -1; i = stream.indexOf(bytes, i + bytes.length)) {
+          expected.push({ type: "mark", mark, at: i, record: owner[i + bytes.length - 1]! });
+        }
+      }
+      expected.sort((x, y) => x.at - y.at || rank[x.type] - rank[y.type]);
+      expect(outputEvents(records)).toEqual(expected);
+
+      // The frames, from the whole stream: each SYNC_END ends the frame that
+      // the first SYNC_START after the frame before it opened.
+      const frames: { record: number; straddled: boolean; cleanup: boolean }[] = [];
+      let from = 0;
+      for (let end = stream.indexOf(SYNC_END); end !== -1; end = stream.indexOf(SYNC_END, end + SYNC_END.length)) {
+        const body = stream.slice(from, end);
+        const start = body.indexOf(SYNC_START);
+        const opened = start === -1 ? -1 : from + start;
+        const last = end + SYNC_END.length;
+        const recovery = stream.indexOf(RECOVERY_START, opened === -1 ? from : opened);
+        const frame = {
+          record: owner[last - 1]!,
+          straddled: opened !== -1 && resizes.some((resize) => opened < resize && resize < last),
+          cleanup: recovery !== -1 && recovery < end,
+        };
+        frames.push(frame);
+        if (frame.straddled) seen.straddled++;
+        if (frame.cleanup) seen.cleanup++;
+        if (opened !== -1 && resizes.some((resize) => resize >= end && resize < last)) seen.resizeAtFrameEnd++;
+        const early = stream.indexOf(RECOVERY_START, from);
+        if (opened !== -1 && early !== -1 && early < opened) seen.recoveryBeforeStart++;
+        from = last;
+      }
+      for (const event of expected) {
+        if (event.type !== "mark") continue;
+        const length = marks[event.mark].length;
+        if (resizes.some((resize) => event.at < resize && resize < event.at + length)) seen.resizeInsideMark++;
+      }
+      expect(endedFrames(outputEvents(records))).toEqual(frames);
+    }
+    for (const count of Object.values(seen)) expect(count).toBeGreaterThan(100);
   });
 
   test("the cursor probe paints nothing, so it ends no frame", () => {

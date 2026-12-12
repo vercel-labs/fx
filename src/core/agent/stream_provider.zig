@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 /// Transport parser callback shapes. Provider boundaries expose `EventSink`;
 /// concrete reducers may use these adapters internally.
 pub const StreamCallback = *const fn (ctx: *anyopaque, chunk: []const u8) void;
+pub const ReasoningStartCallback = *const fn (ctx: *anyopaque) void;
 /// A streamed tool call's id and its arguments so far, which may stop
 /// anywhere. Both are borrowed for the call only.
 pub const ToolInputProgressCallback = *const fn (ctx: *anyopaque, id: []const u8, arguments: []const u8) void;
@@ -53,6 +54,9 @@ pub const Event = union(enum) {
     /// reply may still stream text after it. Borrowed only for synchronous
     /// event delivery.
     provider_tool_result: types.ToolCall,
+    /// The provider began a reasoning block. It carries no text, so it also
+    /// comes for reasoning the provider encrypts or redacts.
+    reasoning_started,
 };
 
 pub const EventSink = struct {
@@ -72,6 +76,10 @@ pub const EventSink = struct {
 
     pub fn onReasoningChunk(context: *anyopaque, chunk: []const u8) void {
         fromContext(context).emit(.{ .reasoning_delta = chunk });
+    }
+
+    pub fn onReasoningStart(context: *anyopaque) void {
+        fromContext(context).emit(.reasoning_started);
     }
 
     pub fn onToolInputChunk(context: *anyopaque, chunk: []const u8) void {
@@ -183,6 +191,11 @@ pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
     expired_wait: ?ExpiredWait = null,
+    /// The adapter's words for a connection it could not make, such as a
+    /// gateway on this machine that is not running, so the person is not
+    /// told that the network is down. Borrowed until the attempt's failure is
+    /// handled.
+    unreachable_text: ?[]const u8 = null,
 };
 
 /// The words that name the connection, the bound, and the setting to raise,
@@ -249,6 +262,37 @@ pub const CooperativePulse = struct {
         try self.run(self.ctx);
     }
 };
+
+/// Whether the turn was cancelled, read after one run of `cooperative_pulse`.
+/// A one-thread host, such as the browser terminal, learns of a cancel such
+/// as `abort()` only in its pulse, and a host call such as a workspace
+/// `shell.run` waits with no pulse. So every check that decides whether work
+/// goes on after such a wait, a request about to open or the next tool call,
+/// runs the pulse first.
+pub fn cancelledAfterPulse(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?CooperativePulse) anyerror!bool {
+    if (cooperative_pulse) |callback| try callback.pulse();
+    return cancel_flag.load(.seq_cst);
+}
+
+test "a cancel the pulse learns of counts, and a host with no pulse reads the flag alone" {
+    const CancellingPulse = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            self.cancel_flag.store(true, .seq_cst);
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expect(!try cancelledAfterPulse(&cancel_flag, null));
+    var pulse: CancellingPulse = .{ .cancel_flag = &cancel_flag };
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = CancellingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 1), pulse.runs);
+    // The Node addon's cancel comes from another thread, with no pulse.
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
+}
 
 pub const VisionMode = enum {
     unavailable,
@@ -1125,6 +1169,10 @@ test "event sink callback adapters emit the matching events" {
     const on_reasoning: StreamCallback = EventSink.onReasoningChunk;
     on_reasoning(&sink, "thought");
     try std.testing.expectEqualStrings("thought", capture.last.?.reasoning_delta);
+
+    const on_reasoning_start: ReasoningStartCallback = EventSink.onReasoningStart;
+    on_reasoning_start(&sink);
+    try std.testing.expect(capture.last.? == .reasoning_started);
 
     const on_tool_input: StreamCallback = EventSink.onToolInputChunk;
     on_tool_input(&sink, "{\"a\"");
