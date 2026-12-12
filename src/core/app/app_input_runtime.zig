@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
@@ -340,7 +341,11 @@ pub fn Runtime(comptime App: type) type {
         fn readClipboardText(app: *App) !?[]u8 {
             // Test apps supply a fake reader so tests never read the real clipboard.
             if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
-            if (comptime @hasDecl(App, "clipboard")) return app.clipboard().readText(app.alloc);
+            if (comptime @hasDecl(App, "clipboard")) {
+                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn});
+                defer known.end();
+                return app.clipboard().readText(app.alloc);
+            }
             return null;
         }
 
@@ -1286,10 +1291,12 @@ pub fn Runtime(comptime App: type) type {
         /// runs on the composer: the draft takes the composer's place, as an
         /// agent switch moves it, with its own lists in the picker, so the
         /// edit updates them as it would on screen, and the rest of the
-        /// input state the edit touches is scratch. Every paste into a
-        /// hidden draft goes through here. A failed prompt fills only an
-        /// empty one (`composer_stash.State.fillEmpty`), whose lists the
-        /// edit that emptied it already reset.
+        /// input state the edit touches is scratch. The draft's `$` list
+        /// shows in the scratch skills menu, as it would on screen, so the
+        /// edit moves the highlight the draft keeps as it would there. Every
+        /// paste into a hidden draft goes through here. A failed prompt
+        /// fills only an empty one (`composer_stash.State.fillEmpty`), whose
+        /// lists the edit that emptied it already reset.
         fn editHiddenDraft(
             app: *App,
             hidden: *composer_stash.State,
@@ -1300,7 +1307,9 @@ pub fn Runtime(comptime App: type) type {
             scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());
+            showDraftSkillList(app);
             defer {
+                keepSkillHighlightWithDraft(app);
                 hidden.* = composer_stash.State.capture(app.input_runtime.composerStashView());
                 shown.restore(app.alloc, app.input_runtime.composerStashView());
                 // A `$name` pasted into a hidden draft opens its menu in the
@@ -3192,17 +3201,7 @@ pub fn Runtime(comptime App: type) type {
             // and closing a query menu gives back a draft another model
             // picker set aside.
             closeMenusForModelCatalog(app);
-            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
-            showModelCatalog(app) catch |err| {
-                restoreModelPickerDraft(app);
-                return err;
-            };
-        }
-
-        fn restoreModelPickerDraft(app: *App) void {
-            if (app.input_runtime.giveBackModelPickerDraft(app.alloc)) {
-                app.shell.render_requests.request(.footer);
-            }
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .ctrl_p, showModelCatalog, .{});
         }
 
         /// A model picker lends the composer for its whole flow: Ctrl+P's
@@ -3216,8 +3215,12 @@ pub fn Runtime(comptime App: type) type {
         /// its key column is open, and the column gives it back as it closes
         /// (`provider_picker_runtime.settleKeyColumn`). Runs after every key
         /// and paste, so a draft any menu gave back on the way, here or
-        /// before, shows its `$` list too.
+        /// before, shows its `$` list too, and the draft keeps what its `$`
+        /// list shows after the key (`keepSkillHighlightWithDraft`). A
+        /// bracketed paste that is still arriving changes no list, and its
+        /// end settles again.
         pub fn settleModelPickerDraft(app: *App) void {
+            defer if (!terminalPasteActive(app)) keepSkillHighlightWithDraft(app);
             defer syncSkillListToGivenBackDraft(app);
             settleQueryMenuDraft(app);
             provider_picker_runtime.Runtime(App).settleKeyColumn(app);
@@ -3232,7 +3235,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             traceBorrowedComposerDrop(app, picker);
-            restoreModelPickerDraft(app);
+            _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
         }
 
         fn traceBorrowedComposerDrop(app: *App, picker: core_input_runtime.ModelPicker) void {
@@ -3246,15 +3249,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Gives back the draft a menu that searches with the composer set
-        /// aside (`app_commands.setDraftAsideForQueryMenu`) once no such menu
-        /// is open, such as `/mcp` closed by its own key, outside
+        /// aside (`app_commands.openQueryMenuOverDraft`) once no such menu is
+        /// open, such as `/mcp` closed by its own key, outside
         /// `app_commands.closeComposerMenu`. The query the menu left goes, and
-        /// the footer paints the draft, as `restoreModelPickerDraft` does.
+        /// the footer paints the draft (`app_commands.giveBackQueryMenuDraft`).
         fn settleQueryMenuDraft(app: *App) void {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return;
             if (app.input_runtime.query_menu_draft == null) return;
             if (composer_menus.active(app, agents.screenAgentOf(app)) != null) return;
-            if (app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed")) app.shell.render_requests.request(.footer);
+            _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed");
         }
 
         /// A model picker still holds the composer until its draft comes
@@ -3709,7 +3712,7 @@ pub fn Runtime(comptime App: type) type {
             // fast stages. A Ctrl+P draft stays stashed while those stages
             // borrow the composer; settleModelPickerDraft hands it back once
             // the flow ends, and a failure here hands it back immediately.
-            errdefer restoreModelPickerDraft(app);
+            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
             app.model_cache.closeMenu();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -3958,7 +3961,6 @@ pub fn Runtime(comptime App: type) type {
         /// screen are the rows Enter takes from.
         fn syncSkillsMenu(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
-            defer keepSkillHighlightWithDraft(app);
             const editor = &app.input_runtime.edit_state;
             if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
                 app.skills.menuTextChanged(editor.input.items);
@@ -3986,7 +3988,15 @@ pub fn Runtime(comptime App: type) type {
         pub fn syncSkillListToDraft(app: *App) void {
             // This sync covers a draft a menu gave back too.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "takeDraftGivenBack")) _ = app.input_runtime.takeDraftGivenBack();
+            showDraftSkillList(app);
+        }
+
+        /// Shows the `$` list of the draft in the composer, as
+        /// `syncSkillListToDraft` says, and the draft then keeps what it
+        /// shows, which is nothing when no `$` list shows.
+        fn showDraftSkillList(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
+            defer keepSkillHighlightWithDraft(app);
             if (app.skills.menu.active) {
                 if (!app.skills.menu.origin.isMention()) return;
                 app.skills.closeMenu();
@@ -3997,7 +4007,6 @@ pub fn Runtime(comptime App: type) type {
             if (kept != null and target != null and kept.?.start == target.?.start) {
                 app.skills.highlightMenuSkill(app.input_runtime.edit_state.input.items, kept.?.path, kept.?.window_start);
             }
-            keepSkillHighlightWithDraft(app);
         }
 
         /// A new skill catalog came in: the open skills menu lists its rows
@@ -4016,10 +4025,15 @@ pub fn Runtime(comptime App: type) type {
 
         /// The `$` list's highlight belongs to its draft
         /// (`picker_state.DraftLists.skill_highlight_path`), so it moves with
-        /// the draft wherever the draft goes, as the other lists' do. After
-        /// each change of the list in the composer, the draft keeps the skill
-        /// it highlights, or nothing while no `$` list shows.
-        pub fn keepSkillHighlightWithDraft(app: *App) void {
+        /// the draft wherever the draft goes, as the other lists' do. The
+        /// draft keeps the skill its `$` list highlights, or nothing while no
+        /// `$` list shows. This is the one place that records it, at the end
+        /// of everything that can change the list: each key and paste
+        /// (`settleModelPickerDraft`), a draft that comes into the composer
+        /// (`showDraftSkillList`), a new skill catalog
+        /// (`skillCatalogChanged`), and an edit of a hidden draft
+        /// (`editHiddenDraft`).
+        fn keepSkillHighlightWithDraft(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
             const picker = &app.input_runtime.picker;
             const menu = &app.skills.menu;
@@ -6041,7 +6055,7 @@ test "every composer menu answers every key and closes" {
             var app = try RoutingFakeApp.init(alloc);
             defer app.deinit();
             try feedRoutingBytes(&app, "keep");
-            app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
+            app.input_runtime.setDraftAsideForQueryMenu();
             try openRoutingComposerMenu(&app, menu);
             const agent = app.agent();
             try std.testing.expectEqual(menu, Menus.active(&app, agent).?);
@@ -6433,7 +6447,7 @@ fn expectRoutingImageDraft(app: *RoutingFakeApp, draft: []const u8) !void {
 /// Sets the draft aside and opens `menu`, as `/settings`, a typed `/skills`,
 /// and `/resume` do, and checks that its query starts empty.
 fn openRoutingQueryMenuOverDraft(app: *RoutingFakeApp, menu: ComposerMenu) !void {
-    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(app);
+    app.input_runtime.setDraftAsideForQueryMenu();
     try openRoutingComposerMenu(app, menu);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
@@ -6493,7 +6507,7 @@ test "a menu that searches with the composer and closes by its own key gives bac
     defer app.deinit();
     defer app.clearPendingImages(app.agent());
     try stageRoutingImageDraft(&app, "[Image #1] ");
-    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
+    app.input_runtime.setDraftAsideForQueryMenu();
     app.mcp.host_menu_active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "filter");
 
@@ -14900,6 +14914,49 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
         try std.testing.expectEqual(before.origin, app.skills.menu.origin);
         try std.testing.expectEqualDeep(before.target, app.skills.menu.target);
         try std.testing.expectEqualStrings(before.query(app.input_runtime.edit_state.input.items), app.skills.menu.query(app.input_runtime.edit_state.input.items));
+    }
+}
+
+test "app_input_runtime ctrl+v text pasted into a hidden agent's draft moves its $ list's highlight as the same paste on screen does" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "sk-alpha", .description = "", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-beta", .description = "", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-gamma", .description = "", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_shared },
+    };
+    // `-` keeps every row of the `$sk` list, and `-g` keeps only sk-gamma.
+    const cases = [_]struct { pasted: []const u8, kept: []const u8 }{
+        .{ .pasted = "-", .kept = "/tmp/sk-beta/SKILL.md" },
+        .{ .pasted = "-g", .kept = "/tmp/sk-gamma/SKILL.md" },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |hidden| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.skills.items = @constCast(&skills);
+            app.clipboard_text = case.pasted;
+            // The draft's `$sk` list highlights sk-beta.
+            try feedRoutingBytes(&app, "use $sk\x1b[B");
+            try app.input_runtime.picker.keepSkillHighlight(alloc, .{ .start = "use ".len, .path = "/tmp/sk-beta/SKILL.md", .window_start = 0 });
+
+            var stash: composer_stash.State = .{};
+            defer stash.deinit(alloc);
+            var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+            if (hidden) {
+                // The draft leaves the screen, as an agent switch moves it.
+                stash = composer_stash.State.capture(app.input_runtime.composerStashView());
+                Runtime(RoutingFakeApp).syncSkillListToDraft(&app);
+                try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
+            } else {
+                try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, null);
+            }
+            const lists = if (hidden) &stash.lists else &app.input_runtime.picker.draft;
+            const want = try alloc.print("paste {s} hidden={}: {s}", .{ case.pasted, hidden, case.kept });
+            defer alloc.free(want);
+            const got = try alloc.print("paste {s} hidden={}: {s}", .{ case.pasted, hidden, lists.skill_highlight_path.items });
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
     }
 }
 

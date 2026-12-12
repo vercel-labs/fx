@@ -1071,7 +1071,9 @@ pub fn frameOwnedActivityProjection(
 /// row, so the action at the end of a "needs you" line is never clipped.
 fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) ActivityProjection {
     const short = thinking.short_label orelse return .{ .turn_thinking = thinking };
-    if (cols == 0 or display_width.visibleWidthIgnoringAnsi(thinking.label) <= cols) {
+    // The prefix reads the label only up to its first character past
+    // `cols`, so a long label costs a frame no more than a short one.
+    if (cols == 0 or display_width.prefixByWidthIgnoringAnsi(thinking.label, cols).len == thinking.label.len) {
         return .{ .turn_thinking = thinking };
     }
     return .{ .turn_thinking = .{ .label = short, .tone = thinking.tone } };
@@ -1093,6 +1095,25 @@ test "a status shows its short form only when the row is narrower than its text"
     var no_short = thinking;
     no_short.short_label = null;
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(no_short, 20).turn_thinking.label);
+}
+
+// From #5559's deep review (FXC-3984): the check measured the whole label on
+// every frame, so a long status took longer to fit than a short one.
+test "a status reads its label only up to the columns of its row" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{26a0} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const thinking: ActivityProjection.TurnThinking = .{ .label = label.items, .short_label = "\u{26a0} short", .tone = .danger };
+        const before = display_width.unitReadsForTest();
+        try std.testing.expectEqualStrings("\u{26a0} short", fitStatusLabel(thinking, 40).turn_thinking.label);
+        reads[index] = display_width.unitReadsForTest() - before;
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    try std.testing.expectEqual(reads[0], reads[1]);
 }
 
 /// How the activity row's bullet shows in this frame: on the clock of what

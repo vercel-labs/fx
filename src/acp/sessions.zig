@@ -1784,11 +1784,11 @@ fn writeSessionPage(
     summaries: []const session_store.SessionSummary,
     has_more: bool,
 ) !void {
-    var next_cursor_buf: [320]u8 = undefined;
+    var next_cursor_buf: [session_store.list_cursor_max_bytes]u8 = undefined;
     const next_cursor = if (has_more and summaries.len > 0)
-        try std.mem.print(&next_cursor_buf, "v1:{d}:{s}", .{
-            summaries[summaries.len - 1].updated_at_ms,
-            summaries[summaries.len - 1].id,
+        try session_store.formatListCursor(&next_cursor_buf, .{
+            .updated_at_ms = summaries[summaries.len - 1].updated_at_ms,
+            .id = summaries[summaries.len - 1].id,
         })
     else
         null;
@@ -1867,28 +1867,11 @@ fn parseListSessionsParams(
     if (parsed.value.object.get("cursor")) |cursor| {
         if (cursor != .null) {
             if (cursor != .string) return error.InvalidParams;
-            result.continuation = parseListCursor(cursor.string) catch
+            result.continuation = session_store.parseListCursor(cursor.string) catch
                 return error.InvalidParams;
         }
     }
     return result;
-}
-
-fn parseListCursor(raw: []const u8) !session_store.ResumableSessionContinuation {
-    if (raw.len == 0 or raw.len > 320) return error.InvalidParams;
-    var fields = std.mem.splitScalar(u8, raw, ':');
-    if (!std.mem.eql(u8, fields.next() orelse return error.InvalidParams, "v1")) {
-        return error.InvalidParams;
-    }
-    const updated_at_ms = std.fmt.parseInt(
-        i64,
-        fields.next() orelse return error.InvalidParams,
-        10,
-    ) catch return error.InvalidParams;
-    const id = fields.next() orelse return error.InvalidParams;
-    if (updated_at_ms < 0 or fields.next() != null) return error.InvalidParams;
-    session_store.validateSessionId(id) catch return error.InvalidParams;
-    return .{ .updated_at_ms = updated_at_ms, .id = id };
 }
 
 /// Sends the active session's whole history as updates. Returns whether a
@@ -2877,6 +2860,22 @@ test "writeEffortConfigOption shows the level an unadvertised current effort fit
     const options = parsed.value.object.get("options").?.array;
     try std.testing.expectEqual(@as(usize, 3), options.items.len);
     for (options.items) |option| try std.testing.expect(!std.mem.eql(u8, "max", option.object.get("value").?.string));
+}
+
+test "session/list reads back the cursor it writes for a session at any time, either end of i64 included" {
+    const times = [_]i64{ std.math.minInt(i64), std.math.minInt(i64) + 1, -1, 0, 1, 1_792_257_545_742, std.math.maxInt(i64) };
+    const ids = [_][]const u8{ "a", "cb1PK0RGxCmY", "v1-tie_b.c", text_utils.repeat("b", 255) };
+    for (times) |time| for (ids) |id| {
+        var cursor_buf: [session_store.list_cursor_max_bytes]u8 = undefined;
+        const cursor = try session_store.formatListCursor(&cursor_buf, .{ .updated_at_ms = time, .id = id });
+        var params_buf: [400]u8 = undefined;
+        var msg: jsonrpc.Message = .{ .params_raw = try std.mem.print(&params_buf, "{{\"cursor\":\"{s}\"}}", .{cursor}) };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const position = (try parseListSessionsParams(arena.allocator(), &msg)).continuation.?;
+        try std.testing.expectEqual(time, position.updated_at_ms);
+        try std.testing.expectEqualStrings(id, position.id);
+    };
 }
 
 test "formatIso8601 produces valid format" {
@@ -5446,7 +5445,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -5520,7 +5519,7 @@ test "FXC-2586: session replay uses the live MCP identity over the recorded one,
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
 
     var recorded_server = "recorded_server".*;
     var recorded_tool = "recorded_tool".*;

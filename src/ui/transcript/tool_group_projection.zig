@@ -1650,9 +1650,14 @@ const StoryTally = struct {
     last_command_row_failed: bool = false,
     /// toolbox calls that open a tool or search for one, which read no file.
     tool_opens: usize = 0,
+    tool_opens_running: usize = 0,
     toolbox_searches: usize = 0,
     /// toolbox calls that open a skill.
     skill_opens: usize = 0,
+    skill_opens_running: usize = 0,
+    /// toolbox opens still running whose name may be a skill's or a tool's:
+    /// only the result tells.
+    unknown_opens: usize = 0,
     subagent_calls: usize = 0,
     subagent_names: std.ArrayList([]const u8) = .empty,
     /// What the group's subagent rows say, set from the rows once they are
@@ -1764,12 +1769,17 @@ const StoryTally = struct {
                 if (std.mem.eql(u8, name, "read_file")) {
                     if (storyArgString(scratch, record, "path")) |path| try addDistinct(&self.read_paths, scratch, path) else self.unnamed_reads += 1;
                 } else if (toolbox.isCall(name)) {
+                    const running = record.outcome == null;
                     if (storyArgString(scratch, record, "open") == null) {
                         self.toolbox_searches += 1;
                     } else if (toolboxOpensSkill(scratch, record)) {
                         self.skill_opens += 1;
+                        if (running) self.skill_opens_running += 1;
+                    } else if (running and storyArgString(scratch, record, "kind") == null) {
+                        self.unknown_opens += 1;
                     } else {
                         self.tool_opens += 1;
+                        if (running) self.tool_opens_running += 1;
                     }
                 } else if (tooling_presentation.isWebSearchName(name)) {
                     self.web_searches += 1;
@@ -1896,6 +1906,58 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const tool = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(tool);
     try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a tool, and more", firstLineForTest(tool));
+}
+
+test "a toolbox open that still waits says it is opening, and names no kind it can't tell yet" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Failed a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Opening demo-review\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.txt\"}"), .outcome = .failed },
+        .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"demo-review\"}") },
+    };
+    const waiting = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(waiting);
+    try std.testing.expectEqualStrings("● Opening a skill or tool", firstLineForTest(waiting));
+
+    // A kind the model named is known while the open still waits.
+    details[1].arguments_json = @constCast("{\"open\":\"demo-review\",\"kind\":\"skill\"}");
+    const skill = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(skill);
+    try std.testing.expectEqualStrings("● Opening a skill", firstLineForTest(skill));
+
+    // Once it ends, its result names the kind.
+    details[1].arguments_json = @constCast("{\"open\":\"demo-review\"}");
+    details[1].outcome = .completed;
+    details[1].result = @constCast("<skill_content name=\"demo-review\" resource=\"SKILL.md\">\nbody\n</skill_content>");
+    const opened = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(opened);
+    try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(opened), "● Opened a skill"));
+}
+
+test "a failed row in Ctrl+O says what it tried, as its compact row does" {
+    const alloc = std.testing.allocator;
+    const Case = struct { status: []const u8, tool_name: []const u8, arguments_json: []const u8, row: []const u8 };
+    for ([_]Case{
+        .{ .status = "● Failed notes.md\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .row = "● Couldn't open notes.md" },
+        .{ .status = "● Failed a skill or tool\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"\"}", .row = "● Couldn't open a skill or tool" },
+        .{ .status = "● Failed skills and tools\n", .tool_name = "toolbox", .arguments_json = "{\"search\":\"\"}", .row = "● Couldn't search skills and tools" },
+        .{ .status = "● Failed notes.txt\n", .tool_name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}", .row = "● Couldn't read notes.txt" },
+    }) |case| {
+        const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } };
+        const detail = ToolDetailRecord{
+            .entry_id = 1,
+            .tool_name = @constCast(case.tool_name),
+            .activity_kind = .read,
+            .arguments_json = @constCast(case.arguments_json),
+            .outcome = .failed,
+        };
+        const row = try formatExpandedChild(alloc, entry, &detail);
+        defer alloc.free(row);
+        try std.testing.expectEqualStrings(case.row, row);
+    }
 }
 
 /// What a row of main's `subagent` calls says its latest call did, which
@@ -2296,6 +2358,7 @@ const WorkKind = enum {
     web_searches,
     tool_opens,
     skill_opens,
+    unknown_opens,
     toolbox_searches,
     reads,
     output_reads,
@@ -2330,6 +2393,7 @@ fn workAmount(tally: StoryTally, kind: WorkKind) usize {
         .web_searches => tally.web_searches,
         .tool_opens => tally.tool_opens,
         .skill_opens => tally.skill_opens,
+        .unknown_opens => tally.unknown_opens,
         .toolbox_searches => tally.toolbox_searches,
         .reads => tally.reads(),
         .output_reads => tally.output_reads,
@@ -2374,8 +2438,13 @@ fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]
         .mcp => if (one) "used an MCP tool" else "used MCP tools",
         .web_pages => if (one) "read a web page" else "read web pages",
         .web_searches => try webSearchWorkPhrase(scratch, tally),
-        .tool_opens => if (one) "opened a tool" else "opened tools",
-        .skill_opens => if (one) "opened a skill" else "opened skills",
+        .tool_opens => if (tally.tool_opens_running == tally.tool_opens)
+            (if (one) "opening a tool" else "opening tools")
+        else if (one) "opened a tool" else "opened tools",
+        .skill_opens => if (tally.skill_opens_running == tally.skill_opens)
+            (if (one) "opening a skill" else "opening skills")
+        else if (one) "opened a skill" else "opened skills",
+        .unknown_opens => if (one) "opening a skill or tool" else "opening skills or tools",
         .toolbox_searches => "searched skills and tools",
         .reads => if (one) "read a file" else "read files",
         .output_reads => "read more output",
@@ -4112,7 +4181,7 @@ fn savedReadRowPhrase(scratch: std.mem.Allocator, row: *const StoryRow) !?[]cons
 
 /// A call that reopens a record compaction saved, by its ID, a search of it,
 /// or a later page, and the record's ID, such as "T51".
-const ReopenedCall = struct { phrase: []const u8, id: []const u8 };
+const ReopenedCall = struct { phrase: []const u8 };
 
 /// A reopened record as its row names it while no saved call does.
 fn reopenedRecordNoun(kind: read_tool_result_presentation.OpenedRecordId.Kind) []const u8 {
@@ -4154,7 +4223,7 @@ fn reopenedFileWords(scratch: std.mem.Allocator, action: []const u8, path: []con
 /// words: "Reopened earlier read of client.rs" when core named the saved
 /// call, else "Reopened an earlier tool call", "an earlier turn", or "an
 /// earlier summary"; "Reopening …" while it runs, "Couldn't reopen …" when it
-/// failed, and "Cancelled reopening …". Only Ctrl+O names the record's ID.
+/// failed, and "Cancelled reopening …". No row names the record's ID.
 /// Null for any other call, and for one denied or held, whose row core words.
 fn reopenedCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?ReopenedCall {
     if (!std.mem.eql(u8, record.tool_name, "read_tool_result")) return null;
@@ -4172,7 +4241,7 @@ fn reopenedCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?R
         .cancelled => try std.mem.concat(scratch, u8, &.{ cancelled_label, " reopening ", noun }),
         else => return null,
     } else try std.mem.concat(scratch, u8, &.{ "Reopening ", noun });
-    return .{ .phrase = phrase, .id = opened.id };
+    return .{ .phrase = phrase };
 }
 
 /// A reopened record's row: its call's words (`reopenedCall`), or for reads
@@ -4915,11 +4984,11 @@ test "reads of saved calls next to each other share one row, and each names what
     defer alloc.free(text);
     try std.testing.expectEqualStrings("● Re-read 2 earlier results from before compaction", std.mem.trim(u8, text, "\n"));
 
-    // Ctrl+O names each call, then its record.
+    // Ctrl+O names each call in the same words, with no record ID.
     var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
     defer projection.deinit(alloc);
-    try std.testing.expectEqualStrings("● Reopened earlier read of client.rs (T2270)", projection.entry_actions.items[0].override.bytes);
-    try std.testing.expectEqualStrings("● Reopened earlier search for \"ws.ping\" (T2271)", projection.entry_actions.items[1].override.bytes);
+    try std.testing.expectEqualStrings("● Reopened earlier read of client.rs", projection.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Reopened earlier search for \"ws.ping\"", projection.entry_actions.items[1].override.bytes);
 
     // Each alone keeps a row that names its saved call.
     for (entries, details, [_][]const u8{ "● Reopened earlier read of client.rs", "● Reopened earlier search for \"ws.ping\"" }) |entry, detail, row| {
@@ -4972,7 +5041,7 @@ test "reads of saved calls apart keep their own rows, and a failed one keeps its
     try std.testing.expect(std.mem.find(u8, rows, "M3") == null);
 }
 
-test "a reopened record's row names its saved call in its own row's words, and Ctrl+O adds the record's ID" {
+test "a reopened record's row names its saved call in its own row's words, and Ctrl+O shows the same words with no record ID" {
     const alloc = std.testing.allocator;
     const Case = struct { arguments: []const u8, outcome: ?types.ToolOutcomeKind, saved: ?types.OpenedRecord = null, row: []const u8, id: []const u8 };
     const cases = [_]Case{
@@ -5009,9 +5078,8 @@ test "a reopened record's row names its saved call in its own row's words, and C
         try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
         var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
         defer projection.deinit(alloc);
-        const full = try std.mem.concat(alloc, u8, &.{ case.row, " (", case.id, ")" });
-        defer alloc.free(full);
-        try std.testing.expect(std.mem.endsWith(u8, projection.entry_actions.items[0].override.bytes, full));
+        try std.testing.expect(std.mem.endsWith(u8, projection.entry_actions.items[0].override.bytes, case.row));
+        try std.testing.expect(std.mem.find(u8, projection.entry_actions.items[0].override.bytes, case.id) == null);
     }
 }
 
@@ -9960,17 +10028,17 @@ pub fn formatExpandedChild(
         raw_phrase,
         detail,
     ) orelse raw_phrase;
-    // A reopened record keeps its row's words and adds the record's ID.
+    // A reopened record keeps its row's words, without the model's ID for it.
     const reopened = if (detail) |record| try reopenedCall(scratch, record) else null;
     // Expanded rows carry no ambient text style, so tokens highlight over the
     // terminal default foreground.
     const search = if (detail) |record| try webSearchCall(scratch, record) else null;
     const display_phrase = if (reopened) |call|
-        try std.mem.concat(scratch, u8, &.{ call.phrase, " (", call.id, ")" })
+        call.phrase
     else if (search) |call|
         (try webSearchRowText(scratch, call, .lone)).phrase
     else
-        try shownStatusPhrase(scratch, phrase, detail, "");
+        try expandedStatusPhrase(scratch, phrase, detail);
     const marker = statusMarker(entry);
     // A colored mark ends its color before the phrase.
     const marker_reset = if (findByte(marker, 0x1b) != null and
@@ -9985,6 +10053,16 @@ pub fn formatExpandedChild(
         child;
     const continuation = subagentStatusContinuation(entry, detail) orelse return alloc.dupe(u8, accented);
     return std.mem.concat(alloc, u8, &.{ accented, "\n    ", continuation });
+}
+
+/// A row's words in Ctrl+O. A failed call says what it tried, as its compact
+/// row does (`couldNotPhrase`); a command keeps core's label, such as
+/// "Exited 1".
+fn expandedStatusPhrase(scratch: std.mem.Allocator, phrase: []const u8, detail: ?*const ToolDetailRecord) ![]const u8 {
+    const shown = try shownStatusPhrase(scratch, phrase, detail, "");
+    const record = detail orelse return shown;
+    if (!storyCallFailed(detail) or isShellCommandCall(scratch, record)) return shown;
+    return couldNotPhrase(scratch, shown, record);
 }
 
 test "expanded subagent row preserves status continuation" {
