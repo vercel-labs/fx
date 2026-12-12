@@ -1430,11 +1430,7 @@ pub fn readFileToEnd(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: us
     return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err);
 }
 
-/// `readFileToEnd`, and on `error.ReadFailed` it stores the file reader's own
-/// error in `reader_err`. A failed read reports only `ReadFailed`, so a caller
-/// that tells a revoked terminal from a read error needs the stored one.
-/// `readFileToEnd`, except that a read a cancel of the caller's task ended fails with `error.Canceled`, not
-/// `error.ReadFailed`, so the caller can pass the cancel up.
+/// `readFileToEnd`, except that a read a cancel ended fails with `error.Canceled`, not `error.ReadFailed`.
 pub fn readFileToEndPassingCancel(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![]u8 {
     var reader_err: ?anyerror = null;
     return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err) catch |err| {
@@ -1443,6 +1439,9 @@ pub fn readFileToEndPassingCancel(alloc: std.mem.Allocator, file: *std.Io.File, 
     };
 }
 
+/// `readFileToEnd`, and on `error.ReadFailed` it stores the file reader's own
+/// error in `reader_err`. A failed read reports only `ReadFailed`, so a caller
+/// that tells a revoked terminal from a read error needs the stored one.
 pub fn readFileToEndWithReaderErr(
     alloc: std.mem.Allocator,
     file: *std.Io.File,
