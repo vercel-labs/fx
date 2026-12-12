@@ -207,6 +207,27 @@ class TreatmentTests(unittest.TestCase):
             stale.night_records(self.NIGHT_TEXT.splitlines()),
         )
 
+    def test_crlf_text_reads_the_same(self) -> None:
+        self.assertEqual(stale.night_records(self.NIGHT_TEXT.splitlines()), stale.night_records(self.NIGHT_TEXT.replace("\n", "\r\n").split("\n")))
+
+    def test_text_that_cannot_be_read_whole_is_refused(self) -> None:
+        record = "fx;f__func_1\n# Func Hash:\n77\n# Num Counters:\n3\n# Counter Values:\n"
+        cases = {
+            "no function record": "",
+            "no function record ": "# IR level Instrumentation Flag\n:ir\n:temporal_prof_traces\n# Num Temporal Profile Traces:\n0\n",
+            "no function record  ": "hello\nworld\n\x00\xff garbage\n",
+            "1 of its 3 counter values": record + "5\n",
+            "cut short": record[: record.index("# Num Counters:")],
+            "cut short ": "main\n# Func Hash:\n1\n# Counter Values:\n1\n2\n3\n\n",
+            "counter value that is not a number": record + "5\n6\nmain\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n1\n",
+            "more than its 3 counter values": record + "5\n6\n7\n8\n",
+            "hash that is not a number": "main\n# Func Hash:\nabc\n# Num Counters:\n1\n# Counter Values:\n1\n",
+            "counter count that is not a number": "main\n# Func Hash:\n1\n# Num Counters:\n-\n# Counter Values:\n1\n",
+        }
+        for message, text in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(PgsoError, message.strip()):
+                stale.night_records(text.splitlines())
+
     def generics(self, *records: tuple[str, int, tuple[int, ...]]) -> dict[str, list]:
         grouped: dict[str, list] = {}
         for name, function_hash, counts in records:
@@ -238,15 +259,22 @@ class TreatmentTests(unittest.TestCase):
             stale.name_hash("fx;mem.free__func_12"): (77, 2),
             stale.name_hash("fx;mem.alloc__func_13"): (77, 2),
             stale.name_hash("fx;core.changed"): (5, 1),
+            stale.name_hash("fx;mem.calloc__func_14"): (77, 2),
         })
         night = {"fx;mem.free__func_9": stale.NightRecord(77, (5, 3)), "fx;mem.alloc__func_9": stale.NightRecord(77, (6, 6)), "fx;core.changed": stale.NightRecord(4, (9,))}
         # free__func_12 is a renumbered generic; alloc__func_13 has a record
         # that no longer fits, so its code changed and it stays at zero.
+        # calloc__func_14 has no night record of its base name, and
+        # gone__func_1 no instrumentation data.
+        renumbered = frozenset({"mem.free__func_12", "mem.calloc__func_14", "gone__func_1"})
         text, unknown, found_by = stale.stale_records(
-            ("core.changed", "mem.alloc__func_13", "mem.free__func_12", "gone__func_1"), instrumented, renumbered=frozenset({"mem.free__func_12", "gone__func_1"}), night=night
+            ("core.changed", "gone__func_1", "mem.alloc__func_13", "mem.calloc__func_14", "mem.free__func_12"), instrumented, renumbered=renumbered, night=night
         )
         self.assertEqual(["gone__func_1"], unknown)
-        self.assertEqual({"unique": 1, "ambiguous": 0, "unmatched": 0}, found_by)
+        self.assertEqual({"unique": 1, "ambiguous": 0, "unmatched": 1, "no_instrumentation": 1}, found_by)
+        # Every renumbered generic is counted once.
+        self.assertEqual(len(renumbered), sum(found_by.values()))
+        self.assertIn("fx;mem.calloc__func_14\n# Func Hash:\n77\n# Num Counters:\n2\n# Counter Values:\n0\n0\n\n", text)
         self.assertIn("fx;mem.free__func_12\n# Func Hash:\n77\n# Num Counters:\n2\n# Counter Values:\n5\n3\n\n", text)
         self.assertIn("fx;mem.alloc__func_13\n# Func Hash:\n77\n# Num Counters:\n2\n# Counter Values:\n0\n0\n\n", text)
         self.assertIn("fx;core.changed\n# Func Hash:\n5\n# Num Counters:\n1\n# Counter Values:\n0\n\n", text)
@@ -274,10 +302,13 @@ class TreatmentTests(unittest.TestCase):
 
         with mock.patch.object(stale, "run_checked", run_with_files), mock.patch.object(stale, "instrumentation_argv", lambda toolchain, paths: ("/llvm/bin/opt", str(paths.bitcode), "-o", str(paths.instrumented_bitcode))), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             paths.instrumented_bitcode.parent.mkdir(parents=True, exist_ok=True)
-            added, unknown, generics = stale.add_zero_records(self.toolchain(), paths, records(missing_names=("mem.Allocator.free__func_12",)))
-        self.assertEqual((1, [], {"unique": 1, "ambiguous": 0, "unmatched": 0}), (added, unknown, generics))
-        text_call = next(argv for argv, _ in calls if "--text" in argv)
+            found = records(missing_names=("mem.Allocator.free__func_12", "Io.Writer.print__func_27"))
+            added, unknown, generics = stale.add_zero_records(self.toolchain(), paths, found)
+        self.assertEqual((1, ["Io.Writer.print__func_27"], {"unique": 1, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 1}), (added, unknown, generics))
+        self.assertEqual(len(found.renumbered), sum(generics.values()))
+        text_call, text_options = next((argv, options) for argv, options in calls if "--text" in argv)
         self.assertEqual(["/llvm/bin/llvm-profdata", "merge", "--text", str(paths.merged_profile)], text_call[:4])
+        self.assertIs(True, text_options.get("require_empty_stderr"))
         self.assertFalse((paths.logs / "stale-night-profile.proftext").exists())
         self.assertIn("fx;mem.Allocator.free__func_12\n# Func Hash:\n582517997505570919\n# Num Counters:\n2\n# Counter Values:\n2526\n2492\n", (paths.logs / "stale-zero-records.proftext").read_text())
 
@@ -298,7 +329,7 @@ class TreatmentTests(unittest.TestCase):
         with mock.patch.object(stale, "run_checked", run_with_listing), mock.patch.object(stale, "instrumentation_argv", lambda toolchain, paths: ("/llvm/bin/opt", "-pgo-kind=pgo-instr-gen-pipeline", str(paths.bitcode), "-o", str(paths.instrumented_bitcode))):
             paths.instrumented_bitcode.parent.mkdir(parents=True, exist_ok=True)
             added, unknown, generics = stale.add_zero_records(self.toolchain(), paths, records(mismatched=("norec",), missing_names=("gone",)))
-        self.assertEqual((1, ["gone"], {"unique": 0, "ambiguous": 0, "unmatched": 0}), (added, unknown, generics))
+        self.assertEqual((1, ["gone"], {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0}), (added, unknown, generics))
         # No renumbered generic, so the night's profile is not read as text.
         self.assertFalse(any("--text" in argv for argv, _ in calls))
         merge = next(argv for argv, _ in calls if "merge" in argv)
@@ -313,7 +344,7 @@ class TreatmentTests(unittest.TestCase):
         paths = self.paths()
         run, calls = self.fake_runs()
         with mock.patch.object(stale, "run_checked", run):
-            self.assertEqual((0, [], {"unique": 0, "ambiguous": 0, "unmatched": 0}), stale.add_zero_records(self.toolchain(), paths, records(missing_names=("x",), exempt=("x",))))
+            self.assertEqual((0, [], {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0}), stale.add_zero_records(self.toolchain(), paths, records(missing_names=("x",), exempt=("x",))))
         self.assertEqual([], calls)
 
     def test_the_probe_runs_profile_use_naming_missing_records_and_keeps_no_bitcode(self) -> None:
@@ -413,7 +444,7 @@ class RunCandidateTests(unittest.TestCase):
                 "profiled_function_count": mock.Mock(return_value=profiled_functions),
                 "read_text": self.read_text,
                 "probe_profile_use": self.probe,
-                "add_zero_records": mock.Mock(return_value=(len(found.unusable), [], generics or {"unique": 0, "ambiguous": 0, "unmatched": 0})),
+                "add_zero_records": mock.Mock(return_value=(len(found.unusable), [], generics or {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0})),
                 "apply_profile": apply_profile,
                 "link_candidate": mock.Mock(),
                 "verify_candidate": mock.Mock(return_value=candidate),
@@ -450,7 +481,7 @@ class RunCandidateTests(unittest.TestCase):
 
     def test_the_manifest_counts_zero_records_apart_from_copied_generic_counts(self) -> None:
         found = records(missing_names=["f0", "g__func_1", "g__func_2", "g__func_3", "g__func_4"])
-        generics = {"unique": 2, "ambiguous": 1, "unmatched": 1}
+        generics = {"unique": 2, "ambiguous": 1, "unmatched": 1, "no_instrumentation": 0}
         manifest, _ = self.run_candidate(found, 100, generics=generics)
         profile_use = json.loads(manifest.read_text())["evidence"]["profile_use"]
         self.assertEqual(generics, profile_use["renumbered_generic_records"])

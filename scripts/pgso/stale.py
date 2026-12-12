@@ -341,15 +341,40 @@ class NightRecord:
     counts: tuple[int, ...]
 
 
+def _profile_number(text: str, name: str, what: str) -> int:
+    try:
+        return int(text)
+    except ValueError:
+        raise PgsoError(f"the night's text profile gives {name!r} a {what} that is not a number: {text!r}") from None
+
+
 def night_records(lines: Sequence[str]) -> dict[str, NightRecord]:
     """Every function record of a text profile, as `llvm-profdata merge
-    --text` writes it, by profile name."""
+    --text` writes it, by profile name. It refuses text it cannot read whole:
+    a record cut short, with fewer or more counter values than it says, or
+    with a field that is not a number, and text with no record at all, since
+    the night's profile is never empty."""
+    lines = [line.rstrip("\r") for line in lines]
     records: dict[str, NightRecord] = {}
-    for index in range(len(lines) - 5):
-        if lines[index + 1] == "# Func Hash:" and lines[index + 3] == "# Num Counters:" and lines[index + 5] == "# Counter Values:":
-            count = int(lines[index + 4])
-            values = lines[index + 6 : index + 6 + count]
-            records[lines[index]] = NightRecord(int(lines[index + 2]), tuple(int(value) for value in values))
+    for index, line in enumerate(lines):
+        if line != "# Func Hash:":
+            continue
+        name = lines[index - 1] if index > 0 else ""
+        fields = lines[index : index + 5]
+        if not name or len(fields) < 5 or fields[2] != "# Num Counters:" or fields[4] != "# Counter Values:":
+            raise PgsoError(f"the night's text profile has a record cut short: {name!r}")
+        function_hash = _profile_number(fields[1], name, "hash")
+        count = _profile_number(fields[3], name, "counter count")
+        start = index + 5
+        values = lines[start : start + count]
+        if len(values) < count:
+            raise PgsoError(f"the night's text profile gives {name!r} {len(values)} of its {count} counter values")
+        after = lines[start + count] if start + count < len(lines) else ""
+        if after.strip() and not after.startswith("#"):
+            raise PgsoError(f"the night's text profile gives {name!r} more than its {count} counter values")
+        records[name] = NightRecord(function_hash, tuple(_profile_number(value, name, "counter value") for value in values))
+    if not records:
+        raise PgsoError("the night's text profile holds no function record")
     return records
 
 
@@ -363,6 +388,8 @@ def generic_base(name: str) -> str:
 # element-wise maximum of several such records, which errs hotter and so
 # larger; or none matched, and it gets zero counts.
 UNIQUE, AMBIGUOUS, UNMATCHED = "unique", "ambiguous", "unmatched"
+# A renumbered generic the instrumented module has no data for gets no record.
+NO_INSTRUMENTATION = "no_instrumentation"
 
 
 def generic_counts(name: str, function_hash: int, count: int, generics: Mapping[str, Sequence[NightRecord]]) -> tuple[tuple[int, ...], str]:
@@ -386,18 +413,21 @@ def stale_records(
     """A text profile with a record for each of `functions`: zero counts, but
     for a renumbered generic, the counts `generic_counts` finds in the night's
     records. Also the functions the instrumented module has no data for, and
-    how many renumbered generics were unique, ambiguous, or unmatched."""
+    how many renumbered generics were unique, ambiguous, unmatched, or had no
+    instrumentation data."""
     generics: dict[str, list[NightRecord]] = {}
     for record_name, record in (night or {}).items():
         if is_renumbered_generic(record_name):
             generics.setdefault(generic_base(record_name), []).append(record)
     lines = ["# IR level Instrumentation Flag", ":ir", ""]
     unknown = []
-    found_by = {UNIQUE: 0, AMBIGUOUS: 0, UNMATCHED: 0}
+    found_by = {UNIQUE: 0, AMBIGUOUS: 0, UNMATCHED: 0, NO_INSTRUMENTATION: 0}
     for function in functions:
         found = instrumented.record_name(function)
         if found is None:
             unknown.append(function)
+            if function in renumbered:
+                found_by[NO_INSTRUMENTATION] += 1
             continue
         name, function_hash, count = found
         counts: tuple[int, ...] = (0,) * count
@@ -442,11 +472,11 @@ def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleR
     number. The record holds the function's control-flow hash and counter
     count from an instrumentation of this commit's bitcode, as the nightly
     instruments it. Returns how many records it added, the functions it found
-    no data for, and how many renumbered generics were unique, ambiguous, or
-    unmatched."""
+    no data for, and how many renumbered generics were unique, ambiguous,
+    unmatched, or had no instrumentation data."""
     names = records.unusable
     if not names:
-        return 0, [], {UNIQUE: 0, AMBIGUOUS: 0, UNMATCHED: 0}
+        return 0, [], {UNIQUE: 0, AMBIGUOUS: 0, UNMATCHED: 0, NO_INSTRUMENTATION: 0}
     night = read_night_records(toolchain, paths) if records.renumbered else {}
     run_checked(
         instrumentation_argv(toolchain, paths),
@@ -485,7 +515,8 @@ def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleR
     move_file(merged, paths.merged_profile, "stale candidate profile")
     emit_progress(
         f"stale profile: renumbered Zig generics: {found_by[UNIQUE]} took one night record's counts,"
-        f" {found_by[AMBIGUOUS]} the maximum of several, and {found_by[UNMATCHED]} matched none and got zero counts"
+        f" {found_by[AMBIGUOUS]} the maximum of several, {found_by[UNMATCHED]} matched none and got zero counts,"
+        f" and {found_by[NO_INSTRUMENTATION]} had no instrumentation data and got no record"
     )
     return len(names) - len(unknown), unknown, found_by
 
@@ -614,7 +645,8 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
                 "unusable_functions": len(records.unusable),
                 "zero_records": added - generics[UNIQUE] - generics[AMBIGUOUS],
                 # The renumbered generics given the counts of one matching
-                # night record, the maximum of several, or zero counts.
+                # night record, the maximum of several, or zero counts, and
+                # those with no instrumentation data, which get no record.
                 "renumbered_generic_records": generics,
                 "functions_without_instrumentation": unknown,
                 "share": share,
