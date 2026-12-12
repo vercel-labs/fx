@@ -55,10 +55,14 @@ const giveback = struct {
     /// a busy terminal; -1 while no presentation owns stdout.
     var wake_fd = std.atomic.Value(std.posix.fd_t).init(-1);
     /// While the probe's late answers are owed (`late_answers.zig`), fx ask
-    /// holds the quiet mode: a close signal and a suspend put the terminal's
-    /// own mode back, and a resume takes the quiet mode again. Both modes are
-    /// written before `quiet_held` is set.
+    /// holds the quiet mode, and a resume takes it again. Once a probe left
+    /// answers owed, `own_mode_saved` stays set: a close signal and a suspend
+    /// then always put the terminal's own mode back, which is right at any
+    /// close, whichever thread the signal lands on. Both modes are written
+    /// once, before `own_mode_saved` is set, and never again, so a handler
+    /// never reads one half written.
     var quiet_held = std.atomic.Value(bool).init(false);
+    var own_mode_saved = std.atomic.Value(bool).init(false);
     var own_mode: std.posix.termios = undefined;
     var quiet_mode: std.posix.termios = undefined;
     /// While `suspendHandler` is installed: the action it replaced, and the
@@ -154,7 +158,7 @@ pub fn stopWaitingForTerminal() void {
 pub fn giveBackTerminal() void {
     // Signal context cannot recover from a failed tcsetattr either; a
     // terminal that takes no mode has hung up or gone.
-    if (giveback.quiet_held.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, giveback.own_mode) catch {};
+    if (giveback.own_mode_saved.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, giveback.own_mode) catch {};
     if (!giveback.prepared.load(.acquire)) return;
     const bytes = giveback.sequence(giveback.colors.load(.acquire));
     // Signal context cannot recover from a failed write.
@@ -1123,11 +1127,16 @@ const probe_answers = struct {
 /// come, so the pty echoes none into fx's output. Returns false when the
 /// terminal takes no mode; then the caller puts its own mode back.
 fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: bool) bool {
-    const own = terminal.original_termios;
-    const quiet = late_answers.quietMode(own);
-    // Published first, so a signal from here on puts the own mode back.
-    giveback.own_mode = own;
-    giveback.quiet_mode = quiet;
+    // The terminal's own mode does not change while fx ask runs, so the first
+    // hold saves it for every later one and for the signal handlers.
+    if (!giveback.own_mode_saved.load(.acquire)) {
+        giveback.own_mode = terminal.original_termios;
+        giveback.quiet_mode = late_answers.quietMode(terminal.original_termios);
+        giveback.own_mode_saved.store(true, .release);
+    }
+    const own = giveback.own_mode;
+    const quiet = giveback.quiet_mode;
+    // Published first, so a resume from here on takes the quiet mode again.
     giveback.quiet_held.store(true, .release);
     // Leaving raw mode drops unread input, as it does with no answer owed.
     io_mod.setTerminalMode(terminal.stdin_fd, quiet) catch |err| {
@@ -1165,14 +1174,9 @@ fn abandonLateAnswers(at: []const u8) void {
 
 fn releaseLateAnswers() void {
     const own = probe_answers.answers.end() orelse return;
-    // A close signal or a Ctrl+Z between the two steps would find the hold
-    // gone and the quiet mode still set, or set it again after a resume, so
-    // they wait until both are done.
-    var held_signals = std.posix.sigemptyset();
-    for ([_]std.posix.SIG{ .INT, .TERM, .HUP, .TSTP }) |sig| std.posix.sigaddset(&held_signals, sig);
-    var old_mask: std.posix.sigset_t = undefined;
-    std.posix.sigprocmask(std.posix.SIG.BLOCK, &held_signals, &old_mask);
-    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
+    // A close signal or a Ctrl+Z between these two steps, on any thread, puts
+    // the own mode back itself (`own_mode_saved`), and a resume after the
+    // first step leaves the quiet mode off.
     giveback.quiet_held.store(false, .release);
     // Without dropping unread input: keys typed after the answers stay for
     // the shell or the prompt.
