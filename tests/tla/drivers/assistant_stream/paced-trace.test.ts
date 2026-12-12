@@ -28,6 +28,10 @@ const MAX_NEW_WORDS_PER_FRAME_A = 12;
 const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 // The words fixture (a) sends.
 const FIXTURE_A_WORDS = /\b(?:pa\d{2}|ps\d{2})\b/g;
+// Fixture (d) counts only the line after the rule. Before #5614 its words
+// showed 9 or 10 at once; paced, they show at most 2 a frame.
+const FIXTURE_D_WORDS = /\bpe\d{2}\b/g;
+const MAX_NEW_WORDS_PER_FRAME_D = 6;
 
 type PacerEvent =
   | { type: "slot_queued"; backlog: number }
@@ -513,6 +517,38 @@ describe("paced TUI trace against StreamTailTrace", () => {
 
     const tlc = await checkTraceWithTlc("finish60", run.events);
     console.log(`[fixture c TLC] violated=${tlc.violated} distinct=${tlc.distinctStates} ms=${tlc.durationMs}`);
+    expect(tlc.violated).toBe("NotAllMatched");
+  }, 60_000);
+
+  test("fixture (d): the line after a rule reveals word by word, as the line before it", async () => {
+    // From #5614's deep review: the rule dropped the tail the screen had let
+    // go of, but the pacer still counted its words as shown, and the next
+    // line waited behind the shown words typing again, so it showed whole.
+    const before = words("pd", 1, 12);
+    const after = words("pe", 1, 12);
+    const run = await runFixtureInTui(
+      "rule",
+      "4444",
+      () =>
+        sseResponse(async (send, finish) => {
+          send(`${before} `);
+          await Bun.sleep(400);
+          send(`\n\n---\n${after} `);
+          await Bun.sleep(400);
+          finish();
+        }),
+      { frameWords: FIXTURE_D_WORDS, expectedEndText: "pe12" },
+    );
+
+    console.log(`[fixture d] binary=${binary} maxNewWordsPerFrame=${run.maxNewWordsPerFrame} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
+    expect(run.stderr).toBe("");
+    expect(run.fullScreen).toContain("pd12");
+    expect(run.fullScreen).toContain("pe12");
+    expect(run.wordsSeen.size).toBe(12);
+    expect(run.maxNewWordsPerFrame).toBeLessThanOrEqual(MAX_NEW_WORDS_PER_FRAME_D);
+
+    const tlc = await checkTraceWithTlc("rule", run.events);
+    console.log(`[fixture d TLC] violated=${tlc.violated} distinct=${tlc.distinctStates} ms=${tlc.durationMs}`);
     expect(tlc.violated).toBe("NotAllMatched");
   }, 60_000);
 });
