@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const input_loop_guard = @import("input_loop_guard.zig");
 
 /// Test builds only: called with the condition, under its mutex, just before
 /// each wait, so a test's waker can broadcast while the wait waits. A test
@@ -23,6 +24,8 @@ pub var test_before_wait: if (builtin.is_test) std.atomic.Value(?*const fn (*std
 /// when the task that waits is cancelled.
 pub fn waitUntil(io: std.Io, condition: *std.Io.Condition, mutex: *std.Io.Mutex, limit: std.Io.Timeout, ready: anytype) std.Io.Cancelable!bool {
     const deadline = limit.toDeadline(io);
+    // A wait that has to wait waits on another thread's change.
+    if (!ready.done()) input_loop_guard.noteBlockingWork(.condition_wait);
     while (!ready.done()) {
         if (comptime builtin.is_test) if (test_before_wait.load(.acquire)) |hook| hook(condition);
         condition.waitTimeout(io, mutex, deadline) catch |err| switch (err) {

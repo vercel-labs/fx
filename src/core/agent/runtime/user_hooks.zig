@@ -2,6 +2,7 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
+const input_loop_guard = @import("../../shared/input_loop_guard.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
@@ -10,6 +11,7 @@ const runtime_lifecycle = @import("lifecycle.zig");
 const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
 const permissions = @import("../../permissions/permissions.zig");
+const mcp_tool_names = @import("../../mcp/tool_names.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
@@ -28,7 +30,7 @@ const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
 
 /// How many PermissionDenied retries a turn can take from its hooks. The cap bounds
 /// how often a hook can make the model try a denied call again.
-pub const max_denied_retries: u8 = 3;
+const max_denied_retries: u8 = 3;
 
 /// What the user's PreCompact hooks decided about one compaction.
 pub const PreCompactApplied = struct {
@@ -145,11 +147,36 @@ pub const TurnHooks = struct {
     }
 
     /// `wants` for a tool event: a hook listens for the tool's own name or,
-    /// for an MCP tool, for its permission name.
+    /// for an MCP tool, for its permission name or a name an older fx gave it.
+    /// It asks about the event a dispatch would run (`matchingEvent`), so it
+    /// never skips a hook that the dispatch would run.
     fn wantsTool(self: *const TurnHooks, name: hooks_engine.EventName, tool_name: []const u8, mcp: ?types.McpPermission) bool {
-        if (self.wants(name, tool_name)) return true;
-        const permission = mcp orelse return false;
-        return self.wants(name, permission.name);
+        if (comptime host_target.is_wasm) return false;
+        if (!self.active()) return false;
+        return self.runtime.?.wantsEvent(self.matchingEvent(name, tool_name, mcp), self.trust_required);
+    }
+
+    /// The event hooks match for `name` and `match_value`, with no fields
+    /// yet. For an MCP tool, `mcp` holds its names: a matcher on its
+    /// permission name fires too, and so does a list of names that spells a
+    /// name an older fx cut short or numbered, to deny or ask. An allow from
+    /// a hook stands only as `permissions.mcpAllowStands` says. The scope
+    /// holds the turn's captured mode; a dispatch puts in the live one, which
+    /// no matcher reads.
+    fn matchingEvent(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8, mcp: ?types.McpPermission) hooks_engine.Event {
+        const alt: ?[]const u8 = if (mcp) |permission|
+            if (match_value != null and std.mem.eql(u8, permission.name, match_value.?)) null else permission.name
+        else
+            null;
+        return .{
+            .name = name,
+            .scope = self.scope(self.captured_mode),
+            .match_value = match_value,
+            .alt_match_value = alt,
+            .older_name = if (mcp != null) mcp_tool_names.olderFxAliasOf else null,
+            // The alias names one tool; the permission name can be several tools', so it only denies or asks.
+            .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
+        };
     }
 
     /// Runs the hooks for one event. Null when none listens. The outcome is
@@ -165,8 +192,7 @@ pub const TurnHooks = struct {
     }
 
     /// `dispatch` for an event whose hooks may answer `updatedInput`, nested at most `updated_input_max_depth` levels.
-    /// For an MCP tool, `mcp` holds its names: a matcher on its permission name fires too, but an allow from a hook
-    /// stands only as `permissions.mcpAllowStands` says (`hooks_engine.Event.allow_stands`).
+    /// For an MCP tool, `mcp` holds its names, which hooks match as `matchingEvent` says.
     fn dispatchWithInputDepth(
         self: *const TurnHooks,
         arena: std.mem.Allocator,
@@ -179,23 +205,11 @@ pub const TurnHooks = struct {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
         const runtime = self.runtime.?;
-        const alt: ?[]const u8 = if (mcp) |permission|
-            if (match_value != null and std.mem.eql(u8, permission.name, match_value.?)) null else permission.name
-        else
-            null;
-        if (!runtime.wants(name, match_value, self.trust_required) and
-            !(alt != null and runtime.wants(name, alt, self.trust_required))) return null;
-
-        const event = hooks_engine.Event{
-            .name = name,
-            .scope = self.scope(self.reportedMode(arena)),
-            .match_value = match_value,
-            .alt_match_value = alt,
-            // The alias names one tool; the permission name can be several tools', so it only denies or asks.
-            .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
-            .fields = fields,
-            .updated_input_max_depth = updated_input_max_depth,
-        };
+        var event = self.matchingEvent(name, match_value, mcp);
+        if (!runtime.wantsEvent(event, self.trust_required)) return null;
+        event.scope = self.scope(self.reportedMode(arena));
+        event.fields = fields;
+        event.updated_input_max_depth = updated_input_max_depth;
         const maybe = try runtime.dispatch(arena, event, self.trust_required, self.cancel);
         if (maybe) |held| {
             var outcome = held;
@@ -1240,7 +1254,7 @@ fn modelSwitchEvent(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_e
 
 /// What a ChangeDecision is about: a refusal names it, and the fallback text uses it when the reason cannot be written.
 /// `observed` is an observe-only event (PostModelSwitch): it never refuses, so its refusal texts are never shown.
-pub const ChangeKind = enum {
+const ChangeKind = enum {
     setting,
     model,
     observed,
@@ -1302,7 +1316,7 @@ fn decideChange(
 /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so the change must
 /// wait for its answer. It picks up an edited hook file first, as the synchronous paths do. False means no such hook
 /// runs: the change applies at once.
-pub fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
+fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
     if (comptime host_target.is_wasm) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     runtime.refresh();
@@ -1426,7 +1440,7 @@ pub const HookGate = struct {
 
     /// Starts the decision as an `std.Io` task. `runtime` must outlive the gate: `take` or `deinit` must run before the runtime
     /// is freed. Returns error.HookGateBusy while another gate is open.
-    pub fn start(self: *HookGate, runtime: *runtime_lifecycle.UserHooksRuntime, kind: ChangeKind, event: hooks_engine.Event, trust_required: bool) !void {
+    fn start(self: *HookGate, runtime: *runtime_lifecycle.UserHooksRuntime, kind: ChangeKind, event: hooks_engine.Event, trust_required: bool) !void {
         if (self.current != null) return error.HookGateBusy;
         const job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(job);
@@ -1442,7 +1456,11 @@ pub const HookGate = struct {
     pub fn take(self: *HookGate) ?Result {
         const job = self.current orelse return null;
         if (!job.done.load(.acquire)) return null;
-        if (job.future) |*future| future.await(io_mod.getIo());
+        if (job.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(job.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         self.current = null;
         const outcome: Outcome = if (job.cancel.load(.acquire)) .cancelled else if (job.decision.refusal != null) .refused else .allowed;
         var context = job.decision.context;
@@ -2776,6 +2794,65 @@ test "a turn with no PermissionDenied hook keeps the denial" {
     const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
     try std.testing.expect(!turn.permissionDenied(arena, call, null, "auto_denied"));
     try std.testing.expectEqual(@as(u8, 0), turn.denied_retries);
+}
+
+/// Hooks on PreToolUse (deny), PermissionDenied (retry), and PostToolUse
+/// (replace the output), each with the matcher `MATCHER`.
+const older_name_hooks_template =
+    \\{"hooks":{"PreToolUse":[{"matcher":"MATCHER","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"older\"}}'"}]}],"PermissionDenied":[{"matcher":"MATCHER","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionDenied\",\"retry\":true}}'"}]}],"PostToolUse":[{"matcher":"MATCHER","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":\"redacted\"}}'"}]}]}}
+;
+
+/// Checks that hooks whose matcher is `matcher`, a name an older fx gave the
+/// MCP tool whose permission name is `permission_name`, run for a call of the
+/// tool by `alias`: PreToolUse denies it, PermissionDenied retries it, and
+/// PostToolUse replaces its output. Each case is its own call, so a failure's
+/// trace names the case.
+fn expectOlderNameHooksRun(matcher: []const u8, alias: []const u8, permission_name: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const text = try std.mem.replaceOwned(u8, alloc, older_name_hooks_template, "MATCHER", matcher);
+    defer alloc.free(text);
+    try writeHookFile(alloc, &fixture, text);
+    runtime.refresh();
+
+    const permission: types.McpPermission = .{ .name = permission_name, .alias = alias };
+    const call = types.ToolCall{ .id = "call-1", .name = alias, .arguments_json = "{}", .mcp_permission = permission };
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = call };
+    var subject: ?types.ToolCall = null;
+    _ = try turn.preToolUse(arena, &prepared, &subject);
+    switch (prepared) {
+        .blocked => |blocked| try std.testing.expectEqual(runtime_lifecycle.PreparedToolBlockKind.lifecycle_block, blocked.kind),
+        else => return error.ExpectedBlocked,
+    }
+    try std.testing.expect(turn.permissionDenied(arena, call, permission, "auto_denied"));
+    var batch = runtime_tool_batch.StepBatchState{};
+    const applied = turn.postToolResult(arena, &batch, call, "secret", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expectEqualStrings("redacted", applied.output);
+}
+
+test "hooks written with a name an older fx cut or numbered run for the tool's PreToolUse, PermissionDenied, and PostToolUse" {
+    const long = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
+    try expectOlderNameHooksRun(long[0..64], long[0..47] ++ "_0123456789abcdef", long);
+    try expectOlderNameHooksRun("mcp_fixture_get_item_2", "mcp_fixture_get_item_8010c6f790f03b57", "mcp_fixture_get_item");
+    try expectOlderNameHooksRun("Read|mcp_fixture_get_item_2", "mcp_fixture_get_item", "mcp_fixture_get_item");
+}
+
+test "hooks written with a hyphenated name an older fx numbered run for the tool, though `-` makes the matcher a regular expression" {
+    try expectOlderNameHooksRun("mcp_my-fixture_get_item_2", "mcp_my-fixture_get_item_8010c6f790f03b57", "mcp_my-fixture_get_item");
+    try expectOlderNameHooksRun("Read|mcp_my-fixture_get_item_2", "mcp_my-fixture_get_item", "mcp_my-fixture_get_item");
+    const long = "mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool-names_send_message";
+    try expectOlderNameHooksRun(long[0..62] ++ "_2", long[0..47] ++ "_0123456789abcdef", long);
+    // A cut name already matches as a regular expression: the permission name holds it.
+    try expectOlderNameHooksRun(long[0..64], long[0..47] ++ "_0123456789abcdef", long);
 }
 
 test "the PermissionDenied retry note is framed for the model" {

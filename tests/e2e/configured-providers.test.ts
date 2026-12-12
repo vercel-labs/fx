@@ -1038,7 +1038,7 @@ describe("configured providers", () => {
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
       expect(status.connected_providers).toContain("local");
       expect(status.connected_providers).not.toContain("shadow");
-      expect(result.stderr).toContain("malformed_settings");
+      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
     } finally { f.close(); }
   });
 
@@ -1056,7 +1056,7 @@ describe("configured providers", () => {
       expect(result.code).toBe(0);
       const status = JSON.parse(result.stdout);
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
-      expect(result.stderr).toContain("malformed_settings");
+      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
     } finally { f.close(); }
   });
 

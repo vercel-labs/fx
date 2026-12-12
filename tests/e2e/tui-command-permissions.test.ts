@@ -4783,7 +4783,7 @@ describe("effect-aware command permissions", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("ask turn default auto complete");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(existsSync(marker)).toBe(true);
       expect(gateway.requests).toHaveLength(2);
     },
@@ -5585,7 +5585,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(0);
       expect(result.stderr).not.toContain("Auto agent approved this request");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(existsSync(marker)).toBe(true);
       expect(readFileSync(marker, "utf8")).toBe("classifier\n");
       const json = JSON.parse(result.stdout.trim()) as any;
@@ -5915,7 +5915,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const stderr = Buffer.concat(stderrChunks).toString();
         expect(stderr).toContain("Running printf cancelled >");
         expect(stderr).not.toContain("Auto agent couldn’t approve because");
-        expect(stderr).not.toContain("permission required");
+        expect(stderr).not.toContain("fx ask can't ask you");
         expect(existsSync(marker)).toBe(false);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.classifierRequests).toHaveLength(1);
@@ -5969,7 +5969,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(readFileSync(marker, "utf8")).toContain(`-p ${prompt}`);
       const json = JSON.parse(result.stdout.trim()) as any;
       expect(json.output).toContain("delegated classifier complete");
@@ -6059,7 +6059,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(cliResult.code).toBe(0);
-      expect(cliResult.stderr).not.toContain("permission required");
+      expect(cliResult.stderr).not.toContain("fx ask can't ask you");
       expect(cliResult.stderr).not.toContain("integer does not fit in destination type");
       const cliJson = JSON.parse(cliResult.stdout.trim()) as any;
       expect(cliJson.output).toContain("large CLI complete");
@@ -6212,8 +6212,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         );
 
         expect(result.code).toBe(1);
-        expect(result.stderr).toContain("permission required");
-        expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+        expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+        expect(result.stderr).not.toContain("reason=");
         expect(gateway.requests).toHaveLength(1);
         expect(existsSync(root.profileMarker)).toBe(false);
         expectNoHostileExecutables(root);
@@ -6243,8 +6243,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(1);
       expect(existsSync(marker)).toBe(false);
-      expect(result.stderr).toContain("permission required");
-      expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+      expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+      expect(result.stderr).not.toContain("reason=");
       expect(existsSync(root.profileMarker)).toBe(false);
       expectNoHostileExecutables(root);
     },
@@ -6272,8 +6272,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(result.code).toBe(1);
-      expect(result.stderr).toContain("permission required");
-      expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+      expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+      expect(result.stderr).not.toContain("reason=");
       expect(existsSync(root.profileMarker)).toBe(false);
       expectNoHostileExecutables(root);
       expectNoCommandArtifacts(root);

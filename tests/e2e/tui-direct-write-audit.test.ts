@@ -106,8 +106,6 @@ describe("tui: direct-write audit", () => {
     expect(output).toMatch(
       /path=src\/core\/terminal\/native_session\.zig .*function=runLauncher .*category=subprocess_protocol_transport/,
     );
-    expect(output).toContain("function=clearTmuxScreenAndHistory");
-    expect(output).toContain("category=terminal_reset");
     expect(output).toContain("path=src/core/app/app_entry_runtime.zig");
     expect(output).toContain("function=writeRealStdout");
   });
@@ -134,9 +132,9 @@ describe("tui: direct-write audit", () => {
           }`,
       },
       {
-        name: "tmux history reset",
+        name: "tmux history reset outside the frame",
         path: "src/ui/shell_runtime.zig",
-        accepted: true,
+        accepted: false,
         source: `const std = @import("std");
           fn clearTmuxScreenAndHistory() !void {
             const stdout_file = std.Io.File.stdout();
@@ -657,6 +655,106 @@ describe("tui: direct-write audit", () => {
           } {
             return .{};
           }`,
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("names every line of a prototype after the prototype, its last line included, and no line after it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a field default of a one-line extern prototype's struct parameter",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn rogue(x: extern struct { fd: c_int = std.Io.File.stdout().handle }) void;`,
+          `pub fn use() void {`,
+          `    rogue(.{});`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout on the last line of an extern prototype over several lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn rogue(`,
+          `    x: c_int,`,
+          `) align(@intFromBool(@TypeOf(std.Io.File.stdout()) == std.Io.File)) void;`,
+        ].join("\n"),
+      },
+      {
+        // The ask presenter's init may keep stdout, so the prototype must not take its name.
+        name: "stdout in a one-line extern prototype of a local struct in the ask presenter's init",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {`,
+          `    const Local = struct {`,
+          `        extern "c" fn helper(x: extern struct { fd: c_int = std.Io.File.stdout().handle }) void;`,
+          `    };`,
+          `    _ = Local;`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stored stdout handle on the line after a one-line extern prototype",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn write(fd: c_int, bytes: [*]const u8, len: usize) isize;`,
+          `const Holder = struct {`,
+          `    stdout_file: std.Io.File = std.Io.File.stdout(),`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout that the ask presenter's init keeps after a local struct's one-line extern prototype",
+        path: "src/ui/ask_presentation.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {`,
+          `    const Local = struct {`,
+          `        extern "c" fn write(fd: c_int, bytes: [*]const u8, len: usize) isize;`,
+          `    };`,
+          `    _ = Local;`,
+          `    const out = std.Io.File.stdout();`,
+          `    _ = out;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("reads the stdio names of every function around a line, as a local struct's method can use them", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through the ask presenter init's alias in a local struct's method",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `pub fn init(io: std.Io) void {`,
+          `    const out = std.Io.File.stdout;`,
+          `    const Local = struct {`,
+          `        fn helper(io2: std.Io) void {`,
+          `            const h = out();`,
+          `            h.writeStreamingAll(io2, "leak") catch {};`,
+          `        }`,
+          `    };`,
+          `    Local.helper(io);`,
+          `}`,
+        ].join("\n"),
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
