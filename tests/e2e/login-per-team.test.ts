@@ -938,7 +938,10 @@ test(
       world.acceptedLogins.add("b1");
       let release!: () => void;
       world.holds.set("Q-c1-1", new Promise<void>((resolve) => { release = resolve; }));
-      const ask = runFx(["ask", "--no-save", "Q-c1-1 answer on team A only."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      const ask = runFx(["ask", "--no-save", "Q-c1-1 answer on team A only."], {
+        env: { ...fxEnv(world, "ask"), FX_TRACE_SCOPES: "auth" },
+        timeoutMs: TIMEOUT,
+      });
       expect(await waitUntil(() => sentFor(world, "Q-c1-1").length > 0, TIMEOUT)).toBe(true);
       expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
 
@@ -952,6 +955,9 @@ test(
       expect(TEAM_B_SENT(world)).toEqual([]);
       expect(result.stdout).not.toContain("ANSWER-c1-1");
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
+      // fx's own store read withholds the record, before fx ask's check of
+      // the request's team could refuse it.
+      expect(readFileSync(join(world.home, "ask-trace.log"), "utf8")).toContain("old login withheld reason=another_key");
     });
   },
   TEST_TIMEOUT,
@@ -1282,20 +1288,21 @@ async function saveSessionOnTeamAThenChooseTeamB(world: World): Promise<string> 
 }
 
 /** In the instance on screen, `/resume` and the saved session whose first
- * prompt is `prompt`; no turn is sent in it. */
-async function resumeSessionByPrompt(host: TmuxSession, prompt: string, of: number): Promise<void> {
+ * prompt is `prompt`; no turn is sent in it. `of` is the window's instance
+ * count, which the footer shows when it has more than one. */
+async function resumeSessionByPrompt(host: TmuxSession, prompt: string, of?: number): Promise<void> {
   await host.sendText("/resume");
   await host.waitForPane((pane) => /Sessions \d+/.test(pane), TIMEOUT);
   await host.sendLiteralText(prompt);
   await host.waitForPane((pane) => pane.includes("Sessions 1"), TIMEOUT);
   await host.sendKeys("Enter");
-  await host.waitForPane((pane) => pane.includes(answerOf(prompt)) && pane.includes(`/${of}`), TIMEOUT);
+  await host.waitForPane((pane) => pane.includes(answerOf(prompt)) && (of === undefined || pane.includes(`/${of}`)), TIMEOUT);
 }
 
 /** How a window comes to hold a chat on team A and a chat on team B. */
 const TWO_TEAM_WINDOWS = {
-  "picker-b": "after an in-app /resume of the team B chat",
-  "picker-a": "after an in-app /resume of the team A chat",
+  "picker-b": "after the session picker (/resume) opened the team B chat",
+  "picker-a": "after the session picker (/resume) opened the team A chat",
   "group-from-a": "in a group restored from the team A chat",
   "group-from-b": "in a group restored from the team B chat",
 } as const;
@@ -1513,6 +1520,154 @@ tmuxTest(
       await showInstance(host, onB, 2);
       await host.waitForText(answerOf("Q-c9-2"), TIMEOUT);
       expect(world.sent.filter((entry) => /^Q-c[89]-/.test(entry.prompt) && (loginOf(entry.token) === "a1" || entry.team === TEAM_A.id))).toEqual([]);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+tmuxTest(
+  "the window's second chat, on team B, renews its own login while the first chat, on team A, is on screen",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      const { host, onA, onB } = await openTwoTeamWindow(world, "picker-b");
+      expect({ onA, onB }).toEqual({ onA: 1, onB: 2 });
+
+      // AI Gateway refuses team B's token once, and its renewal succeeds. The
+      // team B chat's request waits at the gateway until the team A chat is
+      // on screen, so the renewal runs while the person looks at team A.
+      world.refusedTokens.add("tok-b1-1");
+      let release!: () => void;
+      world.holds.set("Q-c9-2", new Promise<void>((resolve) => { release = resolve; }));
+      await showInstance(host, onB, 2);
+      await host.sendText("Q-c9-2 answer on team B after its renewal.");
+      await waitUntil(() => sentFor(world, "Q-c9-2").length > 0, TIMEOUT);
+      await showInstance(host, onA, 2);
+      release();
+      await waitUntil(() => sentFor(world, "Q-c9-2").length > 1, TIMEOUT);
+      expect(sentFor(world, "Q-c9-2").map((entry) => `${entry.token} ${entry.team}`)).toEqual(["tok-b1-1 team_b", "tok-b1-2 team_b"]);
+      expect(world.issuer.refreshes).toEqual(["b1"]);
+
+      await showInstance(host, onB, 2);
+      expect(await host.waitForReplyAndTurnEnd(answerOf("Q-c9-2"), TIMEOUT).then(() => true, () => false)).toBe(true);
+      await showInstance(host, onA, 2);
+      const answeredOnA = await sendAndWait(host, "Q-c1-2 answer on team A.");
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(answeredOnA).toBe(true);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+tmuxTest(
+  "an old record of a chat's own team serves it when the login store cannot open, also after a resume on that team",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      // An old fx's team A record, and a file where the login store's entries
+      // belong: fx can neither open the store nor move the record, so it
+      // reads the record in place.
+      writeOldRecord(world, world.issuer.seed("a1"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      writeFileSync(join(world.home, ".fx", "logins"), "not a folder\n", { mode: 0o600 });
+      world.acceptedLogins.add("a1");
+      const chat = await startChat(world, "chat1");
+      const answered = await sendAndWait(chat, "Q-c1-1 answer on team A.");
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(answered).toBe(true);
+      await chat.sendText("/quit");
+      await chat.waitForSessionEnd(TIMEOUT);
+      expect(existsSync(join(world.home, ".fx", "auth.json"))).toBe(true);
+      const sessions = rootSessionIds(world.home);
+      expect(sessions).toHaveLength(1);
+      const log = readFileSync(join(world.home, ".fx", "sessions", "v2", sessions[0]!, "log.jsonl"), "utf8");
+      expect(log).toContain(`"type":"login","data":{"key":"${TEAM_A.id}"}`);
+
+      // A resume binds the chat to team A's key first; the record of that
+      // key still serves it.
+      const resumed = await startChat(world, "resumed", ["--resume", sessions[0]!]);
+      const answeredAgain = await sendAndWait(resumed, "Q-c1-2 answer on team A again.");
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(answeredAgain).toBe(true);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+// The status line: the footer rows below the composer's last row.
+function statusLines(pane: string): string {
+  const lines = pane.split("\n");
+  const composer = lines.map((line) => line.startsWith("┃")).lastIndexOf(true);
+  return composer < 0 ? "" : lines.slice(composer + 1).join("\n");
+}
+
+const ANY_TEAM = new RegExp([TEAM_A, TEAM_B].flatMap((team) => [team.id, team.slug, team.name]).join("|"), "i");
+
+tmuxTest(
+  "the status line names no team on either chat of a window on team A and team B",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      const { host, onA, onB } = await openTwoTeamWindow(world, "picker-b");
+      for (const [instance, prompt] of [[onA, "Q-c1-2 answer on team A."], [onB, "Q-c9-2 answer on team B."]] as const) {
+        await showInstance(host, instance, 2);
+        expect(await sendAndWait(host, prompt)).toBe(true);
+        const status = statusLines(await host.capturePane());
+        expect(status, `status line of fx ${instance}`).toContain(`fx ${instance}/2`);
+        expect(status, `status line of fx ${instance}`).not.toMatch(ANY_TEAM);
+      }
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(lastSent(world, "Q-c9-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+tmuxTest(
+  "a chat on team B, not the launch's team, keeps team B after /new",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      // Team A is chosen last, so the window launches on team A; the chat
+      // opens the session saved on team B.
+      await saveSessionOnTeamBThenChooseTeamA(world);
+      const chat = await startChat(world, "chat1");
+      await resumeSessionByPrompt(chat, "Q-c9-1");
+      expect(await sendAndWait(chat, "Q-c9-2 answer on team B.")).toBe(true);
+      expect(lastSent(world, "Q-c9-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+
+      await chat.sendText("/new");
+      await chat.waitForStableComposer(TIMEOUT);
+      const answered = await sendAndWait(chat, "Q-c9-3 answer on team B in the new session.");
+      expect(lastSent(world, "Q-c9-3")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+      expect(answered).toBe(true);
+      expect(world.sent.filter((entry) => entry.prompt.startsWith("Q-c9-") && (loginOf(entry.token) === "a1" || entry.team === TEAM_A.id))).toEqual([]);
+      const fresh = rootSessionIds(world.home).find((id) =>
+        readFileSync(join(world.home, ".fx", "sessions", "v2", id, "log.jsonl"), "utf8").includes("Q-c9-3"));
+      expect(fresh).toBeDefined();
+      expect(readFileSync(join(world.home, ".fx", "sessions", "v2", fresh!, "log.jsonl"), "utf8")).toContain(`"type":"login","data":{"key":"${TEAM_B.id}"}`);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "fx ask on a profile whose login store cannot open answers with the old record it holds",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      // An old fx's team A record and a file where the login store's entries
+      // belong: the first read of this process serves the record in place.
+      writeOldRecord(world, world.issuer.seed("a1"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      writeFileSync(join(world.home, ".fx", "logins"), "not a folder\n", { mode: 0o600 });
+      world.acceptedLogins.add("a1");
+      const result = await runFx(["ask", "--no-save", "Q-c1-1 answer on team A."], {
+        env: { ...fxEnv(world, "ask"), FX_TRACE_SCOPES: "auth" },
+        timeoutMs: TIMEOUT,
+      });
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(result.stdout).toContain("ANSWER-c1-1");
+      expect(existsSync(join(world.home, ".fx", "auth.json"))).toBe(true);
     });
   },
   TEST_TIMEOUT,

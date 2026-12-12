@@ -14576,8 +14576,11 @@ tmuxTest(
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).not.toContain("could not reach AI Gateway");
     expect(scrollback).not.toContain("could not be loaded");
-    const auth = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-    expect(auth.team_id).toBe("team_tp");
+    // The pick is the last chosen login in the login store, which a fresh
+    // fx starts on once the setting is removed.
+    const auth = storedKeyedFxLogin(home);
+    expect(auth?.team_id).toBe("team_tp");
+    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
     expect(savedCredentialSource(home)).toBe("fx_login");
     // The provider is unchanged: the team applies once the setting is removed.
     expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).provider).toBe("codex");

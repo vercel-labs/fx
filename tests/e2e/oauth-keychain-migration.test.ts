@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -100,6 +101,83 @@ function loadKeychainItem(account: string, home: string): string | null {
   if (result.status === 0) return result.stdout.trim();
   if (result.stderr?.includes("keychain status=-25300")) return null;
   throw new Error(`isolated OAuth Keychain lookup failed: ${spawnFailureCause(result)}`);
+}
+
+// fx keeps a login's tokens in one Keychain item per credential, the
+// service `FX_OAUTH_LOGIN_V2.<credential id>` under the USER account, and
+// the entry naming that credential in ~/.fx/logins/<key>.json, which holds no
+// secret (src/core/auth/oauth_session.zig `LoginStore`).
+const LOGIN_CREDENTIAL_SERVICE_PREFIX = "FX_OAUTH_LOGIN_V2.";
+const MOVED_LOGIN_KEY = "team_keychain_e2e";
+
+function loginEntry(home: string, key: string): { credential: string; team_id?: string } | null {
+  const path = join(home, ".fx", "logins", `${key}.json`);
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
+function loginIndexKeys(home: string): string[] {
+  const path = join(home, ".fx", "logins.json");
+  if (!existsSync(path)) return [];
+  return JSON.parse(readFileSync(path, "utf8")).keys;
+}
+
+function credentialService(id: string): string {
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`unexpected credential id ${id}`);
+  return `${LOGIN_CREDENTIAL_SERVICE_PREFIX}${id}`;
+}
+
+function deleteCredentialItem(account: string, id: string): void {
+  if (!account.startsWith(TEST_ACCOUNT_PREFIX)) {
+    throw new Error("refusing to delete a non-test OAuth Keychain account");
+  }
+  const result = spawnSync(
+    "/usr/bin/security",
+    ["delete-generic-password", "-a", account, "-s", credentialService(id)],
+    { encoding: "utf8" },
+  );
+  if (result.status === 0 || result.stderr?.includes("could not be found")) return;
+  throw new Error(`isolated login credential cleanup failed: ${spawnFailureCause(result)}`);
+}
+
+function loadCredentialItem(account: string, home: string, id: string): string | null {
+  if (!account.startsWith(TEST_ACCOUNT_PREFIX)) {
+    throw new Error("refusing to read a non-test OAuth Keychain account");
+  }
+  const result = spawnSync(
+    "/usr/bin/osascript",
+    ["-l", "JavaScript", "-e", KEYCHAIN_PROBE_SCRIPT, account, credentialService(id)],
+    {
+      encoding: "utf8",
+      env: { ...process.env, HOME: home, USER: account },
+    },
+  );
+  if (result.status === 0) return result.stdout.trim();
+  if (result.stderr?.includes("keychain status=-25300")) return null;
+  throw new Error(`isolated login credential lookup failed: ${spawnFailureCause(result)}`);
+}
+
+/** Every file under ~/.fx, for a check that none of them holds a token. */
+function profileFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return profileFiles(path);
+    return entry.isFile() ? [path] : [];
+  });
+}
+
+/**
+ * The moved login's credential id, remembered in `seen` so cleanup removes
+ * its Keychain item even when a later step fails.
+ */
+function movedCredentialId(home: string, seen: Set<string>): string {
+  const entry = loginEntry(home, MOVED_LOGIN_KEY);
+  expect(entry, profileFiles(join(home, ".fx")).join("\n")).not.toBeNull();
+  expect(entry!.team_id).toBe("team_keychain_e2e");
+  expect(typeof entry!.credential).toBe("string");
+  seen.add(entry!.credential);
+  return entry!.credential;
 }
 
 function productionMetadata(): string | null {
@@ -248,7 +326,11 @@ keychainTest(
     const gateway = startFakeGateway([
       fakeGatewayFinalText("Keychain refresh complete"),
     ]);
-    const cleanup = () => deleteKeychainItem(account);
+    const credentials = new Set<string>();
+    const cleanup = () => {
+      deleteKeychainItem(account);
+      for (const id of credentials) deleteCredentialItem(account, id);
+    };
     activeCleanups.add(cleanup);
     cleanup();
     writeLogin(home, issuer.issuer, account);
@@ -263,14 +345,19 @@ keychainTest(
       const first = await runFx(["status", "--json"], { env, timeoutMs: TIMEOUT });
       expect(first.code, `stdout: ${first.stdout}\nstderr: ${first.stderr}`).toBe(0);
       expect(JSON.parse(first.stdout).auth).toBe("fx login");
-      expect(
-        existsSync(join(home, ".fx", "auth.json")),
-        readFileSync(join(home, "oauth-keychain-trace.log"), "utf8"),
-      ).toBe(false);
+      const trace = readFileSync(join(home, "oauth-keychain-trace.log"), "utf8");
+      expect(existsSync(join(home, ".fx", "auth.json")), trace).toBe(false);
+      expect(trace).toContain("old login moved to the login store");
 
-      const stored = loadKeychainItem(account, home);
+      // The move leaves no old record: neither the file nor the old
+      // one-login Keychain item that an older fx reads.
+      expect(loadKeychainItem(account, home)).toBeNull();
+      expect(loginIndexKeys(home)).toEqual([MOVED_LOGIN_KEY]);
+      const credential = movedCredentialId(home, credentials);
+      const stored = loadCredentialItem(account, home, credential);
       expect(stored).not.toBeNull();
       expect(JSON.parse(stored!).access_token).toBe(`keychain-access-${account}`);
+      expect(JSON.parse(stored!).refresh_token).toBe(`keychain-refresh-${account}`);
 
       const refreshed = await runFx(
         ["ask", "--json", "--no-save", "Refresh the saved login."],
@@ -284,23 +371,42 @@ keychainTest(
         "Keychain refresh complete",
       );
       expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
-      expect(JSON.parse(loadKeychainItem(account, home)!).access_token).toBe(
-        "keychain-refreshed-access",
-      );
+      // The renewal rewrites the credential in place; the entry keeps
+      // naming it.
+      expect(movedCredentialId(home, credentials)).toBe(credential);
+      const renewed = JSON.parse(loadCredentialItem(account, home, credential)!);
+      expect(renewed.access_token).toBe("keychain-refreshed-access");
+      expect(renewed.refresh_token).toBe("keychain-rotated-refresh");
+      expect(loadKeychainItem(account, home)).toBeNull();
       expect(
         issuer.requests.filter((request) => request.path === "/oauth/token"),
       ).toHaveLength(1);
 
-      rmSync(join(home, ".fx"), { recursive: true, force: true });
+      // The tokens live only in the Keychain: no file in the profile holds
+      // the moved or the renewed ones, so a restart reads them from there.
+      const tokens = [
+        `keychain-access-${account}`,
+        `keychain-refresh-${account}`,
+        "keychain-refreshed-access",
+        "keychain-rotated-refresh",
+      ];
+      const files = profileFiles(join(home, ".fx"));
+      expect(files.length).toBeGreaterThan(0);
+      for (const file of files) {
+        const text = readFileSync(file, "utf8");
+        for (const token of tokens) expect(text.includes(token), `${file} holds ${token}`).toBe(false);
+      }
       const restarted = await runFx(["status", "--json"], { env, timeoutMs: TIMEOUT });
       expect(restarted.code).toBe(0);
       expect(JSON.parse(restarted.stdout).auth).toBe("fx login");
-      expect(existsSync(join(home, ".fx"))).toBe(false);
 
       const logout = await runFx(["logout"], { env, timeoutMs: TIMEOUT });
       expect(logout.code, `stdout: ${logout.stdout}\nstderr: ${logout.stderr}`).toBe(0);
       expect(logout.stdout).toBe("Signed out of fx.\n");
+      expect(loadCredentialItem(account, home, credential)).toBeNull();
       expect(loadKeychainItem(account, home)).toBeNull();
+      expect(loginEntry(home, MOVED_LOGIN_KEY)).toBeNull();
+      expect(loginIndexKeys(home)).toEqual([]);
       expect(issuer.requests.filter((request) => request.path === "/oauth/revoke")).toHaveLength(2);
     } finally {
       cleanup();
@@ -323,7 +429,11 @@ keychainTest(
     const home = mkdtempSync(join(tmpdir(), "fx-oauth-keychain-failure-"));
     attachSystemKeychain(home);
     const issuer = startOAuthIssuer();
-    const cleanup = () => deleteKeychainItem(account);
+    const credentials = new Set<string>();
+    const cleanup = () => {
+      deleteKeychainItem(account);
+      for (const id of credentials) deleteCredentialItem(account, id);
+    };
     activeCleanups.add(cleanup);
     cleanup();
     writeLogin(home, issuer.issuer, account);
@@ -335,7 +445,8 @@ keychainTest(
         timeoutMs: TIMEOUT,
       });
       expect(status.code).toBe(0);
-      expect(loadKeychainItem(account, home)).not.toBeNull();
+      const credential = movedCredentialId(home, credentials);
+      expect(loadCredentialItem(account, home, credential)).not.toBeNull();
       throw new Error("injected failure after OAuth Keychain seeding");
     } catch (error) {
       expect((error as Error).message).toBe("injected failure after OAuth Keychain seeding");
@@ -348,6 +459,8 @@ keychainTest(
 
     try {
       expect(injectedFailureObserved).toBe(true);
+      expect(credentials.size).toBe(1);
+      for (const id of credentials) expect(loadCredentialItem(account, home, id)).toBeNull();
       expect(loadKeychainItem(account, home)).toBeNull();
       expect(productionMetadata()).toBe(before);
     } finally {
