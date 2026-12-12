@@ -317,9 +317,10 @@ pub const CommandSegmentIterator = struct {
             return "";
         }
         // Rows of only zero-width characters go with the break after them
-        // (`display_width.zeroWidthRowsLen`). After a break the rest of the
-        // line has none left, so this skips only at a line's start.
-        const skipped = display_width.zeroWidthRowsLen(self.remaining[0..line_end], self.content_width, true);
+        // (`display_width.zeroWidthRowsLenAtLineStart`). After a break the
+        // rest of the line has none left, so this skips only at a line's
+        // start.
+        const skipped = display_width.zeroWidthRowsLenAtLineStart(self.remaining[0..line_end], self.content_width);
         self.remaining = self.remaining[skipped..];
         line_end -= skipped;
         const line = self.remaining[0..line_end];
@@ -344,7 +345,7 @@ pub const CommandSegmentIterator = struct {
             self.consumeHardLine(line_end);
         } else {
             const trimmed = display_width.trimBreakWhitespace(line[segment.len..]);
-            const rest = trimmed[display_width.zeroWidthRowsLen(trimmed, self.content_width, false)..];
+            const rest = trimmed[display_width.zeroWidthRowsLenAfterBreak(trimmed, self.content_width)..];
             if (rest.len == 0) {
                 // Only break spaces, and zero-width characters that the break
                 // left alone, were left before the line's end, so it ends

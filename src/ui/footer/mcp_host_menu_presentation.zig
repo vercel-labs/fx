@@ -798,15 +798,15 @@ fn drawnText(alloc: Allocator, raw: []const u8) ![]const u8 {
 /// with no space at its end. A unit wider than `cols` takes a line alone. A
 /// cut inside a word moves back to the start of a visible escape it would
 /// split, so `\x01` never shows as `\x0` and `1`. Rows of only zero-width
-/// characters go with the break next to them (`display_width.zeroWidthRowsLen`).
+/// characters go with the break next to them (`display_width.zeroWidthRowsLenAtLineStart`).
 fn nextWrapped(rest: *[]const u8, cols: usize) []const u8 {
     // After a break the rest has none left, so this skips only at the start.
-    const text = rest.*[display_width.zeroWidthRowsLen(rest.*, cols, true)..];
+    const text = rest.*[display_width.zeroWidthRowsLenAtLineStart(rest.*, cols)..];
     var line = display_width.wrapCutIgnoringAnsi(text, cols);
     if (line.len == 0) line = text[0..display_width.displayUnitAt(text, 0).byte_len];
     if (line.len < text.len and text[line.len] != ' ') line = text[0..escapeStartBefore(text, line.len)];
     const after = std.mem.trimStart(u8, text[line.len..], " ");
-    rest.* = after[display_width.zeroWidthRowsLen(after, cols, false)..];
+    rest.* = after[display_width.zeroWidthRowsLenAfterBreak(after, cols)..];
     return line;
 }
 
