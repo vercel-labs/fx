@@ -9140,6 +9140,60 @@ test "a deferred switch that goes ahead counts both held subagents' prompts and 
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "2 queued subagent prompts were not sent.") != null);
 }
 
+/// How many lines of `trace` hold `event`, and how many of those also say `detail`.
+fn traceLineCounts(trace: []const u8, event: []const u8, detail: []const u8) struct { lines: usize, with_detail: usize } {
+    var lines: usize = 0;
+    var with_detail: usize = 0;
+    var rows = std.mem.splitScalar(u8, trace, '\n');
+    while (rows.next()) |row| {
+        if (std.mem.find(u8, row, event) == null) continue;
+        lines += 1;
+        if (std.mem.find(u8, row, detail) != null) with_detail += 1;
+    }
+    return .{ .lines = lines, .with_detail = with_detail };
+}
+
+test "a deferred switch writes one held and one released trace line for its two subagents, and none on idle frames" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "host.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "host");
+
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer app.main_agent.worker.worker_processing = false;
+    const switch_runtime = app_session_runtime.Runtime(App);
+    // Every frame and every key lets go of a switch hold, also when no switch runs.
+    const idle_frames = 3;
+    for (0..idle_frames) |_| switch_runtime.finishDeferredSessionInputReplay(app, &app.main_agent);
+
+    _ = try startDeferredSwitch(app);
+    for (0..idle_frames) |_| switch_runtime.finishDeferredSessionInputReplay(app, &app.main_agent);
+    try switch_runtime.cancelPendingLiveSessionForInputLimit(app, &app.main_agent);
+    for (0..idle_frames) |_| switch_runtime.finishDeferredSessionInputReplay(app, &app.main_agent);
+
+    const trace = switch (io_mod.readRegularFile(alloc, trace_path, 256 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace);
+    const held = traceLineCounts(trace, "switch_subagents_held", "subagents=2");
+    const released = traceLineCounts(trace, "switch_subagents_released", "subagents=2");
+    try std.testing.expectEqual(@as(usize, 1), held.lines);
+    try std.testing.expectEqual(@as(usize, 1), held.with_detail);
+    try std.testing.expectEqual(@as(usize, 1), released.lines);
+    try std.testing.expectEqual(@as(usize, 1), released.with_detail);
+}
+
 test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

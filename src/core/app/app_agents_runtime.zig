@@ -4580,10 +4580,10 @@ pub fn Runtime(comptime App: type) type {
             var held: usize = 0;
             for (app.child_agents.items) |entry| {
                 if (entry.agent.role != .subagent or rootInstance(app, entry) != root) continue;
-                entry.agent.worker.holdForParentSwitch();
-                held += 1;
+                if (entry.agent.worker.holdForParentSwitch()) held += 1;
             }
-            debug_trace.eventf("host", "switch_subagents_held", .{}, "subagents={d}", .{held});
+            // Only a hold that changed, so the line marks each real hold once.
+            if (held > 0) debug_trace.eventf("host", "switch_subagents_held", .{}, "subagents={d}", .{held});
         }
 
         /// Lets go of the hold `holdSubagentsForSwitch` put on the subagents still in `root`'s tree.
@@ -4591,10 +4591,10 @@ pub fn Runtime(comptime App: type) type {
             var released: usize = 0;
             for (app.child_agents.items) |entry| {
                 if (entry.agent.role != .subagent or rootInstance(app, entry) != root) continue;
-                entry.agent.worker.releaseParentSwitchHold();
-                released += 1;
+                if (entry.agent.worker.releaseParentSwitchHold()) released += 1;
             }
-            debug_trace.eventf("host", "switch_subagents_released", .{}, "subagents={d}", .{released});
+            // Every frame lets go of a hold that may not be there; only a release that changed one is written.
+            if (released > 0) debug_trace.eventf("host", "switch_subagents_released", .{}, "subagents={d}", .{released});
         }
 
         /// The open instance after `child` in launch order, wrapping to the

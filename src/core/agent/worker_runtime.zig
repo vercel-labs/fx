@@ -2918,18 +2918,23 @@ pub const WorkerRuntime = struct {
     /// Holds this subagent's next turn and the steering its running turn would take while its root's session
     /// switch waits (`parent_switch_held`). Apart from the worker's own switch hold, which a switch on this
     /// agent's own screen takes and releases.
-    pub fn holdForParentSwitch(self: *WorkerRuntime) void {
+    /// Returns whether this call took the hold, which was not held before.
+    pub fn holdForParentSwitch(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.parent_switch_held) return false;
         self.parent_switch_held = true;
+        return true;
     }
 
-    pub fn releaseParentSwitchHold(self: *WorkerRuntime) void {
+    /// Returns whether this call let go of a hold.
+    pub fn releaseParentSwitchHold(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.parent_switch_held) return;
+        if (!self.parent_switch_held) return false;
         self.parent_switch_held = false;
         self.worker_cond.broadcast(io_mod.getIo());
+        return true;
     }
 
     /// Whether a session switch holds this worker's turns: its own, or its root's.
@@ -7665,11 +7670,11 @@ test "mail does not join a turn while a root's session switch holds the worker, 
     try std.testing.expect(runtime.queuedMailJoinsTurn());
 
     // The hold keeps steering out of the running turn, so the report waits for a later turn.
-    runtime.holdForParentSwitch();
+    _ = runtime.holdForParentSwitch();
     try std.testing.expect(!runtime.queuedMailJoinsTurn());
     try std.testing.expect(runtime.queuedAuthors().contains(.child));
 
-    runtime.releaseParentSwitchHold();
+    _ = runtime.releaseParentSwitchHold();
     try std.testing.expect(runtime.queuedMailJoinsTurn());
 }
 
@@ -7682,7 +7687,7 @@ test "a root's session switch holds a subagent's steering and its next turn unti
 
     // While the root's switch waits, the running turn goes on without the prompt, which stays queued for the
     // switch to count.
-    runtime.holdForParentSwitch();
+    _ = runtime.holdForParentSwitch();
     try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .model)) == .none);
     try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .finalizing)) == .none);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
@@ -7693,7 +7698,7 @@ test "a root's session switch holds a subagent's steering and its next turn unti
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 
     // A switch that does not go ahead lets go, and the prompt starts as the next turn.
-    runtime.releaseParentSwitchHold();
+    _ = runtime.releaseParentSwitchHold();
     const job = (try runtime.tryTakeNextPrompt(alloc)) orelse return error.TestExpectedPrompt;
     defer freeQueuedPrompt(alloc, job);
     try std.testing.expectEqualStrings("typed on the subagent", job.prompt);

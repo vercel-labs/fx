@@ -10034,12 +10034,12 @@ test "a wait while a root's session switch holds the caller says the report star
     });
 
     // The hold keeps the report out of this turn, so wait does not say it follows.
-    worker.holdForParentSwitch();
+    _ = worker.holdForParentSwitch();
     const held = try callTool(runtime, arena, .wait, "call-1", &worker);
     try std.testing.expect(std.mem.find(u8, held, reads_next_one) != null);
     try std.testing.expect(std.mem.find(u8, held, reads_now_one) == null);
 
-    worker.releaseParentSwitchHold();
+    _ = worker.releaseParentSwitchHold();
     const released = try callTool(runtime, arena, .wait, "call-2", &worker);
     try std.testing.expect(std.mem.find(u8, released, reads_now_one) != null);
     worker.worker_processing = false;
