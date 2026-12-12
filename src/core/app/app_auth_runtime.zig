@@ -1466,17 +1466,15 @@ pub fn Runtime(comptime App: type) type {
                         sign_in_trace.record(.team_sso, true, "outcome=failed err={s}", .{@errorName(err)});
                     }
                     _ = app.auth.popPickerStage(app.alloc);
-                    // A request waits for this sign-in, and its saved login
-                    // may still work: it tries that login once now, and the
-                    // notice says how to try again.
-                    if (requestWaitsForSignIn(app, agent)) if (expiredWhileWaitingNotice(sign_in_source, err)) |body| {
-                        debug_trace.logf("auth", "sign-in code expired; the waiting request tries its saved login source={t}", .{sign_in_source});
-                        try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = body });
-                        if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoverySignInClosed")) {
-                            agent.worker.requestRecoverySignInClosed();
+                    // Requests wait for this sign-in, on screen or hidden, and
+                    // their saved login may still work: each tries that login
+                    // once now, and one notice says how to try again.
+                    if (expiredWhileWaitingNotice(sign_in_source, err)) |body| {
+                        if (closeRecoverySignIns(app, agent, sign_in_source)) {
+                            try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = body });
+                            return;
                         }
-                        return;
-                    };
+                    }
                     try writeLoginError(app, sign_in_source, err);
                 },
                 .succeeded => |completed| {
@@ -2514,9 +2512,10 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Where a finished provider switch lands: the agent on screen's own
-        /// selection, or a subagent's, so a switch a view started for a
-        /// subagent never moves the provider or model on screen
+        /// Where a finished provider switch lands: `agent`'s own selection.
+        /// The first instance's is the app's; every other agent, a subagent
+        /// or a fork's instance, keeps its own in its session, so a switch
+        /// for it never moves the first instance's provider or model
         /// (`src/core/app/provider_runtime.zig` `replaceSelectionFor`).
         fn adoptProviderSwitch(
             app: *App,
@@ -2526,7 +2525,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
-                if (agent.role == .subagent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
+                if (agent != &app.main_agent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
             }
             var owned = try app.alloc.dupe(u8, model);
             app.provider_selection.adoptOwned(target, &owned);
@@ -3494,38 +3493,108 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The sign-in is the profile's, so every request that waits for it
-        /// continues with it: `agent`'s on screen, and each hidden agent's
-        /// on the same provider, such as the turn a `/fork` left waiting in
-        /// its own session (`forkBeforeSelectedPrompt` in
-        /// `app_session_runtime.zig`). The sign-in applied the credential of
-        /// `agent`'s provider, switching it first when the sign-in was for
-        /// another, so a hidden agent on another provider waits for its own
-        /// sign-in still. Each agent is asked once.
+        /// continues with it: `agent`'s, and each other agent's on the same
+        /// provider, such as the turn a `/fork` left waiting in its own
+        /// session (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`).
+        /// The sign-in applied the credential of `agent`'s provider,
+        /// switching it first when the sign-in was for another, so an agent
+        /// on another provider waits for its own sign-in still. Each agent is
+        /// asked once.
         fn continueRequestsWaitingForSignIn(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state") or
-                !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue"))
-            {
-                return;
-            }
-            continueIfWaitsForSignIn(app, agent);
-            if (comptime !@hasField(App, "child_agents") or !provider_runtime.supported(App)) return;
-            const signed_in = provider_runtime.providerOf(app, agent);
-            if (agent != &app.main_agent) continueIfWaitsForSameSignIn(app, &app.main_agent, signed_in);
-            for (app.child_agents.items) |child| {
-                if (&child.agent != agent) continueIfWaitsForSameSignIn(app, &child.agent, signed_in);
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) return;
+            var waiters = signInWaiters(app, agent, signInProviderOf(app, agent));
+            while (waiters.next()) |waiter| {
+                debug_trace.logf("auth", "signed in; continuing the waiting request", .{});
+                waiter.worker.requestRecoveryContinue();
             }
         }
 
-        fn continueIfWaitsForSameSignIn(app: *App, agent: *AppAgent, signed_in: model_provider.ProviderId) void {
-            if (!provider_runtime.providerOf(app, agent).eql(signed_in)) return;
-            continueIfWaitsForSignIn(app, agent);
+        /// A sign-in of `source` ended without a credential: each request
+        /// that waits for it, `agent`'s and each other agent's on its
+        /// provider, stops waiting for it and tries its saved login once.
+        /// Returns whether any request waited.
+        fn closeRecoverySignIns(app: *App, agent: *AppAgent, source: credentials.Source) bool {
+            var waiters = signInWaiters(app, agent, signInProviderFor(source));
+            var closed: usize = 0;
+            while (waiters.next()) |waiter| {
+                if (comptime @hasDecl(@TypeOf(waiter.worker), "requestRecoverySignInClosed")) {
+                    waiter.worker.requestRecoverySignInClosed();
+                }
+                closed += 1;
+            }
+            if (closed > 0) debug_trace.logf("auth", "sign-in code expired; the waiting request tries its saved login source={t} waiting={d}", .{ source, closed });
+            return closed > 0;
         }
 
-        fn continueIfWaitsForSignIn(app: *App, agent: *AppAgent) void {
-            if (!requestWaitsForSignIn(app, agent)) return;
-            debug_trace.logf("auth", "signed in; continuing the waiting request", .{});
-            agent.worker.requestRecoveryContinue();
+        /// The provider whose account a sign-in of `source` signs in to,
+        /// whose requests `beginRecoverySignIn` opens that sign-in for.
+        fn signInProviderFor(source: credentials.Source) ?model_provider.ProviderId {
+            return switch (source) {
+                .fx_login => .gateway,
+                .chatgpt_subscription => .codex,
+                .grok_subscription => .grok,
+                .google_subscription => .google,
+                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => null,
+            };
         }
+
+        /// The provider whose sign-in `agent`'s request would wait for: the
+        /// one it runs on, or none when the app keeps no provider of its own.
+        fn signInProviderOf(app: *App, agent: *AppAgent) ?model_provider.ProviderId {
+            if (comptime !provider_runtime.supported(App)) return null;
+            return provider_runtime.providerOf(app, agent);
+        }
+
+        /// Every agent whose request waits for the sign-in of `provider`,
+        /// each once: `agent`, which the sign-in is for, first, then the
+        /// first instance and each hosted agent, on screen or hidden. Null
+        /// `provider` matches `agent` alone. The one list a sign-in that
+        /// completes continues and one whose code expires closes.
+        fn signInWaiters(app: *App, agent: *AppAgent, provider: ?model_provider.ProviderId) SignInWaiters {
+            return .{ .app = app, .agent = agent, .provider = provider };
+        }
+
+        const SignInWaiters = struct {
+            app: *App,
+            agent: *AppAgent,
+            provider: ?model_provider.ProviderId,
+            /// 0 is `agent`, 1 the first instance, and each next one a
+            /// hosted agent in `child_agents` order.
+            position: usize = 0,
+
+            fn next(self: *SignInWaiters) ?*AppAgent {
+                while (self.nextCandidate()) |candidate| {
+                    if (self.waits(candidate)) return candidate;
+                }
+                return null;
+            }
+
+            fn nextCandidate(self: *SignInWaiters) ?*AppAgent {
+                while (true) {
+                    const position = self.position;
+                    self.position += 1;
+                    if (position == 0) return self.agent;
+                    if (comptime !@hasField(App, "child_agents")) return null;
+                    if (self.provider == null) return null;
+                    const found: *AppAgent = if (position == 1)
+                        &self.app.main_agent
+                    else if (position - 2 < self.app.child_agents.items.len)
+                        &self.app.child_agents.items[position - 2].agent
+                    else
+                        return null;
+                    if (found != self.agent) return found;
+                }
+            }
+
+            fn waits(self: *SignInWaiters, candidate: *AppAgent) bool {
+                if (self.provider) |provider| {
+                    if (comptime provider_runtime.supported(App)) {
+                        if (!provider_runtime.providerOf(self.app, candidate).eql(provider)) return false;
+                    }
+                }
+                return requestWaitsForSignIn(self.app, candidate);
+            }
+        };
 
         /// Whether `agent`'s own wait is for a sign-in. A view signs in for the
         /// subagent that waits, which may be hidden, so this reads that
@@ -3536,13 +3605,17 @@ pub fn Runtime(comptime App: type) type {
             return app.shell.worker_status_state().waitsForSignIn();
         }
 
-        /// A request waits for `provider`'s sign-in and `provider` is the
-        /// one in use: signing in again renews the credential the request
-        /// sends with and switches nothing, so the active request does not
-        /// block it.
+        /// `agent` runs on `provider`, and a request waits for `provider`'s
+        /// sign-in: `agent`'s, or a hidden agent's, such as the turn a `/fork`
+        /// left waiting beside the fork on screen. Signing in again renews
+        /// the credential that request sends with and switches nothing, so
+        /// the active request does not block it, and no provider switch, with
+        /// its model list fetch, stands between the sign-in and that request.
         fn renewsWaitingRequest(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
-            return requestWaitsForSignIn(app, agent) and provider_runtime.providerOf(app, agent).eql(provider);
+            if (!provider_runtime.providerOf(app, agent).eql(provider)) return false;
+            var waiters = signInWaiters(app, agent, provider);
+            return waiters.next() != null;
         }
 
         /// A request waits for the user to sign in again: opens the sign-in
@@ -3971,6 +4044,34 @@ test "wait card: a provider switch for a subagent leaves the agent on screen's p
     try std.testing.expectEqualStrings("codex-mini", app.provider_selection.selection().model);
 }
 
+test "a provider switch for a fork's instance lands in the fork's own session, not the first instance's selection" {
+    const alloc = std.testing.allocator;
+    var app = ProviderSwitchFakeApp.init(alloc);
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.codex, "gpt-5.6-sol");
+    // `/fork` opened the fork in an instance of its own, on Codex, beside the
+    // first instance's turn, which waits for its Gateway sign-in.
+    app.child_agent.role = .instance;
+    app.child_agent.session_persistence.session_preferences = .{
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-5.6-sol"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    app.screen_owner = &app.child_agent;
+
+    try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, &app.child_agent, .gateway, "openai/gpt-5");
+
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, app.child_agent.session_persistence.session_preferences.?.provider);
+    try std.testing.expectEqualStrings("openai/gpt-5", app.child_agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, app.provider_selection.selection().provider);
+    try std.testing.expectEqualStrings("gpt-5.6-sol", app.provider_selection.selection().model);
+    // The pair a finished switch saves is the fork's own, never the new
+    // provider with the old provider's model.
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, provider_runtime.providerOf(&app, &app.child_agent));
+    try std.testing.expectEqualStrings("openai/gpt-5", provider_runtime.modelOf(&app, &app.child_agent));
+}
+
 /// A first instance and hosted agents, any of which may wait for a sign-in.
 /// The first instance runs on the app's provider, each hosted agent on its
 /// own. It records each agent whose wait was read.
@@ -3982,9 +4083,14 @@ const SignInWaitersApp = struct {
     child_agents: std.ArrayList(*ChildAgent) = .empty,
     screen_owner: ?*agents.Agent = null,
     provider_selection: provider_runtime.Runtime,
+    auth: TestAuth = .{},
+    model_cache: TestModelCache = .{},
     shell: struct {
+        render_requests: TestRenderRequests = .{},
+
         pub fn worker_status_state(_: *@This()) void {}
     } = .{},
+    transcript: std.ArrayList(u8) = .empty,
     waiting: std.ArrayList(*const agents.Agent) = .empty,
     read: std.ArrayList(*const agents.Agent) = .empty,
 
@@ -3999,9 +4105,27 @@ const SignInWaitersApp = struct {
             if (child.agent.session_persistence.session_preferences) |*preferences| preferences.deinit(self.alloc);
         }
         self.child_agents.deinit(self.alloc);
+        self.transcript.deinit(self.alloc);
         self.waiting.deinit(self.alloc);
         self.read.deinit(self.alloc);
         self.provider_selection.deinit();
+    }
+
+    fn writeDomainNotice(self: *SignInWaitersApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.transcript.appendSlice(self.alloc, notice.body);
+        try self.transcript.append(self.alloc, '\n');
+    }
+
+    fn flushBeforeBlockingExternalWork(_: *SignInWaitersApp) !void {}
+
+    fn urlOpener(_: *SignInWaitersApp) UrlOpener {
+        return @import("../hosts/host.zig").unavailable_url_opener;
+    }
+
+    const UrlOpener = @import("../hosts/host.zig").UrlOpener;
+
+    fn signInClosed(agent: *const agents.Agent) bool {
+        return agent.worker.recovery_sign_in_closed.load(.seq_cst);
     }
 
     /// Hosts `child`, which runs on `provider`.
@@ -4070,6 +4194,70 @@ test "a completed sign-in continues the request of every agent that waits for it
     try std.testing.expect(SignInWaitersApp.continued(&app.main_agent));
     try std.testing.expectEqual(@as(usize, 1), app.readCount(&app.main_agent));
     try std.testing.expect(!SignInWaitersApp.continued(&other.agent));
+}
+
+test "a sign-in for the provider a hidden agent waits on renews that wait, with the fork on screen" {
+    const alloc = std.testing.allocator;
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.codex, "gpt-5.6-sol");
+    var fork_id = "fork".*;
+    var other_id = "other".*;
+    var fork: SignInWaitersApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+    var other: SignInWaitersApp.ChildAgent = .{ .id = &other_id, .agent = .{ .role = .instance } };
+    try app.host(&fork, .codex);
+    try app.host(&other, .grok);
+    app.screen_owner = &fork.agent;
+    // `/fork` put the idle fork on screen, on Codex, and left the first
+    // instance's turn waiting for its Codex sign-in.
+    try app.waiting.append(alloc, &app.main_agent);
+
+    const R = Runtime(SignInWaitersApp);
+    // A Codex sign-in renews the credential that turn sends with, so it
+    // switches nothing: no catalog fetch stands between it and the turn.
+    try std.testing.expect(R.renewsWaitingRequest(&app, &fork.agent, .codex));
+    // A Grok sign-in would switch the fork, and no one waits for one.
+    try std.testing.expect(!R.renewsWaitingRequest(&app, &fork.agent, .grok));
+
+    // A hidden agent that waits on a provider the fork does not run still
+    // makes a sign-in for it a switch of the fork's.
+    try app.waiting.append(alloc, &other.agent);
+    try std.testing.expect(!R.renewsWaitingRequest(&app, &fork.agent, .grok));
+
+    // No agent waits: a sign-in for the fork's own provider renews nothing.
+    app.waiting.clearRetainingCapacity();
+    try std.testing.expect(!R.renewsWaitingRequest(&app, &fork.agent, .codex));
+}
+
+test "a sign-in code that expires closes the recovery of every agent that waits for it, with one notice" {
+    const alloc = std.testing.allocator;
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    var fork_id = "fork".*;
+    var same_id = "same".*;
+    var other_id = "other".*;
+    var fork: SignInWaitersApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+    var same: SignInWaitersApp.ChildAgent = .{ .id = &same_id, .agent = .{ .role = .instance } };
+    var other: SignInWaitersApp.ChildAgent = .{ .id = &other_id, .agent = .{ .role = .instance } };
+    try app.host(&fork, .codex);
+    try app.host(&same, .gateway);
+    try app.host(&other, .codex);
+    app.screen_owner = &fork.agent;
+    // `/fork` put the idle fork on screen and left the first instance's turn
+    // waiting for the Vercel sign-in. Another instance waits for the same
+    // sign-in, and one waits for its Codex sign-in.
+    try app.waiting.appendSlice(alloc, &.{ &app.main_agent, &same.agent, &other.agent });
+    app.auth.sign_in_transition = .{ .failed = error.ExpiredToken };
+
+    try Runtime(SignInWaitersApp).collectSignInFacts(&app, &fork.agent);
+
+    try std.testing.expect(SignInWaitersApp.signInClosed(&app.main_agent));
+    try std.testing.expect(SignInWaitersApp.signInClosed(&same.agent));
+    try std.testing.expect(!SignInWaitersApp.signInClosed(&other.agent));
+    try std.testing.expect(!SignInWaitersApp.signInClosed(&fork.agent));
+    const notice = "The Vercel sign-in code expired. Your current login is unchanged";
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, notice));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "run /login to try again") == null);
 }
 
 const TestModelCache = struct {
