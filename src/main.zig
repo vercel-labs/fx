@@ -7089,6 +7089,27 @@ test "a held /exit that the theme monitor's forwarded Esc overflows traces the r
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "theme monitor forwarded input dropped bytes=2 reason=quit"));
 }
 
+test "a resize cursor report for row 55 reaches the cursor probe and types nothing" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+
+    try probe.begin(.private, std.math.maxInt(i64));
+    for ("\x1b[?55;1R\x1b[?55;2R") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(probe.canBegin());
+
+    // With a page after the column, the report is not the probe's, and it is
+    // no key either.
+    try probe.begin(.private, std.math.maxInt(i64));
+    for ("\x1b[?55;1;1R\x1b[?55;2;1R") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
 test "active native turn cancels before resize-deferred session handoff" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

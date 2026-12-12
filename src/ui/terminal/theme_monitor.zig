@@ -1555,6 +1555,34 @@ test "theme monitor drops a broken clipboard reply start and reads the next byte
     try std.testing.expectEqual(@as(u8, 1), monitor.candidate_len);
 }
 
+test "theme monitor forwards a cursor position report whose row starts like a clipboard mode report" {
+    // `CSI ? row ; column ; page R`: rows 55, 552, and 5522 share the mode
+    // report's first bytes.
+    const reports = [_][]const u8{
+        "\x1b[?55;1;1R",
+        "\x1b[?55;2R",
+        "\x1b[?552;1;1R",
+        "\x1b[?5522;1;1R",
+        "\x1b[?5522;2R",
+    };
+    for ([_]bool{ false, true }) |request_open| {
+        for (reports) |report| {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.expectClipboardReply(request_open);
+            for (report[0 .. report.len - 1]) |byte| {
+                try std.testing.expect(monitor.feed(byte, 0) == .pending);
+            }
+            const forwarded = switch (monitor.feed(report[report.len - 1], 0)) {
+                .forward => |bytes| bytes,
+                .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+            };
+            try std.testing.expectEqualStrings(report, forwarded.slice());
+            try std.testing.expect(!monitor.hasPendingInput());
+        }
+    }
+}
+
 test "theme monitor types a short start that may be a key when no clipboard request is open" {
     const starts = [_][]const u8{ "\x1b", "\x1b]", "\x1b]5", "\x1b[?", "\x1b[?5" };
     for (starts) |start| {
