@@ -2214,7 +2214,7 @@ describe("ACP speed options", () => {
       };
       const savedFast = (home: string, id: string) =>
         (endedLogLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "prefs").at(-1)?.value?.fast_mode;
-      type Case = { name: string; settings: Record<string, unknown>; create: "acp" | "ask"; createEnv: Record<string, string>; loadEnv: Record<string, string>; saved: boolean; loaded: { fast: string; ultrafast: string }; afterOff: string };
+      type Case = { name: string; settings: Record<string, unknown>; create: "acp" | "ask"; createEnv: Record<string, string>; loadEnv: Record<string, string>; loadArgs?: string[]; saved: boolean; loaded: { fast: string; ultrafast: string }; afterOff: string };
       const cases: Case[] = [
         // A session saved with Fast, loaded under FX_ULTRAFAST: ultrafast wins.
         { name: "saved fast, loaded with FX_ULTRAFAST=1", settings: { fast_mode: true }, create: "acp", createEnv: {}, loadEnv: { FX_ULTRAFAST: "1" }, saved: true, loaded: { fast: "false", ultrafast: "true" }, afterOff: "standard" },
@@ -2222,6 +2222,9 @@ describe("ACP speed options", () => {
         { name: "saved with both on, loaded with no environment", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", createEnv: {}, loadEnv: {}, saved: true, loaded: { fast: "false", ultrafast: "true" }, afterOff: "standard" },
         // A new session under FX_ULTRAFAST saves the settings' fast mode.
         { name: "made with FX_ULTRAFAST=1, loaded with no environment", settings: { fast_mode: true }, create: "acp", createEnv: { FX_ULTRAFAST: "1" }, loadEnv: {}, saved: true, loaded: { fast: "true", ultrafast: "false" }, afterOff: "fast" },
+        // A load keeps its saved fast mode over `--fast`, as it does today;
+        // `--fast` still turns ultrafast off.
+        { name: "saved ultrafast, loaded under fx acp --fast", settings: { ultrafast_mode: true }, create: "ask", createEnv: {}, loadEnv: {}, loadArgs: ["--fast"], saved: false, loaded: { fast: "false", ultrafast: "false" }, afterOff: "standard" },
       ];
       const results: Record<string, unknown> = {};
       const expected: Record<string, unknown> = {};
@@ -2254,7 +2257,7 @@ describe("ACP speed options", () => {
             }
           }
           const saved = savedFast(root.home, sessionId);
-          const loader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.loadEnv }));
+          const loader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.loadEnv }), testCase.loadArgs ?? []);
           try {
             await loader.request("initialize", { protocolVersion: 1 }, 1);
             const loaded = await loader.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2);
