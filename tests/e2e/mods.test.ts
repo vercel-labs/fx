@@ -10,6 +10,7 @@ import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helper
 import { PtySession } from "./pty-session";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
+import { acceptedLineCounts, onlySessionId } from "./saved-sessions";
 import { bearer, fxLoginPath, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { runTrace } from "./trace-report";
 
@@ -2682,6 +2683,12 @@ describe("mods change a running fx", () => {
       const sent = sentSince(f, first);
       expect(sent).toContain("second while the first waits");
       expect(sent).not.toContain("first under locked pins");
+      // FXC-4084: each prompt was recorded when it left the composer. The cancelled one's record is withdrawn, so
+      // no resume gives it back, and the one that took its place keeps its own until its turn delivers it.
+      expect(acceptedLineCounts(f.home, onlySessionId(f.home))).toMatchObject({
+        "first under locked pins": { accepted: 1, delivered: 0, withdrawn: 1 },
+        "second while the first waits": { accepted: 1, delivered: 1, withdrawn: 0 },
+      });
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
