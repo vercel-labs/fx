@@ -70,15 +70,12 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
                 .status = if (complete.is_error) .tool_failure else .success,
             };
         },
-        .protocol_failure => |failure| .{
-            .model_output = try render_owned_protocol_error(
-                alloc,
-                options.tool_name,
-                failure,
-                options.max_tool_result_bytes,
-            ),
-            .status = .protocol_failure,
-        },
+        .protocol_failure => |failure| try render_owned_protocol_error(
+            alloc,
+            options.tool_name,
+            failure,
+            options.max_tool_result_bytes,
+        ),
     };
 }
 
@@ -537,7 +534,7 @@ fn render_owned_protocol_error(
     tool_name: []const u8,
     failure: tools_feature.ProtocolError,
     max_tool_result_bytes: usize,
-) ![]const u8 {
+) !tool_mcp_runtime.CallResult {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
@@ -549,12 +546,28 @@ fn render_owned_protocol_error(
         failure.message,
         failure.data_json,
     );
-    return tool_result_limits.prepareModelOutput(
+    const full = raw.writer.buffered();
+    const model_output = try tool_result_limits.prepareModelOutput(
         alloc,
         tool_name,
-        raw.writer.buffered(),
+        full,
         max_tool_result_bytes,
     );
+    errdefer alloc.free(model_output);
+    // When the model view cuts the error text (such as --no-save with a cap
+    // below the reply), extract the cause from the full uncut server reply now.
+    const status_detail: ?[]const u8 = if (full.len > max_tool_result_bytes) blk: {
+        const detail = try invalidParamsCause(scratch, full) orelse
+            try protocolErrorWithoutData(full);
+        const masked = try text_utils.maskSecrets(scratch, detail);
+        const encoded = try text_utils.encodeTerminalSafeInline(scratch, masked, 256);
+        break :blk if (encoded.bytes.len == 0) null else try alloc.dupe(u8, encoded.bytes);
+    } else null;
+    return .{
+        .model_output = model_output,
+        .status = .protocol_failure,
+        .status_detail = status_detail,
+    };
 }
 
 /// The words every protocol error text starts with, before its code: this file writes them in

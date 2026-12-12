@@ -7250,13 +7250,14 @@ pub fn Runtime(comptime App: type) type {
                     try tooling_presentation.subagentFailureLabel(call, result.output),
                     &.{},
                 );
-            // A failed MCP call's line says why, as it did live
-            // (`tool_presentation.mcpFailureCause`).
+            // A failed MCP call's line says why, as it did live: read from
+            // the full stored copy by handle when truncated, falling back to
+            // the saved preview only when no full copy is available.
             const action_detail = if (outcome_decision) |decision|
                 decision.detail
             else if (!deferred and permission_denial_reason == null and result.status == .failure and
                 try toolbox.mcpToolAlias(action_arena.allocator(), call.name, call.arguments_json) != null)
-                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.display_output orelse result.output)
+                try historicalMcpFailureCause(agent, action_arena.allocator(), result)
             else
                 null;
             const formatted_action = if (action_detail) |detail|
@@ -7623,6 +7624,36 @@ pub fn Runtime(comptime App: type) type {
             };
             defer app.alloc.free(output);
             return writeSavedCommandOutput(sink, output);
+        }
+
+        fn historicalMcpFailureCause(
+            agent: *AppAgent,
+            arena: Allocator,
+            result: types.PersistedToolResult,
+        ) !?[]const u8 {
+            if (result.truncated) {
+                if (result.output_handle) |handle| {
+                    if (agent.session_persistence.v2 != null and
+                        result.stored_output_bytes > 0 and
+                        result.stored_output_bytes <= result_store.stored_text_max_bytes)
+                    {
+                        if (activeChildCapability(agent) catch null) |capability| {
+                            if (result_store.readForReplayManaged(
+                                arena,
+                                capability,
+                                handle,
+                                result.stored_output_bytes,
+                            ) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => null,
+                            }) |full_stored| {
+                                return tool_presentation.mcpFailureCause(arena, full_stored);
+                            }
+                        }
+                    }
+                }
+            }
+            return tool_presentation.mcpFailureCause(arena, result.display_output orelse result.output);
         }
 
         fn writeUnreportedToolStatus(
@@ -19431,4 +19462,63 @@ test "a bare --resume's prompt restarts with the words that the launch named no 
         "the launch named no session, so its first prompt was not sent",
         try launchPromptRestartReason(&app, "picked"),
     );
+}
+
+test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy by handle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try (&app).agent().session_persistence.v2.?.beginTurn();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const filler = try arena.alloc(u8, 20 * 1024);
+    @memset(filler, 'y');
+    const full_reply = try arena.print(
+        "MCP protocol error -32602: Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
+        .{filler},
+    );
+    const capability = try Runtime(TestApp).activeChildCapability((&app).agent());
+    const prepared = try result_store.prepareManaged(arena, capability, "call-mcp-20k", "mcp_fixture_echo", full_reply.len, full_reply, 16 * 1024);
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.memory.preview.?.len <= result_store.summary_preview_bytes);
+    const restored_preview_block = try result_store.formatStoredResultOutput(
+        arena,
+        prepared.memory.output_handle.?,
+        prepared.memory.preview.?,
+        full_reply.len,
+    );
+    const persisted: types.PersistedToolResult = .{
+        .tool_call_id = @constCast("call-mcp-20k"),
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .status = .failure,
+        .output = restored_preview_block,
+        .output_handle = @constCast(prepared.memory.output_handle.?),
+        .preview = @constCast(prepared.memory.preview.?),
+        .output_bytes = full_reply.len,
+        .stored_output_bytes = full_reply.len,
+        .truncated = true,
+    };
+    const detail = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, persisted)).?;
+    try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", detail);
+
+    // Without a stored handle (old session with preview only), fall back without fabricating text.
+    var no_handle = persisted;
+    no_handle.output_handle = null;
+    const fallback = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, no_handle)).?;
+    try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
 }
