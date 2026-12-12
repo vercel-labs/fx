@@ -229,6 +229,69 @@ test "markdown document rows hold no zero-width characters that a break left alo
     try std.testing.expectEqualStrings("  a\n  b\n  c\n  d\n  e", rows);
 }
 
+// From #5572's deep review (FXC-3993, B1): a footnote whose label does not
+// fit beside its text loses the label, and the zero-width character after
+// it took a row with only the gutter.
+test "markdown footnote rows hold no zero-width characters after a label that does not fit" {
+    const alloc = std.testing.allocator;
+    const rows = try renderRows(alloc, "See[^1]\n\n[^1]: \u{200b}  abc", 4, .{});
+    defer alloc.free(rows);
+    try std.testing.expect(std.mem.endsWith(u8, rows, "\n\n  ab\n  c"));
+    try std.testing.expect(std.mem.find(u8, rows, "\u{200b}") == null);
+}
+
+// From #5572's deep review (FXC-3993, B3): Markdown takes the spaces off a
+// paragraph that starts with spaces and a mark, so the mark came first on
+// its row, and tmux joined it to the gutter.
+test "markdown rows hold no mark that starts a paragraph or a quote's text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    for ([_]Case{
+        .{ .text = "  \u{301}def", .cols = 4, .want = "  de\n  f" },
+        .{ .text = "\u{301}def", .cols = 20, .want = "  def" },
+    }) |case| {
+        const rows = try renderRows(alloc, case.text, case.cols, .{});
+        defer alloc.free(rows);
+        try std.testing.expectEqualStrings(case.want, rows);
+    }
+    const quote = try renderRows(alloc, "> \u{301}status", 20, .{});
+    defer alloc.free(quote);
+    try std.testing.expect(std.mem.find(u8, quote, "status") != null);
+    try std.testing.expect(std.mem.find(u8, quote, "\u{301}") == null);
+}
+
+// FXC-3864, left out by #5572: the scan for the zero-width characters that
+// start a line began at the line's start, so after a quote's rail or a
+// list's marker it saw no such character, and when the text after them did
+// not fit beside them, the marker's row held only them. The text starts
+// after the marker, so the scan does too.
+test "markdown quote and list rows hold no zero-width characters that start their text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, without_marks: []const u8, dropped: []const u8 };
+    for ([_]Case{
+        .{ .text = "> \u{200b}  status", .without_marks = ">   status", .dropped = "> status" },
+        .{ .text = "- \u{301}  status", .without_marks = "-   status", .dropped = "- status" },
+    }) |case| for (5..13) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
+        const rows = try renderRows(alloc, case.text, cols, .{});
+        defer alloc.free(rows);
+        // At 5 and 6 columns the first character after the marks does not
+        // fit beside them, so they go with the break with the spaces after
+        // them, and the text starts right after the marker.
+        if (cols <= 6) {
+            const want = try renderRows(alloc, case.dropped, cols, .{});
+            defer alloc.free(want);
+            try std.testing.expectEqualStrings(want, rows);
+        }
+        // At no width do the marks take a row that the text has not without
+        // them.
+        const without = try renderRows(alloc, case.without_marks, cols, .{});
+        defer alloc.free(without);
+        try std.testing.expect(std.mem.count(u8, rows, "\n") <= std.mem.count(u8, without, "\n"));
+    };
+}
+
 test "markdown document rows each close the styles and links they open" {
     const alloc = std.testing.allocator;
     const rows = try renderRows(
