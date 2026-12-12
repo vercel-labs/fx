@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
@@ -539,14 +539,39 @@ describe("fx hook", () => {
       code: "ReadFailed",
     });
 
-    // A folder where the trust file's lock belongs.
+    // A folder where the trust file's lock belongs. The trust file itself does not exist yet, so the words name the
+    // lock, the path that is wrong.
     mkdirSync(`${root.trustFile}.lock`);
+    expect(existsSync(root.trustFile)).toBe(false);
+    const lockWords = `could not lock the trust file with ${root.trustFile}.lock: it is not a regular file, or it is reached through a link`;
     const disabled = await hook(root, ["hook", "disable", "guard"]);
-    expect(disabled.code).toBe(1);
-    expect(disabled.stderr).toStartWith("could not lock the trust file: ");
-    expect(disabled.stderr).not.toMatch(/[a-z][A-Z]/);
+    expect([disabled.code, disabled.stderr]).toEqual([1, `${lockWords}\n`]);
     const disabledJson = await hook(root, ["hook", "disable", "guard", "--json"]);
-    expect(JSON.parse(disabledJson.stdout)).toMatchObject({ kind: "hook_state", code: "DurablePathUnsafe" });
+    expect(disabledJson.code).toBe(1);
+    expect(JSON.parse(disabledJson.stdout)).toEqual({ kind: "hook_state", error: lockWords, code: "DurablePathUnsafe" });
+  });
+
+  test("trust and untrust name the settings file when they cannot save the trust of the servers in .mcp.json", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    // fx keeps that trust in the profile's settings file, here a folder; .mcp.json itself is a regular file.
+    const settingsFile = join(root.env.FX_HOME!, "settings.json");
+    rmSync(settingsFile, { force: true });
+    mkdirSync(settingsFile);
+    const why = `could not save ${settingsFile}: it is not a regular file, or it is reached through a link`;
+    const cases = [
+      { args: ["hook", "trust"], kind: "hook_trust", words: `trusted the hooks, but could not trust the servers in .mcp.json: ${why}` },
+      { args: ["hook", "untrust"], kind: "hook_untrust", words: `took back the hooks' trust, but could not take back the servers in .mcp.json: ${why}` },
+    ];
+    // Each run starts with fx's own notice that it ignores the settings file.
+    const ignored = "fx: $FX_HOME/settings.json is ignored: it is not a regular file\n";
+    const results = [];
+    for (const { args } of cases) {
+      const text = await hook(root, args);
+      const json = await hook(root, [...args, "--json"]);
+      results.push({ args, code: text.code, stderr: text.stderr, jsonCode: json.code, json: JSON.parse(json.stdout) });
+    }
+    expect(results).toEqual(cases.map(({ args, kind, words }) => ({ args, code: 1, stderr: `${ignored}${words}\n`, jsonCode: 1, json: { kind, error: words, code: "McpTrustNotSaved" } })));
   });
 
   test("fx hook test runs a hook whose file changed after trust, and fx's own agent does not", async () => {
