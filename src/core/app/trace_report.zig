@@ -231,7 +231,11 @@
 //!   stopped); `team_sso`, a team's own
 //!   sign-in, such as its SAML single sign-on (`outcome` `opened`,
 //!   `signed_in` with the `plan`, `selected`, `revoke_failed`, `cancelled`,
-//!   or `failed` with `err`); or `prompt`, a prompt that stopped for its
+//!   or `failed` with `err`); `sign_in_start`, a sign-in the person asked
+//!   to open that fx refused (`outcome` `refused`, `provider`, and `reason`:
+//!   `prompt_waits` while a prompt that passed its credential check or is
+//!   queued waits to start, `work_active` while work runs or is queued, or
+//!   `preparation` while a provider's preparation runs); or `prompt`, a prompt that stopped for its
 //!   credential or went on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
 //!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
 //!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`

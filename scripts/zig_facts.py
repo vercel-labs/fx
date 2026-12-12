@@ -103,6 +103,10 @@ class Facts:
     # test, whether code outside the file can reach it (`pub` or `export`),
     # and its name, or None.
     decls: tuple[tuple[int, int, bool, bool, str | None], ...] = ()
+    # Each top-level `const` whose value Zig reads as a string: the line it
+    # starts on, whether it is `pub`, its name, and its text, decoded (see
+    # zig_facts.zig's `const_strings`).
+    const_strings: tuple[tuple[int, bool, str, str], ...] = ()
     # Each reference to a name that a top-level declaration declares, as its
     # line and the name; a field's name or a name after a dot is not one.
     uses: tuple[tuple[int, str], ...] = ()
@@ -276,6 +280,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
                 for number, in_test, values in entry["eql"]
             ),
             decls=tuple((first, last, bool(is_test), bool(public), None if name is None else text(name)) for first, last, is_test, public, name in entry["decls"]),
+            const_strings=tuple((number, bool(public), text(name), text(value)) for number, public, name, value in entry["const_strings"]),
             uses=tuple((number, text(name)) for number, name in entry["uses"]),
             starts=tuple(
                 StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))

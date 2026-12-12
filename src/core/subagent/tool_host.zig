@@ -10004,6 +10004,49 @@ test "a user's message that ends a wait reads as the user's, not as a subagent's
     try std.testing.expectEqual(types.MessageAuthor.child, report.author);
 }
 
+test "a wait while a root's session switch holds the caller says the report starts the next turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // A turn runs, and a report waits to join it.
+    worker.worker_processing = true;
+    worker.active_turn_id = 9;
+    try worker.postMail(alloc, .{
+        .author = .child,
+        .prompt = try alloc.dupe(u8, "report"),
+        .images = &.{},
+        .model = &.{},
+        .api_key = &.{},
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    });
+
+    // The hold keeps the report out of this turn, so wait does not say it follows.
+    _ = worker.holdForParentSwitch();
+    const held = try callTool(runtime, arena, .wait, "call-1", &worker);
+    try std.testing.expect(std.mem.find(u8, held, reads_next_one) != null);
+    try std.testing.expect(std.mem.find(u8, held, reads_now_one) == null);
+
+    _ = worker.releaseParentSwitchHold();
+    const released = try callTool(runtime, arena, .wait, "call-2", &worker);
+    try std.testing.expect(std.mem.find(u8, released, reads_now_one) != null);
+    worker.worker_processing = false;
+    const report = worker.takeQueuedPrompt(alloc).?;
+    worker_runtime.freeQueuedPrompt(alloc, report);
+}
+
 test "a subagent that reports never stays quiet when its work completes" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);

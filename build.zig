@@ -502,7 +502,32 @@ pub fn build(b: *std.Build) void {
         pgso_ir_step.dependOn(&missing_artifact.step);
     }
 
+    addTestCompileStep(b, exe, test_step);
     refuseTestRunsWithTmux(b);
+}
+
+/// `test-compile` compiles fx and every unit test binary that `test` runs, for
+/// the build's target, and runs none of them. Each test binary gets a twin
+/// with the same root module and filters that nothing runs or installs, so
+/// Zig analyzes it with -fno-emit-bin: an error in code for that target fails
+/// the step, and no LLVM pass or link runs. Linux CI runs it for the macOS
+/// targets (.github/workflows/ci.yml), since a Run step of a macOS binary
+/// fails on Linux.
+fn addTestCompileStep(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    const step = b.step("test-compile", "Compile fx and every unit test binary that `test` runs, without running or linking them");
+    step.dependOn(&b.addExecutable(.{ .name = exe.name, .root_module = exe.root_module }).step);
+    for (test_step.dependencies.items) |dependency| {
+        if (dependency.cast(std.Build.Step.Run)) |run| {
+            const tests = run.producer orelse std.debug.panic("test-compile: the test step runs '{s}', which is not a built binary", .{dependency.name});
+            step.dependOn(&b.addTest(.{ .name = tests.name, .root_module = tests.root_module, .filters = tests.filters }).step);
+        } else if (dependency.cast(std.Build.Step.Compile)) |compile| {
+            // A compile that `test` checks itself, such as the single-threaded
+            // watcher check, which expects its compile error.
+            step.dependOn(&compile.step);
+        } else {
+            std.debug.panic("test-compile: no compile-only form for the test step's '{s}'", .{dependency.name});
+        }
+    }
 }
 
 fn addWasmArtifact(
@@ -988,8 +1013,7 @@ fn addFuzzStep(
 /// environment `build_test_env.zig` names: no `TMUX` or `TMUX_PANE`, and
 /// `TMUX_TMPDIR` the build's cache folder, so tmux puts any server a test or
 /// a program it starts reaches there and never finds the server the build
-/// was started in. `src/ui/tmux_command.zig` also gives every test call a
-/// private socket. Every test run goes through here, and
+/// was started in. Every test run goes through here, and
 /// `refuseTestRunsWithTmux` stops the build at a test run that does not.
 fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);

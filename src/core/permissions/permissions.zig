@@ -1523,23 +1523,34 @@ pub fn sessionGrantAllowed(grants: []const types.PermissionGrant, tool_name: []c
     return sessionGrantMatch(grants, tool_name, target_path) != null;
 }
 
+/// Whether a session grant permission name belongs to a shell command or a
+/// command monitor (`bash`, `monitor:stream`, `monitor:scheduled:<every>`).
+/// Each lives in its own tool-name domain so grants never cross between single
+/// runs, streams, and schedules while all sharing exact-command + shell-epoch
+/// enforcement (`vercel-labs/fx/96`).
+pub fn isCommandGrantPermission(permission: []const u8) bool {
+    return std.mem.eql(u8, permission, "bash") or
+        std.mem.eql(u8, permission, "monitor:stream") or
+        std.mem.startsWith(u8, permission, "monitor:scheduled:");
+}
+
 /// Whether a remembered grant applies in shell approval epoch `shell_epoch`.
-/// Only a bash grant depends on the epoch: a shell refresh retires it. Every
-/// other grant applies in any epoch.
+/// Command grants (`bash` and monitor command scopes) depend on the epoch: a
+/// shell refresh retires them. Every other grant applies in any epoch.
 pub fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
-    if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), "bash")) return true;
+    if (!isCommandGrantPermission(permissionNameForTool(grant.tool_name))) return true;
     return grant.shell_epoch == shell_epoch;
 }
 
-/// Moves a bash grant to a newer shell approval epoch. A record from an older
+/// Moves a command grant to a newer shell approval epoch. A record from an older
 /// epoch never moves a live grant back, so a late write cannot revive a retired
 /// approval. Other grants apply in every epoch and keep theirs.
 pub fn advanceGrantShellEpoch(grant: *types.PermissionGrant, shell_epoch: u64) void {
-    if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), "bash")) return;
+    if (!isCommandGrantPermission(permissionNameForTool(grant.tool_name))) return;
     if (shell_epoch > grant.shell_epoch) grant.shell_epoch = shell_epoch;
 }
 
-/// The remembered grant that authorizes `target_path`, or null. A bash grant
+/// The remembered grant that authorizes `target_path`, or null. A command grant
 /// matches only in the shell approval epoch it was made in: a refresh retires it.
 pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []const u8, target_path: []const u8) ?types.PermissionGrant {
     const permission = permissionNameForTool(tool_name);
@@ -1556,11 +1567,17 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
     }
 
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
+    const is_command_grant = isCommandGrantPermission(permission);
     for (grants) |grant| {
-        if (!permissionPatternMatchesTool(grant.tool_name, permission, tool_name)) continue;
-        if (std.mem.eql(u8, permission, "bash")) {
+        if (is_command_grant) {
+            // Command and monitor command grants match exact permission domain
+            // and exact target identity, never wildcards or other monitor kinds.
+            if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), permission)) continue;
             if (!std.mem.eql(u8, grant.target_path, pattern)) continue;
-        } else if (!permissionPatternMatchesTarget(grant.target_path, pattern)) continue;
+        } else {
+            if (!permissionPatternMatchesTool(grant.tool_name, permission, tool_name)) continue;
+            if (!permissionPatternMatchesTarget(grant.target_path, pattern)) continue;
+        }
         if (!grantAppliesInShellEpoch(grant, shell_epoch)) continue;
         return grant;
     }
@@ -1582,10 +1599,10 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
         grants.deinit(alloc);
     }
 
-    if (std.mem.eql(u8, permission, "bash")) {
+    if (isCommandGrantPermission(permission)) {
         const command = patternForSessionGrantMatch(tool_name, target_path);
 
-        try appendOwnedGrant(alloc, &grants, "bash", command, shell_epoch);
+        try appendOwnedGrant(alloc, &grants, permission, command, shell_epoch);
         return grants.toOwnedSlice(alloc);
     }
 
@@ -1897,7 +1914,7 @@ fn patternForRuleMatch(alloc: std.mem.Allocator, workspace_root: []const u8, too
 
 pub fn patternForSessionGrantMatch(tool_name: []const u8, target_path: []const u8) []const u8 {
     const permission = permissionNameForTool(tool_name);
-    if (std.mem.eql(u8, permission, "bash")) {
+    if (isCommandGrantPermission(permission)) {
         if (command_environment.isExplicitPermissionCommandIdentity(target_path)) {
             return target_path;
         }

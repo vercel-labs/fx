@@ -4,6 +4,7 @@
 //! that arrives while a call runs waits, and only the newest one is used.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -89,7 +90,8 @@ pub const Renamer = struct {
             debug_trace.logf(trace_scope, "rename request dropped error={s}", .{@errorName(err)});
             return;
         };
-        if (self.enqueue(pending)) self.startTask();
+        const last_task_ended = self.enqueue(pending);
+        if (last_task_ended) self.startTask(last_task_ended);
     }
 
     /// Notes that a title arrived before the first frame, so the app asks
@@ -152,9 +154,12 @@ pub const Renamer = struct {
         return result.start_task;
     }
 
-    fn startTask(self: *Renamer) void {
-        // The queue marked the last task as ended, so it is ending or has ended.
+    /// `last_task_ended`: the queue marked the last task as ended, its last
+    /// step, so that task is ending or has ended (`enqueue`).
+    fn startTask(self: *Renamer, last_task_ended: bool) void {
+        const finished_wait = input_loop_guard.beginFinishedWait(last_task_ended);
         self.awaitTask();
+        finished_wait.end();
         self.future = io_mod.getIo().concurrent(run, .{self}) catch |err| {
             debug_trace.logf(trace_scope, "rename task did not start error={s}", .{@errorName(err)});
             const io = io_mod.getIo();
