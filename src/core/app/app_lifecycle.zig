@@ -327,13 +327,14 @@ pub const OwedNotices = struct {
     /// The owed notices, one a line, and a line that counts the ones that did not fit.
     pub fn take(self: *OwedNotices) []const u8 {
         if (self.left_out > 0) {
-            var w = std.Io.Writer.fixed(self.bytes[self.len..]);
-            if (self.left_out == 1) {
-                w.writeAll("1 more notice was not shown.\n") catch {};
-            } else {
-                w.print("{d} more notices were not shown.\n", .{self.left_out}) catch {};
-            }
-            self.len += w.buffered().len;
+            // `note` keeps `owed_left_out_room` free for this line, which every count fits.
+            var count_buf: [owed_left_out_room]u8 = undefined;
+            const line = if (self.left_out == 1)
+                "1 more notice was not shown.\n"
+            else
+                std.mem.print(&count_buf, "{d} more notices were not shown.\n", .{self.left_out}) catch "More notices were not shown.\n";
+            @memcpy(self.bytes[self.len..][0..line.len], line);
+            self.len += line.len;
             self.left_out = 0;
         }
         return self.bytes[0..self.len];
