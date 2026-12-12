@@ -14,6 +14,7 @@ const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const app_host_calls = @import("app_host_calls.zig");
 const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
@@ -533,13 +534,33 @@ pub fn Handlers(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "shell", .tone = .warning, .body = notice }, true);
         }
 
+        /// `/feedback` opens https://fx.sh/feedback off the input loop
+        /// (`app_host_calls.zig`), and the tick says how it went once it
+        /// ended (`collectFeedbackFacts`). While an open still runs, another
+        /// starts nothing. A test app with no jobs opens in place.
         fn handleFeedback(app: *App) !void {
-            try app.flushBeforeBlockingExternalWork();
-            const opened = if (comptime @hasDecl(App, "urlOpener")) blk: {
-                const known = input_loop_guard.beginKnownWait(.feedback_browser, &.{.process_run_child});
-                defer known.end();
-                break :blk app.urlOpener().open(app.alloc, feedback_runtime.url) catch false;
-            } else false;
+            if (comptime !@hasDecl(App, "urlOpener")) return writeFeedbackNotice(app, false);
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.OpenUrl.init(app.urlOpener(), feedback_runtime.url);
+                app.host_calls.feedback_open.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "feedback open not started err={s}", .{@errorName(err)});
+                    if (err != error.JobBusy) try writeFeedbackNotice(app, false);
+                };
+                return;
+            }
+            try writeFeedbackNotice(app, app.urlOpener().open(app.alloc, feedback_runtime.url) catch false);
+        }
+
+        /// Says how `/feedback`'s open went, once it ended.
+        pub fn collectFeedbackFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.feedback_open.take() orelse return;
+            defer call.deinit();
+            try writeFeedbackNotice(app, call.opened);
+        }
+
+        fn writeFeedbackNotice(app: *App, opened: bool) !void {
             if (opened) {
                 try app.writeDomainNotice(.{
                     .topic = "",
@@ -1847,11 +1868,48 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        /// Copies one reply for `/copy`. True when the clipboard took it.
-        fn copyReply(app: *App, text: []const u8) bool {
-            const known = input_loop_guard.beginKnownWait(.copy_command_clipboard, &.{.process_spawn});
-            defer known.end();
-            return app.clipboard().copy(text) catch false;
+        /// Copies one reply for `/copy` off the input loop
+        /// (`app_host_calls.zig`), and the tick says whether the clipboard
+        /// took it (`collectCopyFacts`). A test app with no jobs copies in
+        /// place.
+        fn copyReply(app: *App, text: []const u8) !void {
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.CopyText.init(app.clipboard(), text);
+                app.host_calls.copy.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "copy not started err={s}", .{@errorName(err)});
+                    if (err == error.JobBusy) {
+                        return app.writeDomainNotice(.{ .topic = "clipboard", .tone = .warning, .body = "/copy is still running. Wait for it to finish." }, true);
+                    }
+                    return writeCopyNotice(app, false);
+                };
+                return;
+            }
+            try writeCopyNotice(app, app.clipboard().copy(text) catch false);
+        }
+
+        /// Says whether `/copy`'s clipboard took the reply, once it ended.
+        pub fn collectCopyFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.copy.take() orelse return;
+            defer call.deinit();
+            try writeCopyNotice(app, call.copied);
+        }
+
+        fn writeCopyNotice(app: *App, copied: bool) !void {
+            if (!copied) {
+                try app.writeDomainNotice(.{
+                    .topic = "clipboard",
+                    .tone = .@"error",
+                    .body = "Failed to copy to clipboard.",
+                }, true);
+                return;
+            }
+            try app.writeDomainNotice(.{
+                .topic = "clipboard",
+                .tone = .neutral,
+                .body = "Copied to clipboard.",
+            }, true);
         }
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
@@ -1866,35 +1924,16 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
-                copyReply(app, replies[0])
-            else blk: {
-                const targets = try copy_targets.collect(app.alloc, replies);
-                defer copy_targets.free(app.alloc, targets);
-                for (targets) |candidate| {
-                    if (std.mem.eql(u8, candidate.name, target)) {
-                        break :blk copyReply(app, candidate.text);
-                    }
-                }
-                try app.writeDomainNotice(.{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = "Copy target not found. Type /copy followed by a space to see targets.",
-                }, true);
-                return;
-            };
-            if (!copied) {
-                try app.writeDomainNotice(.{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = "Failed to copy to clipboard.",
-                }, true);
-                return;
+            if (target.len == 0 or std.mem.eql(u8, target, "all")) return copyReply(app, replies[0]);
+            const targets = try copy_targets.collect(app.alloc, replies);
+            defer copy_targets.free(app.alloc, targets);
+            for (targets) |candidate| {
+                if (std.mem.eql(u8, candidate.name, target)) return copyReply(app, candidate.text);
             }
             try app.writeDomainNotice(.{
                 .topic = "clipboard",
-                .tone = .neutral,
-                .body = "Copied to clipboard.",
+                .tone = .@"error",
+                .body = "Copy target not found. Type /copy followed by a space to see targets.",
             }, true);
         }
 

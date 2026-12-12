@@ -129,6 +129,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
+const app_host_calls = @import("core/app/app_host_calls.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
@@ -829,6 +830,9 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    /// The browser opens and `/copy` that run off the input loop
+    /// (app_host_calls.zig).
+    host_calls: app_host_calls.State = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
@@ -1566,6 +1570,9 @@ const App = struct {
         // child below, and the close latch holds its write.
         shutdown_trace.begin("trace_job_wait");
         self.trace_job.leaveForExit(handover_ms);
+        // A browser open or a copy that ended is freed; one still running is
+        // left, and its child stops with every other below.
+        self.host_calls.leaveForExit(handover_ms);
         // No turn runs now, so nothing reads the named theme: the resume line
         // the exit prints next takes fx's own dim style.
         RenderAppRuntime.releaseAppliedThemes(self);
@@ -1700,6 +1707,7 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.begin("trace_job_join");
         self.trace_job.deinit();
+        self.host_calls.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
@@ -2001,7 +2009,11 @@ const App = struct {
             file_listing_in_flight or
             model_loading or
             mcp_loading or
-            session_loading;
+            session_loading or
+            // A browser open, a copy, or a clipboard read shows its result
+            // as soon as it ends.
+            self.host_calls.running() or
+            self.clipboard_read.running();
     }
 
     /// Whether any agent's budgeted drain put events back for the loop's next
@@ -4435,6 +4447,9 @@ const App = struct {
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
         try app_commands.Handlers(App).collectTraceFacts(self);
+        try app_commands.Handlers(App).collectFeedbackFacts(self);
+        try app_commands.Handlers(App).collectCopyFacts(self);
+        AuthAppRuntime.collectSignInBrowserFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

@@ -58,15 +58,6 @@ const WaitKinds = std.EnumSet(WaitKind);
 /// `beginKnownWait`. The list only shrinks: a new wait gets its fix, never an
 /// entry.
 pub const KnownWait = enum {
-    /// N903: every sign-in that opens the browser, from all 11 callers of
-    /// `openSignInBrowser`, runs the browser opener and waits for it.
-    sign_in_browser,
-    /// N919: `/feedback` runs the browser opener and waits for it.
-    feedback_browser,
-    /// N904: `/copy` runs the clipboard tool.
-    copy_command_clipboard,
-    /// N904: a clipboard text read runs the clipboard tool.
-    paste_clipboard_read,
     /// N905: the sign-in after `/mcp add` waits for the MCP owner thread.
     mcp_sign_in_after_add,
     /// N906: closing agents joins their worker threads (`stopSet`).
@@ -134,6 +125,13 @@ pub fn reportCountForTest() u32 {
     return report_count_for_test.load(.acquire);
 }
 
+/// Tests only: how many listed sites ended without their wait on this
+/// thread, each a panic in the terminal tests.
+pub fn staleReportCountForTest() u32 {
+    if (comptime !builtin.is_test) @compileError("staleReportCountForTest is for tests");
+    return stale_reports_for_test;
+}
+
 /// Starts a wait on a task that has finished, which returns at once, so it
 /// is not reported. `done` is the task's own flag that it sets as its last
 /// step, read for this call. A wait whose flag is not set yet is reported
@@ -173,13 +171,15 @@ pub const KnownWaitScope = struct {
     outer_waited: bool,
 
     /// Ends the listed wait. A site that did not wait is stale: in the
-    /// terminal tests that panics, so its fix removes the entry.
+    /// terminal tests that panics, so its fix removes the entry. A wait in a
+    /// listed site inside another is that inner site's own, so the outer
+    /// site still counts only its own waits.
     pub fn end(self: KnownWaitScope) void {
         const site = self.site orelse return;
         const waited = known_wait_waited;
         known_wait = self.outer;
         known_kinds = self.outer_kinds;
-        known_wait_waited = self.outer_waited or waited;
+        known_wait_waited = self.outer_waited;
         if (waited) return;
         if (comptime builtin.is_test) stale_reports_for_test += 1;
         debug_trace.logf("input_loop", "listed wait did not wait site={t}", .{site});
@@ -336,31 +336,57 @@ test "input loop guard passes a wait of its kind at its listed site, and reports
     const reports = reports_for_test;
     const stale = stale_reports_for_test;
 
-    const waited = beginKnownWait(.sign_in_browser, &.{.process_run_child});
-    noteBlockingWork(.process_run_child);
+    const waited = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
+    noteBlockingWork(.mcp_owner_request);
     waited.end();
     try std.testing.expectEqual(reports, reports_for_test);
     try std.testing.expectEqual(stale, stale_reports_for_test);
 
     // A wait of a kind the site does not name is reported, and is not the
     // site's own wait.
-    const other_kind = beginKnownWait(.sign_in_browser, &.{.process_run_child});
+    const other_kind = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
     noteBlockingWork(.request_open);
     other_kind.end();
     try std.testing.expectEqual(reports + 1, reports_for_test);
     try std.testing.expectEqual(stale + 1, stale_reports_for_test);
 
-    const dry = beginKnownWait(.sign_in_browser, &.{.process_run_child});
+    const dry = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
     dry.end();
     try std.testing.expectEqual(stale + 2, stale_reports_for_test);
 
-    noteBlockingWork(.process_run_child);
+    noteBlockingWork(.mcp_owner_request);
     try std.testing.expectEqual(reports + 2, reports_for_test);
+}
+
+test "a listed site inside another keeps its wait to itself, so the outer site that did not wait is stale" {
+    enter();
+    defer leave();
+    const reports = reports_for_test;
+    const stale = stale_reports_for_test;
+
+    const outer = beginKnownWait(.close_agent_workers, &.{.thread_join});
+    const inner = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
+    noteBlockingWork(.mcp_owner_request);
+    inner.end();
+    try std.testing.expectEqual(stale, stale_reports_for_test);
+    outer.end();
+    try std.testing.expectEqual(stale + 1, stale_reports_for_test);
+    try std.testing.expectEqual(reports, reports_for_test);
+
+    // An outer site that waited on its own is not stale.
+    const waiting = beginKnownWait(.close_agent_workers, &.{.thread_join});
+    noteBlockingWork(.thread_join);
+    const nested = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
+    noteBlockingWork(.mcp_owner_request);
+    nested.end();
+    waiting.end();
+    try std.testing.expectEqual(stale + 1, stale_reports_for_test);
+    try std.testing.expectEqual(reports, reports_for_test);
 }
 
 test "input loop guard lists nothing off the input loop" {
     const stale = stale_reports_for_test;
-    const dry = beginKnownWait(.sign_in_browser, &.{.process_run_child});
+    const dry = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
     dry.end();
     try std.testing.expectEqual(stale, stale_reports_for_test);
 }

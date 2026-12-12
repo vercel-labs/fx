@@ -1331,13 +1331,15 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
 
         writeFileSync(join(launched.stubDir, "release"), "");
-        await session.waitForPane((pane) => pane.includes("typed while reading[Image 1]"), 10_000);
+        // The image goes where the cursor was at Ctrl+V, before the text
+        // typed while the read ran, as if it had come at once.
+        await session.waitForPane((pane) => pane.includes("[Image 1]typed while reading"), 10_000);
         await session.sendKeys("Enter");
         await session.waitForText("CLIPBOARD_IMAGE_ANSWER", 10_000);
 
         expect(gateway.requests).toHaveLength(1);
         const body = gateway.requests[0]!.body;
-        expect(body).toContain("typed while reading[Image #1]");
+        expect(body).toContain("[Image #1]typed while reading");
         expect(body).toContain("image/png");
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");

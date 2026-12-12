@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const clipboard_read = @import("clipboard_read.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const host = @import("../hosts/host.zig");
 const image_attachments = @import("image_attachments.zig");
 const types = @import("../shared/types.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
@@ -175,7 +176,8 @@ pub fn Commands(comptime App: type) type {
         /// reported in both modes.
         fn startClipboardRead(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
             if (comptime !@hasField(App, "clipboard_read")) return .no_image;
-            const started = app.clipboard_read.start(app.alloc, agents.screenAgentOf(app), on_no_image) catch |err| {
+            const clipboard = if (comptime @hasDecl(App, "clipboard")) app.clipboard() else host.unavailable_clipboard;
+            const started = app.clipboard_read.startReading(app.alloc, agents.screenAgentOf(app), on_no_image, clipboard) catch |err| {
                 try writeClipboardPasteFailure(app, err);
                 return .handled;
             };
@@ -207,6 +209,9 @@ pub fn Commands(comptime App: type) type {
                 .no_image => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }, true),
                 .timed_out => try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }, true),
                 .failed => |err| try writeClipboardPasteFailure(app, err),
+                // Ctrl+V's text read: the input runtime pastes it and never
+                // passes it here (`app_input_runtime` `finishClipboardIn`).
+                .text, .no_text, .text_failed => debug_trace.logf("images", "event=clipboard_text_not_pasted reason=image_finish outcome={s}", .{@tagName(outcome.*)}),
             }
         }
 

@@ -33,6 +33,28 @@ const HiddenList = struct {
     reason: ListHideReason,
 };
 
+/// Where a paste whose clipboard read still runs goes in (`markPasteAnchor`).
+pub const PasteAnchor = struct {
+    /// The clipboard read it is for.
+    read: u64,
+    /// The cursor, or the start of the selection, at the paste key, moved by
+    /// every edit since. An edit at this offset leaves it in place, so text
+    /// typed after the key stays after the paste.
+    offset: usize,
+    /// The text, cursor, and selection at the key, to tell whether anything
+    /// changed since.
+    text_revision: u64,
+    cursor: usize,
+    selection_anchor: ?usize,
+
+    /// Whether the text, cursor, and selection are as the key left them.
+    pub fn unchanged(self: PasteAnchor, state: *const State) bool {
+        return self.text_revision == state.text_revision and
+            self.cursor == state.cursor and
+            self.selection_anchor == state.selection_anchor;
+    }
+};
+
 /// Owns the composer text allocation and its layout-independent edit state.
 /// Call `deinit` with the allocator used by fallible edit methods.
 pub const State = struct {
@@ -47,6 +69,10 @@ pub const State = struct {
     /// agent or behind a menu's search box takes it along, and no other
     /// text's revision is ever read against it.
     hidden_list: ?HiddenList = null,
+    /// The paste that waits for its clipboard read, kept with the text it
+    /// marks, so it moves with the draft as `hidden_list` does. A change of
+    /// the whole text loses it.
+    paste_anchor: ?PasteAnchor = null,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.input.deinit(alloc);
@@ -69,8 +95,37 @@ pub const State = struct {
         self.hidden_list = null;
     }
 
+    /// Marks where the paste of clipboard read `read` goes in: the cursor,
+    /// or the start of the selection, now.
+    pub fn markPasteAnchor(self: *State, read: u64) void {
+        const offset = if (self.selectionRange()) |selection| selection.start else self.cursor;
+        self.paste_anchor = .{
+            .read = read,
+            .offset = offset,
+            .text_revision = self.text_revision,
+            .cursor = self.cursor,
+            .selection_anchor = self.selection_anchor,
+        };
+    }
+
+    /// The mark for clipboard read `read`, once, or null when this text has
+    /// none for it.
+    pub fn takePasteAnchor(self: *State, read: u64) ?PasteAnchor {
+        const anchor = self.paste_anchor orelse return null;
+        self.paste_anchor = null;
+        if (anchor.read != read) return null;
+        return anchor;
+    }
+
+    fn movePasteAnchorForInsert(self: *State, at: usize, len: usize) void {
+        if (self.paste_anchor) |*anchor| {
+            if (anchor.offset > at) anchor.offset += len;
+        }
+    }
+
     pub fn setText(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
         self.text_revision +%= 1;
+        self.paste_anchor = null;
         self.input.clearRetainingCapacity();
         self.cursor = 0;
         self.selection_anchor = null;
@@ -80,6 +135,7 @@ pub const State = struct {
 
     pub fn clearRetainingCapacity(self: *State) void {
         self.text_revision +%= 1;
+        self.paste_anchor = null;
         self.input.clearRetainingCapacity();
         self.cursor = 0;
         self.selection_anchor = null;
@@ -89,6 +145,7 @@ pub const State = struct {
     pub fn swapInput(self: *State, other: *std.ArrayList(u8)) void {
         std.mem.swap(std.ArrayList(u8), &self.input, other);
         self.text_revision +%= 1;
+        self.paste_anchor = null;
         self.cursor = self.input.items.len;
         self.selection_anchor = null;
     }
@@ -212,6 +269,7 @@ pub const State = struct {
         if (bytes.len == 0) return;
         self.input.insertSliceAssumeCapacity(self.cursor, bytes);
         self.text_revision +%= 1;
+        self.movePasteAnchorForInsert(self.cursor, bytes.len);
         self.cursor += bytes.len;
         self.selection_anchor = null;
     }
@@ -220,6 +278,7 @@ pub const State = struct {
         if (bytes.len == 0) return;
         try self.input.insertSlice(alloc, self.cursor, bytes);
         self.text_revision +%= 1;
+        self.movePasteAnchorForInsert(self.cursor, bytes.len);
         self.cursor += bytes.len;
         self.selection_anchor = null;
     }
@@ -231,6 +290,9 @@ pub const State = struct {
 
         if (self.selection_anchor) |anchor| {
             self.selection_anchor = offsetAfterDelete(anchor, clamped_start, clamped_end);
+        }
+        if (self.paste_anchor) |*anchor| {
+            anchor.offset = offsetAfterDelete(anchor.offset, clamped_start, clamped_end);
         }
         self.text_revision +%= 1;
         return deleteRange(&self.input, &self.cursor, clamped_start, clamped_end);
@@ -401,4 +463,66 @@ test "range deletion clamps offsets and preserves cursor position" {
 
     try std.testing.expect(!deleteRange(&buffer, &cursor, 99, 100));
     try std.testing.expectEqualStrings("abeta", buffer.items);
+}
+
+test "a paste anchor stays before text typed at it and moves with edits before it" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+
+    try state.setText(alloc, "ab");
+    state.markPasteAnchor(7);
+    try std.testing.expect(state.paste_anchor.?.unchanged(&state));
+    // Typed at the anchor: the paste goes before it, as if it came at once.
+    try state.insertSlice(alloc, "cd");
+    try std.testing.expectEqual(@as(usize, 2), state.paste_anchor.?.offset);
+    try std.testing.expect(!state.paste_anchor.?.unchanged(&state));
+    // Typed before the anchor: the anchor moves on with its text.
+    _ = state.setCursor(0);
+    try state.insertSlice(alloc, "XY");
+    try std.testing.expectEqual(@as(usize, 4), state.paste_anchor.?.offset);
+    // A delete before it moves it back, and one across it stops it at the
+    // delete's start.
+    try std.testing.expect(state.deleteTextRange(0, 1));
+    try std.testing.expectEqual(@as(usize, 3), state.paste_anchor.?.offset);
+    try std.testing.expect(state.deleteTextRange(2, 4));
+    try std.testing.expectEqual(@as(usize, 2), state.paste_anchor.?.offset);
+    // A delete after it leaves it.
+    try std.testing.expect(state.deleteTextRange(2, 3));
+    try std.testing.expectEqual(@as(usize, 2), state.paste_anchor.?.offset);
+
+    // Only the read it was marked for takes it, and only once.
+    try std.testing.expectEqual(@as(?PasteAnchor, null), state.takePasteAnchor(8));
+    try std.testing.expectEqual(@as(?PasteAnchor, null), state.paste_anchor);
+    state.markPasteAnchor(9);
+    try std.testing.expectEqual(@as(u64, 9), state.takePasteAnchor(9).?.read);
+    try std.testing.expectEqual(@as(?PasteAnchor, null), state.takePasteAnchor(9));
+}
+
+test "a paste anchor marks the selection's start and is lost when the whole text changes" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+
+    try state.setText(alloc, "alpha beta");
+    try std.testing.expect(state.beginSelection(8));
+    try std.testing.expect(state.extendSelection(6));
+    state.markPasteAnchor(1);
+    try std.testing.expectEqual(@as(usize, 6), state.paste_anchor.?.offset);
+    try std.testing.expect(state.paste_anchor.?.unchanged(&state));
+    // Moving the cursor changes nothing in the text, but the paste no longer
+    // replaces the selection.
+    _ = state.setCursor(0);
+    try std.testing.expect(!state.paste_anchor.?.unchanged(&state));
+
+    try state.setText(alloc, "recalled");
+    try std.testing.expectEqual(@as(?PasteAnchor, null), state.paste_anchor);
+    state.markPasteAnchor(2);
+    state.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(?PasteAnchor, null), state.paste_anchor);
+    state.markPasteAnchor(3);
+    var other: std.ArrayList(u8) = .empty;
+    defer other.deinit(alloc);
+    state.swapInput(&other);
+    try std.testing.expectEqual(@as(?PasteAnchor, null), state.paste_anchor);
 }
