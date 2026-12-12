@@ -13,11 +13,18 @@
 (* closed loses the image, with a notice and a trace line. A read that     *)
 (* finds no image ends as its mode says: /paste and an empty paste         *)
 (* ("paste") show a notice, and Ctrl+V ("ctrlv") pastes the clipboard text *)
-(* into the same place an image would go. /paste says "reading clipboard"  *)
-(* when its read starts; Ctrl+V starts silently, as a text paste shows     *)
-(* nothing first, and its result is its feedback. The text read itself is *)
-(* host's bounded read (a 2 second deadline), which this model does not    *)
-(* count as the loop waiting.                                              *)
+(* into the same place an image would go. The task reads that text too,    *)
+(* after it finds no image, so the loop never waits on a clipboard tool.   *)
+(* /paste says "reading clipboard" when its read starts; Ctrl+V starts     *)
+(* silently, as a text paste shows nothing first, and its result is its    *)
+(* feedback. While a menu or the model picker holds the composer as its    *)
+(* search, Ctrl+V starts a read of the text alone, for that search: the    *)
+(* text lands there only while that search still holds the composer for    *)
+(* the agent that asked, on screen, and is dropped with a notice           *)
+(* otherwise, never put in the composer, where the person did not paste    *)
+(* it. Where in the composer the text or image lands, at the place the     *)
+(* person pressed Ctrl+V, is checked by the unit tests of                  *)
+(* src/core/input/editor_state.zig and app_input_runtime.zig, not here.    *)
 (*                                                                         *)
 (* Each event the code handles is one action: Press (the terminal delivers *)
 (* a key), ReadText, Paste, Quit, ChildExits, TimeOut, CancelKill,         *)
@@ -63,6 +70,10 @@
 (*                    image, as Ctrl+V does                                *)
 (*   no_key_check     a read that ends while a key field takes keys lands  *)
 (*                    as it would with no field                            *)
+(*   blocking_text    fx before this change: the loop reads a search's     *)
+(*                    clipboard text itself, within the read's deadline    *)
+(*   search_to_composer a search's text whose search closed goes into the  *)
+(*                    composer, as Ctrl+V's text with no image does        *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -71,7 +82,7 @@ CONSTANTS Variant, MaxPastes, MaxGen
 Variants == {"fixed", "blocking", "no_guard", "no_timeout", "no_cancel", "screen_agent",
              "drop_hidden", "no_forget", "no_forget_first", "no_borrow_check",
              "no_handoff_check", "silent_drop", "text_to_screen", "paste_reads_text",
-             "no_key_check"}
+             "no_key_check", "blocking_text", "search_to_composer"}
 Slots == {"main", "sub"}
 \* "paste" is /paste or an empty paste, "ctrlv" is Ctrl+V.
 Keys == {"text", "paste", "ctrlv", "quit"}
@@ -79,18 +90,19 @@ PasteKeys == {"paste", "ctrlv"}
 Results == {"image", "no_image", "failed"}
 Agents == [slot: Slots, gen: 0..MaxGen]
 NoAgent == [slot |-> "none", gen |-> 0]
-Outs == {"none", "reading", "busy", "skipped", "search", "inserted", "text", "no_image",
-         "failed", "timed_out", "dropped", "freed"}
+Outs == {"none", "reading", "busy", "skipped", "search", "search_closed", "inserted", "text",
+         "no_image", "failed", "timed_out", "dropped", "freed"}
 
 VARIABLES
     app,       \* "running", "stopping" (shutdown started), or "exited"
-    loop,      \* "free", or "waiting" while the input loop itself waits on osascript
+    loop,      \* "free", or "waiting" while the input loop itself waits on a clipboard tool
     job,       \* the runtime: "idle", "reading", or "done" (outcome waiting for the loop)
-    alive,     \* osascript processes running
+    alive,     \* clipboard tools running: osascript, then the text read
     cancel,    \* the runtime's cancel flag
     result,    \* the outcome the runtime holds: "none", a Result, "timed_out", or "cancelled"
     req,       \* the agent that asked, or NoAgent
-    mode,      \* what the read does with no image: "none", "notice", or "paste_text"
+    mode,      \* what the read does with no image: "none", "notice", or "paste_text";
+               \* "search_text" reads the text alone for a search
     gone,      \* the agent that asked has closed and was forgotten
     screen,    \* the slot on screen
     mainOpen,  \* the first instance, in slot "main", is open
@@ -111,11 +123,12 @@ VARIABLES
     waited,    \* shutdown waited for the read's deadline
     keyField,  \* a masked key field takes keys, and its line holds the composer
     keyed,     \* an image or clipboard text landed while a key field took keys
+    leaked,    \* a search's clipboard text went into the composer
     out        \* what the last step showed
 
 vars == <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open, gen,
           borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-          swapped, textForPaste, waited, keyField, keyed, out>>
+          swapped, textForPaste, waited, keyField, keyed, leaked, out>>
 
 Current(s) == [slot |-> s, gen |-> IF s = "sub" THEN gen ELSE 0]
 IsOpen(a) == (a.slot = "main" /\ mainOpen) \/ (a.slot = "sub" /\ open /\ gen = a.gen)
@@ -135,7 +148,7 @@ Init ==
     /\ key = "none" /\ pastes = 0 /\ started = 0 /\ settled = 0 /\ wrong = FALSE
     /\ misdropped = FALSE /\ clobbered = FALSE /\ lost = FALSE /\ swapped = FALSE
     /\ textForPaste = FALSE /\ waited = FALSE /\ keyField = FALSE /\ keyed = FALSE
-    /\ out = "none"
+    /\ leaked = FALSE /\ out = "none"
 
 Running == app = "running" /\ loop = "free"
 
@@ -147,36 +160,38 @@ Press(k) ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, handoff, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed>>
+                   swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 ReadText ==
     /\ Running /\ key = "text"
     /\ key' = "none" /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, handoff, pastes, started, settled, wrong, misdropped, clobbered,
-                   lost, swapped, textForPaste, waited, keyField, keyed>>
+                   lost, swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 \* Ctrl+V or /paste. While a menu or the model picker holds the composer as
-\* its search, no image read starts: Ctrl+V pastes the clipboard text into
-\* the search with the host's bounded text read ("search"), and /paste is
-\* skipped. Only /paste shows that its read started; a refused second read
-\* shows "busy" for either key.
+\* its search, no image read starts: Ctrl+V starts a read of the clipboard
+\* text alone for the search, and /paste is skipped. Only /paste shows that
+\* its read started; a refused second read shows "busy" for either key.
 Paste ==
     /\ Running /\ key \in PasteKeys
     /\ key' = "none"
-    /\ IF borrowed
-          THEN /\ out' = IF key = "ctrlv" THEN "search" ELSE "skipped"
+    /\ IF borrowed /\ key = "paste"
+          THEN /\ out' = "skipped"
                /\ UNCHANGED <<loop, job, alive, req, mode, gone, started>>
        ELSE IF job = "idle" \/ Variant = "no_guard"
           THEN /\ job' = "reading" /\ alive' = alive + 1 /\ req' = Current(screen)
-               /\ mode' = IF key = "ctrlv" THEN "paste_text" ELSE "notice"
+               /\ mode' = IF key = "paste" THEN "notice"
+                          ELSE IF borrowed THEN "search_text"
+                          ELSE "paste_text"
                /\ gone' = FALSE /\ started' = started + 1
                /\ out' = IF key = "ctrlv" THEN "none" ELSE "reading"
-               /\ loop' = IF Variant = "blocking" THEN "waiting" ELSE "free"
+               /\ loop' = IF Variant = "blocking" \/ (Variant = "blocking_text" /\ borrowed)
+                          THEN "waiting" ELSE "free"
           ELSE /\ out' = "busy"
                /\ UNCHANGED <<loop, job, alive, req, mode, gone, started>>
     /\ UNCHANGED <<app, cancel, result, screen, mainOpen, open, gen, borrowed, handoff, pastes,
-                   settled, wrong, misdropped, clobbered, lost, swapped, textForPaste, waited, keyField, keyed>>
+                   settled, wrong, misdropped, clobbered, lost, swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 Quit ==
     /\ Running /\ key = "quit"
@@ -185,15 +200,18 @@ Quit ==
     /\ out' = "none"
     /\ UNCHANGED <<loop, job, alive, result, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, pastes, started, settled, wrong, misdropped, clobbered, lost, swapped,
-                   textForPaste, waited, keyField, keyed>>
+                   textForPaste, waited, keyField, keyed, leaked>>
 
-\* osascript ends on its own with result r.
+\* The read's clipboard tool ends on its own with result r. A read of the
+\* text alone finds no image: "no_image" is its answer, with or without
+\* text.
 ChildExits(r) ==
     /\ job = "reading" /\ alive > 0 /\ r \in Results
+    /\ (mode = "search_text" => r # "image")
     /\ alive' = alive - 1 /\ job' = "done" /\ result' = r /\ out' = "none"
     /\ UNCHANGED <<app, loop, cancel, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed>>
+                   swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 \* The task checks the cancel flag before the deadline, so after Quit only
 \* CancelKill stops the child.
@@ -203,28 +221,30 @@ TimeOut ==
     /\ waited' = (waited \/ app = "stopping")
     /\ UNCHANGED <<app, loop, cancel, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, keyField, keyed>>
+                   swapped, textForPaste, keyField, keyed, leaked>>
 
 CancelKill ==
     /\ job = "reading" /\ alive > 0 /\ cancel
     /\ alive' = alive - 1 /\ job' = "done" /\ result' = "cancelled" /\ out' = "none"
     /\ UNCHANGED <<app, loop, cancel, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed>>
+                   swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 \* The loop's fact collection takes the outcome. It waits while a scrollback
 \* handoff is pending. While a key field takes keys it drops the outcome
-\* with a notice; otherwise it waits while the model picker holds the
-\* composer. The fx before this change took it inside the paste, with the
-\* loop waiting.
+\* with a notice; otherwise a read for the composer waits while the model
+\* picker holds it, and a search's read does not. The fx before this change
+\* took it inside the paste, with the loop waiting.
 KeyDrops == keyField /\ Variant # "no_key_check"
 
 Collect ==
     /\ app = "running" /\ job = "done"
-    /\ (IF Variant = "blocking" THEN TRUE ELSE loop = "free")
+    /\ (IF Variant \in {"blocking", "blocking_text"} THEN TRUE ELSE loop = "free")
     /\ (~handoff \/ Variant = "no_handoff_check")
-    /\ (KeyDrops \/ ~borrowed \/ Variant = "no_borrow_check")
-    /\ LET pastesText == result = "no_image" /\ (mode = "paste_text" \/ Variant = "paste_reads_text")
+    /\ (KeyDrops \/ ~borrowed \/ mode = "search_text" \/ Variant = "no_borrow_check")
+    /\ LET forSearch == mode = "search_text"
+           inSearch == forSearch /\ borrowed /\ req.slot = screen /\ Seems(req)
+           pastesText == result = "no_image" /\ (mode = "paste_text" \/ Variant = "paste_reads_text")
            lands == result = "image" \/ pastesText
            target == IF Variant = "screen_agent" \/ (Variant = "text_to_screen" /\ pastesText)
                         THEN Current(screen)
@@ -239,11 +259,26 @@ Collect ==
        \* Ctrl+V's clipboard text when there is none, or a notice.
        IN IF KeyDrops
              THEN /\ out' = "dropped"
-                  /\ UNCHANGED <<wrong, misdropped, clobbered, lost, swapped, textForPaste, keyed>>
+                  /\ UNCHANGED <<wrong, misdropped, clobbered, lost, swapped, textForPaste, keyed, leaked>>
+          \* A search's text goes into the search that asked for it, which is
+          \* the composer's query, not its draft; once that search has closed
+          \* it has nowhere to go and is dropped with a notice.
+          ELSE IF forSearch
+             THEN IF inSearch
+                     THEN /\ out' = IF result = "no_image" THEN "search" ELSE result
+                          /\ wrong' = (wrong \/ Current(screen) # req)
+                          /\ lost' = (lost \/ ~IsOpen(req))
+                          /\ UNCHANGED <<misdropped, clobbered, swapped, textForPaste, keyed, leaked>>
+                  ELSE IF Variant = "search_to_composer" /\ result = "no_image" /\ Seems(req)
+                     THEN /\ out' = "text"
+                          /\ leaked' = TRUE
+                          /\ UNCHANGED <<wrong, misdropped, clobbered, lost, swapped, textForPaste, keyed>>
+                  ELSE /\ out' = "search_closed"
+                       /\ UNCHANGED <<wrong, misdropped, clobbered, lost, swapped, textForPaste, keyed, leaked>>
           ELSE IF ~keep
              THEN /\ out' = "dropped"
                   /\ misdropped' = (misdropped \/ (lands /\ IsOpen(req)))
-                  /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed>>
+                  /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed, leaked>>
           ELSE IF lands
              THEN /\ out' = IF result = "image" THEN "inserted" ELSE "text"
                   /\ wrong' = (wrong \/ target # req)
@@ -252,10 +287,10 @@ Collect ==
                   /\ swapped' = (swapped \/ (handoff /\ target.slot # screen))
                   /\ textForPaste' = (textForPaste \/ (pastesText /\ mode = "notice"))
                   /\ keyed' = (keyed \/ keyField)
-                  /\ UNCHANGED misdropped
+                  /\ UNCHANGED <<misdropped, leaked>>
              ELSE /\ out' = result
                   /\ swapped' = (swapped \/ (handoff /\ req.slot # screen))
-                  /\ UNCHANGED <<wrong, misdropped, clobbered, lost, textForPaste, keyed>>
+                  /\ UNCHANGED <<wrong, misdropped, clobbered, lost, textForPaste, keyed, leaked>>
     /\ job' = "idle" /\ result' = "none" /\ req' = NoAgent /\ mode' = "none" /\ gone' = FALSE
     /\ settled' = settled + 1 /\ loop' = "free"
     /\ UNCHANGED <<app, alive, cancel, screen, mainOpen, open, gen, borrowed, handoff, key, pastes,
@@ -270,7 +305,7 @@ Exit ==
     /\ out' = IF result # "none" THEN "freed" ELSE "none"
     /\ job' = "idle" /\ result' = "none" /\ req' = NoAgent /\ mode' = "none" /\ gone' = FALSE
     /\ UNCHANGED <<loop, alive, cancel, screen, mainOpen, open, gen, borrowed, handoff, key, pastes,
-                   started, wrong, misdropped, clobbered, lost, swapped, textForPaste, waited, keyField, keyed>>
+                   started, wrong, misdropped, clobbered, lost, swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 Switch ==
     /\ Running /\ open /\ mainOpen
@@ -278,7 +313,7 @@ Switch ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, mainOpen, open, gen,
                    borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered,
-                   lost, swapped, textForPaste, waited, keyField, keyed>>
+                   lost, swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 \* The agent in slot "sub" closes; the forget hook marks it gone when it is
 \* the agent that asked. Closing the only open agent ends fx, as Quit does.
@@ -289,7 +324,7 @@ Close ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, mainOpen, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed>>
+                   swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 \* /close on the first instance while another agent is open: that agent
 \* takes the screen, and the forget hook marks the first instance gone when
@@ -301,21 +336,21 @@ CloseFirst ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, open, gen, borrowed, handoff,
                    key, pastes, started, settled, wrong, misdropped, clobbered, lost, swapped,
-                   textForPaste, waited, keyField, keyed>>
+                   textForPaste, waited, keyField, keyed, leaked>>
 
 Reopen ==
     /\ Running /\ ~open /\ gen < MaxGen
     /\ open' = TRUE /\ gen' = gen + 1 /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen,
                    borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered,
-                   lost, swapped, textForPaste, waited, keyField, keyed>>
+                   lost, swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 Borrow ==
     /\ Running
     /\ borrowed' = ~borrowed /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed>>
+                   swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 \* /clear or /new starts a scrollback handoff, and a later frame ends it.
 Handoff ==
@@ -323,7 +358,7 @@ Handoff ==
     /\ handoff' = ~handoff /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed>>
+                   swapped, textForPaste, waited, keyField, keyed, leaked>>
 
 \* A masked key field opens, or takes its last key and closes.
 KeyField ==
@@ -331,7 +366,7 @@ KeyField ==
     /\ keyField' = ~keyField /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, handoff, key, pastes, started, settled, wrong, misdropped,
-                   clobbered, lost, swapped, textForPaste, waited, keyed>>
+                   clobbered, lost, swapped, textForPaste, waited, keyed, leaked>>
 
 Next ==
     \/ \E k \in Keys : Press(k)
@@ -352,17 +387,17 @@ TypeOK ==
     /\ app \in {"running", "stopping", "exited"} /\ loop \in {"free", "waiting"}
     /\ job \in {"idle", "reading", "done"} /\ alive \in 0..MaxPastes /\ cancel \in BOOLEAN
     /\ result \in {"none", "timed_out", "cancelled"} \cup Results
-    /\ req \in Agents \cup {NoAgent} /\ mode \in {"none", "notice", "paste_text"}
+    /\ req \in Agents \cup {NoAgent} /\ mode \in {"none", "notice", "paste_text", "search_text"}
     /\ gone \in BOOLEAN /\ screen \in Slots /\ mainOpen \in BOOLEAN /\ open \in BOOLEAN
     /\ textForPaste \in BOOLEAN /\ gen \in 0..MaxGen /\ borrowed \in BOOLEAN
     /\ handoff \in BOOLEAN /\ lost \in BOOLEAN /\ swapped \in BOOLEAN
-    /\ keyField \in BOOLEAN /\ keyed \in BOOLEAN
+    /\ keyField \in BOOLEAN /\ keyed \in BOOLEAN /\ leaked \in BOOLEAN
     /\ key \in Keys \cup {"none"} /\ pastes \in 0..MaxPastes /\ started \in 0..MaxPastes
     /\ settled \in 0..MaxPastes /\ out \in Outs
 
 \* The agent on screen is open, and one always is.
 ScreenShowsOpenAgent == IsOpen(Current(screen))
-\* I414: the input loop never waits on osascript.
+\* I414, N904: the input loop never waits on a clipboard tool.
 LoopNeverWaits == loop = "free"
 \* One read at a time: a second paste is refused, never a second osascript.
 OneChild == alive <= 1
@@ -370,8 +405,9 @@ ChildOnlyWhileReading == alive > 0 => job = "reading"
 \* The image, or Ctrl+V's clipboard text, goes to the agent that asked, on
 \* screen or hidden.
 ImageToRequester == ~wrong
-\* It is dropped only when that agent has closed, or while a key field takes
-\* keys (KeyFieldUntouched).
+\* It is dropped only when that agent has closed, while a key field takes
+\* keys (KeyFieldUntouched), or, read for a search, once that search has
+\* closed (SearchTextStaysInSearch).
 DropOnlyWhenClosed == ~misdropped
 \* And then it is dropped: it never goes into the closed agent.
 NothingIntoClosed == ~lost
@@ -384,6 +420,9 @@ KeyFieldUntouched == ~keyed
 \* No hidden agent's transcript goes onto the screen a scrollback handoff
 \* still owns (src/ui/transcript/runtime.zig swapSlot).
 NoSwapDuringHandoff == ~swapped
+\* Text read for a search goes only into that search, never into the
+\* composer, where the person did not paste it.
+SearchTextStaysInSearch == ~leaked
 \* /paste stays image only: with no image it shows a notice and pastes no text.
 PasteStaysImageOnly == ~textForPaste
 \* Shutdown stops osascript through the cancel flag, never by waiting out

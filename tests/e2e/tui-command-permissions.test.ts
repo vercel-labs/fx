@@ -639,6 +639,60 @@ function installClipboardFixture(root: IsolatedRoot, script: string) {
   }
 }
 
+/** The browser opener and clipboard tools, each held after it starts until
+ * the test writes its release file, so a test sees whether fx draws what the
+ * person types while one still runs. Each writes its process ID when it
+ * starts, waits up to 10 seconds, then does its work: `open` and `xdg-open`
+ * record the URL, a copy records its text, and a read prints the `text`
+ * file. The exit status is the `exit.<mode>` file's, 0 without one.
+ * `osascript` finds no image at once. */
+function installHeldHostTools(root: IsolatedRoot): string {
+  const state = join(root.root, "held-tools");
+  mkdirSync(state);
+  const script = [
+    "#!/bin/sh",
+    `state='${state}'`,
+    "mode=open",
+    "case \"$(basename \"$0\")\" in",
+    "  osascript) exit 1 ;;",
+    "  pbcopy) mode=copy ;;",
+    "  pbpaste) mode=read ;;",
+    "  xclip) mode=copy; for arg in \"$@\"; do [ \"$arg\" = -o ] && mode=read; done ;;",
+    "esac",
+    "echo $$ > \"$state/started.$mode\"",
+    "i=0",
+    "while [ ! -f \"$state/release.$mode\" ] && [ \"$i\" -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done",
+    "case \"$mode\" in",
+    "  copy) cat > \"$state/copied\" ;;",
+    "  open) printf '%s' \"$1\" > \"$state/opened\" ;;",
+    "esac",
+    ": > \"$state/done.$mode\"",
+    "[ \"$mode\" = read ] && cat \"$state/text\"",
+    "exit \"$(cat \"$state/exit.$mode\" 2>/dev/null || echo 0)\"",
+  ].join("\n") + "\n";
+  for (const command of ["open", "xdg-open", "pbcopy", "pbpaste", "xclip", "osascript"]) {
+    const path = join(root.hostileBin, command);
+    writeFileSync(path, script);
+    chmodSync(path, 0o755);
+  }
+  return state;
+}
+
+/** Waits for the held `mode` tool to start, types `typed`, and requires it
+ * on screen while the tool still runs, neither finished nor stopped by fx's
+ * own time limit, then lets the tool go. */
+async function typeWhileHeld(session: TmuxSession, state: string, mode: "open" | "copy" | "read", typed: string) {
+  const started = join(state, `started.${mode}`);
+  await session.waitForPane(() => existsSync(started) && readFileSync(started, "utf8").endsWith("\n"), TIMEOUT);
+  const pid = Number(readFileSync(started, "utf8").trim());
+  await session.sendLiteral(typed);
+  await session.waitForPane((pane) => pane.includes(typed), TIMEOUT);
+  expect(existsSync(join(state, `done.${mode}`))).toBe(false);
+  expect(processRuns(pid)).toBe(true);
+  writeFileSync(join(state, `release.${mode}`), "");
+  await session.waitForPane(() => existsSync(join(state, `done.${mode}`)), TIMEOUT);
+}
+
 function installUrlOpenerFixture(root: IsolatedRoot, script: string) {
   for (const command of ["open", "xdg-open"]) {
     const path = join(root.hostileBin, command);
@@ -3961,6 +4015,119 @@ describe("effect-aware command permissions", () => {
       activeSession = null;
     },
     TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI draws typed keys while /feedback's browser opener runs, then says whether it opened",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([]);
+      const stderrPath = join(root.root, "held-feedback-stderr.log");
+      const state = installHeldHostTools(root);
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("/feedback");
+      await typeWhileHeld(activeSession, state, "open", "typed while opening");
+      await activeSession.waitForText("Opened https://fx.sh/feedback.", TIMEOUT);
+      expect(readFileSync(join(state, "opened"), "utf8")).toBe("https://fx.sh/feedback");
+
+      // An opener that fails says so once it ends.
+      for (const name of ["started.open", "release.open", "done.open"]) rmSync(join(state, name));
+      writeFileSync(join(state, "exit.open"), "1");
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/feedback");
+      await typeWhileHeld(activeSession, state, "open", "typed again");
+      await activeSession.waitForText("Could not open https://fx.sh/feedback. Open it manually.", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI draws typed keys while /copy's clipboard tool runs, then says it copied",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([finalText("HELD_COPY_REPLY")]);
+      const stderrPath = join(root.root, "held-copy-stderr.log");
+      const state = installHeldHostTools(root);
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Reply with the copy marker.");
+      await activeSession.waitForReplyAndTurnEnd("HELD_COPY_REPLY", TIMEOUT);
+      await activeSession.sendText("/copy");
+      await typeWhileHeld(activeSession, state, "copy", "typed while copying");
+      await activeSession.waitForText("Copied to clipboard.", TIMEOUT);
+      expect(readFileSync(join(state, "copied"), "utf8")).toContain("HELD_COPY_REPLY");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI draws typed keys while Ctrl+V's clipboard tool reads, then pastes where the cursor was at the key",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([]);
+      const stderrPath = join(root.root, "held-paste-stderr.log");
+      const state = installHeldHostTools(root);
+      writeFileSync(join(state, "text"), "PASTED");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendLiteral("before ");
+      await activeSession.waitForText("before", TIMEOUT);
+      await activeSession.sendKeys("C-v");
+      await typeWhileHeld(activeSession, state, "read", "after");
+      // As if the clipboard had answered at once: the paste, then the keys
+      // typed while it was read.
+      await activeSession.waitForText("before PASTEDafter", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(

@@ -58,15 +58,6 @@ const WaitKinds = std.EnumSet(WaitKind);
 /// `beginKnownWait`. The list only shrinks: a new wait gets its fix, never an
 /// entry.
 pub const KnownWait = enum {
-    /// N903: every sign-in that opens the browser, from all 11 callers of
-    /// `openSignInBrowser`, runs the browser opener and waits for it.
-    sign_in_browser,
-    /// N919: `/feedback` runs the browser opener and waits for it.
-    feedback_browser,
-    /// N904: `/copy` runs the clipboard tool.
-    copy_command_clipboard,
-    /// N904: a clipboard text read runs the clipboard tool.
-    paste_clipboard_read,
     /// N905: the sign-in after `/mcp add` waits for the MCP owner thread.
     mcp_sign_in_after_add,
     /// N906: closing agents joins their worker threads (`stopSet`).
@@ -345,25 +336,25 @@ test "input loop guard passes a wait of its kind at its listed site, and reports
     const reports = reports_for_test;
     const stale = stale_reports_for_test;
 
-    const waited = beginKnownWait(.sign_in_browser, &.{.process_run_child});
-    noteBlockingWork(.process_run_child);
+    const waited = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
+    noteBlockingWork(.mcp_owner_request);
     waited.end();
     try std.testing.expectEqual(reports, reports_for_test);
     try std.testing.expectEqual(stale, stale_reports_for_test);
 
     // A wait of a kind the site does not name is reported, and is not the
     // site's own wait.
-    const other_kind = beginKnownWait(.sign_in_browser, &.{.process_run_child});
+    const other_kind = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
     noteBlockingWork(.request_open);
     other_kind.end();
     try std.testing.expectEqual(reports + 1, reports_for_test);
     try std.testing.expectEqual(stale + 1, stale_reports_for_test);
 
-    const dry = beginKnownWait(.sign_in_browser, &.{.process_run_child});
+    const dry = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
     dry.end();
     try std.testing.expectEqual(stale + 2, stale_reports_for_test);
 
-    noteBlockingWork(.process_run_child);
+    noteBlockingWork(.mcp_owner_request);
     try std.testing.expectEqual(reports + 2, reports_for_test);
 }
 
@@ -395,7 +386,7 @@ test "a listed site inside another keeps its wait to itself, so the outer site t
 
 test "input loop guard lists nothing off the input loop" {
     const stale = stale_reports_for_test;
-    const dry = beginKnownWait(.sign_in_browser, &.{.process_run_child});
+    const dry = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
     dry.end();
     try std.testing.expectEqual(stale, stale_reports_for_test);
 }

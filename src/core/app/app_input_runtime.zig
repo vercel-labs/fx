@@ -1,5 +1,5 @@
 const std = @import("std");
-const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
@@ -338,17 +338,20 @@ pub fn Runtime(comptime App: type) type {
         pub const installPromptHistory = history_rt.installPromptHistory;
         pub const loadAndInstallPromptHistory = history_rt.loadAndInstallPromptHistory;
 
-        fn readClipboardText(app: *App) !?[]u8 {
-            // Test apps supply a fake reader so tests never read the real clipboard.
-            if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
-            if (comptime @hasDecl(App, "clipboard")) {
-                const clipboard = app.clipboard();
-                const known = if (clipboard.starts_child) input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn}) else null;
-                defer if (known) |scope| scope.end();
-                return clipboard.readText(app.alloc);
-            }
+        /// Reads the clipboard text in place. Only a build with no threads,
+        /// whose host starts no child (fx-term.wasm), reads here: every other
+        /// read runs in the clipboard read's task (`startClipboardText`).
+        fn readClipboardTextHere(app: *App) !?[]u8 {
+            if (comptime builtin.single_threaded and @hasDecl(App, "clipboard")) return app.clipboard().readText(app.alloc);
             return null;
         }
+
+        /// What a clipboard text read gave.
+        const ClipboardText = union(enum) {
+            text: []const u8,
+            none,
+            failed: anyerror,
+        };
 
         /// The notice for a clipboard read that failed. A failed read is not an empty clipboard.
         fn clipboardReadFailureBody(err: anyerror) []const u8 {
@@ -375,39 +378,119 @@ pub fn Runtime(comptime App: type) type {
             }
         };
 
-        /// Ctrl+V found no image: paste the clipboard text, or say why it could not.
-        fn pasteClipboardTextOrNotice(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            return pasteClipboardTextOr(app, agent, max_input_len, .no_image_or_text);
-        }
-
-        fn pasteClipboardTextOr(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !void {
+        /// Ctrl+V's clipboard text read. It runs off the input loop, in the
+        /// clipboard read's task (`ClipboardRead.tla` LoopNeverWaits), and
+        /// the tick pastes its text at the place marked now
+        /// (`collectClipboardImageFacts`), for `target`: the composer, or the
+        /// search of the menu that holds it. A build with no threads reads in
+        /// place.
+        fn startClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, target: clipboard_read.Target) !void {
+            const miss: ClipboardTextMiss = switch (target) {
+                .composer => .no_image_or_text,
+                .search => .search_takes_text,
+            };
+            if (comptime @hasField(App, "clipboard_read") and @hasDecl(App, "clipboard")) {
+                const started = app.clipboard_read.startText(app.alloc, agent, target, app.clipboard()) catch |err| {
+                    debug_trace.logf("input", "ctrl+v clipboard read could not start err={s}", .{@errorName(err)});
+                    _ = try landClipboardText(app, agent, max_input_len, miss, .{ .failed = err }, null);
+                    return;
+                };
+                switch (started) {
+                    .started => {
+                        app.input_runtime.edit_state.markPasteAnchor(app.clipboard_read.current_read);
+                        return;
+                    },
+                    .busy => {
+                        try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }, true);
+                        return;
+                    },
+                    .unsupported => {},
+                }
+            }
             if (!try pasteClipboardText(app, agent, max_input_len, miss)) return;
             syncCatalogMenus(app, agent);
             settleModelPickerDraft(app);
         }
 
-        /// Reads the clipboard text and pastes it into the composer, or shows
-        /// why it could not. Returns whether it reached the paste.
+        /// Reads the clipboard text in place and pastes it into the composer,
+        /// or shows why it could not. Returns whether it reached the paste.
         fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
-            const maybe_text = readClipboardText(app) catch |err| {
-                debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
-                try app.writeDomainNotice(.{
-                    .topic = "images",
-                    .tone = .@"error",
-                    .body = clipboardReadFailureBody(err),
-                }, true);
-                return false;
+            const maybe_text = readClipboardTextHere(app) catch |err| {
+                return landClipboardText(app, agent, max_input_len, miss, .{ .failed = err }, null);
             };
             defer if (maybe_text) |owned| app.alloc.free(owned);
             const text: []const u8 = maybe_text orelse "";
-            if (text.len == 0) {
-                debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
-                try app.writeDomainNotice(miss.notice(), true);
-                return false;
+            return landClipboardText(app, agent, max_input_len, miss, if (text.len == 0) .none else .{ .text = text }, null);
+        }
+
+        /// The name of the last clipboard read started, which names the
+        /// paste mark too (`clipboard_read.Runtime.current_read`).
+        fn clipboardReadsStarted(app: *App) u64 {
+            if (comptime !@hasField(App, "clipboard_read")) return 0;
+            return app.clipboard_read.current_read;
+        }
+
+        /// Pastes what a clipboard text read gave into the composer, at the
+        /// place marked for clipboard read `read` when there is one, or
+        /// shows why it could not. Returns whether it reached the paste.
+        fn landClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss, result: ClipboardText, read: ?u64) !bool {
+            switch (result) {
+                .failed => |err| {
+                    if (read) |id| _ = app.input_runtime.edit_state.takePasteAnchor(id);
+                    debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
+                    try app.writeDomainNotice(.{
+                        .topic = "images",
+                        .tone = .@"error",
+                        .body = clipboardReadFailureBody(err),
+                    }, true);
+                    return false;
+                },
+                .none => {
+                    if (read) |id| _ = app.input_runtime.edit_state.takePasteAnchor(id);
+                    debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
+                    try app.writeDomainNotice(miss.notice(), true);
+                    return false;
+                },
+                .text => |text| {
+                    debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
+                    const paste: TextPaste = .{ .app = app, .agent = agent, .text = text, .max_input_len = max_input_len };
+                    if (read) |id| try atPasteMark(app, id, paste) else try paste.insert();
+                    return true;
+                },
             }
-            debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
-            try paste_rt.insertClipboardText(app, agent, text, max_input_len);
-            return true;
+        }
+
+        const TextPaste = struct {
+            app: *App,
+            agent: *AppAgent,
+            text: []const u8,
+            max_input_len: usize,
+
+            fn insert(self: TextPaste) !void {
+                try paste_rt.insertClipboardText(self.app, self.agent, self.text, self.max_input_len);
+            }
+        };
+
+        /// Runs `paste.insert()` with the cursor where the person pressed
+        /// Ctrl+V for clipboard read `read`, however they edited since, so
+        /// text they typed after the key stays after the paste, as if the
+        /// clipboard had answered at once. When nothing changed since the
+        /// key, the paste replaces the selection the key saw, as before. A
+        /// change of the whole text, such as a sent or a recalled prompt,
+        /// loses the mark, and the paste lands at the cursor.
+        fn atPasteMark(app: *App, read: u64, paste: anytype) !void {
+            const edit = &app.input_runtime.edit_state;
+            const mark = edit.takePasteAnchor(read) orelse return paste.insert();
+            if (mark.unchanged(edit)) return paste.insert();
+            const cursor = edit.cursor;
+            const len = edit.input.items.len;
+            debug_trace.logf("input", "event=paste_at_mark offset={d} cursor={d}", .{ mark.offset, cursor });
+            _ = edit.setCursor(mark.offset);
+            errdefer _ = edit.setCursor(cursor);
+            try paste.insert();
+            const added = edit.input.items.len -| len;
+            _ = edit.setCursor(if (cursor >= mark.offset) cursor + added else cursor);
+            app.shell.render_requests.request(.footer);
         }
 
         fn insertComposerSliceBounded(
@@ -1190,10 +1273,14 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "clipboard_read")) return;
             if (app.shell.sessionScrollbackHandoffPending()) return;
             if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return dropClipboardOverKeyField(app);
-            if (paste_rt.composerBorrowedAsQuery(app)) return;
+            // A search's text goes into the search that holds the composer;
+            // anything else waits for the search to close.
+            const for_search = app.clipboard_read.target == .search;
+            if (!for_search and paste_rt.composerBorrowedAsQuery(app)) return;
             if (app.input_runtime.paste.owner != .none) return;
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
+            if (finished.target == .search) return finishClipboardInSearch(app, &finished);
             const images = image_commands.Commands(App);
             const requester = finished.requester orelse return images.dropClipboard(app, &finished.outcome);
             if (!try app_agents_runtime.Runtime(App).withAgentDraft(app, requester, &finished, finishClipboardIn)) {
@@ -1214,8 +1301,13 @@ pub fn Runtime(comptime App: type) type {
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
             const hidden = draft orelse {
-                if (pastesClipboardText(finished)) return pasteClipboardTextOrNotice(app, agents.screenAgentOf(app), composerByteLimit());
-                return image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+                const agent = agents.screenAgentOf(app);
+                if (!try landClipboardRead(app, agent, finished, .no_image_or_text)) return;
+                if (finished.outcome.isText()) {
+                    syncCatalogMenus(app, agent);
+                    settleModelPickerDraft(app);
+                }
+                return;
             };
             try editHiddenDraft(app, hidden, finished, finishClipboardInHiddenDraft);
         }
@@ -1224,16 +1316,59 @@ pub fn Runtime(comptime App: type) type {
         /// composer's place. The menus on screen belong to the agent on
         /// screen, so the text paste leaves them alone.
         fn finishClipboardInHiddenDraft(finished: *clipboard_read.Finished, app: *App) anyerror!void {
-            if (pastesClipboardText(finished)) {
-                _ = try pasteClipboardText(app, agents.screenAgentOf(app), composerByteLimit(), .no_image_or_text);
-                return;
-            }
-            try image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+            _ = try landClipboardRead(app, agents.screenAgentOf(app), finished, .no_image_or_text);
         }
 
-        /// Ctrl+V's read found no image, so the clipboard text goes in.
-        fn pastesClipboardText(finished: *const clipboard_read.Finished) bool {
-            return finished.outcome == .no_image and finished.on_no_image == .paste_text;
+        /// Puts what a read found into the composer: Ctrl+V's clipboard
+        /// text, or an image, at the place marked when the person pressed
+        /// Ctrl+V (`atPasteMark`), or says why there is none. Returns
+        /// whether its text reached the paste.
+        fn landClipboardRead(app: *App, agent: *AppAgent, finished: *clipboard_read.Finished, miss: ClipboardTextMiss) !bool {
+            const result: ClipboardText = switch (finished.outcome) {
+                .text => |text| .{ .text = text },
+                .no_text => .none,
+                .text_failed => |err| .{ .failed = err },
+                .image => {
+                    try atPasteMark(app, finished.read, ImagePaste{ .app = app, .outcome = &finished.outcome });
+                    return false;
+                },
+                .no_image, .timed_out, .failed => {
+                    _ = app.input_runtime.edit_state.takePasteAnchor(finished.read);
+                    try image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+                    return false;
+                },
+            };
+            return landClipboardText(app, agent, composerByteLimit(), miss, result, finished.read);
+        }
+
+        const ImagePaste = struct {
+            app: *App,
+            outcome: *clipboard_read.Outcome,
+
+            fn insert(self: ImagePaste) !void {
+                try image_commands.Commands(App).finishClipboard(self.app, self.outcome);
+            }
+        };
+
+        /// A search's clipboard text goes into the search that holds the
+        /// composer for the agent that asked, on screen. Once that search has
+        /// closed, or the agent's screen is not shown, it has nowhere to go:
+        /// put in the draft, it would land where the person did not paste
+        /// (`tests/tla/clipboard_read/ClipboardRead.tla`
+        /// SearchTextStaysInSearch).
+        fn finishClipboardInSearch(app: *App, finished: *clipboard_read.Finished) !void {
+            const agent = agents.screenAgentOf(app);
+            const asked: ?*const anyopaque = agent;
+            if (finished.requester != asked or !paste_rt.composerBorrowedAsQuery(app)) {
+                debug_trace.logf("input", "event=clipboard_text_dropped reason=search_closed outcome={s}", .{@tagName(finished.outcome)});
+                if (finished.outcome == .text) {
+                    try app.writeDomainNotice(.{ .topic = "input", .tone = .neutral, .body = "the search closed before the clipboard text came, so it was not pasted" }, true);
+                }
+                return;
+            }
+            if (!try landClipboardRead(app, agent, finished, .search_takes_text)) return;
+            syncCatalogMenus(app, agent);
+            settleModelPickerDraft(app);
         }
 
         fn composerByteLimit() usize {
@@ -2132,15 +2267,18 @@ pub fn Runtime(comptime App: type) type {
                     // terminal paste does there; an image would outlive it.
                     if (paste_rt.composerBorrowedAsQuery(app)) {
                         debug_trace.logf("input", "image attach skipped reason=menu_borrows_composer", .{});
-                        return pasteClipboardTextOr(app, agent, max_input_len, .search_takes_text);
+                        return startClipboardText(app, agent, max_input_len, .search);
                     }
-                    // The image request never waits here: the terminal answers later, or
-                    // fx's own read runs off the loop and pastes the text when it finds no
-                    // image (`collectClipboardImageFacts`). Where neither can give an
-                    // image, the text is pasted now.
+                    // Nothing here waits: the terminal answers later, or fx's own
+                    // read runs off the loop, for the image and then the text, or
+                    // the text alone where fx reads no clipboard images. Either way
+                    // the paste goes where the cursor is now (`collectClipboardImageFacts`).
+                    const reads_before = clipboardReadsStarted(app);
                     switch (try image_commands.Commands(App).attachClipboardImage(app)) {
-                        .handled => {},
-                        .no_image => try pasteClipboardTextOrNotice(app, agent, max_input_len),
+                        .handled => if (clipboardReadsStarted(app) != reads_before) {
+                            app.input_runtime.edit_state.markPasteAnchor(clipboardReadsStarted(app));
+                        },
+                        .no_image => try startClipboardText(app, agent, max_input_len, .composer),
                     }
                 },
                 24 => {
@@ -5287,7 +5425,7 @@ const RoutingFakeApp = struct {
     image_snapshot_dir: ?[]const u8 = null,
     clipboard_text: ?[]const u8 = null,
     clipboard_text_reads: usize = 0,
-    clipboard_text_error: ?anyerror = null,
+    clipboard_text_error: ?host.ClipboardError = null,
 
     pub fn slashRegistry(_: *const RoutingFakeApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -5307,7 +5445,19 @@ const RoutingFakeApp = struct {
         return .{ .open_fn = routingOpenUrl };
     }
 
-    pub fn readClipboardText(self: *RoutingFakeApp, alloc: std.mem.Allocator) !?[]u8 {
+    /// A clipboard that serves `clipboard_text` to the clipboard read's
+    /// task, so no test reads the real clipboard. The test sets the text
+    /// before the read starts and reads the count once it ended.
+    pub fn clipboard(self: *RoutingFakeApp) host.Clipboard {
+        return .{ .context = self, .copy_fn = routingCopyNothing, .read_text_fn = routingReadClipboardText };
+    }
+
+    fn routingCopyNothing(_: ?*anyopaque, _: []const u8) host.ClipboardError!bool {
+        return false;
+    }
+
+    fn routingReadClipboardText(context: ?*anyopaque, alloc: std.mem.Allocator) host.ClipboardError!?[]u8 {
+        const self: *RoutingFakeApp = @ptrCast(@alignCast(context.?));
         self.clipboard_text_reads += 1;
         if (self.clipboard_text_error) |err| return err;
         const text = self.clipboard_text orelse return null;
@@ -8714,6 +8864,7 @@ test "app_input_runtime Ctrl+V pastes clipboard text into the model catalog sear
     app.clipboard_text = "two";
 
     try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("two", app.input_runtime.edit_state.input.items);
@@ -8733,6 +8884,7 @@ test "app_input_runtime ctrl+v in a menu search with no clipboard text says the 
         const notices_before = app.notice_write_count;
 
         try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+        try collectRoutingClipboardRead(&app);
 
         try std.testing.expect(app.model_cache.menu.active);
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -14690,6 +14842,7 @@ test "app_input_runtime image attach is skipped while the model catalog borrows 
     try std.testing.expect(app.model_cache.menu.active);
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expect(app.model_cache.menu.active);
@@ -14710,6 +14863,14 @@ fn countClipboardRead(ctx: ?*anyopaque, _: std.mem.Allocator, _: image_attachmen
 /// Makes `app`'s clipboard reads supported and counted by `clipboard_image_reads`.
 fn countClipboardReads(app: *RoutingFakeApp) void {
     app.clipboard_read.loader = .{ .ctx = &app.clipboard_image_reads, .load = countClipboardRead };
+}
+
+/// Ctrl+V's read runs in the clipboard read's task: waits for a read that
+/// started, then takes it, as the tick does.
+fn collectRoutingClipboardRead(app: *RoutingFakeApp) !void {
+    if (!clipboardReadStarted(&app.clipboard_read)) return;
+    try waitClipboardReadDone(&app.clipboard_read);
+    try Runtime(RoutingFakeApp).collectClipboardImageFacts(app);
 }
 
 fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
@@ -14865,12 +15026,14 @@ test "app_input_runtime ctrl+v whose agent is hidden pastes the clipboard text i
     try stash.edit.input.appendSlice(alloc, "hidden draft");
     stash.edit.cursor = "hidden ".len;
 
-    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+    // The read's task read the text: the outcome carries it.
+    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+    defer finished.outcome.deinit(alloc);
     try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
 
     try std.testing.expectEqualStrings("hidden words $review draft", stash.edit.input.items);
     try std.testing.expectEqual(@as(usize, "hidden words $review ".len), stash.edit.cursor);
-    try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
     // The composer belongs to the agent on screen and is untouched.
     try std.testing.expectEqualStrings("visible draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "visible".len), app.input_runtime.edit_state.cursor);
@@ -14906,7 +15069,9 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
         defer stash.deinit(alloc);
         try stash.edit.input.appendSlice(alloc, "hidden draft ");
         stash.edit.cursor = "hidden draft ".len;
-        var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+        // The read's task read the text: the outcome carries it.
+        var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+        defer finished.outcome.deinit(alloc);
         try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
 
         try std.testing.expectEqualStrings("hidden draft $beta", stash.edit.input.items);
@@ -14942,7 +15107,9 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft moves its
 
             var stash: composer_stash.State = .{};
             defer stash.deinit(alloc);
-            var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+            // The read's task read the text: the outcome carries it.
+            var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+            defer finished.outcome.deinit(alloc);
             if (hidden) {
                 // The draft leaves the screen, as an agent switch moves it.
                 stash = composer_stash.State.capture(app.input_runtime.composerStashView());
@@ -14978,7 +15145,9 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
 
     var stash: composer_stash.State = .{};
     defer stash.deinit(alloc);
-    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+    // The read's task read the text: the outcome carries it.
+    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+    defer finished.outcome.deinit(alloc);
     try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
 
     try std.testing.expectEqualStrings("pasted", stash.edit.input.items);
@@ -15000,6 +15169,7 @@ test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borr
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     // Only the clipboard text is read, and a clipboard with no text says
     // so without claiming it holds no image (R3.8).
@@ -16735,6 +16905,7 @@ test "app_input_runtime ctrl+v paste of only control bytes traces the dropped by
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -17019,7 +17190,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     try std.testing.expect(app.clipboard_read.phase == .idle);
 }
 
-test "app_input_runtime ctrl+v pastes clipboard text at once where clipboard images are unsupported" {
+test "app_input_runtime ctrl+v pastes clipboard text where clipboard images are unsupported" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -17027,11 +17198,57 @@ test "app_input_runtime ctrl+v pastes clipboard text at once where clipboard ima
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
     try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expect(app.clipboard_read.phase == .idle);
+}
+
+test "app_input_runtime ctrl+v text lands where the cursor was at the key, before what was typed while the read ran" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "ab");
+    app.clipboard_text = "XY";
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    // The read runs off the loop, so the next keys show at once.
+    try feedRoutingBytes(&app, "cd");
+    try std.testing.expectEqualStrings("abcd", app.input_runtime.edit_state.input.items);
+    try collectRoutingClipboardRead(&app);
+
+    // As if the clipboard had answered at once: the paste, then the keys
+    // typed after it, with the cursor after them.
+    try std.testing.expectEqualStrings("abXYcd", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "abXYcd".len), app.input_runtime.edit_state.cursor);
+}
+
+test "app_input_runtime ctrl+v text follows its place through edits before it, and replaces the selection only when nothing changed" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "one two");
+    app.clipboard_text = "X";
+
+    // An edit before the place moves it with its text.
+    _ = app.input_runtime.edit_state.setCursor("one ".len);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    _ = app.input_runtime.edit_state.setCursor(0);
+    try feedRoutingBytes(&app, ">");
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings(">one Xtwo", app.input_runtime.edit_state.input.items);
+    // The person's cursor stays after what they typed, before the paste.
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.edit_state.cursor);
+
+    // Nothing changed since the key: the paste replaces the selection.
+    try std.testing.expect(app.input_runtime.edit_state.beginSelection(1));
+    try std.testing.expect(app.input_runtime.edit_state.extendSelection(4));
+    app.clipboard_text = "1";
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings(">1 Xtwo", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime ctrl+v pastes long clipboard text as a pasted block" {
@@ -17044,6 +17261,7 @@ test "app_input_runtime ctrl+v pastes long clipboard text as a pasted block" {
     app.clipboard_text = long_text;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     const blocks = app.input_runtime.entities.pasted_blocks.items;
     try std.testing.expectEqual(@as(usize, 1), blocks.len);
@@ -17060,6 +17278,7 @@ test "app_input_runtime ctrl+v with an empty clipboard shows one notice" {
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -17074,6 +17293,7 @@ test "app_input_runtime ctrl+v filters control bytes like a bracketed paste" {
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("a[31mb", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notice_write_count);
@@ -17087,6 +17307,7 @@ test "app_input_runtime ctrl+v rejects clipboard text with invalid utf-8" {
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -17105,6 +17326,7 @@ test "app_input_runtime ctrl+v reads only the clipboard text while the model pic
     try enterRoutingShortcutEffortStage(&app, "draft", "draft".len);
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -17117,7 +17339,7 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    const cases = [_]struct { err: anyerror, body: []const u8 }{
+    const cases = [_]struct { err: host.ClipboardError, body: []const u8 }{
         .{ .err = error.ReadTimedOut, .body = "couldn't read the clipboard: it took too long" },
         .{ .err = error.ReadTooLarge, .body = "clipboard text is larger than fx can paste" },
         .{ .err = error.ReadFailed, .body = "couldn't read the clipboard text" },
@@ -17127,6 +17349,7 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
         const notices_before = app.notice_write_count;
 
         try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try collectRoutingClipboardRead(&app);
 
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);

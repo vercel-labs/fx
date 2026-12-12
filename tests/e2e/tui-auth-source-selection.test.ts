@@ -14557,6 +14557,40 @@ tmuxTest("an SSO sign-in that costs another team's access names that team", asyn
   }
 }, 60_000);
 
+tmuxTest("a sign-in whose browser opener hangs, then fails, shows its code and link without waiting for it", async () => {
+  const { approve, tempHome } = await startPlaygroundCase(true);
+  // The opener waits until the test lets it go, then fails, as one that
+  // finds no browser does.
+  const held = join(tempHome, "opener-held");
+  mkdirSync(held);
+  for (const name of ["open", "xdg-open"]) {
+    writeFileSync(
+      join(tempHome, "opener-bin", name),
+      `#!/bin/sh\n: > '${held}/started'\ni=0\nwhile [ ! -f '${held}/release' ] && [ "$i" -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done\n: > '${held}/done'\nexit 1\n`,
+    );
+  }
+  try {
+    await openTeamColumnFromLogin("labs-team");
+    await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
+    await session!.sendKeys("Up");
+    await session!.sendKeys("Enter");
+    await session!.waitForPane(() => existsSync(join(held, "started")), TIMEOUT);
+    // The opener still waits, and the sign-in already shows its code.
+    await session!.waitForText("TEST-CODE", TIMEOUT);
+    expect(existsSync(join(held, "done"))).toBe(false);
+    writeFileSync(join(held, "release"), "");
+    await session!.waitForPane(() => existsSync(join(held, "done")), TIMEOUT);
+    // The open failed: the code and its link stay to copy.
+    await session!.waitForText("TEST-CODE", TIMEOUT);
+    expect((await session!.capturePaneEscapes()).match(/\x1b\]8;id=fx-vercel-auth;([^\x1b]+)\x1b/)).not.toBeNull();
+    approve();
+    await session!.waitForText("Changed Vercel team to Internal Playground", TIMEOUT);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+}, 60_000);
+
 tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with no second /login", async () => {
   const { opener, approve, authPath, traceDir, tempHome } = await startPlaygroundCase(true);
   try {
