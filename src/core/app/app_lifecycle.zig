@@ -104,9 +104,15 @@ var stopping_line_shown = false;
 /// before the closer can show one (`ui_render.stopping_line_forms`).
 var stopping_lines: [ui_render.stopping_line_forms.len][96]u8 = undefined;
 var stopping_line_lens: [ui_render.stopping_line_forms.len]usize = @splat(0);
-/// Erases the stopping line, which ends with no newline and never wraps:
-/// back to its first column, then clear the row.
-const stopping_line_erase = "\r\x1b[2K";
+/// Puts the cursor back on the stopping line's first column once it is
+/// written. A terminal that rewraps the line when the pane narrows keeps the
+/// cursor there, at the start of the rows the line then takes.
+const stopping_line_park = "\r";
+/// Erases the stopping line: from the cursor, on its first column, to the end
+/// of the screen. Below it is nothing but the line, so this clears every row
+/// a rewrap gave it, and it never moves up, so no row above the line is
+/// touched on any terminal.
+const stopping_line_erase = "\r\x1b[J";
 
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
@@ -290,7 +296,11 @@ pub fn beginExit(words: ExitLastWords) void {
 fn keepStoppingLines() void {
     for (&stopping_lines, &stopping_line_lens, 0..) |*buffer, *len, index| {
         // Every form fits its buffer; without one the exit shows none.
-        len.* = if (ui_render.formatOwnStoppingLine(buffer, index)) |line| line.len else |_| 0;
+        const line_len = if (ui_render.formatOwnStoppingLine(buffer[0 .. buffer.len - stopping_line_park.len], index)) |line| line.len else |_| 0;
+        len.* = 0;
+        if (line_len == 0) continue;
+        @memcpy(buffer[line_len..][0..stopping_line_park.len], stopping_line_park);
+        len.* = line_len + stopping_line_park.len;
     }
 }
 
@@ -3085,6 +3095,48 @@ test "a narrow pane gets the stopping line's short form, and one too narrow for 
     try std.testing.expect(showStoppingLine());
     try std.testing.expect(claimExitLines());
     try std.testing.expectEqual(@as(usize, 0), drainForTest(pty.master, &buffer).len);
+}
+
+test "a pane narrowed while the stopping line shows keeps every row above it, and the erase leaves none of the line" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const vt = @import("../terminal/engine.zig");
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    defer restoreStdoutForTest(saved_stdout);
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(6, 80);
+    try std.testing.expect(showStoppingLine());
+    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(line_bytes);
+    try std.testing.expect(claimExitLines());
+    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(erase_bytes);
+
+    // A terminal that clips a narrowed row, as fx's own does, in place of
+    // rewrapping it: the transcript's last rows, the line under them, the
+    // pane narrowed to 20 columns, then the erase and the last words.
+    var grid = try vt.Grid.init(std.testing.allocator, 80, 6);
+    defer grid.deinit();
+    try grid.feed("row one\r\nrow two\r\n");
+    try grid.feed(line_bytes);
+    try grid.resize(20, 6);
+    try grid.feed(erase_bytes);
+    try grid.feed("Resume this session with:");
+    var rows: [6]std.ArrayList(u8) = @splat(.empty);
+    defer for (&rows) |*row| row.deinit(std.testing.allocator);
+    for (&rows, 1..) |*row, number| try grid.rowTextTrimmed(@intCast(number), row);
+    try std.testing.expectEqualStrings("row one", rows[0].items);
+    try std.testing.expectEqualStrings("row two", rows[1].items);
+    try std.testing.expectEqualStrings("Resume this se", rows[2].items[0..@min(rows[2].items.len, 14)]);
+    for (rows) |row| try std.testing.expect(std.mem.find(u8, row.items, "Stopping") == null);
+    // The erase never moves up: it starts on the line's first column.
+    try std.testing.expect(std.mem.find(u8, erase_bytes, "A") == null);
+    try std.testing.expect(std.mem.endsWith(u8, line_bytes, stopping_line_park));
 }
 
 test "with stdout no terminal the exit writes no stopping line and so erases none" {

@@ -953,13 +953,23 @@ test "terminal title clear restores a predictable empty state" {
     try std.testing.expectEqualStrings("\x1b]0;\x1b\\", terminal_title_clear_sequence);
 }
 
+/// What opens and closes the exit's own lines, the resume line and the
+/// stopping line, drawn with `dim`. They go to stdout directly, not through
+/// the grid that drops the frames' colors, so with NO_COLOR
+/// (`vt_emulator.colors_enabled`) they are plain text here.
+fn exitLineStyle(dim: []const u8) struct { open: []const u8, close: []const u8 } {
+    if (!vt_emulator.colors_enabled) return .{ .open = "", .close = "" };
+    return .{ .open = dim, .close = reset_style };
+}
+
 /// The command gets a line to itself, so selecting that line copies only the
 /// command.
 pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+    const style = exitLineStyle(dim_style);
     return std.mem.print(
         buffer,
         "{s}Resume this session with:\nfx --resume {s}{s}\n",
-        .{ dim_style, session_id, reset_style },
+        .{ style.open, session_id, style.close },
     );
 }
 
@@ -967,17 +977,18 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
 /// prints it once it released a named theme: for the line a cut of the exit
 /// writes, kept before that release.
 pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+    const style = exitLineStyle(shared_theme.builtin(is_light).dim_style);
     return std.mem.print(
         buffer,
         "{s}Resume this session with:\nfx --resume {s}{s}\n",
-        .{ shared_theme.builtin(is_light).dim_style, session_id, reset_style },
+        .{ style.open, session_id, style.close },
     );
 }
 
 /// What a slow exit shows where the footer was once it gave the terminal
 /// back, longest first: the exit writes the first form narrower than the
-/// terminal, so the line never wraps and one erase of its row always clears
-/// it. Another Ctrl+C cuts the exit's waits (`closer.signal_cut_waits_ms`).
+/// terminal, so the line never wraps where it is written. Another Ctrl+C cuts
+/// the exit's waits (`closer.signal_cut_waits_ms`).
 pub const stopping_line_forms = [_][]const u8{ "Stopping fx · ctrl+c to stop waiting", "Stopping fx" };
 
 /// The index of the stopping line's form for a terminal `columns` wide, or
@@ -1000,7 +1011,32 @@ fn stoppingLineColumns(comptime form: []const u8) usize {
 /// The stopping line's form `index` in fx's own theme, with no newline, so
 /// the exit erases it before its last words.
 pub fn formatOwnStoppingLine(buffer: []u8, index: usize) ![]const u8 {
-    return std.mem.print(buffer, "{s}{s}{s}", .{ shared_theme.builtin(is_light).dim_style, stopping_line_forms[index], reset_style });
+    const style = exitLineStyle(shared_theme.builtin(is_light).dim_style);
+    return std.mem.print(buffer, "{s}{s}{s}", .{ style.open, stopping_line_forms[index], style.close });
+}
+
+test "with NO_COLOR the resume line and the stopping line are plain text" {
+    defer vt_emulator.colors_enabled = true;
+    var buffer: [256]u8 = undefined;
+    for ([_]bool{ true, false }) |colors| {
+        vt_emulator.colors_enabled = colors;
+        const lines = [_][]const u8{
+            try formatResumeHandoff(buffer[0..128], "session-123"),
+            try formatOwnResumeHandoff(buffer[128..], "session-123"),
+        };
+        for (lines) |line| {
+            try std.testing.expectEqual(colors, std.mem.find(u8, line, "\x1b") != null);
+            try std.testing.expect(std.mem.find(u8, line, "Resume this session with:\nfx --resume session-123") != null);
+        }
+        for (0..stopping_line_forms.len) |index| {
+            const line = try formatOwnStoppingLine(&buffer, index);
+            if (colors) {
+                try std.testing.expect(std.mem.find(u8, line, "\x1b") != null);
+            } else {
+                try std.testing.expectEqualStrings(stopping_line_forms[index], line);
+            }
+        }
+    }
 }
 
 test "the stopping line takes the longest form that leaves the last column free" {
