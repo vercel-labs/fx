@@ -1152,13 +1152,14 @@ test "a mods folder's stamp and a pin set's roots keep a cancel that reaches the
         .{ .cancel = .dir_read },
         .{ .cancel = .read_link, .cancel_path = "alpha" },
     };
-    for (stamps) |stamp| {
-        errdefer std.debug.print("stamp, cancel at: {t}\n", .{stamp.cancel});
+    for (stamps) |stamp| for ([_]@TypeOf(stamp.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("stamp, at: {t}, answer: {t}\n", .{ stamp.cancel, answer });
         var plan = stamp;
+        plan.answer = answer;
         _ = computeStamp(store.testing_cancel.io(&plan), root);
         try std.testing.expect(plan.canceled);
-        try std.testing.expectEqual(@as(u32, 1), plan.recancels);
-    }
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 
     var set = try ModPins.load(alloc, root, .{
         .store_ops = s.ops,
@@ -1171,15 +1172,16 @@ test "a mods folder's stamp and a pin set's roots keep a cancel that reaches the
         .{ .cancel = .stat_file, .cancel_path = "skills" },
         .{ .cancel = .open_dir, .cancel_path = "skills" },
     };
-    for (lookups) |lookup| {
-        errdefer std.debug.print("roots, cancel at: {t} {s}\n", .{ lookup.cancel, lookup.cancel_path });
+    for (lookups) |lookup| for ([_]@TypeOf(lookup.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("roots, at: {t} {s}, answer: {t}\n", .{ lookup.cancel, lookup.cancel_path, answer });
         var plan = lookup;
+        plan.answer = answer;
         const real_io = set.io;
         set.io = store.testing_cancel.io(&plan);
         defer set.io = real_io;
         var found = try set.roots(alloc, .skills);
         found.deinit(alloc);
         try std.testing.expect(plan.canceled);
-        try std.testing.expectEqual(@as(u32, 1), plan.recancels);
-    }
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 }

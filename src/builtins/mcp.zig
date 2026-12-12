@@ -73,6 +73,7 @@ pub fn loadModServersForProfile(
     var pinned = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
+            keepCancel(err);
             debug_trace.logf("mcp", "mod MCP pins unavailable err={t}", .{err});
             alloc.free(mods_dir);
             return .empty;
@@ -172,6 +173,7 @@ pub fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, st
 
     var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        keepCancel(err);
         debug_trace.logf("mcp", "workspace MCP choices unavailable err={s}", .{@errorName(err)});
         if (home != null) parts.choices = config_stamp.failure(err);
         var empty_workspace: project_config.WorkspaceParseResult = .{};
@@ -220,24 +222,33 @@ fn profileOnDisk(alloc: Allocator, home: []const u8) u64 {
     const path = configPathFromHome(alloc, home) catch |err| return config_stamp.failure(err);
     defer alloc.free(path);
     const read = config_file.read(alloc, path);
-    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |_| {};
+    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |err| keepCancel(err);
     return config_stamp.file(read);
 }
 
 fn projectOnDisk(alloc: Allocator, workspace_root: []const u8) u64 {
     const read = workspace_config.readFile(alloc, workspace_root);
-    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |_| {};
+    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |err| keepCancel(err);
     return config_stamp.file(read);
 }
 
 fn choicesOnDisk(alloc: Allocator, home: []const u8, workspace_root: []const u8) u64 {
-    var load = config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| return config_stamp.failure(err);
+    var load = config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| {
+        keepCancel(err);
+        return config_stamp.failure(err);
+    };
     defer load.deinit(alloc);
     return choicesStamp(load.choices);
 }
 
 fn choicesStamp(choices: project_config.ProjectMcpChoices) u64 {
     return config_stamp.choices(choices.enable_all, choices.approved, choices.rejected);
+}
+
+/// For a catch on the MCP config reload that goes on after an `std.Io` call: a cancel of the reload's task stays
+/// requested, so its next wait ends at it (Zig reports a cancel once).
+fn keepCancel(err: anyerror) void {
+    if (err == error.Canceled) io_mod.getIo().recancel();
 }
 
 /// The installed mods as they are now (`mod_pins.computeStamp`), or null where no mod loads: in libfx, or with
@@ -2314,4 +2325,65 @@ test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
     const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(enabled_trace);
     try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
+}
+
+test "the MCP config reload keeps a cancel at every catch it goes on from, and passes it up from the project's file" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    const testing_cancel = mods_mod.store.testing_cancel;
+    const Case = struct {
+        name: []const u8,
+        plan: testing_cancel.Plan,
+        /// Runs `configStamp` in place of the load.
+        stamp: bool = false,
+        /// The load ends with the cancel in place of going on.
+        passes_up: bool = false,
+    };
+    const cases = [_]Case{
+        // `loadModServersForProfile`: `ModPins.load` passes the cancel up from its first call.
+        .{ .name = "mod pins", .plan = .{ .cancel = .real_path, .cancel_path = "mods" } },
+        // The project's MCP choices: the settings store opens the home folder first.
+        .{ .name = "choices", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true } },
+        // A regular file's open (`io_mod.openExistingRegularFile`) checks the file first, with a stat.
+        .{ .name = "project file open", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .passes_up = true },
+        .{ .name = "project file read", .plan = .{ .cancel = .file_read }, .passes_up = true },
+        // The stamps of the files as they are now: the project's, the profile's, and the choices.
+        .{ .name = "project stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .stamp = true },
+        .{ .name = "profile stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".fx/mcp.json" }, .stamp = true },
+        .{ .name = "choices stamp", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true }, .stamp = true },
+    };
+    for (cases) |case| for ([_]@TypeOf(case.plan.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
+        var plan = case.plan;
+        plan.answer = answer;
+        const previous = io_mod.replaceIoForTest(testing_cancel.io(&plan));
+        defer io_mod.restoreIoForTest(previous);
+        const ends = case.passes_up and answer == .canceled;
+        if (case.stamp) {
+            _ = configStamp(alloc, home, workspace);
+        } else if (loadNativeConfigsStamped(alloc, workspace, null)) |loaded| {
+            var done = loaded;
+            done.deinit(alloc);
+            try std.testing.expect(!ends);
+        } else |err| {
+            try std.testing.expect(ends);
+            try std.testing.expectEqual(error.Canceled, err);
+        }
+        try std.testing.expect(plan.canceled);
+        // A catch that goes on asks for the cancel again; one that passes it up leaves that to its caller.
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled and !case.passes_up) 1 else 0), plan.recancels);
+    };
 }

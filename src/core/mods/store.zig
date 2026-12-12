@@ -1453,16 +1453,21 @@ fn formatTempLink(
     return std.mem.print(buf, ".{s}{s}{s}", .{ name, temp_link_infix, token_hex }) catch unreachable;
 }
 
-/// Test only: an `std.Io` that answers one chosen call with `error.Canceled`, and, if asked, another with
-/// `error.AccessDenied`, and counts `recancel`. A test shows with it that a catch keeps a cancel at a call that no
-/// real cancel can be timed to, since every call before it is a cancel point too.
+/// Test only: an `std.Io` that answers one chosen call with `error.Canceled`, or with a plain error when the plan
+/// says `.denied`, and, if asked, another with `error.AccessDenied`, and counts `recancel`. A test shows with it that
+/// a catch keeps a cancel at a call that no real cancel can be timed to, since every call before it is a cancel point
+/// too, and that it asks for no cancel after any other error.
 pub const testing_cancel = if (builtin.is_test) struct {
-    pub const Call = enum { open_dir, stat_file, open_file, delete_file, rename, read_link, dir_read, file_stat, file_read };
+    /// `file_read` answers both a positional read and a streaming one.
+    pub const Call = enum { open_dir, stat_file, open_file, delete_file, rename, read_link, dir_read, real_path, file_stat, file_read };
 
     pub const Plan = struct {
-        /// The first call of this kind whose path contains `cancel_path` reports `error.Canceled`.
+        /// The first call of this kind whose path contains `cancel_path`, or is `cancel_path` when `exact`, reports
+        /// `error.Canceled`, or with `answer` `.denied` a plain error.
         cancel: Call,
         cancel_path: []const u8 = "",
+        exact: bool = false,
+        answer: enum { canceled, denied } = .canceled,
         /// The first call of this kind whose path contains `fail_path` fails with `error.AccessDenied`.
         fail: ?Call = null,
         fail_path: []const u8 = "",
@@ -1488,15 +1493,18 @@ pub const testing_cancel = if (builtin.is_test) struct {
         vtable.dirRead = dirRead;
         vtable.fileStat = fileStat;
         vtable.fileReadPositional = fileReadPositional;
+        vtable.dirRealPathFile = dirRealPathFile;
+        vtable.operate = operate;
         return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
     }
 
     const Answer = enum { pass, cancel, fail };
 
     fn answer(call: Call, path: []const u8) Answer {
-        if (!plan.canceled and call == plan.cancel and std.mem.find(u8, path, plan.cancel_path) != null) {
+        const matches = if (plan.exact) std.mem.eql(u8, path, plan.cancel_path) else std.mem.find(u8, path, plan.cancel_path) != null;
+        if (!plan.canceled and call == plan.cancel and matches) {
             plan.canceled = true;
-            return .cancel;
+            return if (plan.answer == .canceled) .cancel else .fail;
         }
         if (!plan.failed and plan.fail == call and std.mem.find(u8, path, plan.fail_path) != null) {
             plan.failed = true;
@@ -1572,6 +1580,21 @@ pub const testing_cancel = if (builtin.is_test) struct {
             .cancel => error.Canceled,
             .fail => error.AccessDenied,
         };
+    }
+    fn dirRealPathFile(u: ?*anyopaque, dir: std.Io.Dir, path_name: []const u8, out_buffer: []u8) std.Io.Dir.RealPathFileError!usize {
+        return switch (answer(.real_path, path_name)) {
+            .pass => base.vtable.dirRealPathFile(u, dir, path_name, out_buffer),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn operate(u: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        if (operation == .file_read_streaming) switch (answer(.file_read, "")) {
+            .pass => {},
+            .cancel => return error.Canceled,
+            .fail => return .{ .file_read_streaming = error.InputOutput },
+        };
+        return base.vtable.operate(u, operation);
     }
 } else struct {};
 
@@ -2530,9 +2553,11 @@ test "a cleanup inside a change keeps a cancel that reaches it" {
         .{ .name = "temp link", .kind = .update, .plan = .{ .cancel = .delete_file, .cancel_path = temp_link_infix, .fail = .rename, .fail_path = temp_link_infix }, .expect = error.AccessDenied },
         // A version folder that could not be opened once made (`createVersionFolder`).
         .{ .name = "version folder", .kind = .add, .plan = .{ .cancel = .delete_file, .cancel_path = "alpha-", .fail = .open_dir, .fail_path = "alpha-" }, .expect = error.AccessDenied },
+        // The collect right after the switch, at its open of the store folder (`collectForMod`).
+        .{ .name = "collect after switch", .kind = .add, .plan = .{ .cancel = .open_dir, .cancel_path = store_dir_name, .exact = true }, .expect = Outcome.ok },
     };
-    for (cases) |case| {
-        errdefer std.debug.print("case: {s}\n", .{case.name});
+    for (cases) |case| for ([_]@TypeOf(case.plan.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const root = try makeTempDirPath(alloc, &tmp, "mods");
@@ -2549,6 +2574,7 @@ test "a cleanup inside a change keeps a cancel that reaches it" {
         if (case.kind == .update) try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "alpha", src, null));
 
         var plan = case.plan;
+        plan.answer = answer;
         s.ops.io = testing_cancel.io(&plan);
         const outcome = switch (case.kind) {
             .add => add(alloc, s, "alpha", src, null),
@@ -2561,8 +2587,9 @@ test "a cleanup inside a change keeps a cancel that reaches it" {
             try std.testing.expectError(want, outcome);
         }
         try std.testing.expect(plan.canceled);
-        try std.testing.expectEqual(@as(u32, 1), plan.recancels);
-    }
+        // Only a cancel is asked for again; another error is not one.
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 }
 
 test "a manifest read or a tree digest keeps a cancel that reaches it" {
@@ -2586,19 +2613,29 @@ test "a manifest read or a tree digest keeps a cancel that reaches it" {
         .{ .cancel = .file_stat },
         .{ .cancel = .file_read },
     };
-    for (reads) |read| {
-        errdefer std.debug.print("manifest read, cancel at: {t}\n", .{read.cancel});
+    for (reads) |read| for ([_]@TypeOf(read.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("manifest read, at: {t}, answer: {t}\n", .{ read.cancel, answer });
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         var plan = read;
+        plan.answer = answer;
         const res = try readManifestAt(arena_state.allocator(), root_dir, testing_cancel.io(&plan), "alpha", "alpha");
         try std.testing.expect(res == .problem);
         try std.testing.expect(plan.canceled);
-        try std.testing.expectEqual(@as(u32, 1), plan.recancels);
-    }
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 
-    var plan: testing_cancel.Plan = .{ .cancel = .open_dir, .cancel_path = src };
-    try std.testing.expect(treeDigest(alloc, testing_cancel.io(&plan), src) == null);
-    try std.testing.expect(plan.canceled);
-    try std.testing.expectEqual(@as(u32, 1), plan.recancels);
+    const digests = [_]testing_cancel.Plan{
+        .{ .cancel = .open_dir, .cancel_path = src },
+        // The digest reads each file as a stream.
+        .{ .cancel = .file_read },
+    };
+    for (digests) |digest| for ([_]@TypeOf(digest.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("digest, at: {t}, answer: {t}\n", .{ digest.cancel, answer });
+        var plan = digest;
+        plan.answer = answer;
+        try std.testing.expect(treeDigest(alloc, testing_cancel.io(&plan), src) == null);
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 }
