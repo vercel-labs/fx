@@ -1255,17 +1255,19 @@ fn askStoppedQuestionsAgain(
     const checkpoint = job.resumed.checkpoint orelse return .none;
     const asker: continuation.Asker = if (config.origin == .subagent) .parent else .person;
     if (continuation.openQuestion(asker) == .keep_answer) return .none;
-    if (!try session_codec.holdsStoppedQuestion(arena, checkpoint.execution)) return .none;
-    const step = checkpoint.execution.tool_steps[checkpoint.execution.tool_steps.len - 1];
+    const steps = checkpoint.execution.tool_steps;
+    if (steps.len == 0) return .none;
+    const step = steps[steps.len - 1];
+    for (step.tool_calls) |call| {
+        if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
+    } else return .none;
     const issuing = issuingMessageIndex(within_turn_suffix.items, step.tool_calls) orelse {
         debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
         return .none;
     };
     try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items[0 .. issuing + 1], within_turn_suffix.items[issuing].tool_calls);
     for (step.tool_calls) |call| {
-        const stopped = for (step.tool_results) |result| {
-            if (try session_codec.isStoppedQuestion(arena, call, result)) break result;
-        } else continue;
+        const stopped = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
         debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
         const execution = deps.executeToolCall(.{
             .call_allocator = arena,
@@ -1303,6 +1305,55 @@ fn askStoppedQuestionsAgain(
         if (execution.cancelled or config.cancel_flag.load(.seq_cst)) return .cancelled;
     }
     return .answered;
+}
+
+/// The result in `results` that answers `call` as a question a stop left open
+/// (`session_codec.isStoppedQuestion`), when `call` runs fx's own question
+/// tool, direct or through `toolbox`. A host's tool with that name may have
+/// effects outside fx, so it keeps its host's rule for running again.
+fn stoppedBuiltinQuestion(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    call: ToolCall,
+    results: []const types.PersistedToolResult,
+) Allocator.Error!?types.PersistedToolResult {
+    const stopped = for (results) |result| {
+        if (try session_codec.isStoppedQuestion(arena, call, result)) break result;
+    } else return null;
+    const carried = try toolbox.carriedCall(arena, call.name, call.arguments_json);
+    const tool = registry.lookup(if (carried) |run| run.name else call.name) orelse return null;
+    return if (tool.executor_kind == .ask_user_question) stopped else null;
+}
+
+test "only fx's own question tool is asked again, never a host's tool with its name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const question_tool = tool_dispatch.Tool{
+        .name = "ask_user_question",
+        .description = "ask",
+        .model_schema = .{ .name = "ask_user_question", .description = "ask" },
+        .executor_kind = .ask_user_question,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var host_tool = question_tool;
+    host_tool.executor_kind = .host;
+    const direct: ToolCall = .{ .id = "q1", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" };
+    const carried: ToolCall = .{ .id = "q1", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" };
+    const results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "ask_user_question", null)};
+    const own = tool_dispatch.Registry{ .tools = &.{question_tool} };
+    const hosted = tool_dispatch.Registry{ .tools = &.{host_tool} };
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, direct, &results) != null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, carried, &results) != null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, hosted, direct, &results) == null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, hosted, carried, &results) == null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, .{}, direct, &results) == null);
+    // A recorded answer is no open question.
+    const answered = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "ask_user_question", .{ .failed = false, .output = "[]" })};
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, direct, &answered) == null);
 }
 
 /// The index in `messages` of the assistant message that issued `calls`.

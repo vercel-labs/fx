@@ -2986,6 +2986,9 @@ not drop the cached prompt):
     which is not safe to send twice, so a subagent's open call keeps the
     may-have-partly-run result. When the parent asks the person for it,
     that question is the parent's own and is asked again.
+  - **Host tools:** only a call that runs fx's own question tool is asked
+    again. A libfx host's own tool with that name may have effects outside
+    fx, so it keeps its host's rule for running again (`onAmbiguous`).
 
   **Why:** the box closed with the window, and the resumed turn told the
   model the question may have partly run, so the turn went on without the
