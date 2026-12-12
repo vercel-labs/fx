@@ -37,7 +37,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswerInOrder, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -11762,17 +11762,21 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     let phase = 0;
     // The worker answers only once the parent has saved the turn that sent its
     // message, so its report starts the next turn instead of joining that one.
-    const hold = holdChildAnswer(root.home);
+    const hold = holdChildAnswerInOrder(root.home);
     const gateway = startDynamicFakeGateway(async (body) => {
       if (!body.includes('"name":"subagent"')) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return fakeGatewayFinalText("CHILD_SEED_DONE");
       }
       if (phase === 0) {
         // The worker's report starts the seed run's second turn.
         if (latestUserIsReport(body)) return fakeGatewayFinalText("PARENT_SEED_SENTINEL");
-        if (body.includes("seed-delegate")) return fakeGatewayFinalText("PARENT_SEED_SENT");
+        if (body.includes("seed-delegate")) {
+          await hold.childAsked();
+          return fakeGatewayFinalText("PARENT_SEED_SENT");
+        }
+        hold.message();
         return fakeGatewayToolCall("seed-delegate", "subagent", { request: { action: "message", agent: "worker", message: "Do the seed work." } });
       }
       expect(body).toContain("PARENT_SEED_SENTINEL");
@@ -11784,7 +11788,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const seeded = await runFx(["ask", "--json", "--auto", "Start a saved conversation with a worker."], {
         cwd: root.workspace, env, timeoutMs: 15_000,
       });
-      hold.check();
+      hold.check(1);
       expect(seeded.code).toBe(0);
       const id = parseAskJson(seeded.stdout).session_id;
       expect(id).not.toBe("");
@@ -12292,9 +12296,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let failureObserved = false;
     // Each child answers only once the parent has saved the turn that sent its
     // message, so its report starts the next turn instead of joining that one.
-    const hold = holdChildAnswer(root.home);
+    const hold = holdChildAnswerInOrder(root.home);
     const scripted = startDynamicFakeGateway(async (body) => {
-      if (["delegate", "followup"].some((id) => hasCurrentToolResult(body, id))) return fakeGatewayFinalText("SUBAGENT_SENT");
+      if (["delegate", "followup"].some((id) => hasCurrentToolResult(body, id))) {
+        await hold.childAsked();
+        return fakeGatewayFinalText("SUBAGENT_SENT");
+      }
       // Each report starts the parent's next turn.
       if (latestUserIsReport(body) && latestUserText(body).includes("CHILD_RECOVERED")) {
         expect(childWork(root.home, parentId).outcome).toBe("ok");
@@ -12313,25 +12320,29 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(JSON.stringify(childLines(root.home, parentId).at(-1).data)).toContain(fault.cause);
         failureObserved = true;
         fault.restore(childBlobs);
-        hold.mark();
+        hold.message();
         return fakeGatewayToolCall("followup", "subagent", {
           request: { action: "message", agent: "reporter", message: nextTask },
         });
       }
       if (body.includes('"name":"subagent"')) {
+        hold.message();
         return fakeGatewayToolCall("delegate", "subagent", {
           request: { action: "message", agent: "reporter", message: childTask },
         });
       }
       if (body.includes(nextTask)) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return fakeGatewayFinalText("CHILD_RECOVERED");
       }
       if (body.includes(childTask)) {
         childRequests++;
-        const refused = await hold.wait();
-        if (refused) return refused;
+        // The child's first request waits for the save; its second comes after it.
+        if (childRequests === 1) {
+          const refused = await hold.answer();
+          if (refused) return refused;
+        }
         if (hasCurrentToolResult(body, "child_effect")) {
           expect(readFileSync(marker, "utf8")).toBe("EFFECT_ONCE\n");
           // Breaking the child's blobs folder makes its turn fail after its
@@ -12351,7 +12362,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         env: { ...fixtureEnv(root, scripted, ""), FX_TRACE_LOG: undefined, FX_TRACE: undefined, FX_TRACE_SCOPES: undefined },
         timeoutMs: 15_000,
       });
-      hold.check();
+      hold.check(2);
       expect(result.code).toBe(0);
       expect(failureObserved).toBe(true);
       expect(parseAskJson(result.stdout).output).toContain("SUBAGENT_FAILURE_REPORTED");
@@ -12391,9 +12402,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let markerAtFailure: string | null = null;
     // Each child answers only once the parent has saved the turn that sent its
     // message, so its report starts the next turn instead of joining that one.
-    const hold = holdChildAnswer(root.home);
+    const hold = holdChildAnswerInOrder(root.home);
     const gateway = startDynamicFakeGateway(async (body) => {
-      if (["http_delegate", "http_followup"].some((id) => hasCurrentToolResult(body, id))) return fakeGatewayFinalText("SUBAGENT_HTTP_SENT");
+      if (["http_delegate", "http_followup"].some((id) => hasCurrentToolResult(body, id))) {
+        await hold.childAsked();
+        return fakeGatewayFinalText("SUBAGENT_HTTP_SENT");
+      }
       if (latestUserIsReport(body) && latestUserText(body).includes("CHILD_RECOVERED")) {
         recovered = latestUserText(body);
         return fakeGatewayFinalText("SUBAGENT_HTTP_OBSERVED");
@@ -12403,26 +12417,31 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         parentId = rootSessionIds(root.home)[0]!;
         failedWork = childWork(root.home, parentId);
         failedCause = JSON.stringify(childLines(root.home, parentId).at(-1).data);
-        hold.mark();
+        if (withEffect) hold.message();
         return withEffect
           ? fakeGatewayToolCall("http_followup", "subagent", { request: { action: "message", agent: "reporter", message: followupTask } })
           : fakeGatewayFinalText("SUBAGENT_HTTP_OBSERVED");
       }
       if (body.includes('"name":"subagent"')) {
+        hold.message();
         return fakeGatewayToolCall("http_delegate", "subagent", {
           request: { action: "message", agent: "reporter", message: task },
         });
       }
       if (body.includes(followupTask)) {
         childRequests++;
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return fakeGatewayFinalText("CHILD_RECOVERED");
       }
       if (body.includes(task)) {
         childRequests++;
-        const refused = await hold.wait();
-        if (refused) return refused;
+        // The child's first request waits for the save; with an effect, its
+        // second comes after it.
+        if (childRequests === 1) {
+          const refused = await hold.answer();
+          if (refused) return refused;
+        }
         if (withEffect && childRequests === 1) return fakeShellRun("http_effect", "printf 'EFFECT_ONCE\\n' >> effect.txt");
         markerAtFailure = existsSync(marker) ? readFileSync(marker, "utf8") : null;
         return new Response(JSON.stringify({ error: { message: "Fixture access rejected" } }), {
@@ -12437,7 +12456,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         env: { ...fixtureEnv(root, gateway, ""), FX_TRACE_LOG: undefined, FX_TRACE: undefined, FX_TRACE_SCOPES: undefined },
         timeoutMs: 15_000,
       });
-      hold.check();
+      hold.check(withEffect ? 2 : 1);
       expect(run.code).toBe(0);
       expect(run.timedOut).toBe(false);
       // The failure arrives as the child's report, with its cause.
@@ -12487,7 +12506,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     // The hold gives up before `runFx` does, so a failed hold ends fx with the
     // kept error instead of a killed run's exit code.
     const RUN_MS = 10_000;
-    const hold = holdChildAnswer(root.home, RUN_MS / 2);
+    const hold = holdChildAnswerInOrder(root.home, RUN_MS / 2);
+    // Only each outcome's first run sends a message; the resumed run's call
+    // is answered from what the session saved, with no child.
+    let delegating = false;
     const gateway = startDynamicFakeGateway(async (body) => {
       if (latestUserIsReport(body)) {
         reports[delegation].push(latestUserText(body));
@@ -12499,24 +12521,26 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const result = parts.find((part) => part.type === "tool-result" && part.toolCallId === `replayed_${delegation}`);
       if (result) {
         seen[delegation].push(JSON.parse(contentText(result.output)));
+        await hold.childAsked();
         return fakeGatewayFinalText("REPLAY_PARENT_DONE");
       }
       // Main's list of subagents quotes each one's task, so it is left out.
       const asked = withoutContextUpdates(contentText(prompt[lastUser]?.content));
       if (asked.includes(tasks.ok)) {
         childRequests++;
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return fakeGatewayFinalText("REPLAY_CHILD_DONE");
       }
       if (asked.includes(tasks.failed)) {
         childRequests++;
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return new Response(JSON.stringify({ error: { message: "Fixture access rejected" } }), {
           status: 401, headers: { "content-type": "application/json" },
         });
       }
+      if (delegating) hold.message();
       return fakeGatewayToolCall(`replayed_${delegation}`, "subagent", { request: { action: "message", agent: "replayer", message: tasks[delegation] } });
     }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     const env = fixtureEnv(root, gateway, join(root.root, "trace.log"));
@@ -12525,9 +12549,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       // resumed session is answered without another worker or report.
       for (const outcome of ["ok", "failed"] as const) {
         delegation = outcome;
-        hold.mark();
+        delegating = true;
         const first = await runFx(["ask", "--json", "--auto", `Run the ${outcome} delegation.`], { cwd: root.workspace, env, timeoutMs: RUN_MS });
-        hold.check();
+        hold.check(outcome === "ok" ? 1 : 2);
+        delegating = false;
         expect(first.code).toBe(0);
         const sessionId = parseAskJson(first.stdout).session_id;
         const repeat = await runFx(["ask", "--json", "--auto", "--resume", sessionId, "Observe that same delegation again."], { cwd: root.workspace, env, timeoutMs: RUN_MS });
@@ -13272,7 +13297,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     // The child answers only once its run's parent has saved the turn that
     // sent the message, so each run's report starts the parent's next turn
     // instead of joining that one.
-    const hold = holdChildAnswer(root.home);
+    const hold = holdChildAnswerInOrder(root.home);
     const gateway = startDynamicFakeGateway(async (body) => {
       // Each run's report starts the parent's next turn.
       if (latestUserIsReport(body)) {
@@ -13288,17 +13313,19 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(result.ok).toBe(true);
         expect(result.result).toContain("Sent to reviewer");
         expect(toolResultOutput(body, "persistent_resume_two")).not.toContain("child_id");
+        await hold.childAsked();
         return fakeGatewayFinalText("PARENT_SECOND_SENT");
       }
       if (promptText(body).includes(secondMessage)) {
         expect(body).toContain("PERSISTED_FIRST");
         expect(body).toContain(persistentInstructions);
         expect(body).not.toContain('"name":"subagent"');
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return fakeGatewayFinalText("PERSISTED_SECOND");
       }
       if (promptText(body).includes("RESUME_PERSISTENT_SECOND")) {
+        hold.message();
         return fakeGatewayToolCall("persistent_resume_two", "subagent", {
           request: { action: "message", agent: "reviewer", message: secondMessage },
         });
@@ -13311,15 +13338,17 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(result.ok).toBe(true);
         expect(result.result).toContain("Sent to reviewer");
         expect(toolResultOutput(body, "persistent_resume_one")).not.toContain("child_id");
+        await hold.childAsked();
         return fakeGatewayFinalText("PARENT_FIRST_SENT");
       }
       if (promptText(body).includes(firstMessage)) {
         expect(body).toContain(persistentInstructions);
         expect(body).not.toContain('"name":"subagent"');
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return fakeGatewayFinalText("PERSISTED_FIRST");
       }
+      hold.message();
       return fakeGatewayToolCall("persistent_resume_one", "subagent", {
         request: {
           action: "message",
@@ -13344,7 +13373,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           timeoutMs: 15_000,
         },
       );
-      hold.check();
+      hold.check(1);
       expect(first.code).toBe(0);
       const firstJson = parseAskJson(first.stdout);
       expect(firstJson.output).toContain("PARENT_FIRST_COMPLETE");
@@ -13352,9 +13381,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const children = new Set(childLines(root.home, firstJson.session_id).filter((line) => line.kind === "child_spawned").map((line) => line.child));
       expect(children.size).toBe(1);
       const internalChildId = [...children][0]!;
-      // The resumed run's child waits for a turn past the ones the first run
-      // committed.
-      hold.mark();
       // A resume goes back to the session's own workspace while it exists
       // (D112), so it moves to the other one only once the first is gone.
       rmSync(root.workspace, { recursive: true, force: true });
@@ -13374,7 +13400,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           timeoutMs: 15_000,
         },
       );
-      hold.check();
+      hold.check(2);
       if (second.code !== 0) throw new Error(`Resumed child failed: ${second.stderr}\n${second.stdout}`);
       expect(second.stderr).toContain(`${root.workspace} no longer exists · this session now works in ${resumedWorkspace}`);
       const secondOutput = parseAskJson(second.stdout).output;
