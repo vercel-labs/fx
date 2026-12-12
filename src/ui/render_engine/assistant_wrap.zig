@@ -5,7 +5,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
-const link_rows = @import("link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -613,8 +613,13 @@ fn wrapAssistantTextWithBaseGutter(
         }
         i += unit.byte_len;
         // The `?` takes the character's place, and its marks go with it, as
-        // `transcript_blocks.unitOnRow` draws it.
-        if (replace_wide_unit) i = display_width.marksRunEnd(text, i);
+        // `transcript_blocks.unitOnRow` draws it. The bytes it drops count
+        // as work, so a long run of them still polls for input (R2.1).
+        if (replace_wide_unit) {
+            const marks_end = display_width.marksRunEnd(text, i);
+            try build_checkpoint.consume(checkpoint, marks_end - i);
+            i = marks_end;
+        }
     }
 
     if (open_words.heldFrom()) |held| {
@@ -1713,7 +1718,7 @@ fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
     const dim_open = "\x1b[2m";
     // Recognize both builtin variants plus whatever the active theme set, so
     // completed markers keep measuring correctly under custom themes.
-    const completed_opens = [_][]const u8{ "\x1b[38;5;252m", "\x1b[38;5;238m", shared_theme.current().task_completed_open };
+    const completed_opens = [_][]const u8{ shared_theme.fx_dark.task_completed_open, shared_theme.fx_light.task_completed_open, shared_theme.current().task_completed_open };
     const completed_close = "\x1b[39m";
     const completed = "\xe2\x9c\x93";
 
@@ -2430,13 +2435,6 @@ test "wrapAssistantText indents pending and completed task list continuations" {
         pending,
     );
 
-    const completed = try wrapAssistantText(alloc, "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m alpha beta gamma delta", 18);
-    defer alloc.free(completed);
-    try std.testing.expectEqualStrings(
-        "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m alpha beta\n  gamma delta",
-        completed,
-    );
-
     const ordered = try wrapAssistantText(alloc, "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta gamma", 20);
     defer alloc.free(ordered);
     try std.testing.expectEqualStrings(
@@ -2444,12 +2442,33 @@ test "wrapAssistantText indents pending and completed task list continuations" {
         ordered,
     );
 
-    const nested = try wrapAssistantText(alloc, "  \x1b[38;5;252m\xe2\x9c\x93\x1b[39m abcdefghij", 10);
-    defer alloc.free(nested);
-    try std.testing.expectEqualStrings(
-        "  \x1b[38;5;252m\xe2\x9c\x93\x1b[39m abcdef\n    ghij",
-        nested,
-    );
+    // A completed marker drawn in either builtin keeps its width, also
+    // while the other builtin is active.
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    for ([_]shared_theme.Theme{ shared_theme.fx_dark, shared_theme.fx_light }) |active| {
+        shared_theme.activate(active);
+        for ([_][]const u8{ shared_theme.fx_dark.task_completed_open, shared_theme.fx_light.task_completed_open }) |open| {
+            const marker = try std.mem.concat(alloc, u8, &.{ open, "\xe2\x9c\x93\x1b[39m" });
+            defer alloc.free(marker);
+
+            const row = try std.mem.concat(alloc, u8, &.{ marker, " alpha beta gamma delta" });
+            defer alloc.free(row);
+            const completed = try wrapAssistantText(alloc, row, 18);
+            defer alloc.free(completed);
+            const want = try std.mem.concat(alloc, u8, &.{ marker, " alpha beta\n  gamma delta" });
+            defer alloc.free(want);
+            try std.testing.expectEqualStrings(want, completed);
+
+            const nested_row = try std.mem.concat(alloc, u8, &.{ "  ", marker, " abcdefghij" });
+            defer alloc.free(nested_row);
+            const nested = try wrapAssistantText(alloc, nested_row, 10);
+            defer alloc.free(nested);
+            const nested_want = try std.mem.concat(alloc, u8, &.{ "  ", marker, " abcdef\n    ghij" });
+            defer alloc.free(nested_want);
+            try std.testing.expectEqualStrings(nested_want, nested);
+        }
+    }
 }
 
 test "wrapAssistantText keeps narrow task list rows within terminal width" {
@@ -2970,6 +2989,47 @@ test "the retention map starts a row after the zero-width characters that a brea
     const rows = try retentionSourceRows(alloc, "abc \u{200b} def", 5);
     defer alloc.free(rows);
     try std.testing.expectEqualSlices(usize, &.{ 0, 4 + "\u{200b} ".len }, rows);
+}
+
+// From #5540's gate (FXC-3886): the wraps dropped the marks after a `?` in
+// one step with no work counted for them, so a key pressed while they
+// dropped a long run stopped nothing (R2.1), as the Ctrl+O rows count them
+// (FXC-3805).
+test "a pending key stops the reply and tool wraps while they drop the marks after a ?" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More marks than the checkpoint's work between two polls.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "\u{65e5}");
+    for (0..2 * 4096) |_| try text.appendSlice(alloc, "\t\u{301}");
+    try text.append(alloc, 'x');
+    const Wrap = enum { reply, open_reply, tool };
+    for (std.enums.values(Wrap)) |wrap| {
+        errdefer std.debug.print("wrap {t}\n", .{wrap});
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        // Each wrap has one column for text here, so it draws the
+        // character as `?`.
+        const result = switch (wrap) {
+            .reply => wrapTranscriptAssistantTextInterruptible(alloc, text.items, 3, &checkpoint),
+            .open_reply => if (wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text.items, 3, &checkpoint, .open)) |open| open.bytes else |err| err,
+            .tool => wrapLiteralToolOutputInterruptible(alloc, text.items, 1, &checkpoint),
+        };
+        if (result) |out| {
+            alloc.free(out);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
 }
 
 // FXC-3864, left out by #5572: a tab after the zero-width characters that
