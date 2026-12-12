@@ -11,7 +11,8 @@ const CompileError = std.mem.Allocator.Error || error{ InvalidMatcher, MatcherTo
 /// A compiled matcher. Owns its memory; free it with deinit.
 pub const Matcher = struct {
     kind: Kind,
-    /// Owned copies of the names of a name list.
+    /// Owned copies of the names the matcher spells out whole
+    /// (`spelledNames`).
     names: [][]u8 = &.{},
     /// Compiled regular expression when `kind == .regex`.
     compiled: ?regex.Regex = null,
@@ -29,6 +30,15 @@ pub const Matcher = struct {
     /// spells out in full; false for `*` and a regular expression.
     pub fn isExact(self: *const Matcher) bool {
         return self.kind == .names;
+    }
+
+    /// The names the matcher spells out whole: each name of a list, or each
+    /// alternative at the top of a regular expression that is a plain name,
+    /// such as `mcp_my-server_tool_2` in `Read|mcp_my-server_tool_2`. A `-`
+    /// makes a matcher a regular expression, so a name with one is spelled
+    /// out there. Empty for `*`.
+    pub fn spelledNames(self: *const Matcher) []const []const u8 {
+        return self.names;
     }
 
     /// Whether `value` matches. Allocates nothing; safe to call from many threads at once.
@@ -95,12 +105,64 @@ fn compileNames(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matc
 }
 
 fn compileRegex(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
-    const compiled = regex.compile(alloc, pattern) catch |err| switch (err) {
+    var compiled = regex.compile(alloc, pattern) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidPattern => return error.InvalidMatcher,
         error.PatternTooLong => return error.MatcherTooLong,
     };
-    return .{ .kind = .regex, .compiled = compiled };
+    errdefer compiled.deinit(alloc);
+    return .{ .kind = .regex, .compiled = compiled, .names = try plainAlternatives(alloc, pattern) };
+}
+
+/// Owned copies of the alternatives at the top of `pattern`, a regular
+/// expression that compiled, that are plain names: letters, digits, `_`, and
+/// `-`, with no syntax. A `|` inside a group or a class, or escaped, does not
+/// split the pattern.
+fn plainAlternatives(alloc: std.mem.Allocator, pattern: []const u8) std.mem.Allocator.Error![][]u8 {
+    var parts: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (parts.items) |part| alloc.free(part);
+        parts.deinit(alloc);
+    }
+    var depth: usize = 0;
+    var in_class = false;
+    var start: usize = 0;
+    var at: usize = 0;
+    while (at < pattern.len) : (at += 1) {
+        const byte = pattern[at];
+        if (byte == '\\') {
+            at += 1;
+        } else if (in_class) {
+            in_class = byte != ']';
+        } else switch (byte) {
+            '[' => {
+                in_class = true;
+                // A `]` first in a class, after any `^`, is a literal byte.
+                if (at + 1 < pattern.len and pattern[at + 1] == '^') at += 1;
+                if (at + 1 < pattern.len and pattern[at + 1] == ']') at += 1;
+            },
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            '|' => if (depth == 0) {
+                try appendPlain(alloc, &parts, pattern[start..at]);
+                start = at + 1;
+            },
+            else => {},
+        }
+    }
+    try appendPlain(alloc, &parts, pattern[start..]);
+    return parts.toOwnedSlice(alloc);
+}
+
+fn appendPlain(alloc: std.mem.Allocator, parts: *std.ArrayList([]u8), part: []const u8) std.mem.Allocator.Error!void {
+    if (part.len == 0) return;
+    for (part) |byte| switch (byte) {
+        'A'...'Z', 'a'...'z', '0'...'9', '_', '-' => {},
+        else => return,
+    };
+    const copy = try alloc.dupe(u8, part);
+    errdefer alloc.free(copy);
+    try parts.append(alloc, copy);
 }
 
 /// The Claude Code names of an fx tool, or an empty slice.
@@ -167,6 +229,38 @@ test "a name list matches whole names" {
     try expectMatches(alloc, "Edit||Write", "Write", true);
     try expectInvalid(alloc, "|");
     try expectInvalid(alloc, "||");
+}
+
+fn expectSpelled(alloc: std.mem.Allocator, pattern: []const u8, want: []const []const u8) !void {
+    errdefer std.debug.print("pattern: {s}\n", .{pattern});
+    var matcher = try compile(alloc, pattern);
+    defer matcher.deinit(alloc);
+    const got = matcher.spelledNames();
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |expected, name| {
+        try std.testing.expectEqualStrings(expected, name);
+        // A name the matcher spells out, it matches.
+        try std.testing.expect(matcher.matches(name));
+    }
+}
+
+test "a matcher spells out the names of a list, and the plain names at the top of a regular expression" {
+    const alloc = std.testing.allocator;
+    try expectSpelled(alloc, "*", &.{});
+    try expectSpelled(alloc, "Edit|Write", &.{ "Edit", "Write" });
+    // A `-` makes the matcher a regular expression; its plain alternatives are still names.
+    try expectSpelled(alloc, "mcp_my-fixture_get_item_2", &.{"mcp_my-fixture_get_item_2"});
+    try expectSpelled(alloc, "Read|mcp_my-fixture_get_item_2", &.{ "Read", "mcp_my-fixture_get_item_2" });
+    try expectSpelled(alloc, "mcp_.*|my-tool", &.{"my-tool"});
+    // A name inside a group, a class, or after an escaped `|`, or with any syntax, is not spelled out whole.
+    try expectSpelled(alloc, "(Read|my-tool)x", &.{});
+    try expectSpelled(alloc, "[a|b-c|d]", &.{});
+    try expectSpelled(alloc, "[]|]|my-tool", &.{"my-tool"});
+    try expectSpelled(alloc, "[^]|]a|my-tool", &.{"my-tool"});
+    try expectSpelled(alloc, "a\\|my-tool", &.{});
+    try expectSpelled(alloc, "^my-tool$|my-tool.x", &.{});
+    // `-` keeps a hook matcher a regular expression, which searches anywhere in a value.
+    try expectMatches(alloc, "my-tool", "xmy-toolx", true);
 }
 
 test "a regex can match a prefix" {

@@ -217,14 +217,15 @@ fn hookMatches(hook: *const config.Hook, name: event.EventName, match_value: ?[]
     };
 }
 
-/// Whether `hook` names, in a list of names, a name an older fx gave the
-/// event's tool (`Event.older_name`). A regular expression or `*` already
-/// matched the tool's names, which begin with what the older names kept.
+/// Whether `hook` spells out whole a name an older fx gave the event's tool
+/// (`Event.older_name`): a name of a list, or a plain name at the top of a
+/// regular expression (`Matcher.spelledNames`), which a `-` in the name makes
+/// of the matcher.
 fn hookMatchesOlder(hook: *const config.Hook, ev: event.Event) bool {
     const fits = ev.older_name orelse return false;
-    if (hook.event != ev.name or !hook.matcher.isExact()) return false;
+    if (hook.event != ev.name) return false;
     const permission = ev.alt_match_value orelse ev.match_value orelse return false;
-    for (hook.matcher.names) |name| {
+    for (hook.matcher.spelledNames()) |name| {
         if (fits(name, permission)) return true;
     }
     return false;
@@ -395,6 +396,12 @@ test "a hook that matches either name fires, and its allow stands as the event's
         .{ .matcher = "mcp_fixture_get_item_2", .stdout = deny, .match_value = "mcp_fixture_get_item", .alt = null, .older = true, .decision = .deny },
         .{ .matcher = "mcp_fixture_get_item_2", .stdout = deny, .match_value = "mcp_fixture_get_item_0123456789abcdef", .alt = "mcp_fixture_get_item", .older = true, .decision = .deny },
         .{ .matcher = "mcp_fixture_get_item_2", .stdout = allow, .match_value = "mcp_fixture_get_item", .alt = null, .older = true, .decision = .proceed },
+        // A `-` makes a matcher a regular expression. A numbered name it spells out whole, as one of its
+        // alternatives, still runs the hook for that tool: it denies, but never allows.
+        .{ .matcher = "mcp_my-fixture_get_item_2", .stdout = deny, .match_value = "mcp_my-fixture_get_item_0123456789abcdef", .alt = "mcp_my-fixture_get_item", .older = true, .decision = .deny },
+        .{ .matcher = "mcp_my-fixture_get_item_2", .stdout = allow, .match_value = "mcp_my-fixture_get_item_0123456789abcdef", .alt = "mcp_my-fixture_get_item", .older = true, .decision = .proceed },
+        .{ .matcher = "mcp_my-fixture_get_item_2", .stdout = allow, .match_value = "mcp_my-fixture_get_item_0123456789abcdef", .alt = "mcp_my-fixture_get_item", .older = true, .rule = false, .decision = .proceed },
+        .{ .matcher = "Read|mcp_my-fixture_get_item_2", .stdout = deny, .match_value = "mcp_my-fixture_get_item", .alt = null, .older = true, .decision = .deny },
     }) |case| {
         const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = case.stdout } } }};
         const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"]}}]}}]}}}}", .{case.matcher});
@@ -419,6 +426,44 @@ test "a hook that matches either name fires, and its allow stands as the event's
         defer outcome.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
         try std.testing.expectEqual(case.decision, outcome.decision);
+    }
+}
+
+test "a regular expression runs a hook for an older name only when it spells that name as a whole alternative at its top" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        // Inside a group, the name is only part of a longer pattern.
+        "(Read|mcp_my-fixture_get_item_2)x",
+        // An escaped `|` is a literal byte, not an alternative (written here as JSON spells it).
+        "a\\\\|mcp_my-fixture_get_item_2",
+        // A name with regular expression syntax is no plain name.
+        "^mcp_my-fixture_get_item_2$",
+        // Another tool's numbered name.
+        "mcp_my-fixture_put_item_2|Read",
+    }) |matcher| {
+        errdefer std.debug.print("matcher: {s}\n", .{matcher});
+        const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 2, .stderr = "no" } } }};
+        const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"]}}]}}]}}}}", .{matcher});
+        defer alloc.free(text);
+        var file = try config.parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        const hooks = try loadHooks(alloc, &file);
+        defer alloc.free(hooks);
+        var fake = Fake{ .scripts = &scripts };
+        defer fake.deinit();
+        const runner = Engine{ .host = fake.asHost() };
+        const ev: event.Event = .{
+            .name = .pre_tool_use,
+            .scope = testScope(),
+            .match_value = "mcp_my-fixture_get_item_0123456789abcdef",
+            .alt_match_value = "mcp_my-fixture_get_item",
+            .older_name = olderForTest,
+        };
+        try std.testing.expect(!runner.wantsEvent(hooks, ev));
+        var outcome = try runner.run(alloc, hooks, ev, null);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
+        try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
     }
 }
 
