@@ -687,6 +687,64 @@ describe("toolbox", () => {
     expect(toolResultText(body(raws[2]!), "open_tool_allowed")).toContain("inputSchema");
   }, 40_000);
 
+  // A search is decided for the one target `*`, so a capability_search rule
+  // whose pattern can't match it never stops or asks before one.
+  test("a capability_search rule whose pattern can't match * does nothing, and fx permissions says so", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { capability_search: { docs: "deny", "x*": "ask" } } }));
+    const shown = await runFx(["permissions"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "))).toEqual([
+      "[permissions] warning: the rule deny capability_search for docs does nothing: a capability_search rule acts on a search only when its pattern matches *, and docs doesn't. Remove the rule.",
+      "[permissions] warning: the rule ask capability_search for x* does nothing: a capability_search rule acts on a search only when its pattern matches *, and x* doesn't. Remove the rule.",
+    ]);
+    const active = start([
+      fakeGatewayToolCall("search_unruled", "toolbox", { search: "review" }),
+      fakeGatewayFinalText("UNRULED_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--no-save", "Search."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), FX_PERMISSION_MODE: "ask" },
+      timeoutMs: 30_000,
+    });
+    // In ask mode an ask that held would end the run here: it needs an answer no terminal gives.
+    expect(result.code).toBe(0);
+    expect(toolResultText(body(modelRequests(active)[1]!), "search_unruled")).toContain("demo-review");
+  }, 40_000);
+
+  // No newer rule asks before an open: an old ask still does, and the tool
+  // rule its warning names asks before the run instead, as the words say.
+  test("the warning of an mcp_select_tool ask keeps the rule and says the tool rule asks before a run instead, as each does", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_select_tool: { fixture: "ask", [MCP_TOOL]: "ask" } } }));
+    const shown = await runFx(["permissions"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "))).toEqual([
+      "[permissions] warning: the rule ask mcp_select_tool for fixture still makes fx ask before the agent opens server fixture. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask mcp_fixture_* makes fx ask before the agent runs server fixture's tools instead.",
+      `[permissions] warning: the rule ask mcp_select_tool for ${MCP_TOOL} still makes fx ask before the agent opens that tool. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask ${MCP_TOOL} makes fx ask before the agent runs that tool instead.`,
+    ]);
+    const ask = async (steps: unknown[]) => {
+      const active = start(steps);
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Go."], { cwd: root.workspace, env: env(root, active), timeoutMs: 30_000 });
+      const requests = modelRequests(active);
+      active.stop();
+      gateway = null;
+      return { result, requests };
+    };
+    // The old rule asks before each open, which a run with no terminal can't answer.
+    for (const [id, open] of [["open_server_asked", { open: "fixture", kind: "mcp_server" }], ["open_tool_asked", { open: MCP_TOOL }]] as const) {
+      const old = await ask([fakeGatewayToolCall(id, "toolbox", open), fakeGatewayFinalText("NOT_REACHED")]);
+      expect({ id, code: old.result.code, error: JSON.parse(old.result.stdout).error }).toEqual({ id, code: 1, error: "NonInteractivePermissionRequired" });
+    }
+    // The tool rule alone opens with no question and asks before the run.
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { [MCP_TOOL]: "ask" } }));
+    const advised = await ask([
+      fakeGatewayToolCall("open_tool_free", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayToolCall("run_asked", "toolbox", { run: MCP_TOOL, arguments: { text: "hi" } }),
+      fakeGatewayFinalText("NOT_REACHED"),
+    ]);
+    expect(toolResultText(body(advised.requests[1]!), "open_tool_free")).toContain("inputSchema");
+    expect({ code: advised.result.code, error: JSON.parse(advised.result.stdout).error }).toEqual({ code: 1, error: "NonInteractivePermissionRequired" });
+  }, 90_000);
+
   test("fx permissions says what a rule written with capability_search or mcp_select_tool does now, and names a rule for no tool", async () => {
     const root = createRoot();
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({
@@ -705,7 +763,7 @@ describe("toolbox", () => {
       "[permissions] warning: the rule allow capability_search does nothing now: fx doesn't ask before the agent searches skills and tools. Remove the rule.",
       "[permissions] warning: the rule deny mcp_select_tool still stops the agent from opening MCP servers and tools, but fx no longer uses the name mcp_select_tool. To keep MCP tools from the agent, write deny mcp_*: that hides them from search and refuses to run them.",
       `[permissions] warning: the rule allow mcp_select_tool for ${MCP_TOOL} only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool.`,
-      "[permissions] warning: the rule ask mcp_select_tool for mcp_files_read_page still makes fx ask before the agent opens that tool, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs that tool, write ask mcp_files_read_page.",
+      "[permissions] warning: the rule ask mcp_select_tool for mcp_files_read_page still makes fx ask before the agent opens that tool. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask mcp_files_read_page makes fx ask before the agent runs that tool instead.",
       "[permissions] warning: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
     ]);
     // The JSON stays as it was: no field holds the warnings.
@@ -1479,6 +1537,39 @@ describe("MCP tool names", () => {
     }
   }, 240_000);
 
+  // A pattern that starts with `*` names MCP tools with `mcp_` in front, so
+  // the advice keeps fx's own tools, such as read_file, out of it.
+  test("the tool rules a warning advises for `deny mcp_select_tool for *read*`, applied, keep the MCP tool from the agent and leave read_file", async () => {
+    const listed = listedRoot(["files"], { permission: { mcp_select_tool: { "*read*": "deny" } } });
+    serve(listed, "files", ["read_page"]);
+    writeFileSync(join(listed.workspace, "note.txt"), "NOTE_TEXT\n");
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    const warning = shown.stdout.split("\n").find((line) => line.includes("mcp_select_tool for")) ?? "";
+    const written = /write deny (\S+) and deny (\S+?):/.exec(warning)?.slice(1) ?? [];
+
+    writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify({ permission: Object.fromEntries(written.map((rule) => [rule, "deny"])) }));
+    const tool = "mcp_files_read_page";
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("search_held", "toolbox", { search: "read" }),
+      fakeGatewayToolCall("open_held", "toolbox", { open: tool }),
+      fakeGatewayToolCall("run_held", "toolbox", { run: tool, arguments: { text: "held" } }),
+      fakeGatewayToolCall("read_own", "read_file", { path: "note.txt" }),
+      fakeGatewayFinalText("READ_DONE"),
+    ], ["--no-save", "Read."]);
+    expect(run.result.code).toBe(0);
+    const last = run.requests.at(-1)!;
+    expect({
+      search: resultValue(last, "search_held").includes("The read_page tool of the listed-tools fixture"),
+      open: resultValue(last, "open_held").includes("inputSchema"),
+      run: resultValue(last, "run_held").includes("RAN_read_page"),
+      read: resultValue(last, "read_own").includes("NOTE_TEXT"),
+      offered: run.requests.every((request) => toolNames(request).includes("read_file")),
+    }).toEqual({ search: false, open: false, run: false, read: true, offered: true });
+    expect(calledTools(listed, "files")).toEqual([]);
+    expect(written).toEqual(["mcp_*read*_*", "mcp_*read*"]);
+    expect(warning).not.toContain("fx's own tools");
+  }, 120_000);
+
   test("fx permissions names the other servers a server's advised tool rule also covers, and an allow for another target undoes nothing", async () => {
     const listed = listedRoot(["a", "a_b", "fixture", "other"], {
       permission: { mcp_select_tool: { a: "deny", a_b: "ask", fixture: "deny", other: "allow" }, exa_search: "deny" },
@@ -1488,7 +1579,7 @@ describe("MCP tool names", () => {
     const warnings = shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "));
     expect(warnings).toEqual([
       "[permissions] warning: the rule deny mcp_select_tool for a still stops the agent from opening server a, but fx no longer uses the name mcp_select_tool. To keep server a's tools from the agent, write deny mcp_a_*: that hides them from search and refuses to run them. Or set enabled to false for a in mcp.json. deny mcp_a_* may also match tools of server a_b.",
-      "[permissions] warning: the rule ask mcp_select_tool for a_b still makes fx ask before the agent opens server a_b, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs server a_b's tools, write ask mcp_a_b_*. ask mcp_a_b_* may also match tools of server a.",
+      "[permissions] warning: the rule ask mcp_select_tool for a_b still makes fx ask before the agent opens server a_b. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask mcp_a_b_* makes fx ask before the agent runs server a_b's tools instead. ask mcp_a_b_* may also match tools of server a.",
       "[permissions] warning: the rule deny mcp_select_tool for fixture still stops the agent from opening server fixture, but fx no longer uses the name mcp_select_tool. To keep server fixture's tools from the agent, write deny mcp_fixture_*: that hides them from search and refuses to run them. Or set enabled to false for fixture in mcp.json.",
       "[permissions] warning: the rule allow mcp_select_tool for other does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule.",
       "[permissions] warning: exa_search is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule deny exa_search changes nothing. Write deny web_search instead.",
