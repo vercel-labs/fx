@@ -1,7 +1,7 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
-const link_rows = @import("../render_engine/link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
@@ -783,6 +783,16 @@ fn collectLogicalLinesWithFirstPrefix(
                 remaining = remaining[used..];
                 continue;
             }
+            // A first row of only zero-width characters, such as a combining
+            // mark before a break, goes with the break when more of the line
+            // follows it. A line of only such characters keeps its row
+            // (`display_width.zeroWidthRowsLen`).
+            if (line_rows == 0 and display_width.onlyZeroWidthCharacters(fragment) and
+                display_width.trimBreakWhitespace(remaining[used..]).len > 0)
+            {
+                remaining = remaining[used..];
+                continue;
+            }
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
             // The row takes the link back only when its first cell is in
@@ -810,6 +820,40 @@ fn collectLogicalLinesWithFirstPrefix(
             try writeRowPrefix(&row_buf.writer, styles);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
         }
+    }
+}
+
+// From #5639's deep review (FXC-4027): a line that starts with a combining
+// mark before a break drew the mark alone on a blank first row.
+test "a card line that starts with a zero-width character before a break draws no blank row" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Case = struct { text: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "\u{301} cd", .shown = "\u{2503} cd" },
+        .{ .text = "\u{301}  \u{302} \u{200b} cd", .shown = "\u{2503} cd" },
+        .{ .text = "ab\n\u{301} cd", .shown = "\u{2503} ab\n\u{2503} cd" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |filled| {
+        // The text has 2 columns: at 4 columns, or at 5 with the fill.
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        const cols: u16 = if (filled) 5 else 4;
+        const card = try buildUserPromptCard(alloc, case.text, &.{}, cols);
+        defer alloc.free(card);
+        const shown = try cardRowsText(alloc, card, cols, 8);
+        defer alloc.free(shown);
+        errdefer std.debug.print("text {f}, filled={}: {f}\n", .{ std.zig.fmtString(case.text), filled, std.zig.fmtString(shown) });
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqual(std.mem.count(u8, case.shown, "\n") + 1, countRows(card));
+    };
+    // A line of only zero-width characters keeps its row, as an empty line
+    // does.
+    resetCardStyles();
+    for ([_][]const u8{ "ab\n\u{301}\ncd", "ab\n\u{301}   \ncd", "ab\n\u{301} \u{302}   \ncd" }) |text| {
+        const card = try buildUserPromptCard(alloc, text, &.{}, 4);
+        defer alloc.free(card);
+        errdefer std.debug.print("text {f}: {f}\n", .{ std.zig.fmtString(text), std.zig.fmtString(card) });
+        try std.testing.expectEqual(@as(usize, 3), countRows(card));
     }
 }
 

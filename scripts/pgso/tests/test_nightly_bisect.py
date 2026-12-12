@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.pgso import nightly_bisect
+from scripts.pgso import nightly_bisect, stale
 from scripts.pgso.nightly_bisect import BAD, GOOD, SKIP
 from scripts.pgso.model import PgsoError
 
@@ -311,8 +311,17 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual("the commit predates the stale-profile path", verdict(ready=False).reason)
         for changes in ({"setup": "failure"}, {"night": "failure"}, {"mode": "single-scenario", "deps": "failure"}):
             self.assertEqual(SKIP, verdict(**changes).verdict, changes)
+        # A commit older than the current share rule prints the old words.
         self.assertEqual(SKIP, verdict(build="failure", build_status="1", build_log="pgso stale: 2,000 of 15,000 profiled functions no longer match the night's profile").verdict)
         self.assertEqual(SKIP, verdict(mode="single-scenario", deps="success", scenario="failure", scenario_status="1", scenario_log="error: unknown behavior scenario: x").verdict)
+
+    def test_the_share_error_stale_prints_is_skip(self) -> None:
+        # The real error from the stale-profile check, not a copy of its words.
+        drifted = stale.StaleRecords(frozenset(), frozenset(f"f{index}" for index in range(11)), frozenset())
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(PgsoError) as raised:
+            drifted.check_share(100)
+        found = verdict(build="failure", build_status="1", build_log=f"[pgso] command started: profile use\npgso stale: {raised.exception}\n")
+        self.assertEqual((SKIP, "the code drifted past the stale-profile limit"), (found.verdict, found.reason))
 
     def test_a_failed_build_is_bad_and_says_why_even_for_a_network_error(self) -> None:
         # A network error inside the build cannot be told apart from a real

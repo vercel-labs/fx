@@ -7,6 +7,24 @@ const paint_plan = @import("paint_plan.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
+/// How a frame shows the cells fx owns: with their style, or, for a terminal
+/// that asked for no color, with none.
+pub const FramePresentation = enum {
+    styled,
+    neutral,
+};
+
+/// The style a frame of `presentation` shows a cell fx owns with: a neutral
+/// frame shows none of fx's color, emphasis or hyperlinks. The frame and the
+/// screen proof's expected rows both take a cell's style from here, so the
+/// proof compares the shadow with what the frame writes.
+pub fn presentedStyle(presentation: FramePresentation, style: vt_emulator.Style) vt_emulator.Style {
+    return switch (presentation) {
+        .styled => style,
+        .neutral => .{},
+    };
+}
+
 const Allocator = std.mem.Allocator;
 
 pub const FrameCell = struct {
@@ -366,7 +384,7 @@ pub const FrameSurface = struct {
     pub fn neutralizeFxOwnedPresentation(self: *FrameSurface) void {
         for (self.cells) |*cell| {
             if (cell.owner == .preserved_shell) continue;
-            cell.style = .{};
+            cell.style = presentedStyle(.neutral, cell.style);
         }
     }
 

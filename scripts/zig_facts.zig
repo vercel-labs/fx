@@ -20,6 +20,7 @@
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
+//!      "const_strings": [[LINE, PUB, NAME, TEXT], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "fields": [[LINE, IN_TEST, [NAME, ...]], ...],    each @field call
@@ -51,6 +52,14 @@
 //! declaration's own name, an enum value, and a name after a dot are not
 //! references. A quoted name, such as `@"wait"`, is held as Zig reads it, so
 //! it is the same name as `wait`.
+//!
+//! `const_strings` holds each top-level `const` whose value Zig reads as a
+//! string, in source order: the line it starts on, whether it is `pub` (1 or
+//! 0), its name as `decls` holds it, and its text, with escapes and a
+//! multiline string decoded, read through the constants it names as `eql`
+//! reads them. Its type, and any comment between its tokens, do not change
+//! what it holds. A value Zig builds, such as with `++` or a branch, is not
+//! held.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -290,7 +299,12 @@ const Source = struct {
                 .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                     if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
                     // The file's imports were all decoded before any call is read.
-                    break (importPath(source, node) catch return .other) orelse return .other;
+                    const import_path = importPath(source, node) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        // writeFacts gave the file an error for these before any name is read.
+                        error.NotOneString, error.BadEscape => return .other,
+                    };
+                    break import_path orelse return .other;
                 },
                 .string_literal => {
                     if (fields.items.len > 0) return .other;
@@ -354,15 +368,15 @@ fn multilineText(source: *const Source, node: Ast.Node.Index) Allocator.Error![]
 
 /// Declares each `const` or `var` that the destructuring statement `node`
 /// names, in scope up to token `last`, with the element of the value it
-/// takes: the one at its place in a list `.{ a, b }`, in parentheses or
-/// not, that has one element for each, and none otherwise, which reads as
-/// other.
+/// takes: the one at its place in a list `.{ a, b }`, through parentheses
+/// and `comptime`, that has one element for each, and none otherwise, which
+/// reads as other.
 fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenIndex) Allocator.Error!void {
     const tree = &source.tree;
     const destructure = tree.assignDestructure(node);
     const variables = destructure.ast.variables;
     var buffer: [2]Ast.Node.Index = undefined;
-    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, ungrouped(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
+    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, withoutComptime(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
     for (variables, 0..) |variable, index| {
         const decl = tree.fullVarDecl(variable) orelse continue;
         const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
@@ -592,6 +606,8 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             if (tree.nodeTag(type_expr) == .identifier) try field_names.put(gpa, type_expr, {});
         }
     }
+    try out.writeAll("],\"const_strings\":[");
+    try writeConstStrings(out, &source);
     try out.writeAll("],\"uses\":[");
     var uses: usize = 0;
     for (0..node_count) |i| {
@@ -636,6 +652,29 @@ fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIn
         .public = proto.visib_token != null or isExport(tree, proto.extern_export_inline_token),
     };
     return .{ .token = null, .public = false };
+}
+
+/// Writes the items of `const_strings`: each top-level `const` whose value
+/// Zig reads as a string, as the file's comment says.
+fn writeConstStrings(out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var written: usize = 0;
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
+        const value = var_decl.ast.init_node.unwrap() orelse continue;
+        const text = switch (try source.resolve(value)) {
+            .str => |text| text,
+            .import, .other => continue,
+        };
+        if (written > 0) try out.writeByte(',');
+        written += 1;
+        try out.print("[{d},{d},", .{ source.line(tree.firstToken(decl)), @intFromBool(var_decl.visib_token != null) });
+        try writeHex(out, try source.name(var_decl.ast.mut_token + 1));
+        try out.writeByte(',');
+        try writeHex(out, text);
+        try out.writeByte(']');
+    }
 }
 
 fn isExport(tree: *const Ast, token: ?Ast.TokenIndex) bool {

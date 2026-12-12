@@ -3957,19 +3957,25 @@ fn toolboxSubject(
 /// Puts the names of the MCP tool a ready call runs, directly or through a
 /// toolbox run, on that call (`deps.mcp_permission_for_call`), so its tool
 /// hooks match either name and its admission reads the same names. Any other
-/// call, and a toolbox open, stays as it is.
-fn setHookMcpNames(deps: *const AgentRuntimeDeps, arena: Allocator, prepared: *runtime_lifecycle.PreparedToolCall, subject: *?ToolCall, advertised_names: []const []const u8) Allocator.Error!void {
-    const resolve = deps.mcp_permission_for_call orelse return;
+/// call, and a toolbox open, stays as it is. A lookup that fails for another
+/// reason keeps the names fx knows without the catalog
+/// (`tool_mcp_runtime.fallbackPermission`), so the call's hooks still treat
+/// it as an MCP tool. Returns `.cancelled` when the turn was cancelled while
+/// the lookup read a server's list, and the caller runs no more hooks.
+fn setHookMcpNames(deps: *const AgentRuntimeDeps, arena: Allocator, prepared: *runtime_lifecycle.PreparedToolCall, subject: *?ToolCall, advertised_names: []const []const u8) Allocator.Error!enum { named, cancelled } {
+    const resolve = deps.mcp_permission_for_call orelse return .named;
     const target: *ToolCall = if (subject.*) |*carried| carried else switch (prepared.*) {
         .ready => |*ready| ready,
-        else => return,
+        else => return .named,
     };
-    if (target.mcp_permission != null or !types.isMcpToolName(target.name)) return;
-    if (!tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_names, target.name)) return;
+    if (target.mcp_permission != null or !types.isMcpToolName(target.name)) return .named;
+    if (!tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_names, target.name)) return .named;
     target.mcp_permission = resolve(deps.ctx, arena, target.*, advertised_names) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => null,
+        error.Cancelled => return .cancelled,
+        else => try tool_mcp_runtime.fallbackPermission(arena, target.name, target.mcp_tool),
     };
+    return .named;
 }
 
 /// The call a subagent's live authority decides: a toolbox open or search as
@@ -14519,7 +14525,7 @@ fn processQueuedPromptLoop(
         @memset(hook_permissions, .none);
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
-                try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names);
+                if (try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names) == .cancelled) break;
                 const applied = try user_hooks.preToolUse(arena, prepared, subject);
                 hook_permissions[call_index] = applied.permission;
                 if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;

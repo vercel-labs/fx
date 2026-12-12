@@ -118,21 +118,10 @@ pub const FrameCut = struct {
     /// append, in the append's leading move and clear (no document byte, so
     /// none of its rows, but a band clear may have erased rows), inside its
     /// document, in the scroll that moves the view after it, or in the paint.
-    /// Every row the document wrote before the cut is whole, and so is every
-    /// row above `first_row_off_frame` once the paint began.
+    /// Every row the document wrote before the cut is whole.
     phase: enum { before_document_append, document_clear, document_append, after_document_append, paint },
-    /// The first row whose cells differ from the frame's, or one past the
-    /// last row.
-    first_row_off_frame: u16,
-    /// Whether every row of the plan's transcript band holds the cells it
-    /// held before the paint began: the paint changed none of them.
-    band_kept_by_paint: bool,
     /// The rows the terminal scrolled while it took the frame's bytes.
     scrolled_rows: u16,
-    /// Whether the band's top row holds the cells the row `scrolled_rows`
-    /// lower held when the frame began: the frame only moved it up. A row
-    /// with no row to compare with counts as written.
-    top_kept_by_frame: bool,
 };
 
 pub const TerminalMovementSegment = struct {
@@ -1285,11 +1274,9 @@ fn recoverPartialFrame(
         input.surface.alloc,
         input.previous,
         target,
-        input.surface.plan.transcript_band,
         wire_frame,
         cut_write,
         frame_movement_segments.document_append.skip,
-        frame_movement_segments.movement_end,
     ) catch |err| {
         // Only running out of memory, or bytes fx itself got wrong, stop the
         // shadow from following what the terminal took. Without the shadow
@@ -1317,10 +1304,7 @@ fn recoverPartialFrame(
             .after_document_append
         else
             .paint,
-        .first_row_off_frame = shadow_cut.first_row_off_frame,
-        .band_kept_by_paint = shadow_cut.band_kept_by_paint,
         .scrolled_rows = shadow_cut.scrolled_rows,
-        .top_kept_by_frame = shadow_cut.top_kept_by_frame,
     };
     // A cut inside the history append is a partial write like any other:
     // the rows that scrolled are counted from the bytes the terminal took
@@ -1351,16 +1335,6 @@ fn recoverPartialFrame(
         accepted_write.document_append_committed,
         cut,
     );
-}
-
-/// The first row where `shadow` differs from the frame `target`, or one past
-/// the last row.
-fn firstRowOffFrame(shadow: vt_emulator.Grid, target: vt_emulator.Grid) u16 {
-    var row: u16 = 1;
-    while (row <= target.rows) : (row += 1) {
-        if (!vt_emulator.Grid.rowsMatch(shadow, target, row)) return row;
-    }
-    return target.rows + 1;
 }
 
 /// What the terminal got from a cut frame: its first `frame_taken` bytes,
@@ -1411,78 +1385,38 @@ fn cutWrite(
 /// What a cut frame left in the shadow (`FrameCut`).
 const ShadowCut = struct {
     cursor_row: u16,
-    first_row_off_frame: u16,
-    band_kept_by_paint: bool,
     scrolled_rows: u16,
-    top_kept_by_frame: bool,
 };
 
 /// Makes the shadow what the terminal got from a cut frame (`CutWrite`):
-/// the frame's first bytes, fed to a clone at the frame's size, then the
+/// the frame's first bytes, fed to a clone at `target`'s size, then the
 /// recovery bytes of its cleanup. Returns the cursor's row where the frame's
-/// bytes ended, the first row off `target`, the rows the bytes scrolled, and
-/// what they did to the rows of `band`: whether the paint, the bytes from
-/// `paint_start`, changed any of them, and whether the band's top row only
-/// moved up by the scrolled rows. A terminal that took none of the frame
-/// holds what it held, at its old size, so only a cleanup reaches the
-/// shadow.
+/// bytes ended and the rows the bytes scrolled. A terminal that took none of
+/// the frame holds what it held, at its old size, so only a cleanup reaches
+/// the shadow.
 fn shadowAfterCut(
     alloc: Allocator,
     authoritative: *vt_emulator.Grid,
     target: *const vt_emulator.Grid,
-    band: paint_plan.FrameBand,
     wire: []const u8,
     cut_write: CutWrite,
     skip: ?WireSkip,
-    paint_start: usize,
 ) !ShadowCut {
     if (consumeShadowTestFault(.cut_feed)) return error.OutOfMemory;
     if (cut_write.frame_taken == 0) {
         const cut_row = authoritative.cursor_row;
         try authoritative.feed(cut_write.recovery());
-        return .{
-            .cursor_row = cut_row,
-            .first_row_off_frame = firstRowOffFrame(authoritative.*, target.*),
-            .band_kept_by_paint = true,
-            .scrolled_rows = 0,
-            .top_kept_by_frame = true,
-        };
+        return .{ .cursor_row = cut_row, .scrolled_rows = 0 };
     }
     var fed = try cloneAuthoritativeShadow(alloc, authoritative, target.cols, target.rows);
     errdefer fed.deinit();
-    var at_start = try fed.duplicate(alloc);
-    defer at_start.deinit();
     var stats: vt_emulator.FeedStats = .{};
-    const before_paint = @min(paint_start, cut_write.frame_taken);
-    try feedWithSkip(&fed, wire, 0, before_paint, skip, &stats);
-    var unpainted: ?vt_emulator.Grid = null;
-    defer if (unpainted) |*grid| grid.deinit();
-    if (cut_write.frame_taken > before_paint) {
-        unpainted = try fed.duplicate(alloc);
-        try feedWithSkip(&fed, wire, before_paint, cut_write.frame_taken, skip, &stats);
-    }
+    try feedWithSkip(&fed, wire, 0, cut_write.frame_taken, skip, &stats);
     const cut_row = fed.cursor_row;
     try fed.feed(cut_write.recovery());
     authoritative.deinit();
     authoritative.* = fed;
-    return .{
-        .cursor_row = cut_row,
-        .first_row_off_frame = firstRowOffFrame(authoritative.*, target.*),
-        .band_kept_by_paint = if (unpainted) |grid| bandKept(grid, authoritative.*, band) else true,
-        .scrolled_rows = stats.scroll_rows,
-        .top_kept_by_frame = band.isEmpty() or vt_emulator.Grid.rowsMatchAt(at_start, band.top +| stats.scroll_rows, authoritative.*, band.top),
-    };
-}
-
-/// Whether every row of `band` in `after` holds the cells it held in
-/// `before`. An empty band has no row to change.
-fn bandKept(before: vt_emulator.Grid, after: vt_emulator.Grid, band: paint_plan.FrameBand) bool {
-    if (band.isEmpty()) return true;
-    var row = band.top;
-    while (row <= band.bottom) : (row += 1) {
-        if (!vt_emulator.Grid.rowsMatch(before, after, row)) return false;
-    }
-    return true;
+    return .{ .cursor_row = cut_row, .scrolled_rows = stats.scroll_rows };
 }
 
 fn retry_result(

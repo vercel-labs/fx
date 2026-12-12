@@ -1095,10 +1095,7 @@ fn scrollCutForTest(cursor_row: u16, scrolled_rows: u16) render_engine.terminal_
     return .{
         .cursor_row = cursor_row,
         .phase = .after_document_append,
-        .first_row_off_frame = 1,
-        .band_kept_by_paint = true,
         .scrolled_rows = scrolled_rows,
-        .top_kept_by_frame = true,
     };
 }
 
