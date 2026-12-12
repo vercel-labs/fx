@@ -16726,7 +16726,7 @@ test.skipIf(!tmuxAvailable())(
       active = second.session;
       const pane = await active.waitForText("QUESTION_RESUMED_6120", TIMEOUT);
       expect(pane).toContain("● Couldn't ask you · fx stopped");
-      expect(pane.split("\n").map((line) => line.trim())).not.toContain("● Failed");
+      expect(pane).not.toContain("● Failed");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
