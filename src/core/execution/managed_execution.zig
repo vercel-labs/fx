@@ -33,6 +33,10 @@ else
 const captured_wait_poll_ms: i64 = 10;
 /// Tests set a long poll, so a run that misses its wake-up shows as slow.
 var test_captured_wait_poll_ms: ?i64 = null;
+/// How many captured waits ran a whole poll out in tests, so a test can tell
+/// a wait that the worker woke from one that only its poll ended, without
+/// reading a clock (`RULES.md` R7.3).
+var test_wait_poll_timeouts = std.atomic.Value(usize).init(0);
 /// Tests set a long termination grace, so a stop that grants it where it
 /// should kill at once shows as slow.
 var test_termination_grace_ms: ?i64 = null;
@@ -919,7 +923,10 @@ const Entry = struct {
         } }) catch |err| switch (err) {
             // Canceled is ignored, as io_mod.sleep ignored it before. Every
             // caller's loop re-runs its checks, so both errors fall through.
-            error.Timeout, error.Canceled => {},
+            error.Timeout => if (builtin.is_test) {
+                _ = test_wait_poll_timeouts.fetchAdd(1, .monotonic);
+            },
+            error.Canceled => {},
         };
     }
 
@@ -2723,12 +2730,21 @@ test "captured managed execution yields one handle and delivers ordered output o
 test "process-exit termination joins a command a cancelled foreground wait is already joining" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     // A cooperative stop grants the whole grace to a command that ignores
-    // TERM, and process exit kills it at once, so a termination that ends
-    // within half of the grace killed it, on a runner of any speed, where a
-    // bound of 500 ms under the built-in 800 ms was not (FXC-4033).
+    // TERM, and process exit kills it at once. The grace is long, so on a
+    // runner of any speed it runs out only when process exit grants it
+    // (FXC-4033).
     const grace_ms: i64 = 60_000;
     test_termination_grace_ms = grace_ms;
     defer test_termination_grace_ms = null;
@@ -2789,10 +2805,18 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     cancel.store(true, .seq_cst);
     io_mod.sleep(100 * std.time.ns_per_ms);
 
-    const started_ms = io_mod.milliTimestamp();
     runtime.terminateForProcessExit();
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expect(elapsed_ms < grace_ms / 2);
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    // Process exit asked for the kill: it escalated the cancel's stop, or
+    // the cancel had not stopped the command yet and the first stop was the
+    // kill. A stop whose grace ran out was not killed by it (FXC-4041).
+    try std.testing.expect(std.mem.find(u8, trace, "command force-killed reason=force_cancel") != null or
+        std.mem.find(u8, trace, "command termination requested source=cancelled force=true") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "termination_grace_expired") == null);
 }
 
 test "captured stop returns lost when its worker cannot settle" {
@@ -2879,26 +2903,33 @@ test "captured stop returns lost when its worker cannot settle" {
             stopped.deinit(std.testing.allocator);
         }
     };
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     const stop_thread = try std.Thread.spawn(
         .{},
         StopTask.run,
         .{ &runtime, &stop_finished, &stop_lost, &stop_failed },
     );
-    // The stop returns after its own settle timeout,
-    // `captured_stop_settle_timeout_ms`, and one that waits for the worker
-    // returns only after the release below. A wait this long tells them
-    // apart on a runner of any speed, where 250 ms was not (FXC-4033).
+    // A stop that waits for the worker returns only after the release
+    // below, so this wait only guards against a hang (FXC-4033).
     const stop_wait_ms: i64 = 30_000;
     const settled_before_release = if (stop_finished.waitTimeout(io_mod.getIo(), .{ .duration = .{
         .raw = .fromMilliseconds(stop_wait_ms),
         .clock = .awake,
     } })) |_| true else |_| false;
+    const stop_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;
     blocking.release.set(io_mod.getIo());
     stop_thread.join();
 
     try std.testing.expect(settled_before_release);
     try std.testing.expect(stop_lost.load(.seq_cst));
     try std.testing.expect(!stop_failed.load(.seq_cst));
+    // Each poll that runs out lasts a poll at least, so a stop that gives up
+    // at its settle deadline runs out at most this many, one more for the
+    // milliseconds the deadline check rounds off, on a runner of any speed.
+    // A stop that waited longer runs out more (FXC-4041).
+    const max_stop_poll_timeouts: usize = @intCast(@divTrunc(captured_stop_settle_timeout_ms, captured_wait_poll_ms) + 1);
+    errdefer std.debug.print("the stop ran out {d} polls\n", .{stop_poll_timeouts});
+    try std.testing.expect(stop_poll_timeouts <= max_stop_poll_timeouts);
 }
 
 test "generated captured execution identities do not depend on provider call ids" {
@@ -3428,9 +3459,10 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
     try std.testing.expect(std.mem.find(u8, trace, "sleep 30") == null);
 }
 
-/// The poll the wake-up tests set. A wait that misses its wake-up waits the
-/// poll out, so one that ends within half of it was woken, on a runner of
-/// any speed, where a bound of one second was not (FXC-3859).
+/// The poll the wake-up tests set, longer than any of their commands run, so
+/// a wait that the worker woke runs no poll out, and one that missed its
+/// wake-up runs one out (`test_wait_poll_timeouts`), on a runner of any speed
+/// (FXC-3859, FXC-4041).
 const wake_test_poll_ms: i64 = 60_000;
 /// How long a test waits for a command's first output. It only guards
 /// against a hang: a loaded runner can take seconds to start a shell.
@@ -3455,11 +3487,10 @@ test "captured run returns when its command ends without waiting out the poll" {
         .yield_time_ms = 2 * wake_test_poll_ms,
     };
     input.authority = testAuthority(input);
-    const started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
+    try std.testing.expectEqual(timeouts_before, test_wait_poll_timeouts.load(.monotonic));
     switch (started.snapshot.state) {
         .completed => |status| try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, status),
         else => return error.TestUnexpectedResult,
@@ -3491,11 +3522,10 @@ test "captured wait returns when its command ends without waiting out the poll" 
     try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    const wait_started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var completed = try runtime.wait(alloc, input.execution_id, 2 * wake_test_poll_ms, null);
     defer completed.deinit(alloc);
-    const elapsed_ms = io_mod.milliTimestamp() - wait_started_ms;
-    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
+    try std.testing.expectEqual(timeouts_before, test_wait_poll_timeouts.load(.monotonic));
     switch (completed.snapshot.state) {
         .completed => |status| try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, status),
         else => return error.TestUnexpectedResult,
@@ -3549,11 +3579,10 @@ test "captured stop returns when the command settles without waiting out the pol
         .clock = .awake,
     } });
 
-    const stop_started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var stopped = try runtime.stop(alloc, input.execution_id, false);
     defer stopped.deinit(alloc);
-    const elapsed_ms = io_mod.milliTimestamp() - stop_started_ms;
-    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
+    try std.testing.expectEqual(timeouts_before, test_wait_poll_timeouts.load(.monotonic));
     switch (stopped.snapshot.state) {
         .stopped => {},
         else => return error.TestUnexpectedResult,

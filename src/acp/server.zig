@@ -368,6 +368,8 @@ const ActivePrompt = struct {
     mode: []const u8,
     permission_mode: types.PermissionMode,
     accepts_steering: bool = true,
+    /// The fx command the prompt runs instead of a turn, if any.
+    command: ?prompt_handler.PromptCommand = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -587,6 +589,9 @@ pub const ServerState = struct {
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
+        // The cancel marker the last session's end stopped ends before the host does, so a libfx host that
+        // destroys its engine keeps none.
+        session_adapter.stopCancelMarker();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1251,7 +1256,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host = subagent_tool_host.Runtime.create(
         state.alloc,
         children,
-        .{ .context = state, .resolve_fn = resolveSubagentAuthority },
+        .{ .context = state, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = subagentParentPermissionMode },
         .{ .context = state, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
@@ -1377,6 +1382,26 @@ pub fn takeReportCall(state: *ServerState) ?ReportCall {
     defer state.report_mutex.unlock(io_mod.getIo());
     if (state.report_calls.items.len == 0) return null;
     return state.report_calls.orderedRemove(0);
+}
+
+/// The permission mode session `session_id` runs in now, as its client last
+/// chose it. Its turn reads it at each tool step, and its subagents follow
+/// it, so a change during a turn applies at the next tool step
+/// (`tests/tla/acp/AcpPermissionModes.tla` ToolStepEnforcesMode). Null when
+/// `session_id` is not the active session.
+pub fn livePermissionMode(state: *ServerState, session_id: []const u8) ?types.PermissionMode {
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    const active = if (state.active_session) |*value| value else return null;
+    if (!std.mem.eql(u8, active.session_id, session_id)) return null;
+    return active.permission_mode;
+}
+
+/// The mode the subagents of root `root_id` follow at each tool call: the
+/// session's live mode (`livePermissionMode`).
+fn subagentParentPermissionMode(raw: ?*anyopaque, _: Allocator, root_id: []const u8) ?types.PermissionMode {
+    const state: *ServerState = @ptrCast(@alignCast(raw.?));
+    return livePermissionMode(state, root_id);
 }
 
 fn resolveSubagentAuthority(
@@ -2159,7 +2184,9 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         return handleSteeringPrompt(state, alloc, msg);
     }
 
-    if (method.waitsForActivePrompt() and state.active_prompt != null) {
+    if (method.waitsForActivePrompt() and state.active_prompt != null and
+        !(method == .session_set_config_option and isModeConfigChange(alloc, msg.params_raw)))
+    {
         return writePromptInProgress(state, alloc, msg.id);
     }
 
@@ -2443,6 +2470,28 @@ pub fn takeSteering(
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
     return active.steering.takeAll(state.alloc, result_alloc, close_if_empty);
+}
+
+/// Whether `params` of a `session/set_config_option` name the `mode` option.
+/// Such a change is answered while a turn runs, as `session/set_mode` is, and
+/// the turn takes the new mode at its next tool step.
+fn isModeConfigChange(alloc: Allocator, params: ?[]const u8) bool {
+    const raw = params orelse return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const config_id = parsed.value.object.get("configId") orelse return false;
+    return config_id == .string and std.mem.eql(u8, config_id.string, "mode");
+}
+
+test "isModeConfigChange finds only the mode option" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(isModeConfigChange(alloc, "{\"sessionId\":\"s\",\"configId\":\"mode\",\"value\":\"ask\"}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{\"configId\":\"model\",\"value\":\"mode\"}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{\"configId\":7}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "[\"mode\"]"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{"));
+    try std.testing.expect(!isModeConfigChange(alloc, null));
 }
 
 fn writePromptInProgress(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
@@ -3208,7 +3257,9 @@ fn startPromptWithInputId(
         else => return err,
     };
     const session = if (state.active_session) |*active| active else unreachable;
-    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -3218,6 +3269,7 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
+        .command = command,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -3328,7 +3380,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         active.v2_input_id,
-        !active.accepts_steering,
+        if (active.command) |command| .{ .command = command } else .turn,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,
@@ -5551,8 +5603,12 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     // catalog a setup reply did not wait for first. A provider switch loads
     // the catalog it switches to. EOF or a cancel of the request during the
     // wait answers it as cancelled, and nothing changes. A client without
-    // `config_option_update` got the catalog with its setup reply.
-    if (state.client_config_option_updates and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
+    // `config_option_update` got the catalog with its setup reply. Only a
+    // mode change comes while a turn runs (`isModeConfigChange`), when the
+    // catalog must not change (`mayRefreshCatalog`), so it loads nothing,
+    // and its reply lists the catalog fx has.
+    const during_turn = state.active_prompt != null;
+    if (state.client_config_option_updates and !during_turn and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -5871,7 +5927,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
-    try refreshModelCatalogForOptions(state);
+    if (!during_turn) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
     try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));

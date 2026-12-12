@@ -106,6 +106,10 @@ test "pasted image slash removes only a prefix before a captured path" {
     try std.testing.expectEqualStrings("/image missing.png", stage.replacement.items);
 }
 
+/// Decoded text, such as a terminal paste event's, that lands while a
+/// bracketed paste is still arriving: the person's paste keeps every byte.
+pub const paste_arriving_notice = "clipboard paste not added while another paste was arriving; paste again";
+
 /// The notice for a paste whose owner takes no text, such as a decision
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
 /// share it.
@@ -296,6 +300,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return;
             }
 
+            if (app.input_runtime.paste.active()) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
             openPasteCapture(app, capture);
             // A failed copy is traced once, by the reset, with every byte
             // of `text`.
@@ -316,6 +321,23 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .{ @tagName(capture.owner), app.input_runtime.paste.byteCount() },
             );
             try finishPaste(app, agent, max_input_len);
+        }
+
+        /// Drops decoded text that lands while a bracketed paste is still
+        /// arriving, and says so. Opening a capture for it would reset that
+        /// paste: the bytes it already took would be lost, and the rest would
+        /// arrive as keys, so a carriage return in it would submit.
+        fn dropDecodedPasteWhilePasteArrives(app: *App, owner: paste_framing.Owner, byte_count: usize) !void {
+            debug_trace.logf(
+                "input",
+                "decoded paste dropped owner={s} bytes={d} open_paste_owner={s} reason=paste_arriving",
+                .{ @tagName(owner), byte_count, @tagName(app.input_runtime.paste.owner) },
+            );
+            try app.writeDomainNotice(.{
+                .topic = "input",
+                .tone = .neutral,
+                .body = paste_arriving_notice,
+            }, true);
         }
 
         pub fn handleActivePasteByte(app: *App, byte: u8) !void {
@@ -758,13 +780,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no
         /// clipboard image.
         pub fn insertClipboardText(app: *App, agent: *AppAgent, text: []const u8, max_input_len: usize) !void {
-            // Cannot happen from key input: routeActivePasteByte hands every byte to
-            // an open paste before handleByte runs, so Ctrl+V never arrives while one
-            // is open. Kept so a future caller cannot reset a live capture.
-            if (app.input_runtime.paste.owner != .none) {
-                debug_trace.logf("input", "clipboard text dropped bytes={d} reason=paste_in_progress", .{text.len});
-                return;
-            }
             try pasteDecodedText(app, agent, composerTarget(app, agent, max_input_len), text, max_input_len);
         }
 

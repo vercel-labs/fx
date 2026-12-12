@@ -199,6 +199,13 @@ pub const Value = union(enum) {
 /// One key and its value, as sent to a hook.
 pub const Field = struct { key: []const u8, value: Value };
 
+/// A host's answer to whether a name is the alias of a listed tool. `ctx` is
+/// borrowed for one run.
+pub const ListedAlias = struct {
+    ctx: *const anyopaque,
+    listed: *const fn (ctx: *const anyopaque, name: []const u8) bool,
+};
+
 /// One event, ready to match hooks against.
 pub const Event = struct {
     name: EventName,
@@ -208,13 +215,21 @@ pub const Event = struct {
     /// A second name matchers test, such as an MCP tool's permission name
     /// beside its alias; null when the event has one name.
     alt_match_value: ?[]const u8 = null,
-    /// Whether a name a hook spells out in a list of names, such as `A|B`, is
-    /// one an older fx gave the tool whose permission name is the second
-    /// argument (`alt_match_value`, or `match_value` when that is null): an MCP
-    /// alias cut at 64 bytes or numbered. A hook that matches only that way
-    /// runs and can deny or ask, but its allow never stands. Null when the
-    /// event's tool never had such a name.
+    /// Whether a name a hook spells out whole, such as one of `A|B`, is one an
+    /// older fx gave the tool whose permission name is the second argument
+    /// (`alt_match_value`, or `match_value` when that is null): an MCP alias
+    /// cut at 64 bytes or numbered. A hook that matches only that way runs
+    /// every action but an allow: it can deny or ask, change the input or the
+    /// output, or add context, but its allow counts as no decision. When
+    /// `listed_alias` says a listed tool has the name as its alias, the hook is
+    /// that tool's, so for this tool only its deny, ask, or stop counts, and it
+    /// runs only on an event that can deny or ask. Null when the event's tool
+    /// never had such a name.
     older_name: ?*const fn (name: []const u8, permission_name: []const u8) bool = null,
+    /// Whether a name is the alias of a listed tool, asked only for a name
+    /// that `older_name` fits. Null when the host can't tell, and then no name
+    /// counts as a listed tool's.
+    listed_alias: ?ListedAlias = null,
     /// Whether an allow from a hook stands, for an MCP tool: given whether
     /// the hook matched `match_value` (the alias), whether it matched the
     /// permission name (`alt_match_value`, or `match_value` when that is
