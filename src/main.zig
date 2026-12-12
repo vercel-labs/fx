@@ -4749,6 +4749,7 @@ const App = struct {
         if (comptime host_profile.tools) {
             try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
+            try ProfileAppRuntime.noticeProfileWarnings(self, agent);
         }
     }
 

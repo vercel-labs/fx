@@ -18,6 +18,7 @@ const hooks_host = @import("../hooks_host/hooks_host.zig");
 const folder_trust = hooks_host.folder_trust;
 const config_runtime = @import("../config/config_runtime.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
+const control_names = @import("../tooling/control_names.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -312,6 +313,25 @@ fn hookRow(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, index: u
     };
 }
 
+/// Appends a problem for each name a hook's matcher spells out that fx no
+/// longer uses (`control_names.retired`): no tool event carries it, so the
+/// hook never runs for it. `copy` copies the file path into `arena`, for a
+/// result that outlives `loaded`.
+fn appendMatcherProblems(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, problems: *std.ArrayList(output_contracts.HookProblem), copy: bool) !void {
+    for (loaded.hooks, 0..) |hook, index| {
+        for (hook.matcher.spelledNames()) |name| {
+            if (!control_names.isRetired(name)) continue;
+            var message: std.Io.Writer.Allocating = .init(arena);
+            control_names.writeHookMatcherWarning(&message.writer, hook.id, name) catch return error.OutOfMemory;
+            try problems.append(arena, .{
+                .file = if (copy) try arena.dupe(u8, loaded.sources[index]) else loaded.sources[index],
+                .where = "",
+                .message = message.written(),
+            });
+        }
+    }
+}
+
 /// What `fx status` and `fx doctor` say about this workspace's hooks: the same load `fx hook list`
 /// makes, counted by the same status. The problem strings are allocated with `arena`.
 pub fn loadSummary(
@@ -337,15 +357,16 @@ pub fn loadSummary(
         .changed => summary.changed += 1,
         .disabled => summary.disabled += 1,
     };
-    const problems = try arena.alloc(output_contracts.HookProblem, loaded.problems.len);
-    for (problems, loaded.problems) |*problem, source| {
-        problem.* = .{
+    var problems: std.ArrayList(output_contracts.HookProblem) = .empty;
+    for (loaded.problems) |source| {
+        try problems.append(arena, .{
             .file = try arena.dupe(u8, source.path),
             .where = try arena.dupe(u8, source.where),
             .message = try arena.dupe(u8, source.message),
-        };
+        });
     }
-    summary.problems = problems;
+    try appendMatcherProblems(arena, &loaded, &problems, true);
+    summary.problems = problems.items;
     return summary;
 }
 
@@ -379,10 +400,11 @@ fn hookListSnapshot(
 ) !output_contracts.HookListSnapshot {
     const rows = try arena.alloc(output_contracts.HookRow, loaded.hooks.len);
     for (rows, 0..) |*row, index| row.* = try hookRow(arena, loaded, index);
-    const problems = try arena.alloc(output_contracts.HookProblem, loaded.problems.len);
-    for (problems, loaded.problems) |*problem, source| {
-        problem.* = .{ .file = source.path, .where = source.where, .message = source.message };
+    var problems: std.ArrayList(output_contracts.HookProblem) = .empty;
+    for (loaded.problems) |source| {
+        try problems.append(arena, .{ .file = source.path, .where = source.where, .message = source.message });
     }
+    try appendMatcherProblems(arena, loaded, &problems, false);
     const checked = try arena.alloc([]const u8, 2);
     checked[0] = try profile_paths.rootPath(arena, home, &.{"hooks.json"});
     checked[1] = try std.Io.Dir.path.join(arena, &.{ workspace_root, ".fx/hooks.json" });
@@ -391,7 +413,7 @@ fn hookListSnapshot(
         .workspace = workspace_root,
         .trust_refused = loaded.trust_refused,
         .hooks = rows,
-        .problems = problems,
+        .problems = problems.items,
         .checked_files = checked,
     };
 }

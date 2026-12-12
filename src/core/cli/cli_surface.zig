@@ -7065,6 +7065,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
             .skill_root_policy = cfg.skill_root_policy,
             .summarize_hooks = deps.summarize_hooks,
             .areas = opts.areas,
+            .tools = cfg.tool_set.registry,
         },
     );
     defer snapshot.deinit(alloc);
