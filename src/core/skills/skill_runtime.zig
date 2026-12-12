@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const experiments = @import("../config/experiments.zig");
 const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -2861,7 +2862,9 @@ pub const Runtime = struct {
         };
         if (!task.done.load(.acquire)) return .none;
         if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
             future.await(io_mod.getIo());
+            finished_wait.end();
             task.future = null;
         }
         // The task stays until its result is taken, so an adoption that fails

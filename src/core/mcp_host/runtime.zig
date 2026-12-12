@@ -22,6 +22,7 @@ const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_opener = @import("../hosts/url_opener.zig");
@@ -123,6 +124,7 @@ const retire_poll_ms: u32 = 5;
 
 /// Waits until every retired runtime's servers are gone, its store cleanups have ended, and its host is freed.
 pub fn waitRetired() void {
+    if (retired_unfreed.load(.acquire) != 0) input_loop_guard.noteBlockingWork(.mcp_retired_wait);
     while (retired_unfreed.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
@@ -979,7 +981,7 @@ pub const Runtime = struct {
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
         /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
-        /// server had or tried before it. The store may still hold it, and a refresh takes it as no
+        /// server had or tried before it, or the one an earlier such sign-in replaced. The store may still hold it, and a refresh takes it as no
         /// newer login; once it is gone, another fx logged out of it, and the refresh signs out
         /// (`tests/tla/mcp_host/SharedLogins.tla` `seen`, LogoutStays).
         replaced: ?[32]u8 = null,
@@ -1238,6 +1240,7 @@ pub const Runtime = struct {
     pub fn statuses(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
+        if (!r.credentials_restored.isSet()) input_loop_guard.noteBlockingWork(.mcp_credentials_restored);
         r.credentials_restored.waitUncancelable(r.io);
         return r.statusesNow(alloc);
     }
@@ -1454,6 +1457,7 @@ pub const Runtime = struct {
             req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
             return;
         };
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
         const io = r.io;
@@ -3663,7 +3667,9 @@ pub const Runtime = struct {
     /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
     /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
     fn saveSignedIn(r: *Runtime, i: usize) !void {
-        const before = r.flags[i].tried;
+        // After a sign-in whose save failed, `tried` is empty: a second such sign-in keeps the
+        // login the first replaced (`tests/tla/mcp_host/SharedLogins.tla` `seen`).
+        const before = r.flags[i].tried orelse r.flags[i].replaced;
         r.setLoginFlags(i, .{ .signed_in = true });
         try r.saveCredential(i);
         if (r.flags[i].not_saved) r.flags[i].replaced = before;
