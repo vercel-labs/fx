@@ -1351,11 +1351,20 @@ pub fn Runtime(comptime App: type) type {
             try resetSessionWithBackgroundPolicy(app, agent, .stop_forget);
         }
 
+        /// Resuming or replacing a session is a choice of conversation: a key
+        /// save started before it only stores its key, so it never moves the
+        /// new conversation to another provider, even one on the same
+        /// provider and credential (`vercel-labs/fx/100`).
+        fn noteConversationChoice(app: *App) void {
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
+        }
+
         fn resetSessionWithBackgroundPolicy(
             app: *App,
             agent: *AppAgent,
             background_policy: BackgroundSessionPolicy,
         ) !void {
+            noteConversationChoice(app);
             // A busy agent's switch waits for its turn, blocked in `prepareLiveSessionTransition` or deferred, and
             // its subagents wait with it.
             _ = takeSwitchHolds(app, agent);
@@ -3636,6 +3645,7 @@ pub fn Runtime(comptime App: type) type {
         /// `resume_model` is the model a session that saved none runs with
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
+            noteConversationChoice(app);
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
