@@ -3073,8 +3073,8 @@ pub fn Runtime(comptime App: type) type {
         fn resumeHandoffPending(app: *const App) bool {
             if (comptime !@hasField(App, "shell")) return false;
             const Shell = @TypeOf(app.shell);
-            if (comptime @hasField(Shell, "installed_flow_unwritten")) {
-                if (app.shell.installed_flow_unwritten) return true;
+            if (comptime @hasField(Shell, "flow_unwritten")) {
+                if (app.shell.flow_unwritten) return true;
             }
             if (comptime @hasDecl(Shell, "transcriptCommitDiagnostic")) {
                 if (app.shell.transcriptCommitDiagnostic().state == .recovering) return true;
@@ -17515,7 +17515,7 @@ test "eb03: restore result is held while recovering and applied on first poll af
     try std.testing.expectEqual(notices_before, app.notices.items.len);
 
     // The first frame's commit ends the unwritten state; next poll applies it at once.
-    app.shell.installed_flow_unwritten = false;
+    app.shell.flow_unwritten = false;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(!app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("held until handoff", app.input_runtime.edit_state.input.items);
