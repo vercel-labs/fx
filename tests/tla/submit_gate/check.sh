@@ -22,7 +22,10 @@
 # at a time, so a subagent's worker begins its queued prompt during an earlier
 # subagent's join. A session switch mutant waits for the agent's turn to end
 # without holding its subagents, so a subagent's worker begins its queued
-# prompt during that wait. current-foreign-credential.cfg shows fx before the change
+# prompt during that wait, and a second never lets them go when the switch is
+# cancelled, which breaks both NoHoldOutsideStop and, under FairSpec, the
+# promise that a held prompt still starts (HeldPromptStarts).
+# design-held-starts.cfg checks that promise under FairSpec. current-foreign-credential.cfg shows fx before the change
 # queuing a prompt with the credential another agent's check chose while it
 # was hidden. Three mutants send a prompt with such a credential: one never
 # clears a passed check, one clears it only in a hidden tick and not at the
@@ -48,6 +51,7 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 
 tlc_verdicts "$@" <<CHECKS
 SubmitGate design -
+SubmitGate design-held-starts -
 SubmitGate current-local LocalCommandRuns
 SubmitGate current-pending OnePending
 SubmitGate mutant-gate-skips-queued LocalCommandRuns
@@ -68,6 +72,8 @@ SubmitGate mutant-join-before-stop NoSilentDrop
 SubmitGate mutant-cancel-then-stop NoSilentDrop
 SubmitGate mutant-join-before-stop-all NoSilentDrop
 SubmitGate mutant-switch-waits-before-hold NoSilentDrop
+SubmitGate mutant-switch-never-releases NoHoldOutsideStop
+SubmitGate mutant-switch-never-releases-starts temporal
 SubmitGate current-foreign-credential NoForeignCredential
 SubmitGate mutant-no-clear NoForeignCredential
 SubmitGate mutant-clear-after-hook-return NoForeignCredential
