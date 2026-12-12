@@ -1126,7 +1126,7 @@ test "a request that is not sent in full did not run: not_sent, never a second r
     const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
     try testing.expect(std.meta.activeTag(outcome) == .not_sent);
     // Its detail, which the run's note and the model read, is in words.
-    try expectNoErrorName(outcome.not_sent);
+    try error_words.expectNoErrorName(outcome.not_sent);
 }
 
 test "a stop before the request is sent exits 143 and sends nothing (V10)" {
@@ -1842,13 +1842,4 @@ test "every field a command line or a wait answer gives stays readable after its
     try testing.expectEqualStrings("cmd_2", exited.exited.id);
     try testing.expectEqual(@as(i64, 3), exited.exited.code);
     try testing.expectEqual(@as(?i64, 4), code);
-}
-
-/// Fails when `text` names an error the way Zig does, as in `ConnectionRefused`.
-fn expectNoErrorName(text: []const u8) !void {
-    for (text, 0..) |byte, index| {
-        if (index == 0 or !std.ascii.isUpper(byte) or !std.ascii.isLower(text[index - 1])) continue;
-        std.debug.print("an error name in: {s}\n", .{text});
-        return error.TestUnexpectedResult;
-    }
 }

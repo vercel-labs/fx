@@ -300,7 +300,7 @@ pub const Policy = struct {
         defer self.provider.mutex.unlock(io);
         if (self.provider.state != .not_prepared) return;
         var home_dir = io_mod.openDirAbsoluteNoFollow(self.fx_home, .{ .iterate = true }) catch |err| {
-            return notReady(self.provider, "could not open {s}: {f}", .{ self.fx_home, error_words.of(err) });
+            return notReady(self.provider, "could not open {s}: {f}", .{ self.fx_home, noFollowWords(self.fx_home, err) });
         };
         defer home_dir.close(io);
         var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
@@ -413,7 +413,7 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, error_words.of(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, noFollowWords(fx_home, err) });
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
@@ -527,8 +527,30 @@ fn workspaceRefusal(arena: Allocator, refusal: ?*Refusal, workspace_root: []cons
 fn stateRefusal(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const path = try std.Io.Dir.path.join(arena, &.{ state_root, key });
-    setRefusal(refusal, .{ .path = path, .detail = try error_words.text(arena, err) });
+    setRefusal(refusal, .{ .path = path, .detail = try arena.print("{f}", .{noFollowWords(state_root, err)}) });
     return error.SandboxStateUnavailable;
+}
+
+/// A failed open of `path`, which fx opens without following links, in
+/// words. Such an open of a link fails as `NotDir` on Linux and as
+/// `SymLinkLoop` on macOS, so for a link the words say it is one.
+fn noFollowWords(path: []const u8, err: anyerror) NoFollowWords {
+    return .{ .err = err, .link = (err == error.NotDir or err == error.SymLinkLoop) and isLink(path) };
+}
+
+const NoFollowWords = struct {
+    err: anyerror,
+    link: bool,
+
+    pub fn format(self: NoFollowWords, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.link) return writer.writeAll("it is a link, which fx does not follow");
+        return writer.print("{f}", .{error_words.of(self.err)});
+    }
+};
+
+fn isLink(path: []const u8) bool {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
 }
 
 fn setRefusal(refusal: ?*Refusal, value: Refusal) void {
@@ -1159,7 +1181,7 @@ test "a built-in run whose keyed state folder cannot be created refuses with E17
         policy.place(arena, repo, "zig build test", .remote, &refusal),
     );
     try testing.expectEqualStrings(blocker, refusal.path);
-    try expectWords(refusal.detail);
+    try error_words.expectNoErrorName(refusal.detail);
 }
 
 test "an isolated run on the built-in runner needs remote setup too, and a third-party provider never does" {
@@ -1327,16 +1349,6 @@ test "the policy keeps no copy of VERCEL_TOKEN: a check reads it, and no block t
     try scan.expectWiped();
 }
 
-/// Fails when `text` names an error the way Zig does, as in `NotDir`, rather
-/// than in words.
-fn expectWords(text: []const u8) !void {
-    for (text, 0..) |byte, index| {
-        if (index == 0 or !std.ascii.isUpper(byte) or !std.ascii.isLower(text[index - 1])) continue;
-        std.debug.print("an error name in: {s}\n", .{text});
-        return error.TestUnexpectedResult;
-    }
-}
-
 test "a sandbox config fx can't read says why in words, not by its error's name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1390,6 +1402,26 @@ test "an fx home that is not a folder says why in words, when the config loads a
 
     const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
     defer policy.destroy();
+    try testing.expectEqualStrings(expected, policy.message());
+}
+
+test "an fx home that turns into a link after the policy loads says so in words" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    try tmp.dir.createDirPath(testing.io, "elsewhere");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ root, "fxhome" });
+    defer alloc.free(fx_home);
+    // No fx home when the policy loads; by setup, a link to a folder stands
+    // where it belongs, and fx does not follow it.
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    try tmp.dir.symLink(testing.io, "elsewhere", "fxhome", .{ .is_directory = true });
+    try policy.provisionBuiltin();
+    const expected = try alloc.print("could not open {s}: it is a link, which fx does not follow", .{fx_home});
+    defer alloc.free(expected);
     try testing.expectEqualStrings(expected, policy.message());
 }
 

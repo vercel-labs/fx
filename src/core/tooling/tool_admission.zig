@@ -11952,13 +11952,13 @@ test "every placement error gives a refusal text that names its reason" {
         .{ .err = error.RemoteRunnerUnavailable, .must_contain = "remote runners are not available in this host." },
         .{
             .err = error.SandboxWorkspaceUnresolved,
-            .refusal = .{ .path = "/Users/example/work", .detail = "FileNotFound" },
-            .must_contain = "the workspace folder /Users/example/work could not be resolved: FileNotFound",
+            .refusal = .{ .path = "/Users/example/work", .detail = "the file was not found" },
+            .must_contain = "the workspace folder /Users/example/work could not be resolved: the file was not found",
         },
         .{
             .err = error.SandboxStateUnavailable,
-            .refusal = .{ .path = "/Users/example/.fx/sandbox/state/0123456789abcdef", .detail = "NotDir" },
-            .must_contain = "the sandbox state folder /Users/example/.fx/sandbox/state/0123456789abcdef could not be created: NotDir",
+            .refusal = .{ .path = "/Users/example/.fx/sandbox/state/0123456789abcdef", .detail = "a part of the path is not a folder" },
+            .must_contain = "the sandbox state folder /Users/example/.fx/sandbox/state/0123456789abcdef could not be created: a part of the path is not a folder",
         },
     };
     inline for (cases) |case| {
@@ -11966,8 +11966,8 @@ test "every placement error gives a refusal text that names its reason" {
         try std.testing.expect(text.len > 0);
         try std.testing.expect(std.mem.find(u8, text, case.must_contain) != null);
     }
-    const e16 = (try placeErrorText(arena, unavailable, error.SandboxWorkspaceUnresolved, .{ .path = "/Users/example/work", .detail = "FileNotFound" }, false)).model;
-    try std.testing.expectEqualStrings("fx did not run this command: the workspace folder /Users/example/work could not be resolved: FileNotFound", e16);
+    const e16 = (try placeErrorText(arena, unavailable, error.SandboxWorkspaceUnresolved, .{ .path = "/Users/example/work", .detail = "the file was not found" }, false)).model;
+    try std.testing.expectEqualStrings("fx did not run this command: the workspace folder /Users/example/work could not be resolved: the file was not found", e16);
     const e18 = (try placeErrorText(arena, unavailable, error.SandboxRunnerNotPrepared, .{}, false)).model;
     try std.testing.expectEqualStrings(
         "fx did not run this command: remote setup did not prepare the built-in runner for this run. Run it again.",
@@ -12053,7 +12053,7 @@ test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
         arena,
         policy,
         error.SandboxWorkspaceUnresolved,
-        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"ws", .detail = "FileNotFound" },
+        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"ws", .detail = "the file was not found" },
         false,
     )).model;
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
@@ -12061,7 +12061,7 @@ test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
     try std.testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: the file was not found",
         text,
     );
 }
@@ -12080,7 +12080,7 @@ test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
         arena,
         policy,
         error.SandboxStateUnavailable,
-        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"state", .detail = "NotDir" },
+        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"state", .detail = "a part of the path is not a folder" },
         false,
     )).model;
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
@@ -12088,7 +12088,7 @@ test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
     try std.testing.expectEqualStrings(
-        "fx did not run this command: the sandbox state folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;state could not be created: NotDir",
+        "fx did not run this command: the sandbox state folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;state could not be created: a part of the path is not a folder",
         text,
     );
 }
@@ -12186,10 +12186,10 @@ test "FXC-2113: SandboxWorkspaceUnresolved refusal keeps the plain folder for di
 
     const texts = (try shellRunRefusalTexts(arena, policy, "/Users/example/bad\x1b[31m\x07\n\"ws", "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: the file was not found",
         texts.model,
     );
-    try expectPlainDisplay(texts, "the workspace folder /Users/example/bad\x1b[31m\x07\n\"ws could not be resolved: FileNotFound");
+    try expectPlainDisplay(texts, "the workspace folder /Users/example/bad\x1b[31m\x07\n\"ws could not be resolved: the file was not found");
 }
 
 test "FXC-2113: SandboxStateUnavailable refusal keeps the plain state folder for display" {

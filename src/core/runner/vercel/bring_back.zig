@@ -2185,15 +2185,6 @@ test "bring_back raw template inflates byte for byte" {
     try std.testing.expectEqualStrings(@embedFile("bring_back_script.txt"), cold_blob.bring_back.get());
 }
 
-/// Fails when `text` names an error the way Zig does, as in `ConnectionRefused`.
-fn expectNoErrorName(text: []const u8) !void {
-    for (text, 0..) |byte, index| {
-        if (index == 0 or !std.ascii.isUpper(byte) or !std.ascii.isLower(text[index - 1])) continue;
-        std.debug.print("an error name in: {s}\n", .{text});
-        return error.TestUnexpectedResult;
-    }
-}
-
 test "a bring-back request that can't reach the sandbox says why in words" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -2226,5 +2217,5 @@ test "a bring-back request that can't reach the sandbox says why in words" {
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     apply.ctx = &context;
     const detail = fetch(arena, &context, "sess_1", "{}", &apply, &notes) orelse return error.TestExpectedFailure;
-    try expectNoErrorName(detail);
+    try error_words.expectNoErrorName(detail);
 }

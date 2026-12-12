@@ -4,6 +4,7 @@
 //! limited" for rate_limited. Messages, Ctrl+O, and doctor all use it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const Phrase = struct { name: []const u8, words: []const u8 };
 
@@ -43,6 +44,27 @@ pub fn of(err: anyerror) Words {
 /// `err` in words, for a message kept as a string. The caller owns the result.
 pub fn text(allocator: std.mem.Allocator, err: anyerror) std.mem.Allocator.Error![]u8 {
     return allocator.print("{f}", .{of(err)});
+}
+
+/// Fails when `message` names an error the way Zig does, as `NotDir` does,
+/// and the failure shows the name it found. For tests.
+pub fn expectNoErrorName(message: []const u8) !void {
+    if (!builtin.is_test) @compileError("expectNoErrorName is for tests");
+    try std.testing.expectEqualStrings("", errorNameIn(message));
+}
+
+/// The first word in `message` with a capital after a small letter, as in
+/// `ConnectionRefused`, or "" when there is none.
+fn errorNameIn(message: []const u8) []const u8 {
+    for (message, 0..) |byte, index| {
+        if (index == 0 or !std.ascii.isUpper(byte) or !std.ascii.isLower(message[index - 1])) continue;
+        var start = index;
+        while (start > 0 and std.ascii.isAlphanumeric(message[start - 1])) start -= 1;
+        var end = index;
+        while (end < message.len and std.ascii.isAlphanumeric(message[end])) end += 1;
+        return message[start..end];
+    }
+    return "";
 }
 
 /// The error `name` names, in words, as a `{f}` format argument.
@@ -93,4 +115,10 @@ test "an error reads in words, never by its name" {
     }
     var buffer: [64]u8 = undefined;
     try std.testing.expectEqualStrings("failed: the connection was reset", try std.mem.print(&buffer, "failed: {f}", .{of(error.ConnectionResetByPeer)}));
+}
+
+test "an error name in a message is found whole, and words are not" {
+    try std.testing.expectEqualStrings("ConnectionRefused", errorNameIn("sending failed: ConnectionRefused now"));
+    try std.testing.expectEqualStrings("", errorNameIn("the connection was refused; HOME is not set"));
+    try expectNoErrorName("the file was not found");
 }
