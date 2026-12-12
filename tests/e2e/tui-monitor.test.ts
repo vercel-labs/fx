@@ -1050,30 +1050,92 @@ for (const [denyName, perm] of [
   }, TIMEOUT);
 }
 
-scenario("/monitor lists scheduled commands and reminders and /monitor stop removes one", async (profile) => {
+scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop action, and empty state", async (profile) => {
+  const pidFile = join(profile.workspace, "mon1.pid");
+  const longCmd = `echo $$ > '${pidFile}'; msg='sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; out=$(gh api "repos/vercel-labs/fx/commits/$sha/check-runs?per_page=100" --paginate)'; echo "$msg"; sleep 30`;
   profile.script("Start both monitors.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: "echo ok", until: "DONE", label: "health" }),
-    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "1d", prompt: "Daily check", label: "daily" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: longCmd, until: "^MAIN GREEN$", label: "fx main CI" }),
+    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "1d", prompt: "Review open PRs and check main CI status", label: "daily check" }),
     () => fakeGatewayFinalText("BOTH_STARTED"),
   ]);
   const shell = await profile.launch({ env: TRACED });
+  await shell.session.resizeWindow(100, 24, 150);
   await shell.session.sendText("Start both monitors.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
   await shell.session.waitForText("2 monitors", 30_000);
+  await waitFor(() => existsSync(pidFile), "mon-1 pid file", 30_000);
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  expect(processAlive(pid)).toBe(true);
 
+  // 1. /monitor opens the inline menu at 100 columns without writing a transcript notice.
   await shell.session.sendText("/monitor");
-  await shell.session.waitForText("mon-1", 30_000);
-  const listed = await shell.session.capturePane();
-  expect(listed).toContain("every: 5m");
-  expect(listed).toContain("until: DONE");
-  expect(listed).toContain("0/100 events");
-  expect(listed).toContain("mon-2");
-  expect(listed).toContain("every: 1d");
-  expect(listed).toContain("Daily check");
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const pane100 = await shell.session.capturePane();
+  expect(pane100).toContain("Monitors 2");
+  expect(pane100).toContain("mon-1");
+  expect(pane100).toContain("fx main CI");
+  expect(pane100).toContain("every 5m");
+  expect(pane100).toContain("schedule");
+  expect(pane100).toContain("mon-2");
+  expect(pane100).toContain("daily check");
+  expect(pane100).toContain("every 1d");
+  expect(pane100).toContain("reminder");
+  expect(pane100).not.toContain("monitor: mon-1");
+  expect(pane100).not.toContain("--paginate");
 
+  // 2. Narrow 40-column terminal keeps each monitor row on one line without wrapping.
+  await shell.session.resizeWindow(40, 24, 200);
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const pane40 = await shell.session.capturePane();
+  const lines40 = pane40.split("\n");
+  const idxMon1 = lines40.findIndex((l) => l.includes("mon-1"));
+  const idxMon2 = lines40.findIndex((l) => l.includes("mon-2"));
+  expect(idxMon1).toBeGreaterThan(-1);
+  expect(idxMon2).toBe(idxMon1 + 1);
+  for (const line of lines40) expect(line.length).toBeLessThanOrEqual(40);
+
+  // 3. Resize back to 100 cols, navigate with arrows, and press Enter for detail view.
+  await shell.session.resizeWindow(100, 24, 200);
+  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.sendKeys("Down");
+  await shell.session.sendKeys("Up");
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  const detailPane = await shell.session.capturePane();
+  expect(detailPane).toContain("mon-1");
+  expect(detailPane).toContain("schedule");
+  expect(detailPane).toContain("^MAIN GREEN$");
+  expect(detailPane).toContain("--paginate");
+  expect(detailPane).toContain("Stop monitor");
+
+  // 4. Esc goes back from detail to list.
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("Monitors 2", 30_000);
+
+  // 5. Re-open detail and press Enter to stop mon-1: process dies, row disappears, short notice prints.
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
+  await shell.session.waitForText("Monitors 1", 30_000);
+  await waitFor(() => !processAlive(pid), "mon-1 process to exit after menu stop", 30_000);
+  const afterStopPane = await shell.session.capturePane();
+  const menuLinesAfterStop = afterStopPane.slice(afterStopPane.indexOf("Monitors 1"));
+  expect(menuLinesAfterStop).not.toContain("mon-1");
+  expect(menuLinesAfterStop).toContain("mon-2");
+
+  // 6. Esc closes the menu, typed /monitor stop mon-2 still works, and /monitor list shows the empty state.
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("1 monitor", 30_000);
   await shell.session.sendText("/monitor stop mon-2");
   await shell.session.waitForText("Monitor mon-2 stopped.", 30_000);
-  await shell.session.waitForText("1 monitor", 30_000);
+  await shell.session.sendText("/monitor list");
+  await shell.session.waitForText("No monitors are running.", 30_000);
+  const emptyPane = await shell.session.capturePane();
+  expect(emptyPane).toContain("Monitors");
+  expect(emptyPane).toContain("No monitors are running.");
+  expect(emptyPane).not.toContain("monitor: No monitors are running.");
+  await shell.session.sendKeys("Escape");
   await shell.quit();
 });
 
@@ -1200,6 +1262,7 @@ scenario("a saved-session /permissions remember deny stops a running reminder on
   const countAtStop = monitorRequests(profile).length;
   await shell.session.sendText("/monitor");
   await shell.session.waitForText("No monitors are running.", 30_000);
+  await shell.session.sendKeys("Escape");
   await Bun.sleep(1500);
   expect(monitorRequests(profile).length).toBe(countAtStop);
   await shell.quit();

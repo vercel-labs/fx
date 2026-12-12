@@ -13,6 +13,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const list_window = @import("../shared/list_window.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -128,7 +129,128 @@ pub fn Runtime(comptime App: type) type {
             tickMonitors(app, agent, now_ms);
             // A monitor that started or ended on the visible instance changes the footer's count.
             if (agent.monitors.takeCountChange() and agent == agents.screenAgentOf(app)) {
+                refreshMenuIfOpen(app);
                 if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            }
+        }
+
+        /// Opens the inline `/monitor` menu for the currently visible instance.
+        pub fn openMenu(app: *App) !void {
+            if (comptime !@hasField(App, "monitor_menu")) return;
+            const shown = agents.screenAgentOf(app);
+            if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
+            app.monitor_menu.close(app.alloc);
+            app.monitor_menu.active = true;
+            try refreshMenuRows(app, shown);
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+        }
+
+        pub fn closeMenu(app: *App) void {
+            if (comptime !@hasField(App, "monitor_menu")) return;
+            app.monitor_menu.close(app.alloc);
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+        }
+
+        pub fn refreshMenuIfOpen(app: *App) void {
+            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (!app.monitor_menu.active) return;
+            const shown = agents.screenAgentOf(app);
+            if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
+            refreshMenuRows(app, shown) catch |err|
+                debug_trace.logf("monitor", "event=menu_refresh_failed err={s}", .{@errorName(err)});
+        }
+
+        fn refreshMenuRows(app: *App, agent: *AppAgent) !void {
+            const home = io_mod.homeDir();
+            const session_id = Session.activeSessionId(agent);
+            const rows = try agent.monitors.snapshotMenuRows(app.alloc, home, session_id);
+            app.monitor_menu.replaceRows(app.alloc, rows);
+        }
+
+        pub fn syncMenuFilter(app: *App) void {
+            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (!app.monitor_menu.active) return;
+            if (app.monitor_menu.screen == .list) {
+                var buf: [monitor.max_monitors]monitor.menu.Row = undefined;
+                const filtered = monitor.menu.filterRows(app.monitor_menu.rows, app.input_runtime.edit_state.input.items, &buf);
+                if (filtered.len == 0) {
+                    app.monitor_menu.selected = 0;
+                    app.monitor_menu.window_start = 0;
+                } else if (app.monitor_menu.selected >= filtered.len) {
+                    app.monitor_menu.selected = filtered.len - 1;
+                }
+            }
+        }
+
+        pub fn moveMenu(app: *App, delta: i32) bool {
+            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (!app.monitor_menu.active) return false;
+            switch (app.monitor_menu.screen) {
+                .list => {
+                    var buf: [monitor.max_monitors]monitor.menu.Row = undefined;
+                    const filtered = monitor.menu.filterRows(app.monitor_menu.rows, app.input_runtime.edit_state.input.items, &buf);
+                    if (filtered.len == 0) return false;
+                    list_window.advanceSelectionWithin(
+                        &app.monitor_menu.selected,
+                        &app.monitor_menu.window_start,
+                        filtered.len,
+                        delta,
+                        @intCast(@min(filtered.len, monitor.menu.max_list_rows)),
+                    );
+                },
+                .detail => {
+                    if (delta < 0) {
+                        app.monitor_menu.detail_scroll -|= @intCast(-delta);
+                    } else if (delta > 0) {
+                        app.monitor_menu.detail_scroll +|= @intCast(delta);
+                    }
+                },
+            }
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        pub fn enterMenuItem(app: *App) !bool {
+            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (!app.monitor_menu.active or app.monitor_menu.screen != .list) return false;
+            var buf: [monitor.max_monitors]monitor.menu.Row = undefined;
+            const filtered = monitor.menu.filterRows(app.monitor_menu.rows, app.input_runtime.edit_state.input.items, &buf);
+            if (filtered.len == 0) return false;
+            const idx = @min(app.monitor_menu.selected, filtered.len - 1);
+            try app.monitor_menu.openDetail(app.alloc, filtered[idx].id);
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        pub fn backMenu(app: *App) bool {
+            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (!app.monitor_menu.active or app.monitor_menu.screen != .detail) return false;
+            app.monitor_menu.closeDetail(app.alloc);
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        pub fn submitMenu(app: *App) !bool {
+            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (!app.monitor_menu.active) return false;
+            switch (app.monitor_menu.screen) {
+                .list => return enterMenuItem(app),
+                .detail => {
+                    const shown = agents.screenAgentOf(app);
+                    if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return false;
+                    const id_owned = if (app.monitor_menu.open_id) |id| try app.alloc.dupe(u8, id) else return false;
+                    defer app.alloc.free(id_owned);
+                    const stopped = stopFromSlash(app, shown, id_owned);
+                    app.monitor_menu.closeDetail(app.alloc);
+                    try refreshMenuRows(app, shown);
+                    if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+                    if (stopped) {
+                        const msg = try fmt_rt.allocPrint(app.alloc, "Monitor {s} stopped.", .{id_owned});
+                        defer app.alloc.free(msg);
+                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = msg }, true);
+                    }
+                    return true;
+                },
             }
         }
 

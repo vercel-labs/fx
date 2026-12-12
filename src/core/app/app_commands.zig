@@ -1203,14 +1203,7 @@ pub fn Handlers(comptime App: type) type {
             }
             switch (monitor.schedule.parseSlashCommand(rest)) {
                 .list => {
-                    const text = try shown.monitors.listText(app.alloc);
-                    defer app.alloc.free(text);
-                    const trimmed = std.mem.trimEnd(u8, text, "\n");
-                    var lines = std.mem.splitScalar(u8, trimmed, '\n');
-                    while (lines.next()) |line| {
-                        if (line.len == 0) continue;
-                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = line }, true);
-                    }
+                    try openQueryMenuOverDraft(app, openMonitorMenu, .{});
                 },
                 .stop => |id| {
                     const stopped = app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
@@ -1325,6 +1318,10 @@ pub fn Handlers(comptime App: type) type {
 
         fn openMcpMenu(app: *App) !void {
             app.openMcpHostMenu();
+        }
+
+        fn openMonitorMenu(app: *App) !void {
+            try app_monitor_runtime.Runtime(App).openMenu(app);
         }
 
         fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
@@ -1711,6 +1708,11 @@ pub fn Handlers(comptime App: type) type {
                     if (comptime !(@hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))) return false;
                     app.mcp.closeHostMenu();
                     clearQueryAndGiveBackDraft(app, reason, "mcp");
+                },
+                .monitors => {
+                    if (comptime !@hasField(App, "monitor_menu")) return false;
+                    app_monitor_runtime.Runtime(App).closeMenu(app);
+                    clearQueryAndGiveBackDraft(app, reason, "monitors");
                 },
                 .skills => {
                     if (comptime !@hasField(App, "skills")) return false;

@@ -404,6 +404,7 @@ test {
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
+    _ = @import("core/monitor/menu.zig");
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
@@ -834,6 +835,7 @@ test {
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
     _ = @import("ui/footer/menu_frame.zig");
     _ = @import("ui/footer/model_menu_presentation.zig");
+    _ = @import("ui/footer/monitor_menu_presentation.zig");
     _ = @import("ui/footer/paint_plan.zig");
     _ = @import("ui/footer/picker_presentation.zig");
     _ = @import("ui/footer/question_freeform_layout.zig");

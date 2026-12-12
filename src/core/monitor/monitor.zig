@@ -28,6 +28,7 @@ pub const event = event_mod;
 pub const schedule = schedule_mod;
 pub const saved = @import("saved.zig");
 pub const output_log = @import("output_log.zig");
+pub const menu = @import("menu.zig");
 
 /// The most monitors one agent runs at once.
 pub const max_monitors: usize = 16;
@@ -1419,6 +1420,66 @@ pub const Registry = struct {
         if (!event_mod.pollDue(now_ms, self.last_poll_ms, pollGapMs())) return false;
         self.last_poll_ms = now_ms;
         return true;
+    }
+
+    /// Snapshots all running monitors for the inline `/monitor` menu. Caller
+    /// owns the slice and each row (`row.deinit(alloc)`).
+    pub fn snapshotMenuRows(
+        self: *Registry,
+        alloc: Allocator,
+        home: ?[]const u8,
+        session_id: ?[]const u8,
+    ) Allocator.Error![]menu.Row {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const out = try alloc.alloc(menu.Row, self.items.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |row| row.deinit(alloc);
+            alloc.free(out);
+        }
+        for (self.items.items) |item| {
+            const id = try alloc.dupe(u8, item.id);
+            errdefer alloc.free(id);
+            const label = try alloc.dupe(u8, item.label);
+            errdefer alloc.free(label);
+            const raw_body = if (item.kind == .reminder) (item.prompt orelse "") else item.command;
+            const body = try alloc.dupe(u8, raw_body);
+            errdefer alloc.free(body);
+            const every: ?[]u8 = if (item.every_text) |e| try alloc.dupe(u8, e) else null;
+            errdefer if (every) |e| alloc.free(e);
+            const until: ?[]u8 = if (item.until_pattern) |u| try alloc.dupe(u8, u) else null;
+            errdefer if (until) |u| alloc.free(u);
+            const log_path: ?[]u8 = blk: {
+                if (item.kind == .reminder) break :blk null;
+                const h = home orelse break :blk null;
+                const sid = session_id orelse break :blk null;
+                const path = output_log.filePath(alloc, h, sid, item.id) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => break :blk null,
+                };
+                if (std.Io.Dir.accessAbsolute(io, path, .{})) |_| {
+                    break :blk path;
+                } else |_| {
+                    alloc.free(path);
+                    break :blk null;
+                }
+            };
+            errdefer if (log_path) |p| alloc.free(p);
+            out[built] = .{
+                .id = id,
+                .label = label,
+                .kind = item.kind,
+                .body = body,
+                .every = every,
+                .until = until,
+                .events_emitted = item.events_emitted,
+                .log_path = log_path,
+            };
+            built += 1;
+        }
+        return out;
     }
 
     /// The `list` answer: one line per monitor with its ID, label, command or
