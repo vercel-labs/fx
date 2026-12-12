@@ -1494,7 +1494,7 @@ test "the start model's speed rule never turns fast and ultrafast both on, and m
         };
         fresh.applyLaunchTurnOverrides(null, flag.fast, flag.ultrafast);
         // On the Token Pass default, Token Pass turns off each speed that no
-        // flag set, as `fx ask` does (`cli_ask.zig`).
+        // flag set: a copy of the step `fx ask` takes (`cli_ask.zig`).
         var want: token_pass.Speeds = .{ .fast_mode = fresh.fast_mode, .ultrafast_mode = fresh.ultrafast_mode };
         if (has_pass) {
             if (flag.fast == null) want.fast_mode = false;
