@@ -44,6 +44,7 @@ import {
   rethrowUnlessNothingFound,
   processRuns,
 } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -5590,7 +5591,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(readFileSync(marker, "utf8")).toBe("classifier\n");
       const json = JSON.parse(result.stdout.trim()) as any;
       expect(json.output).toContain("classifier accept complete");
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(gateway.requests).toHaveLength(2);
@@ -5973,7 +5974,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(readFileSync(marker, "utf8")).toContain(`-p ${prompt}`);
       const json = JSON.parse(result.stdout.trim()) as any;
       expect(json.output).toContain("delegated classifier complete");
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(gateway.requests).toHaveLength(2);
@@ -6064,7 +6065,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const cliJson = JSON.parse(cliResult.stdout.trim()) as any;
       expect(cliJson.output).toContain("large CLI complete");
       expect(cliJson.tool_calls).toHaveLength(1);
-      expect(cliJson.tool_calls).toContainEqual(
+      expect(withoutCallDetails(cliJson.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(existsSync(join(cliRoot.workspace, cliMarker))).toBe(true);

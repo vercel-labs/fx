@@ -1,0 +1,230 @@
+//! What `fx ask --json` and `--stream-events` show of one tool call: its
+//! arguments, its result, and its times. Arguments and results are masked as
+//! every client sees a call (`execution_memory.redactToolArgumentsJson`) and
+//! bounded, so a large write or output cannot grow the JSON without limit.
+
+const std = @import("std");
+const execution_memory = @import("../agent/execution_memory.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const local_time = @import("../shared/local_time.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Longest string fx shows in a call's `arguments`, and longest
+/// `result.text`, in bytes; `fx ask --help` states it.
+const text_max_bytes: usize = builtin_commands.ask_tool_call_text_max_bytes;
+
+/// A call's `arguments_json` as the JSON text of `arguments`: masked for
+/// `tool_name`, then bounded as `boundArguments` says, or null as it says.
+/// The caller owns the returned text.
+pub fn maskArguments(alloc: Allocator, tool_name: []const u8, arguments_json: []const u8) Allocator.Error!?[]u8 {
+    const masked = try execution_memory.redactToolArgumentsJson(alloc, tool_name, arguments_json);
+    defer alloc.free(masked);
+    return boundArguments(alloc, masked);
+}
+
+/// Arguments that are already masked, as the JSON text of `arguments`: each
+/// string longer than `text_max_bytes` is cut and says how much it lost.
+/// Null when they are not a JSON object or nest deeper than
+/// `json_depth.max_depth`: fx never echoes arguments it could not read, as
+/// it keeps malformed ones out of its output and traces. The caller owns the
+/// returned text.
+pub fn boundArguments(alloc: Allocator, masked_json: []const u8) Allocator.Error!?[]u8 {
+    if (json_depth.exceeds(masked_json)) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, masked_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    writeBoundValue(alloc, &out.writer, parsed.value) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return try out.toOwnedSlice();
+}
+
+fn writeBoundValue(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Value) !void {
+    switch (value) {
+        .string => |text| try writeBoundString(alloc, writer, text),
+        .array => |array| {
+            try writer.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index > 0) try writer.writeByte(',');
+                try writeBoundValue(alloc, writer, item);
+            }
+            try writer.writeByte(']');
+        },
+        .object => |object| {
+            try writer.writeByte('{');
+            var entries = object.iterator();
+            var first = true;
+            while (entries.next()) |entry| {
+                if (!first) try writer.writeByte(',');
+                first = false;
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
+                try writer.writeByte(':');
+                try writeBoundValue(alloc, writer, entry.value_ptr.*);
+            }
+            try writer.writeByte('}');
+        },
+        else => try text_utils.writeJsonCompact(value, writer),
+    }
+}
+
+fn writeBoundString(alloc: Allocator, writer: *std.Io.Writer, text: []const u8) !void {
+    const valid = try text_utils.dupeValidUtf8(alloc, text);
+    defer alloc.free(valid);
+    const kept = text_utils.utf8PrefixByBytes(valid, text_max_bytes);
+    if (kept.len == valid.len) return text_utils.writeJsonCompact(valid, writer);
+    var marked: std.Io.Writer.Allocating = .init(alloc);
+    defer marked.deinit();
+    try marked.writer.print("{s}…[{d} more bytes]", .{ kept, valid.len - kept.len });
+    try text_utils.writeJsonCompact(marked.written(), writer);
+}
+
+/// What the model read from a call, as `result` shows it.
+pub const ResultPreview = struct {
+    /// The masked result, cut to at most `text_max_bytes` at a
+    /// character boundary. Owned by the caller.
+    text: []u8,
+    /// The size of the whole result the model read, in bytes.
+    bytes: usize,
+    truncated: bool,
+
+    pub fn deinit(self: ResultPreview, alloc: Allocator) void {
+        alloc.free(self.text);
+    }
+
+    pub fn writeJson(self: ResultPreview, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("{\"text\":");
+        try text_utils.writeJsonCompact(self.text, writer);
+        try writer.print(",\"bytes\":{d},\"truncated\":{s}}}", .{ self.bytes, if (self.truncated) "true" else "false" });
+    }
+};
+
+/// `result_text` masked and cut as `ResultPreview` says. It is masked whole
+/// before the cut, so a cut never leaves part of a secret the mask missed.
+pub fn previewResult(alloc: Allocator, result_text: []const u8) Allocator.Error!ResultPreview {
+    const masked = try execution_memory.maskTextForDisplay(alloc, result_text);
+    defer alloc.free(masked);
+    const valid = try text_utils.dupeValidUtf8(alloc, masked);
+    defer alloc.free(valid);
+    const kept = text_utils.utf8PrefixByBytes(valid, text_max_bytes);
+    return .{
+        .text = try alloc.dupe(u8, kept),
+        .bytes = result_text.len,
+        .truncated = kept.len < valid.len,
+    };
+}
+
+/// When fx started and ended a call, in milliseconds since the Unix epoch.
+pub const CallTimes = struct {
+    started_ms: i64,
+    ended_ms: i64,
+
+    pub fn durationMs(self: CallTimes) i64 {
+        return @max(0, self.ended_ms - self.started_ms);
+    }
+};
+
+/// Writes `,"<name>":"<ISO 8601 UTC time>"`, or `null` for a time that
+/// `local_time.formatUtc` cannot write, such as a clock set before 1970.
+pub fn writeTimeField(writer: *std.Io.Writer, name: []const u8, ms: i64) std.Io.Writer.Error!void {
+    try writer.print(",\"{s}\":", .{name});
+    var buf: [local_time.utc_text_max_bytes]u8 = undefined;
+    const text = local_time.formatUtc(&buf, ms) catch return writer.writeAll("null");
+    try text_utils.writeJsonCompact(text, writer);
+}
+
+/// Writes `,"started_at":…,"ended_at":…,"duration_ms":…`.
+pub fn writeTimes(writer: *std.Io.Writer, times: CallTimes) std.Io.Writer.Error!void {
+    try writeTimeField(writer, "started_at", times.started_ms);
+    try writeTimeField(writer, "ended_at", times.ended_ms);
+    try writer.print(",\"duration_ms\":{d}", .{times.durationMs()});
+}
+
+test "maskArguments masks secrets and keeps the shape and other values" {
+    const alloc = std.testing.allocator;
+    const shown = (try maskArguments(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777 make\",\"token\":\"secret-value-123456\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}")).?;
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted] make\",\"token\":\"[REDACTED]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
+}
+
+test "boundArguments cuts each long string at a character boundary and says how much it cut" {
+    const alloc = std.testing.allocator;
+    // 4095 ASCII bytes and then a 3-byte character, so a cut at 4096 bytes
+    // would split the character.
+    const long = text_utils.repeat("a", text_max_bytes - 1) ++ "€tail";
+    const shown = (try boundArguments(alloc, "{\"path\":\"x.txt\",\"content\":\"" ++ long ++ "\"}")).?;
+    defer alloc.free(shown);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, shown, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("x.txt", parsed.value.object.get("path").?.string);
+    const content = parsed.value.object.get("content").?.string;
+    try std.testing.expectEqualStrings(text_utils.repeat("a", text_max_bytes - 1) ++ "…[7 more bytes]", content);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(content));
+}
+
+test "boundArguments keeps a string of exactly the limit whole" {
+    const alloc = std.testing.allocator;
+    const exact = text_utils.repeat("b", text_max_bytes);
+    const shown = (try boundArguments(alloc, "{\"a\":[\"" ++ exact ++ "\"]}")).?;
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("{\"a\":[\"" ++ exact ++ "\"]}", shown);
+}
+
+test "boundArguments gives null for arguments it cannot read as a JSON object" {
+    const alloc = std.testing.allocator;
+    const deep = text_utils.repeat("{\"a\":", json_depth.max_depth + 1) ++ "1" ++ text_utils.repeat("}", json_depth.max_depth + 1);
+    const unread = [_][]const u8{
+        "{\"command\":\"API_KEY=[redacted]",
+        "{\"depth\":1,\"depth\":2}",
+        "[1,2]",
+        "\"text\"",
+        "x\xffy",
+        deep,
+    };
+    for (unread) |arguments| try std.testing.expect(try boundArguments(alloc, arguments) == null);
+}
+
+test "previewResult masks the result, cuts it at a character boundary, and counts every byte" {
+    const alloc = std.testing.allocator;
+    const short = try previewResult(alloc, "ok API_KEY=FAKEVALUE77777");
+    defer short.deinit(alloc);
+    try std.testing.expectEqualStrings("ok API_KEY=[redacted]", short.text);
+    try std.testing.expectEqual(@as(usize, 25), short.bytes);
+    try std.testing.expect(!short.truncated);
+
+    const long_text = text_utils.repeat("é", text_max_bytes);
+    const long = try previewResult(alloc, long_text);
+    defer long.deinit(alloc);
+    try std.testing.expectEqual(text_max_bytes, long.text.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(long.text));
+    try std.testing.expectEqual(long_text.len, long.bytes);
+    try std.testing.expect(long.truncated);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try short.writeJson(&out.writer);
+    try std.testing.expectEqualStrings("{\"text\":\"ok API_KEY=[redacted]\",\"bytes\":25,\"truncated\":false}", out.written());
+}
+
+test "writeTimes writes ISO 8601 UTC times and a duration that is never negative" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeTimes(&out.writer, .{ .started_ms = 1_700_000_000_123, .ended_ms = 1_700_000_001_000 });
+    try std.testing.expectEqualStrings(",\"started_at\":\"2023-11-14T22:13:20.123Z\",\"ended_at\":\"2023-11-14T22:13:21.000Z\",\"duration_ms\":877", out.written());
+
+    out.clearRetainingCapacity();
+    try writeTimes(&out.writer, .{ .started_ms = 2_000, .ended_ms = 1_000 });
+    try std.testing.expectEqualStrings(",\"started_at\":\"1970-01-01T00:00:02.000Z\",\"ended_at\":\"1970-01-01T00:00:01.000Z\",\"duration_ms\":0", out.written());
+
+    out.clearRetainingCapacity();
+    try writeTimes(&out.writer, .{ .started_ms = -1, .ended_ms = -1 });
+    try std.testing.expectEqualStrings(",\"started_at\":null,\"ended_at\":null,\"duration_ms\":0", out.written());
+}

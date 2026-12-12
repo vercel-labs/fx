@@ -56,6 +56,7 @@ import {
 import { ignoresFileModes } from "./file-modes";
 import { collectFiles, ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const MODEL = "openai/gpt-5.5";
 /** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
@@ -1266,7 +1267,7 @@ describe("gateway stream lifecycle", () => {
       });
       if (result.code !== 0) throw new Error(`FIFO resource flow failed: ${result.stderr}\n${result.stdout}`);
       const output = parseAskJson(result.stdout);
-      expect(output.tool_calls).toEqual([{ name: "toolbox", status: "error" }]);
+      expect(withoutCallDetails(output.tool_calls)).toEqual([{ name: "toolbox", status: "error" }]);
       expect(gateway.requestCount()).toBe(2);
       expect(result.stderr).not.toContain("panic");
     } finally {
@@ -1339,8 +1340,8 @@ describe("gateway stream lifecycle", () => {
       expect(output.exit_code).toBe(0);
       expect(output.session_id).not.toBe("");
       expect(output.tool_calls).toHaveLength(4);
-      expect(output.tool_calls[0]).toEqual({ name: "toolbox", status: "success" });
-      expect(output.tool_calls.slice(1)).toEqual(expect.arrayContaining([
+      expect(withoutCallDetails(output.tool_calls)[0]).toEqual({ name: "toolbox", status: "success" });
+      expect(withoutCallDetails(output.tool_calls).slice(1)).toEqual(expect.arrayContaining([
         { name: "toolbox", status: "success" },
         { name: "glob_files", status: "success" },
         { name: "toolbox", status: "error" },
@@ -1738,7 +1739,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.exit_code).toBe(0);
       expect(json.error).toBeUndefined();
       expect(json.output).toContain("Memory removal verified.");
-      expect(json.tool_calls).toEqual([
+      expect(withoutCallDetails(json.tool_calls)).toEqual([
         { name: "memory", status: "error" },
         { name: "read_file", status: "success" },
       ]);
@@ -2658,7 +2659,7 @@ describe("gateway stream lifecycle", () => {
       expect(result.code).toBe(0);
       expect(gateway.requestCount()).toBe(3);
       const output = parseAskJson(result.stdout);
-      expect(output.tool_calls).toEqual([
+      expect(withoutCallDetails(output.tool_calls)).toEqual([
         { name: "toolbox", status: "success" },
         { name: "toolbox", status: "success" },
       ]);
@@ -3235,7 +3236,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.exit_code).toBe(0);
       expect(json.error).toBeUndefined();
       expect(json.output).toContain("Install then explicit load complete.");
-      expect(json.tool_calls).toEqual([
+      expect(withoutCallDetails(json.tool_calls)).toEqual([
         { name: "install_skill", status: "success" },
         { name: "toolbox", status: "success" },
       ]);
@@ -3381,7 +3382,7 @@ describe("gateway stream lifecycle", () => {
       expect(first.code).toBe(0);
       expect(firstJson.exit_code).toBe(0);
       expect(firstJson.error).toBeUndefined();
-      expect(firstJson.tool_calls).toEqual([
+      expect(withoutCallDetails(firstJson.tool_calls)).toEqual([
         { name: "toolbox", status: "success" },
         { name: "toolbox", status: "error" },
         { name: "toolbox", status: "success" },
@@ -3539,7 +3540,7 @@ describe("gateway stream lifecycle", () => {
       expect(result.code).toBe(0);
       expect(json.exit_code).toBe(0);
       expect(json.error).toBeUndefined();
-      expect(json.tool_calls).toEqual([
+      expect(withoutCallDetails(json.tool_calls)).toEqual([
         { name: "toolbox", status: "success" },
         { name: "toolbox", status: "success" },
       ]);
@@ -3625,7 +3626,7 @@ describe("gateway stream lifecycle", () => {
         `Opening ${skillName}\nReading skill resource references/contract-design.md\n`,
       );
       expect(json.exit_code).toBe(0);
-      expect(json.tool_calls).toEqual([
+      expect(withoutCallDetails(json.tool_calls)).toEqual([
         { name: "toolbox", status: "success" },
         { name: "toolbox", status: "success" },
       ]);
@@ -3985,7 +3986,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.exit_code).toBe(0);
       expect(json.error).toBeUndefined();
       expect(json.output).toContain("Dynamic context stayed data.");
-      expect(json.tool_calls).toContainEqual({
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual({
         name: "toolbox",
         status: "success",
       });
@@ -4141,7 +4142,7 @@ describe("gateway stream lifecycle", () => {
       const json = parseAskJson(result.stdout);
 
       expect(existsSync(victimPath)).toBe(true);
-      expect(json.tool_calls).not.toContainEqual({
+      expect(withoutCallDetails(json.tool_calls)).not.toContainEqual({
         name: "edit_file",
         status: "success",
       });
@@ -4185,7 +4186,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.exit_code).toBe(0);
       expect(json.output).toContain("I need one detail before continuing.");
       expect(json.output).toContain("Recovered after invalid tool arguments.");
-      expect(json.tool_calls).toContainEqual({
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual({
         name: MALFORMED_TOOL_NAME,
         status: "error",
       });
@@ -4251,11 +4252,11 @@ describe("gateway stream lifecycle", () => {
       });
       expect(first.code).toBe(0);
       const firstJson = parseAskJson(first.stdout);
-      expect(firstJson.tool_calls.filter((call) => call.name === "read_file")).toEqual(
+      expect(withoutCallDetails(firstJson.tool_calls).filter((call) => call.name === "read_file")).toEqual(
         badCalls.map(() => ({ name: "read_file", status: "error" })),
       );
-      expect(firstJson.tool_calls.filter((call) => call.name === "write_file")).toEqual([{ name: "write_file", status: "success" }]);
-      expect(firstJson.tool_calls.filter((call) => call.name === "subagent")).toEqual([{ name: "subagent", status: "error" }]);
+      expect(withoutCallDetails(firstJson.tool_calls).filter((call) => call.name === "write_file")).toEqual([{ name: "write_file", status: "success" }]);
+      expect(withoutCallDetails(firstJson.tool_calls).filter((call) => call.name === "subagent")).toEqual([{ name: "subagent", status: "error" }]);
       expect(readFileSync(join(root.workspace, "valid.txt"), "utf8")).toBe("written once\n");
       expect(readFileSync(tracePath, "utf8")).toContain("failure=non_object_json");
       expect(first.stderr).not.toContain("Reading");
@@ -4341,11 +4342,11 @@ describe("gateway stream lifecycle", () => {
       expect(result.stderr).toContain(notice);
       expect(gateway.requestCount()).toBe(3);
       expect(
-        json.tool_calls.filter(
+        withoutCallDetails(json.tool_calls).filter(
           (call) => call.name === MALFORMED_TOOL_NAME && call.status === "error",
         ),
       ).toHaveLength(2);
-      expect(json.tool_calls).toContainEqual({
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual({
         name: "read_file",
         status: "error",
       });
@@ -4908,7 +4909,7 @@ describe("gateway stream lifecycle", () => {
       expect(readOutput).toContain(externalPath);
       expect(readOutput).toContain(sentinel);
       expect(readOutput).not.toContain("Not executed");
-      expect(parseAskJson(result.stdout).tool_calls).toEqual([
+      expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
         expect.objectContaining({ name: "shell", status: "success" }),
         expect.objectContaining({ name: "read_file", status: "success" }),
       ]);
@@ -4985,7 +4986,7 @@ describe("gateway stream lifecycle", () => {
       const grepOutput = toolResultOutput(gateway.requests[1]!.body, "grep_made");
       expect(grepOutput).toContain(`made-in-batch/found.txt:1: ${marker}`);
       expect(grepOutput).not.toContain("Not executed");
-      expect(parseAskJson(result.stdout).tool_calls).toEqual([
+      expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
         expect.objectContaining({ name: "shell", status: "success" }),
         expect.objectContaining({ name: "glob_files", status: "success" }),
         expect.objectContaining({ name: "grep_files", status: "success" }),
@@ -5899,7 +5900,7 @@ describe("gateway stream lifecycle", () => {
             expect(first.code).toBe(0);
             expect(first.stderr).toContain("Reading notes.txt");
             expect(result.final_output).toBe("The notes were read.");
-            expect(result.tool_calls.filter((call) => call.name === "read_file")).toEqual([{ name: "read_file", status: "success" }]);
+            expect(withoutCallDetails(result.tool_calls).filter((call) => call.name === "read_file")).toEqual([{ name: "read_file", status: "success" }]);
             expect(gateway.requestCount()).toBe(2);
             // The saved turn keeps the call the request leaves out.
             const logPath = join(sessionDir(root.home, result.session_id), "log.jsonl");
@@ -6150,7 +6151,7 @@ describe("gateway stream lifecycle", () => {
       expect(result.code).toBe(0);
       expect(json.error).toBeUndefined();
       expect(gateway.requestCount()).toBe(2);
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({
           name: "shell",
           status: "success",
@@ -6637,12 +6638,12 @@ describe("gateway stream lifecycle", () => {
       expect(json.error).toBeUndefined();
       expect(json.output).toContain("Suffixless result handle inspected.");
       expect(gateway.requestCount()).toBe(4);
-      expect(json.tool_calls).toContainEqual({ name: "read_file", status: "success" });
-      expect(json.tool_calls).toContainEqual({
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "read_file", status: "success" });
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual({
         name: "read_tool_result",
         status: "success",
       });
-      expect(json.tool_calls.filter((call) => call.name === "read_tool_result")).toHaveLength(2);
+      expect(withoutCallDetails(json.tool_calls).filter((call) => call.name === "read_tool_result")).toHaveLength(2);
       // The canonical handle names one of the session's blobs.
       const hash = /-([a-f0-9]{64})\.txt$/.exec(canonicalHandle)?.[1];
       expect(hash).toBeDefined();
@@ -6860,8 +6861,8 @@ describe("gateway stream lifecycle", () => {
       expect(gateway.requestCount()).toBe(2);
       expect(existsSync(marker)).toBe(false);
       const json = parseAskJson(result.stdout);
-      expect(json.tool_calls.filter((call) => call.name === "shell" && call.status === "error")).toHaveLength(2);
-      expect(json.tool_calls.filter((call) => call.name === "read_file" && call.status === "success")).toHaveLength(2);
+      expect(withoutCallDetails(json.tool_calls).filter((call) => call.name === "shell" && call.status === "error")).toHaveLength(2);
+      expect(withoutCallDetails(json.tool_calls).filter((call) => call.name === "read_file" && call.status === "success")).toHaveLength(2);
       const saved = await runFx(["session", "--id", json.session_id, "--json"], {
         cwd: root.workspace, env: { HOME: root.home },
       });
@@ -6955,7 +6956,7 @@ describe("gateway stream lifecycle", () => {
     expect(result.code).toBe(0);
     const json = parseAskJson(result.stdout);
     expect(json.final_output).toContain("SPEC_WRITTEN");
-    expect(json.tool_calls.filter((call) => call.name === "shell" && call.status === "error")).toHaveLength(3);
+    expect(withoutCallDetails(json.tool_calls).filter((call) => call.name === "shell" && call.status === "error")).toHaveLength(3);
     expect(trace).not.toContain("repeated_shell_execution_failure");
   });
 
@@ -9093,7 +9094,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         expect(exitCode).toBe(0);
         expect(json.error).toBeUndefined();
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           expect.objectContaining({ name: "shell", status: "success" }),
           expect.objectContaining({ name: "shell", status: "success" }),
         ]);
@@ -11518,7 +11519,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
       expect(result.code).toBe(0);
       expect(json.output).toContain("No matching monitoring capability is configured.");
-      expect(json.tool_calls).toEqual([
+      expect(withoutCallDetails(json.tool_calls)).toEqual([
         { name: "toolbox", status: "success" },
         { name: "toolbox", status: "success" },
       ]);
@@ -11686,7 +11687,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(parentResult).toContain("Sent to summarizer");
       expect(report).toContain("Child with large MCP catalog complete.");
       expect(childRequested).toBe(true);
-      expect(parseAskJson(result.stdout).tool_calls).toEqual([
+      expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
         { name: "toolbox", status: "success" },
         { name: "subagent", status: "success" },
       ]);
@@ -12464,7 +12465,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       const json = parseAskJson(run.stdout);
       expect(json.output).toContain("SUBAGENT_HTTP_OBSERVED");
-      expect(json.tool_calls).toEqual(withEffect
+      expect(withoutCallDetails(json.tool_calls)).toEqual(withEffect
         ? [{ name: "subagent", status: "success" }, { name: "subagent", status: "success" }]
         : [{ name: "subagent", status: "success" }]);
       expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
@@ -13643,7 +13644,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           expect(gateway.requests[2]!.body).not.toContain("user_denied");
           const json = parseAskJson(result.stdout);
           expect(json.output).toContain("MCP caution handled.");
-          expect(json.tool_calls).toContainEqual({
+          expect(withoutCallDetails(json.tool_calls)).toContainEqual({
             name: DYNAMIC_MCP_TOOL_NAME,
             status: "error",
           });
@@ -13657,7 +13658,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           const json = parseAskJson(result.stdout);
           expect(trace).toContain("decision=clear");
           expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n")).toHaveLength(1);
-          expect(json.tool_calls).toContainEqual({
+          expect(withoutCallDetails(json.tool_calls)).toContainEqual({
             name: DYNAMIC_MCP_TOOL_NAME,
             status: "success",
           });
@@ -13716,7 +13717,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         // The open, then the run. A run whose arguments don't parse never
         // reaches the tool, so it stays toolbox's; one the server refuses is
         // reported as the tool it ran.
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "toolbox", status: "success" },
           { name: serialized === '{"text":7}' ? DYNAMIC_MCP_TOOL_NAME : "toolbox", status: "error" },
         ]);
@@ -15818,7 +15819,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(result.signal).toBeNull();
       const json = parseAskJson(result.stdout);
-      expect(json.tool_calls).toEqual(ids.map(() => ({ name: "read_file", status: "success" })));
+      expect(withoutCallDetails(json.tool_calls)).toEqual(ids.map(() => ({ name: "read_file", status: "success" })));
       expect(gateway.requests).toHaveLength(2);
       const firstParts = JSON.parse(gateway.requests[1]!.body).prompt.flatMap((message: { content: unknown }) => Array.isArray(message.content) ? message.content : []);
       const wireIds = firstParts.filter((part: { type: string }) => part.type === "tool-call").map((part: { toolCallId: string }) => part.toolCallId);
@@ -15891,7 +15892,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(existsSync(join(root.workspace, "must-not-exist.txt"))).toBe(false);
         expect(gateway.requests).toHaveLength(2);
         const json = parseAskJson(result.stdout);
-        expect(json.tool_calls).toEqual([{ name: "write_file", status: "success" }]);
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "write_file", status: "success" }]);
         const detail = await runFx(["session", "--id", json.session_id, "--json"], { cwd: root.workspace, env });
         expect(detail.code).toBe(0);
         const history = JSON.parse(detail.stdout).history;
@@ -15973,7 +15974,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 15_000,
       });
       expect(result.code, result.stdout).toBe(0);
-      expect(parseAskJson(result.stdout).tool_calls).toEqual([{ name: "write_file", status: "success" }]);
+      expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([{ name: "write_file", status: "success" }]);
       expect(readFileSync(join(root.workspace, "written.txt"), "utf8")).toBe("written");
       expect(gateway.requests).toHaveLength(2);
       expect(toolResultOutput(gateway.requests[1]!.body, "fx_call_1")).toContain("written.txt");
@@ -16006,7 +16007,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.stderr).toBe("Reading fixture.txt\nReading fixture.txt\n");
       const json = parseAskJson(result.stdout);
       expect(json.output).toContain("Finished reading the fixture.");
-      expect(json.tool_calls).toEqual([
+      expect(withoutCallDetails(json.tool_calls)).toEqual([
         { name: "read_file", status: "success" },
         { name: "read_file", status: "success" },
       ]);
@@ -16072,7 +16073,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).toContain(finalText);
       expect(json.output).not.toContain(partialText);
       expect(json.final_output).toBe(finalText);
-      expect(json.tool_calls).toEqual([
+      expect(withoutCallDetails(json.tool_calls)).toEqual([
         { name: "read_file", status: "success" },
         { name: "read_file", status: "success" },
       ]);
@@ -17025,7 +17026,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(json.exit_code).toBe(0);
       expect(json.output).toBe(recoveredText);
-      expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
       expect(gateway.requestCount()).toBe(3);
       expectOnlyLeadingSystemMessages(gateway.requests[2]!.body);
       expect(retryPrompt.at(-1)?.role).toBe("tool");
@@ -17142,7 +17143,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       // and the new call runs once.
       expect(result.code).toBe(0);
       expect(json.output).toContain("Wrote the fixture file once.");
-      expect(json.tool_calls).toEqual([{ name: "write_file", status: "success" }]);
+      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "write_file", status: "success" }]);
       expect(gateway.requestCount()).toBe(3);
       expect(gateway.requests[1]!.body).toContain("fx did not execute that call");
       expect(gateway.requests[1]!.body).not.toContain(
@@ -17194,7 +17195,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(0);
       expect(json.output).toContain("Read the notes after the malformed call.");
-      expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
       expect(json.recovery?.message ?? "").not.toContain("Tool state needs review");
       expect(gateway.requestCount()).toBe(3);
       expect(gateway.requests[1]!.body).toContain(
@@ -17250,7 +17251,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(0);
       expect(json.output).toContain("The second line of a.txt is beta.");
-      expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
       expect(gateway.requestCount()).toBe(3);
       expect(gateway.requests[1]!.body).toContain(
         "Your last tool call could not be read: the provider reported MALFORMED_FUNCTION_CALL",
@@ -17403,7 +17404,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       for (const request of gateway.requests.slice(2)) {
         expect(request.body).not.toContain('"toolChoice":{"type":"none"}');
       }
-      expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+      expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
       expect(trace).not.toContain("event=uncertain_provider_tool_rejected");
       expect(trace).not.toContain("event=malformed_tool_call_rejected");
     } finally {
@@ -18878,7 +18879,7 @@ test("fx ask --json encodes control bytes in permission target resolution failur
     expect(toolOutput).not.toContain("\u001b");
     expect(toolOutput).not.toContain("\u0007");
     expect(toolOutput).toContain("Path not found: /nonexistent_eb47_dir/x&#x1b;]0;rd&#x07;");
-    expect(json.tool_calls).toContainEqual(
+    expect(withoutCallDetails(json.tool_calls)).toContainEqual(
       expect.objectContaining({ name: "read_file", status: "error" }),
     );
   } finally {
@@ -19073,7 +19074,7 @@ test("fx ask --json reports unsupported tty shell as a failed tool result and co
     expect(escToolOutput).not.toContain("&amp;amp;");
     expect(escToolOutput).not.toContain("&amp;#x1b;");
     expect(escToolOutput).toContain("/nonexistent_eb47_shell&#x1b;]0;owned&#x07;");
-    expect(json.tool_calls).toContainEqual(
+    expect(withoutCallDetails(json.tool_calls)).toContainEqual(
       expect.objectContaining({ name: "shell", status: "error" }),
     );
   } finally {

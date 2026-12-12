@@ -49,6 +49,7 @@ import {
 import { ignoresFileModes } from "./file-modes";
 import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -9135,7 +9136,7 @@ test("a named child whose log is damaged fails that message, and the parent turn
     // The message is sent; the child fails as it opens its log, and the
     // failure reaches the parent as a report that starts its next turn.
     expect(JSON.parse(again.stdout).output).toContain("PARENT_AFTER_CHILD_FAILED");
-    expect(JSON.parse(again.stdout).tool_calls).toEqual([{ name: "subagent", status: "success" }]);
+    expect(withoutCallDetails(JSON.parse(again.stdout).tool_calls)).toEqual([{ name: "subagent", status: "success" }]);
     const lines = childLines(fixture.home, id);
     expect(lines.map((line) => [line.kind, line.outcome ?? null])).toEqual([
       ["child_spawned", null], ["child_finished", "ok"], ["child_spawned", null], ["child_finished", "failed"],
