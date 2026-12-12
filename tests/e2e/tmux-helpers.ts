@@ -2089,6 +2089,32 @@ export class TmuxSession {
     rmSync(this.launchScriptPath, { force: true });
   }
 
+  /// kill(), at the end of a run. `running` holds the session names each
+  /// server listed, read once per server, so a session that already ended,
+  /// such as one a test quit, costs no tmux call.
+  async killAtRunEnd(running: Map<string, ReadonlySet<string>>): Promise<void> {
+    let names = running.get(this.server);
+    if (!names) {
+      names = this.listedSessionNames();
+      running.set(this.server, names);
+    }
+    if (names.has(this.name)) return this.kill();
+    liveSessions.delete(this);
+    this.killed = true;
+    rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
+  }
+
+  private listedSessionNames(): ReadonlySet<string> {
+    try {
+      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { stdio: "pipe", encoding: "utf8" });
+      return new Set(listed.split("\n").filter((name) => name !== ""));
+    } catch {
+      // No server: none of its sessions runs.
+      return new Set();
+    }
+  }
+
   /// Closes the session's pane, as a closed terminal window does: tmux hangs
   /// up the pane's program.
   killPane(): void {
@@ -2120,8 +2146,13 @@ export class TmuxSession {
 
 /// Ends every session that is still running. The test preload calls this once
 /// per run, so a test whose body outlives its timeout cannot leave fx behind.
+/// A session a test quit stays in `liveSessions`, and a file can leave more
+/// than a hundred, so each server is listed once and only the sessions still
+/// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
+/// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
 export async function killLiveTmuxSessions(): Promise<void> {
-  for (const session of [...liveSessions]) await session.kill();
+  const running = new Map<string, ReadonlySet<string>>();
+  for (const session of [...liveSessions]) await session.killAtRunEnd(running);
 }
 
 export function shellQuote(value: string): string {

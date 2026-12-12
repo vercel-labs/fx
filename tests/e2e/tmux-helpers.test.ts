@@ -43,6 +43,7 @@ import {
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  killLiveTmuxSessions,
   lastComposerLine,
   localCreditsEnv,
   MIRRORED_ENV_KEYS,
@@ -144,6 +145,30 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
   } finally {
     await ended.kill();
     await keeper.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// The preload's end-of-run hook kills a session that still runs, and only
+// forgets one that ended by itself, as a session a test quits does.
+tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the launch scripts of both", async () => {
+  const socketName = `fx-run-end-${process.pid}-${Date.now().toString(36)}`;
+  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+  const launchScripts = [running["launchScriptPath"], ended["launchScriptPath"]];
+  try {
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    expect(running.isAlive()).toBe(true);
+    expect(launchScripts.every((path) => existsSync(path))).toBe(true);
+
+    await killLiveTmuxSessions();
+    expect(running.isAlive()).toBe(false);
+    expect(launchScripts.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    await running.kill();
+    await ended.kill();
     try {
       tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
