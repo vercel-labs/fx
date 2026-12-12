@@ -259,6 +259,26 @@ pub fn resetForTest() void {
 /// Test-only: the marker tasks running now.
 var markers_running: std.atomic.Value(u32) = .init(0);
 
+/// Test-only: the marker tasks running now, stopped or not.
+pub fn markersRunningForTest() u32 {
+    if (comptime !builtin.is_test) @compileError("markersRunningForTest is test-only");
+    return markers_running.load(.seq_cst);
+}
+
+/// Test-only: leaves a stopped marker task that stays inside a scan for
+/// `hold_ms`, as the end of the last watching session leaves one whose scan
+/// waits on the disk.
+pub fn leaveStoppedMarkerForTest(hold_ms: i64) void {
+    if (comptime !builtin.is_test) @compileError("leaveStoppedMarkerForTest is test-only");
+    HeldScan.reset();
+    HeldScan.hold_ms = hold_ms;
+    hold();
+    std.debug.assert(start(HeldScan.scan));
+    wake();
+    HeldScan.waitInside();
+    release();
+}
+
 /// Test-only: the scans the marker finished.
 pub fn scansDoneForTest() u64 {
     if (comptime !builtin.is_test) @compileError("scansDoneForTest is test-only");
@@ -445,12 +465,13 @@ const HeldScan = struct {
     /// 1 once the test let the first call go.
     var gate: std.atomic.Value(u32) = .init(0);
     var calls: std.atomic.Value(u32) = .init(0);
-    const hold_ms: i64 = 3_000;
+    var hold_ms: i64 = 3_000;
 
     fn reset() void {
         inside.store(0, .seq_cst);
         gate.store(0, .seq_cst);
         calls.store(0, .seq_cst);
+        hold_ms = 3_000;
     }
 
     fn scan() usize {
