@@ -5,6 +5,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
 const types = @import("../../core/shared/types.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -1360,26 +1361,27 @@ pub const AssistantPacer = struct {
         else
             0;
 
-        const arrived: usize = if (tail_count > 0 or self.arrived_tail_steps > 0) blk: {
-            const count = self.arrived_tail_steps;
-            self.arrived_tail_steps = 0;
-            break :blk count;
-        } else if (self.pending.items.len > 0)
+        const arrived: usize = if (tail_count > 0 or self.arrived_tail_steps > 0)
+            self.arrived_tail_steps
+        else if (self.pending.items.len > 0)
             word_backlog_at_entry -| self.prev_word_backlog
         else
             0;
 
         const rate_for_reveal = self.currentWindowRate(now_ns);
         try self.recordRateSample(alloc, now_ns, arrived);
+        // The arrivals are counted from here on, so a later step of this
+        // tick that fails does not count them again on the retry (FXC-4029).
+        self.arrived_tail_steps = 0;
         if (tail_count == 0) {
             self.traceWordsQueued(arrived);
             self.noteWordBacklog(word_backlog_at_entry, now_ns);
+            self.prev_word_backlog = word_backlog_at_entry;
         } else {
             self.word_arrival_count = 0;
         }
 
         if (self.pending.items.len == 0 and tail_count == 0) {
-            self.prev_word_backlog = 0;
             self.writeHeldModelCalls(alloc, cb);
             self.fireDeferredFinish(now_ns, cb);
             return;
@@ -1390,7 +1392,6 @@ pub const AssistantPacer = struct {
         }
 
         if (tail_count == 0 and emittable_len_at_entry == 0) {
-            self.prev_word_backlog = 0;
             if (self.deferred_presentation != null and self.pending.items.len > 0) {
                 try self.neutralizeIncompleteTail(cb);
                 self.writeHeldModelCalls(alloc, cb);
@@ -1400,10 +1401,7 @@ pub const AssistantPacer = struct {
         }
 
         const reveal_elapsed_ns: i128 = if (self.last_reveal_ns) |prev| now_ns - prev else reveal_frame_ns;
-        if (reveal_elapsed_ns < reveal_frame_ns) {
-            if (tail_count == 0) self.prev_word_backlog = word_backlog_at_entry;
-            return;
-        }
+        if (reveal_elapsed_ns < reveal_frame_ns) return;
 
         const finish_remaining_ns: ?i128 = if (self.deferred_presentation != null)
             (self.deferred_started_ns.? + reveal_finish_window_ns) - now_ns
@@ -1435,16 +1433,16 @@ pub const AssistantPacer = struct {
 
             var due_count: usize = 0;
             while (due_count < k and self.tailAt(due_count).released_target <= self.released_bytes) : (due_count += 1) {}
+            if (due_count > 0) {
+                // The steps leave the queue, and the reveal is timed, only
+                // once the screen shows them, so a failed show is tried
+                // again (FXC-4029).
+                try self.showDueSlot(self.tailAt(due_count - 1), cb);
+                self.popOldestTails(due_count);
+            }
             if (emit_len > 0 or due_count > 0) {
                 self.last_reveal_ns = now_ns;
                 self.prev_word_backlog = 0;
-            }
-            if (due_count > 0) {
-                const due_slot = self.tailAt(due_count - 1);
-                self.popOldestTails(due_count);
-                try self.showDueSlot(due_slot, cb);
-            }
-            if (emit_len > 0 or due_count > 0) {
                 debug_trace.logf(
                     "pacer",
                     "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
@@ -1454,10 +1452,7 @@ pub const AssistantPacer = struct {
         } else {
             const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, self.expiredWordCount(now_ns));
             const k = @min(word_backlog_at_entry, plan.steps);
-            if (k == 0) {
-                self.prev_word_backlog = word_backlog_at_entry;
-                return;
-            }
+            if (k == 0) return;
 
             const emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
             if (emit_len > 0) {
@@ -1472,8 +1467,6 @@ pub const AssistantPacer = struct {
                     "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
                     .{ k, word_backlog_at_entry, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null) },
                 );
-            } else {
-                self.prev_word_backlog = word_backlog_at_entry;
             }
             if (self.deferred_presentation != null and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
                 try self.neutralizeIncompleteTail(cb);
@@ -1501,8 +1494,9 @@ pub const AssistantPacer = struct {
         if (self.tail_slots.items.len > 0) {
             const count = self.tail_slots.items.len;
             const last_slot = self.tail_slots.items[count - 1];
-            self.tail_slots.clearRetainingCapacity();
             if (last_slot.released_target <= self.released_bytes) {
+                // The steps leave the queue only once the screen shows the
+                // last, so a failed report is tried again (FXC-4029).
                 try reportDueTailSlot(last_slot, cb);
                 self.tail_words_shown = last_slot.chunk_words;
             } else {
@@ -1513,6 +1507,7 @@ pub const AssistantPacer = struct {
                     .{ count, last_slot.id },
                 );
             }
+            self.tail_slots.clearRetainingCapacity();
         }
         self.writeHeldModelCalls(alloc, cb);
         self.fireDeferredFinish(now_ns, cb);
@@ -2364,6 +2359,181 @@ test "a word reveal whose emit fails leaves the words as they were, so the retry
     flaky.fail = false;
     try pacer.tick(alloc, reveal_age_cap_ns + 4 * std.time.ns_per_ms, callbacks);
     try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+}
+
+/// A `TestCapture` whose emit, and whose tail callbacks, fail the next
+/// `emit_fails` and `tail_fails` calls. Test helper.
+const FlakyCapture = struct {
+    cap: TestCapture = .{},
+    emit_fails: usize = 0,
+    tail_fails: usize = 0,
+
+    fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
+        const self: *FlakyCapture = @ptrCast(@alignCast(ctx));
+        if (self.emit_fails > 0) {
+            self.emit_fails -= 1;
+            return error.InjectedEmitFailure;
+        }
+        try TestCapture.emit(&self.cap, text);
+    }
+
+    fn tailDue(ctx: *anyopaque, tail_id: u64) anyerror!void {
+        const self: *FlakyCapture = @ptrCast(@alignCast(ctx));
+        if (self.tail_fails > 0) {
+            self.tail_fails -= 1;
+            return error.InjectedTailFailure;
+        }
+        try TestCapture.tailDue(&self.cap, tail_id);
+    }
+
+    fn tailCut(ctx: *anyopaque, tail_id: u64, words: usize) anyerror!void {
+        const self: *FlakyCapture = @ptrCast(@alignCast(ctx));
+        if (self.tail_fails > 0) {
+            self.tail_fails -= 1;
+            return error.InjectedTailFailure;
+        }
+        try TestCapture.tailCut(&self.cap, tail_id, words);
+    }
+
+    fn callbacks(self: *FlakyCapture) TickCallbacks {
+        return .{
+            .emit_ctx = self,
+            .emit_fn = FlakyCapture.emit,
+            .finish_ctx = &self.cap,
+            .finish_fn = TestCapture.finish,
+            .tail_due_fn = FlakyCapture.tailDue,
+            .tail_cut_fn = FlakyCapture.tailCut,
+        };
+    }
+};
+
+/// The words the rate samples hold. Test helper.
+fn arrivedInRateSamples(pacer: *const AssistantPacer) usize {
+    var total: usize = 0;
+    for (pacer.rate_samples.items) |sample| total += sample.arrived;
+    return total;
+}
+
+// FXC-4029, from #5673's deep review: a tick that counted new words and then
+// failed its emit left `prev_word_backlog` behind, so each retry counted the
+// same words again, in the rate samples and in the trace, and the rate they
+// gave revealed words sooner.
+test "a word reveal whose emit fails on the tick its words arrive counts them once, however often it fails" {
+    const alloc = std.testing.allocator;
+    const ms = std.time.ns_per_ms;
+    for ([_]usize{ 1, 3 }) |failures| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "pacer.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "pacer");
+
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var flaky = FlakyCapture{ .emit_fails = failures };
+        defer flaky.cap.deinit();
+        try pacer.enqueue(alloc, "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n");
+        for (0..failures) |index| {
+            try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, @as(i128, @intCast(index)) * ms, flaky.callbacks()));
+            try std.testing.expectEqual(@as(usize, 12), pacer.prev_word_backlog);
+            try std.testing.expectEqual(@as(usize, 12), arrivedInRateSamples(&pacer));
+        }
+        // The retry shows the first two words, and a frame later the rate of
+        // 12 words, not of a count that grew with each failure, shows two more.
+        try pacer.tick(alloc, 4 * ms, flaky.callbacks());
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+        try pacer.tick(alloc, 20 * ms, flaky.callbacks());
+        try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+        try std.testing.expectEqual(@as(usize, 12), arrivedInRateSamples(&pacer));
+
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+        defer file.close(std.testing.io);
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.reader(std.testing.io, &read_buf);
+        const trace = try reader.interface.allocRemaining(alloc, .limited(64 * 1024));
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, trace, "slot_queued"));
+    }
+}
+
+test "a word reveal whose emit fails after more words arrived counts only those words, once" {
+    const alloc = std.testing.allocator;
+    const ms = std.time.ns_per_ms;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var flaky = FlakyCapture{};
+    defer flaky.cap.deinit();
+    try pacer.enqueue(alloc, "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12 ");
+    try pacer.tick(alloc, 0, flaky.callbacks());
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+    try std.testing.expectEqual(@as(usize, 10), pacer.prev_word_backlog);
+
+    try pacer.enqueue(alloc, "pb13 pb14 pb15 pb16 ");
+    flaky.emit_fails = 1;
+    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, 16 * ms, flaky.callbacks()));
+    try std.testing.expectEqual(@as(usize, 14), pacer.prev_word_backlog);
+    try std.testing.expectEqual(@as(usize, 16), arrivedInRateSamples(&pacer));
+    try pacer.tick(alloc, 20 * ms, flaky.callbacks());
+    try std.testing.expectEqual(@as(usize, 16), arrivedInRateSamples(&pacer));
+}
+
+// FXC-4029: a tail step left the queue, and the reveal was timed, before the
+// screen showed it, so a failed show lost the step.
+test "a tail step whose show fails stays queued with its reveal untimed, and the retry shows it" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var flaky = FlakyCapture{ .tail_fails = 1 };
+    defer flaky.cap.deinit();
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 1 });
+    try std.testing.expectError(error.InjectedTailFailure, pacer.tick(alloc, 0, flaky.callbacks()));
+    try std.testing.expectEqual(@as(usize, 1), pacer.tail_slots.items.len);
+    try std.testing.expectEqual(@as(?i128, null), pacer.last_reveal_ns);
+
+    try pacer.tick(alloc, 4 * std.time.ns_per_ms, flaky.callbacks());
+    try std.testing.expectEqualSlices(u64, &.{1}, flaky.cap.tail_ids[0..flaky.cap.tail_count]);
+    try std.testing.expectEqual(@as(usize, 0), pacer.tail_slots.items.len);
+}
+
+test "a boundary whose tail report fails keeps the tail steps, and the retry reports the last" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var flaky = FlakyCapture{ .tail_fails = 1 };
+    defer flaky.cap.deinit();
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 1 });
+    try pacer.setTailAt(alloc, 2, 0, .{ .words = 2 });
+    try std.testing.expectError(error.InjectedTailFailure, pacer.flushPresentationAtBoundary(alloc, 0, flaky.callbacks()));
+    try std.testing.expectEqual(@as(usize, 2), pacer.tail_slots.items.len);
+
+    try pacer.flushPresentationAtBoundary(alloc, 0, flaky.callbacks());
+    try std.testing.expectEqualSlices(u64, &.{2}, flaky.cap.tail_ids[0..flaky.cap.tail_count]);
+    try std.testing.expectEqual(@as(usize, 0), pacer.tail_slots.items.len);
+}
+
+// FXC-4029: the tail steps that arrived were cleared before the rate sample
+// that counts them was kept, so a failed sample lost them.
+test "tail steps that arrived stay counted when their rate sample cannot be kept" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 1 });
+    try std.testing.expectEqual(@as(usize, 1), pacer.arrived_tail_steps);
+
+    var refusing = testing_allocator.OneShotFailure{ .child = alloc, .fail_index = 0 };
+    try std.testing.expectError(error.OutOfMemory, pacer.tick(refusing.allocator(), 0, cap.callbacks()));
+    try std.testing.expect(refusing.induced);
+    try std.testing.expectEqual(@as(usize, 1), pacer.arrived_tail_steps);
+
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expectEqual(@as(usize, 1), arrivedInRateSamples(&pacer));
 }
 
 // FXC-3986: the edge cases of the arrival times kept for words with no tail
