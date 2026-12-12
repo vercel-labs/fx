@@ -1625,7 +1625,8 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           }
           if (letter === "S") {
             if (body.includes("hold_s")) return answerByLetter(body);
-            return shellRun("hold_s", `: > ${JSON.stringify(alphaStarted)}; trap ': > ${alphaTerm}' TERM; end=$(( $(date +%s) + 30 )); while [ $(date +%s) -lt $end ]; do sleep 0.05; done`);
+            // It counts its own rounds: a SIGTERM that killed a `date` it ran would end the loop, and the command.
+            return shellRun("hold_s", `: > ${JSON.stringify(alphaStarted)}; trap ': > ${alphaTerm}' TERM; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done`);
           }
           if (letter === "T") {
             if (body.includes("wait_t")) return answerByLetter(body);
@@ -1705,7 +1706,8 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           if (letter === "B") {
             if (body.includes("hold_main")) return answerByLetter(body);
             if (body.includes("start_beta")) {
-              return shellRun("hold_main", `: > ${JSON.stringify(mainStarted)}; trap ': > ${mainTerm}' TERM; end=$(( $(date +%s) + 30 )); while [ $(date +%s) -lt $end ]; do sleep 0.05; done`);
+              // It counts its own rounds: a SIGTERM that killed a `date` it ran would end the loop, and the command.
+              return shellRun("hold_main", `: > ${JSON.stringify(mainStarted)}; trap ': > ${mainTerm}' TERM; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done`);
             }
             return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
           }
