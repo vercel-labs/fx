@@ -6143,9 +6143,7 @@ test "a loop pass that gives the background back keeps it for the owed read when
     // The handoff runs only in a terminal of the frame's size.
     const pty = try test_pty.TestPty.open();
     defer pty.close();
-    var size: std.posix.winsize = .{ .row = 12, .col = 80, .xpixel = 0, .ypixel = 0 };
-    const set_size: c_int = @intCast(std.c.T.IOCSWINSZ);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    try pty.setSize(12, 80);
     var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
     defer written_file.close(io);
     var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
@@ -6189,14 +6187,12 @@ test "a loop pass that gives the background back keeps it for the owed read when
     // `/theme fx` draws on the terminal's own background. A /new waits for
     // the terminal's size, and the /theme typed after it waits for the /new.
     for ("/theme fx\r") |byte| try app.handleTerminalInputByte(byte);
-    size.col = 100;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    try pty.setSize(12, 100);
     for ("/new\r") |byte| try app.handleTerminalInputByte(byte);
     try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
     for ("/theme holly-dark\r") |byte| try app.handleTerminalInputByte(byte);
     try std.testing.expect(app.terminal_input_runtime.hasDeferredSessionInput());
-    size.col = 80;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    try pty.setSize(12, 80);
 
     // One loop pass: the frame that gives the background back, the /new's
     // handoff, and the replayed switch's frame.
@@ -6255,9 +6251,7 @@ test "a /new handoff that is the first frame to keep the terminal's background o
     // The handoff runs only in a terminal of the frame's size.
     const pty = try test_pty.TestPty.open();
     defer pty.close();
-    var size: std.posix.winsize = .{ .row = 12, .col = 80, .xpixel = 0, .ypixel = 0 };
-    const set_size: c_int = @intCast(std.c.T.IOCSWINSZ);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    try pty.setSize(12, 80);
     var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
     defer written_file.close(io);
     var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
