@@ -126,6 +126,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-slow-terminal.test.ts",
     "login-per-team.test.ts",
     "gateway-endpoint.test.ts",
+    "tui-theme-hold.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (

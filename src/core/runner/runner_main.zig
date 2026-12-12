@@ -16,6 +16,7 @@ const cli_flags = @import("../cli/cli_flags.zig");
 const flags = @import("flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 
 /// The word after the binary name that selects this process (L4).
 pub const subcommand = "__fx_runner__";
@@ -555,7 +556,8 @@ fn onStop(sig: std.posix.SIG) callconv(.c) void {
 
 /// Installs the handlers that start the stop (V10), before any work begins. A SIGINT or SIGHUP
 /// that the runner's parent ignores, as under nohup, stays ignored, as fx's own close handlers
-/// leave it. SIGTERM is fx's stop, so it always stops the run.
+/// leave it. SIGTERM is fx's stop, so it always stops the run. The runner never puts the old
+/// actions back: it ends its process.
 fn installStopHandler() void {
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onStop },
@@ -563,11 +565,11 @@ fn installStopHandler() void {
         .flags = 0,
     };
     for (stop_signals) |sig| {
-        var inherited: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sig, null, &inherited);
-        // `handler` is an untagged C union, so compare the handler pointer, the field the install sets.
-        if (sig != .TERM and inherited.handler.handler == std.posix.SIG.IGN) continue;
-        std.posix.sigaction(sig, &act, null);
+        if (sig == .TERM) {
+            std.posix.sigaction(sig, &act, null);
+        } else {
+            _ = signal_disposition.installUnlessIgnored(sig, &act);
+        }
     }
 }
 
@@ -1448,6 +1450,31 @@ test "a SIGINT or SIGHUP that the runner's parent ignored stays ignored, and SIG
     try std.testing.expectEqual(std.posix.SIG.IGN, handlerOf(.HUP));
 }
 
+test "the first stop signal sets the stop's exit code, and a second one does not change it (V10)" {
+    const Case = struct { first: std.posix.SIG, second: std.posix.SIG, code: u8 };
+    for ([_]Case{
+        .{ .first = .INT, .second = .TERM, .code = 130 },
+        .{ .first = .HUP, .second = .TERM, .code = 129 },
+        .{ .first = .TERM, .second = .INT, .code = 143 },
+    }) |case| {
+        const saved = startStopSignalsForTest(std.posix.SIG.DFL);
+        defer restoreStopSignalsForTest(saved);
+        installStopHandler();
+        // Checked before the raises: with no handler, a signal's default action ends the test process.
+        try std.testing.expectEqual(on_stop_handler, handlerOf(case.first));
+        try std.testing.expectEqual(on_stop_handler, handlerOf(case.second));
+        // `raise` runs the handler before it returns, so the two signals come in this order.
+        try std.posix.raise(case.first);
+        try std.posix.raise(case.second);
+
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.testing.expectEqual(case.code, (try exitNoteOf(arena, .{ .stopped = true })).code);
+        try std.testing.expectEqual(case.code, (try exitNoteOf(arena, .stopped_unsent)).code);
+    }
+}
+
 /// Tests only: one exec on its own thread, so a test can raise a signal while it streams and fail a
 /// run that does not end within its grace instead of hanging.
 const SignalledRun = struct {
@@ -1558,8 +1585,14 @@ fn expectSigintStops(stall: Stall) !void {
         .stdout = &out_stdout.writer,
         .stderr = &out_stderr.writer,
     };
-    // The run is a task this helper owns and awaits (R3.9).
+    // The run is a task this helper owns and awaits on every path (R3.9), so an error never frees
+    // what the run still uses. Closing the server first drops the held reply, so the run ends.
+    // Both calls may run twice: `close` and `await` are idempotent.
     var running = try std.testing.io.concurrent(SignalledRun.go, .{&job});
+    errdefer {
+        server.close();
+        running.await(std.testing.io);
+    }
     try sent.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
     try std.posix.raise(.INT);
     const in_time = job.endsWithin(grace_ms);

@@ -612,14 +612,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return unanswered;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const now_ms = io_mod.milliTimestamp();
-            // As the loop asks nothing during a paste or the native clear
-            // probe (`main.zig` `collectThemeFacts`).
-            var may_ask = true;
-            if (comptime @hasField(App, "input_runtime")) may_ask = !app.input_runtime.paste.active();
-            if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                const probe = &app.terminal_input_runtime.native_clear_probe;
-                if (probe.active() or probe.awaitingLateResponse()) may_ask = false;
-            }
+            const may_ask = !themeWritesHeld(app);
             // A frame since the loop last looked can hold fx's background,
             // and a query after it would read fx's color.
             if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
@@ -645,6 +638,10 @@ pub fn Runtime(comptime App: type) type {
                 monitor.holdSchemeRequest();
                 return null;
             }
+            // A request a switch held during an earlier hold goes out now,
+            // so the loop does not send it again, as it would once a pin
+            // that came back in the hold ends.
+            _ = monitor.takeHeldSchemeRequest();
             app.terminal.enableThemeNotifications() catch |err| {
                 debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
             };
@@ -654,11 +651,32 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Whether the next frame keeps the terminal's background, since a read
-        /// of the terminal's own waits to ask: a frame that gave it fx's first
-        /// would make the read find fx's color, so fx would settle on a guess
-        /// (`theme_monitor.Monitor.keepsTerminalBackground`). Every frame asks
-        /// it, also the `/new` scrollback handoff's (`App.keepsTerminalBackground`).
+        /// Whether fx writes no theme byte now: a paste or the native clear
+        /// probe holds its input, and a reply would go into the held bytes
+        /// (R3.8), as would tmux's color-scheme report, which follows the
+        /// background a frame sets. The loop asks nothing then either
+        /// (`main.zig` `collectThemeFacts`).
+        pub fn themeWritesHeld(app: *const App) bool {
+            if (comptime @hasField(App, "input_runtime")) {
+                if (app.input_runtime.paste.active()) return true;
+            }
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                    const probe = &app.terminal_input_runtime.native_clear_probe;
+                    if (probe.active() or probe.awaitingLateResponse()) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether the next frame keeps the terminal's background: a read of
+        /// the terminal's own waits to ask, and a frame that gave it fx's
+        /// first would make the read find fx's color, so fx would settle on
+        /// a guess (`theme_monitor.Monitor.keepsTerminalBackground`); or a
+        /// hold keeps theme writes (`themeWritesHeld`). Once neither does, a
+        /// frame gives the terminal the theme's (`flushRequestedFrame`).
+        /// Every frame asks it, also the `/new` scrollback handoff's
+        /// (`App.keepsTerminalBackground`).
         pub fn keepsTerminalBackground(app: *App) bool {
             if (comptime !@hasField(App, "terminal_input_runtime")) return false;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
@@ -666,7 +684,7 @@ pub fn Runtime(comptime App: type) type {
             // its own background back, which owes a read, as when one loop
             // pass draws a give-back and then a replayed switch.
             if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
-            if (!monitor.keepsTerminalBackground()) return false;
+            if (!monitor.keepsTerminalBackground() and !themeWritesHeld(app)) return false;
             monitor.noteBackgroundKept();
             return true;
         }
@@ -1288,11 +1306,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
-            // A frame kept the terminal's background for a read that no
-            // longer needs it, so the theme's goes out now, also when the
-            // read's answer changes nothing.
+            // A frame kept the terminal's background for a read or a hold
+            // that no longer needs it, so the theme's goes out now, also when
+            // the read's answer changes nothing.
             if (comptime @hasField(App, "terminal_input_runtime")) {
-                if (app.terminal_input_runtime.terminal_theme_monitor.takeBackgroundRelease()) {
+                if (!themeWritesHeld(app) and app.terminal_input_runtime.terminal_theme_monitor.takeBackgroundRelease()) {
                     debug_trace.logf("theme", "theme_background_released", .{});
                     app.shell.render_requests.request(.footer);
                 }
