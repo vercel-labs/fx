@@ -541,15 +541,16 @@ fn parseHookLimit(text: ?[]const u8) error{InvalidHookLimit}!usize {
 /// The largest run-log file `fx hook log` reads. The log keeps each file near 1 MiB, so this leaves room.
 const hook_log_max_bytes: usize = 16 * 1024 * 1024;
 
-/// Appends the lines of one run-log file, in order. A missing file adds none; empty lines are skipped.
-fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]const u8)) !void {
+/// Appends the lines of one run-log file, in order. A missing file adds none; empty lines are skipped. A failed
+/// read returns `ReadFailed` and keeps the file's own error, such as `IsDir`, in `cause`.
+fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]const u8), cause: *?anyerror) !void {
     const io = io_mod.getIo();
     var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     defer file.close(io);
-    const text = try io_mod.readFileToEnd(arena, &file, hook_log_max_bytes);
+    const text = try io_mod.readFileToEndWithReaderErr(arena, &file, hook_log_max_bytes, cause);
     var rows = std.mem.splitScalar(u8, text, '\n');
     while (rows.next()) |row| {
         if (row.len == 0) continue;
@@ -557,9 +558,10 @@ fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]c
     }
 }
 
-/// Writes the failure for a run log that exists but cannot be read.
-fn runLogReadFailure(alloc: Allocator, ctx: Context, json: bool, arena: Allocator, err: anyerror) !u8 {
-    const message = try concatText(arena, &.{ "could not read the run log: ", @errorName(err) });
+/// Writes the failure for a run log that exists but cannot be read. The words say the file's own error, `cause`,
+/// when the read kept one; the JSON code stays the read's error.
+fn runLogReadFailure(alloc: Allocator, ctx: Context, json: bool, arena: Allocator, err: anyerror, cause: ?anyerror) !u8 {
+    const message = try concatText(arena, &.{ "could not read the run log: ", try arena.print("{f}", .{error_words.of(cause orelse err)}) });
     return writeHookFailure(alloc, ctx, json, "hook_log", @errorName(err), message);
 }
 
@@ -576,13 +578,14 @@ fn runHookLog(
     const current_path = try hooks_host.logPath(arena, home);
     const older_path = try hooks_host.oldLogPath(arena, home);
     var lines: std.ArrayList([]const u8) = .empty;
-    readRunLogLines(arena, older_path, &lines) catch |err| {
+    var cause: ?anyerror = null;
+    readRunLogLines(arena, older_path, &lines, &cause) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return runLogReadFailure(alloc, ctx, json, arena, err);
+        return runLogReadFailure(alloc, ctx, json, arena, err, cause);
     };
-    readRunLogLines(arena, current_path, &lines) catch |err| {
+    readRunLogLines(arena, current_path, &lines, &cause) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return runLogReadFailure(alloc, ctx, json, arena, err);
+        return runLogReadFailure(alloc, ctx, json, arena, err, cause);
     };
     // The older file's lines come first, so the last `limit` lines are the newest.
     const start = if (lines.items.len > limit) lines.items.len - limit else 0;
@@ -735,7 +738,7 @@ fn lockTrustFile(
         if (err == error.TrustFileBusy) {
             return .{ .failed = try writeHookFailure(alloc, ctx, json, command, "TrustFileBusy", "the trust file is busy; try again") };
         }
-        const message = try concatText(arena, &.{ "could not lock the trust file: ", @errorName(err) });
+        const message = try concatText(arena, &.{ "could not lock the trust file: ", try arena.print("{f}", .{error_words.of(err)}) });
         return .{ .failed = try writeHookFailure(alloc, ctx, json, command, @errorName(err), message) };
     };
     return .{ .locked = lock };
@@ -775,7 +778,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
-                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", @errorName(failure.err) });
+                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", try arena.print("{f}", .{error_words.of(failure.err)}) });
                 return writeHookFailure(alloc, ctx, json, "hook_trust", "McpTrustNotSaved", message);
             },
             .outcome => {},
@@ -809,7 +812,7 @@ fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, 
     defer attempt.deinit(arena);
     const mcp = switch (attempt) {
         .failure => |failure| {
-            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", @errorName(failure.err) });
+            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", try arena.print("{f}", .{error_words.of(failure.err)}) });
             return writeHookFailure(alloc, ctx, json, "hook_untrust", "McpTrustNotSaved", message);
         },
         .outcome => |outcome| outcome != .unchanged,

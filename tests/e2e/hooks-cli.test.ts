@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
@@ -523,6 +523,30 @@ describe("fx hook", () => {
 
     const limited = JSON.parse((await hook(root, ["hook", "log", "--limit", "1", "--json"])).stdout);
     expect(limited.entries).toHaveLength(1);
+  });
+
+  test("log and disable say what is wrong with a file in words, and the JSON code keeps the error's name", async () => {
+    const root = createRoot();
+    const profile = dirname(root.trustFile);
+    mkdirSync(join(profile, "logs", "hooks.jsonl"), { recursive: true });
+    const log = await hook(root, ["hook", "log"]);
+    expect([log.code, log.stderr]).toEqual([1, "could not read the run log: the path names a folder, not a file\n"]);
+    const logJson = await hook(root, ["hook", "log", "--json"]);
+    expect(logJson.code).toBe(1);
+    expect(JSON.parse(logJson.stdout)).toEqual({
+      kind: "hook_log",
+      error: "could not read the run log: the path names a folder, not a file",
+      code: "ReadFailed",
+    });
+
+    // A folder where the trust file's lock belongs.
+    mkdirSync(`${root.trustFile}.lock`);
+    const disabled = await hook(root, ["hook", "disable", "guard"]);
+    expect(disabled.code).toBe(1);
+    expect(disabled.stderr).toStartWith("could not lock the trust file: ");
+    expect(disabled.stderr).not.toMatch(/[a-z][A-Z]/);
+    const disabledJson = await hook(root, ["hook", "disable", "guard", "--json"]);
+    expect(JSON.parse(disabledJson.stdout)).toMatchObject({ kind: "hook_state", code: "DurablePathUnsafe" });
   });
 
   test("fx hook test runs a hook whose file changed after trust, and fx's own agent does not", async () => {
