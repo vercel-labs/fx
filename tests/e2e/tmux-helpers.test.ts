@@ -34,6 +34,7 @@ import { bunSpawnFx, bunSpawnFxSync, execFxSync, fxProcessEnv, spawnFx, spawnFxS
 import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { readTapeFrames } from "./render-lab/tape";
 import {
   buildObservedCommand,
   buildTmuxLaunchCommand,
@@ -755,8 +756,11 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   const switches = new Set<string>();
   for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
     if (!file.endsWith(".zig")) continue;
-    const text = readFileSync(join(src, file), "utf8");
-    for (const match of text.matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
+    const bytes = readFileSync(join(src, file));
+    // Most files name no switch: a search of the raw bytes skips them before
+    // any decoding, which is most of the scan's time.
+    if (bytes.indexOf("FX_TEST_") < 0) continue;
+    for (const match of bytes.toString("utf8").matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
       if (!UNIT_ONLY_TEST_ENV_KEYS.has(match[1]!)) switches.add(match[1]!);
     }
   }
@@ -766,7 +770,9 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
   expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
-});
+  // It reads every file under src/, which once passed Bun's 5 s default on a
+  // loaded runner (FXC-4097).
+}, 30_000);
 
 /// The phases of the `workspace_capture` items that the profile's sessions
 /// saved, from whole log lines only, so it can read a log fx still writes.
@@ -860,6 +866,50 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
     rmSync(root, { recursive: true, force: true });
   }
 }, HELD_ENV_TEST_TIMEOUT_MS);
+
+// From #5696's deep review (FXC-4037): a developer's FX_SYNC_UPDATES=0
+// reached every test's fx, which then wrote no synchronized update, so the
+// tests that look for one failed only in that shell.
+tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized updates", async () => {
+  const socketName = `fx-sync-env-${process.pid}-${Date.now().toString(36)}`;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-sync-env-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const tape = join(root, "fx.fxtape");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const original = process.env.FX_SYNC_UPDATES;
+  let session: TmuxSession | undefined;
+  try {
+    // The test's own tmux server starts from this environment, as a
+    // developer's long-lived server does from their shell.
+    process.env.FX_SYNC_UPDATES = "0";
+    session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: workspace,
+      socketName,
+      env: { HOME: home, FX_RECORD: tape, FX_AUTO_UPGRADE: "0" },
+    });
+    await session.waitForComposer(15_000);
+    await session.kill();
+    const written = Buffer.concat(
+      readTapeFrames(tape, { ignoreTruncatedTail: true })
+        .filter((frame) => frame.kind === 1)
+        .map((frame) => frame.payload),
+    );
+    expect(written.includes(Buffer.from("\x1b[?2026h")), "fx wrote no synchronized update").toBe(true);
+    // A process the harness spawns itself drops it too.
+    expect(fxChildEnv({}).FX_SYNC_UPDATES).toBeUndefined();
+  } finally {
+    await session?.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+    if (original === undefined) delete process.env.FX_SYNC_UPDATES;
+    else process.env.FX_SYNC_UPDATES = original;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 tmuxTest("pane environment does not poison a shared tmux server", async () => {
   const socketName = `fx-pe-${process.pid}-${Date.now().toString(36)}`;

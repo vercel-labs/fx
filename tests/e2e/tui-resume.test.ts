@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { shownFileState } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -196,13 +197,22 @@ function signal(): { fired: Promise<void>; fire: () => void } {
   return { fired, fire };
 }
 
-// `text` without its terminal escape sequences.
+// `text` without its terminal escape sequences: OSC, CSI, and every other
+// ECMA-35 escape, such as ESC 7 or ESC ( B, whose final byte can be below `@`.
 function withoutEscapes(text: string): string {
   return text
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-_]/g, "");
+    .replace(/\x1b[ -/]*[0-~]/g, "");
 }
+
+// From #5696's deep review (FXC-4037): the last pattern took only escapes
+// whose final byte is from `@` to `_`, so ESC 7, ESC 8, ESC =, ESC >, ESC c,
+// and ESC ( B left a byte as text, joined to the word after it.
+test("withoutEscapes leaves no byte of an escape as text", () => {
+  const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
+  for (const escape of escapes) expect(withoutEscapes(`pa01${escape}pa02`), JSON.stringify(escape)).toBe("pa01pa02");
+});
 
 // Which of `texts` fx ever drew, read from the tapes FX_RECORD wrote, one
 // per process: the screen after every write, through fx's own terminal
@@ -16222,7 +16232,9 @@ async function launchFxRecordingTty(
 // Polls for the file rather than watch its folder: Bun can report a file's
 // creation and no event for a write right after it.
 async function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs);
+  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs).catch((error: Error) => {
+    throw new Error(`${error.message} Its folder holds:\n${shownFileState(dirname(path))}`);
+  });
 }
 
 function singleWrapperChildPid(session: TmuxSession): number {
@@ -16862,7 +16874,7 @@ test.skipIf(!tmuxAvailable())(
       active = second.session;
       const pane = await active.waitForText("QUESTION_RESUMED_6120", TIMEOUT);
       expect(pane).toContain("● Couldn't ask you · fx stopped");
-      expect(pane.split("\n").map((line) => line.trim())).not.toContain("● Failed");
+      expect(pane).not.toContain("● Failed");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
