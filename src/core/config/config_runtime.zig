@@ -1745,10 +1745,10 @@ fn appendOlderToolPlacementNote(
         if (diagnostic.layer == .user and diagnostic.ignoresFile()) return;
     }
     var entries: tool_placement.OlderEntries = .{};
-    if (root.object.get("tool_placement")) |value| entries.collect(value, false);
+    if (root.object.get("tool_placement")) |value| entries.collect(value, .top_level);
     if (root.object.get("workspaces")) |workspaces| if (workspaces == .object) {
         if (workspaces.object.get(workspace_root)) |folder| if (folder == .object) {
-            if (folder.object.get("tool_placement")) |value| entries.collect(value, true);
+            if (folder.object.get("tool_placement")) |value| entries.collect(value, .folder_entry);
         };
     };
     if (entries.len == 0) return;
