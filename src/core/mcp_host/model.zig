@@ -143,6 +143,7 @@ pub const Catalog = struct {
         c.gpa.free(c.lists);
         c.servers = servers;
         c.lists = lists;
+        c.publishLiveLocked();
         if (done.dropped) _ = c.generation.fetchAdd(2, .acq_rel);
     }
 
@@ -655,11 +656,12 @@ pub const Catalog = struct {
         return only;
     }
 
-    /// Whether `name` is an alias the session's name registry gave a listed tool: one hash lookup under the registry's
-    /// own lock, never the catalog's, and no list is read or scanned (`tool_names.Registry.hasAlias`). The hooks of a
-    /// turn ask it for a name an older fx's alias reads like, so a hook written for a listed tool's own name never
-    /// changes another tool's call. Only the server that has an alias owns it, so a server can only narrow what hooks
-    /// do to its own tools this way.
+    /// Whether `name` is the current alias of a tool on a list loaded now: one hash lookup under the registry's own
+    /// lock, never the catalog's, and no list is read or scanned (`tool_names.Registry.hasAlias`, kept by
+    /// `publishLiveLocked`). The hooks of a turn ask it for a name an older fx's alias reads like, so a hook written
+    /// for a listed tool's own name never changes another tool's call. A server makes it true only for a name in its
+    /// own namespace that it lists now, since overlapping servers' tools get hashed aliases and a name kept only as a
+    /// reservation is not live. So a server can narrow this way only what hooks do to its own tools.
     pub fn aliasListed(c: *Catalog, name: []const u8) bool {
         return c.names.hasAlias(name);
     }
@@ -900,6 +902,29 @@ pub const Catalog = struct {
         if (l.failure) |old| c.gpa.free(old);
         l.failure = if (failure) |why| c.gpa.dupe(u8, why) catch null else null;
         l.state = state;
+        c.publishLiveLocked();
+    }
+
+    /// Tells the name registry the aliases of the tools on the lists loaded now (`tool_names.Registry.setLive`),
+    /// once per change of the lists, so `aliasListed` is one lookup that reads no list. Out of memory leaves no
+    /// alias live, so every name reads as no listed tool's, as before fx asked.
+    fn publishLiveLocked(c: *Catalog) void {
+        c.publishLiveOrFailLocked() catch |err| {
+            // An empty set needs no memory, so this cannot fail; it drops the aliases of lists that changed.
+            c.names.setLive(&.{}) catch {};
+            debug_trace.logf("mcp", "no MCP alias counts as listed for hooks: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn publishLiveOrFailLocked(c: *Catalog) Allocator.Error!void {
+        var now: std.ArrayList([]const u8) = .empty;
+        defer now.deinit(c.gpa);
+        for (c.lists) |l| {
+            if (l.state != .loaded) continue;
+            try now.ensureUnusedCapacity(c.gpa, l.tools.len);
+            for (l.tools) |tool| now.appendAssumeCapacity(tool.prefixed_name);
+        }
+        try c.names.setLive(now.items);
     }
 
     /// The tools of one listed server as fx names them, in `a`.
@@ -2221,6 +2246,31 @@ test "a tool the rules or view of a caller with a limited view hide says nothing
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", in_view)) != null);
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", outside)) == null);
     }
+}
+
+test "an alias counts as listed for hooks only while its list is loaded" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fixture", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try testing.expect(!c.aliasListed("mcp_fixture_echo"));
+    try c.ensure("mcp_fixture_echo", null);
+    try testing.expect(c.aliasListed("mcp_fixture_echo"));
+    // A list that failed or needs a login holds no live alias, so its tool's name reads as no listed tool's.
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    inline for (.{ .failed, .needs_login }) |state| {
+        c.setStateLocked(&c.lists[0], state, null);
+        try testing.expect(!c.aliasListed("mcp_fixture_echo"));
+    }
+    c.setStateLocked(&c.lists[0], .loaded, null);
+    try testing.expect(c.aliasListed("mcp_fixture_echo"));
 }
 
 test "a tool name is blamed on the server it is bound to, or the one server that could own it, and on none when two could" {

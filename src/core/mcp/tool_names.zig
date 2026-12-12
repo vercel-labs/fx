@@ -46,6 +46,12 @@ pub const Registry = struct {
     /// The identities refused a name (`error.McpToolNameTaken`) that the
     /// person was told about, owned, so each is told once.
     told: collections.StringArrayMap(void) = .empty,
+    /// The current aliases of the tools on the lists the catalog has loaded
+    /// now (`setLive`), borrowed from the keys of `aliases`, which stay until
+    /// the registry is destroyed. A name kept only as a reservation, a
+    /// tool's name from before the servers changed, or a name whose tool's
+    /// list failed, needs a login, or is held is not in it.
+    live: collections.StringArrayMap(void) = .empty,
 
     const Owner = struct {
         /// Borrowed from the key of `by_identity`.
@@ -67,19 +73,44 @@ pub const Registry = struct {
         self.servers.deinit(self.alloc);
         for (self.told.keys()) |identity| self.alloc.free(identity);
         self.told.deinit(self.alloc);
+        self.live.deinit(self.alloc);
     }
 
-    /// Whether `alias` is an alias the registry gave a listed tool: one hash
-    /// lookup, whatever the number of tools. A plain alias is given to one
-    /// tool only, and the tools of servers whose names overlap get hashed
-    /// aliases, so only the server that really has that alias can own it
-    /// (`hooks` ask this to know a name an older fx's alias reads like is a
-    /// listed tool's own name).
+    /// Whether `alias` is the current alias of a tool on a list the catalog
+    /// has loaded now (`live`): one hash lookup, whatever the number of
+    /// tools. The hooks ask it to know that a name an older fx's alias reads
+    /// like is a listed tool's own name. A server can make it true only for
+    /// a name in its own namespace that it lists now: a plain alias is given
+    /// to one tool, and while servers whose names overlap are configured,
+    /// their tools get hashed aliases. A plain alias kept only as a
+    /// reservation after the servers changed, as when `docs` had
+    /// `mcp_docs_prod_delete_2` before `docs_prod` joined, is not live, so it
+    /// never stands for another server's tool.
     pub fn hasAlias(self: *Registry, alias: []const u8) bool {
         const io = @import("../shared/io.zig").getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.aliases.contains(alias);
+        return self.live.contains(alias);
+    }
+
+    /// Makes `now`, the aliases of the tools on the lists the catalog has
+    /// loaded, the live ones (`hasAlias`). A name that is not a tool's
+    /// current alias is left out. Built once per change of the catalog's
+    /// lists, never per lookup. Out of memory leaves no alias live, so every
+    /// name reads as no listed tool's, as before fx asked.
+    pub fn setLive(self: *Registry, now: []const []const u8) Allocator.Error!void {
+        const io = @import("../shared/io.zig").getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.live.clearRetainingCapacity();
+        errdefer self.live.clearRetainingCapacity();
+        try self.live.ensureTotalCapacity(self.alloc, now.len);
+        for (now) |alias| {
+            const entry = self.aliases.getEntry(alias) orelse continue;
+            const current = self.by_identity.get(entry.value_ptr.identity) orelse continue;
+            if (!std.mem.eql(u8, current, alias)) continue;
+            self.live.putAssumeCapacity(entry.key_ptr.*, {});
+        }
     }
 
     /// Borrows the server identity until the registry is destroyed.
@@ -422,31 +453,57 @@ pub fn olderFxAliasOf(name: []const u8, permission_name: []const u8) bool {
     return std.mem.eql(u8, name[0..kept], permission_name[0..@min(permission_name.len, room)]);
 }
 
-test "a registry knows each alias it gave, and no name of an overlapping server's tool, among 20,000 numbered tools" {
+test "a registry answers whether a name is a live alias among 20,000 numbered tools, and never for a name only reserved" {
     const alloc = std.testing.allocator;
     var registry = Registry.init(alloc);
     defer registry.deinit();
     try registry.setServers(&.{"fixture"});
     const count = 20_000;
+    var given: std.ArrayList([]u8) = .empty;
+    defer {
+        for (given.items) |alias| alloc.free(alias);
+        given.deinit(alloc);
+    }
     var buf: [32]u8 = undefined;
     for (0..count) |index| {
         const tool = try std.mem.print(&buf, "t{d}_2", .{index});
-        alloc.free(try registry.name(alloc, .{}, "fixture", tool));
+        try given.append(alloc, try registry.name(alloc, .{}, "fixture", tool));
     }
+    // Given out, but no list holds them yet.
+    try std.testing.expect(!registry.hasAlias("mcp_fixture_t0_2"));
+    try registry.setLive(given.items);
     try std.testing.expect(registry.hasAlias("mcp_fixture_t0_2"));
     try std.testing.expect(registry.hasAlias("mcp_fixture_t19999_2"));
     try std.testing.expect(!registry.hasAlias("mcp_fixture_t20000_2"));
     try std.testing.expect(!registry.hasAlias("mcp_fixture_t0"));
+    // The list went away, as when it failed or needs a login.
+    try registry.setLive(&.{});
+    try std.testing.expect(!registry.hasAlias("mcp_fixture_t0_2"));
+}
 
-    // docs and docs_prod overlap, so docs' `prod_delete_2` gets a hashed alias: the legacy name
-    // `mcp_docs_prod_delete_2` of docs_prod's `delete` is no listed tool's alias.
-    var overlap = Registry.init(alloc);
-    defer overlap.deinit();
-    try overlap.setServers(&.{ "docs", "docs_prod" });
-    const docs_alias = try overlap.name(alloc, .{}, "docs", "prod_delete_2");
-    defer alloc.free(docs_alias);
-    try std.testing.expect(isHashedAlias(docs_alias));
-    try std.testing.expect(!overlap.hasAlias("mcp_docs_prod_delete_2"));
+test "a plain alias a server held before an overlapping server joined is not live, so it never stands for that server's tool" {
+    const alloc = std.testing.allocator;
+    var registry = Registry.init(alloc);
+    defer registry.deinit();
+    // docs alone: its `prod_delete_2` keeps the plain alias, the name an older fx gave docs_prod's `delete`.
+    try registry.setServers(&.{"docs"});
+    const plain = try registry.name(alloc, .{}, "docs", "prod_delete_2");
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("mcp_docs_prod_delete_2", plain);
+    try registry.setLive(&.{plain});
+    try std.testing.expect(registry.hasAlias(plain));
+    // docs_prod joins: docs' tools get hashed aliases, and the catalog loads both lists again.
+    try registry.setServers(&.{ "docs", "docs_prod" });
+    const hashed = try registry.name(alloc, .{}, "docs", "prod_delete_2");
+    defer alloc.free(hashed);
+    try std.testing.expect(isHashedAlias(hashed));
+    const delete = try registry.name(alloc, .{}, "docs_prod", "delete");
+    defer alloc.free(delete);
+    // Even a stale list that still names the plain alias does not make it live: it is no tool's current alias.
+    try registry.setLive(&.{ hashed, delete, plain });
+    try std.testing.expect(!registry.hasAlias(plain));
+    try std.testing.expect(registry.hasAlias(hashed));
+    try std.testing.expect(registry.hasAlias(delete));
 }
 
 test "a name an older fx cut or numbered fits only the tools it could have named" {

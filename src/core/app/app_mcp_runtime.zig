@@ -484,7 +484,7 @@ pub const State = struct {
         return lease.host.catalog.permissionOnlyNames(alloc, names);
     }
 
-    /// Whether `name` is an alias the catalog gave a listed tool
+    /// Whether `name` is the current alias of a tool on a list the catalog has loaded now
     /// (`Catalog.aliasListed`); false when there is no host.
     pub fn aliasListed(self: *State, name: []const u8) bool {
         const lease = self.leaseHost() orelse return false;

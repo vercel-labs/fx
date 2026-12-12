@@ -177,13 +177,17 @@ pub const TurnHooks = struct {
     /// older fx cut short or numbered (`mcp_tool_names.olderFxAliasOf`). A
     /// hook matched only by an older name runs every action but an allow: it
     /// can deny or ask, change the input or the output, and add context, and
-    /// its allow counts as no decision. When a listed tool has that name as
-    /// its alias (`listed`), the hook is that tool's: for this one it runs
-    /// only where it can deny or ask, and only its deny, ask, or stop counts
-    /// (`hooks_engine.Event.listed_alias`). Its deny or ask still holds every
-    /// tool the name could be an older alias of, so it fails closed. Only the
-    /// server that has an alias owns it, so a server can narrow this way only
-    /// what hooks do to its own tools, and never a deny or ask. Any other
+    /// its allow counts as no decision. When that name is the current alias
+    /// of a tool on a list loaded now (`listed`), the hook is that tool's: for
+    /// this one it runs only where it can deny or ask, and only its deny, ask,
+    /// or stop counts (`hooks_engine.Event.listed_alias`). Its deny or ask
+    /// still holds every tool the name could be an older alias of, so it fails
+    /// closed. A server makes a name listed only in its own namespace and only
+    /// while it lists that tool: overlapping servers' tools get hashed
+    /// aliases, and a name kept only as a reservation after the servers
+    /// changed is not live (`tool_names.Registry.hasAlias`). So a server can
+    /// narrow this way only what hooks do to its own tools, and never a deny
+    /// or ask. Any other
     /// allow stands only as `permissions.mcpAllowStands` says. The scope holds
     /// the turn's captured mode; a dispatch puts in the live one, which no
     /// matcher reads.

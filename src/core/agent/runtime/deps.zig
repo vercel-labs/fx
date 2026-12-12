@@ -376,9 +376,9 @@ pub const AgentRuntimeDeps = struct {
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
     /// null for any other call. A host with no MCP leaves it null.
     mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
-    /// Whether `name` is an alias the host's MCP catalog gave a listed tool
-    /// (`tool_runtime.mcpAliasListed`): one lookup, which reads no list and
-    /// starts no server. The hooks ask it for a name an older fx's alias
+    /// Whether `name` is the current alias of a tool on a list the host's MCP
+    /// catalog has loaded now (`tool_runtime.mcpAliasListed`): one lookup,
+    /// which reads no list and starts no server. The hooks ask it for a name an older fx's alias
     /// reads like (`user_hooks.TurnHooks.matchingEvent`). A host with no MCP
     /// leaves it null, and then no name counts as a listed tool's.
     mcp_alias_listed: ?*const fn (ctx: *anyopaque, arena: Allocator, name: []const u8) bool = null,

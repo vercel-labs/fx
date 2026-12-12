@@ -18,7 +18,7 @@ const Allocator = std.mem.Allocator;
 /// Whether the tool alias `name` names is one `Access` may use. A list it
 /// reads stops when the cancel flag is set, and the tool counts as missing.
 pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
-/// Whether a name is an alias the catalog's registry gave a listed tool
+/// Whether a name is the current alias of a tool on a list the catalog has loaded now
 /// (`tool_names.Registry.hasAlias`). Reads no list and starts no server.
 pub const AliasListedFn = *const fn (*anyopaque, []const u8) bool;
 /// The server and tool's own name behind alias `name`, for the lines that
@@ -410,7 +410,7 @@ pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.
     return tool_name(context, arena, alias);
 }
 
-/// Whether `name` is an alias `runtime`'s catalog gave a listed tool
+/// Whether `name` is the current alias of a tool on a list `runtime`'s catalog has loaded now
 /// (`AliasListedFn`); false with no catalog.
 pub fn aliasListed(runtime: RuntimeCapabilities, name: []const u8) bool {
     const context = runtime.context orelse return false;

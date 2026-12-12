@@ -23,6 +23,8 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { Profile } from "./shell-sessions";
+import { createHash } from "node:crypto";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
@@ -3001,6 +3003,71 @@ for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
     expect(main.length).toBeGreaterThan(0);
     for (const payload of child) expect(`${payload.hook_event_name} ${payload.permission_mode}`).toBe(`${payload.hook_event_name} auto`);
     for (const payload of main) expect(payload.permission_mode).toBe("full-access");
+  },
+  TIMEOUT * 2,
+);
+
+// `docs` alone gives its `prod_delete_2` the plain alias `mcp_docs_prod_delete_2`,
+// the name an older fx gave `docs_prod`'s `delete`. Once `docs_prod` joins in the
+// same session, docs' tools get hashed aliases, and the plain one is kept only as a
+// reservation. It is no tool's current alias, so a PostToolUse hook written with
+// that legacy name still runs for `docs_prod.delete` and replaces its output: one
+// server never narrows another server's hooks (F1 of the #5825 gate).
+test.skipIf(!tmuxAvailable())(
+  "a legacy PostToolUse hook still runs for docs_prod.delete after docs_prod joins a session where docs held that name",
+  async () => {
+    const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+    const profile = new Profile("retired-alias");
+    try {
+      const serve = (servers: Record<string, string[]>) => {
+        const mcp: Record<string, unknown> = {};
+        for (const [name, tools] of Object.entries(servers)) {
+          const file = join(profile.root, `tools-${name}.json`);
+          writeFileSync(file, JSON.stringify(tools));
+          mcp[name] = { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_TOOLS_FILE: file, FX_MCP_CALL_LOG: join(profile.root, `calls-${name}.jsonl`) } };
+        }
+        writeFileSync(join(profile.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      };
+      const called = (server: string) => {
+        const file = join(profile.root, `calls-${server}.jsonl`);
+        return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+      };
+      const log = join(profile.root, "hook-runs.jsonl");
+      const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+      profile.settings({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      serve({ docs: ["prod_delete_2"] });
+      mkdirSync(join(profile.workspace, ".fx"), { recursive: true });
+      writeFileSync(join(profile.workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: [{ matcher: "mcp_docs_prod_delete_2", hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${replace}'` }] }] } }));
+      const trusted = await runFx(["hook", "trust"], { cwd: profile.workspace, env: { HOME: profile.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }, timeoutMs: TIMEOUT });
+      expect(trusted.code).toBe(0);
+
+      profile.script("Load the docs tools.", [() => fakeGatewayToolCall("load_docs", "toolbox", { search: "delete" }), () => fakeGatewayFinalText("LOADED_DOCS")]);
+      const shell = await profile.launch({ env: { FX_PERMISSION_MODE: "auto" } });
+      await shell.session.sendText("Load the docs tools.");
+      await shell.session.waitForReplyAndTurnEnd("LOADED_DOCS", TIMEOUT);
+      expect(String(profile.gateway.requests.at(-1)?.body ?? "")).toContain("mcp_docs_prod_delete_2");
+
+      // docs_prod joins between turns.
+      serve({ docs: ["prod_delete_2"], docs_prod: ["delete"] });
+      const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+      const hash = createHash("sha256").update(`${Buffer.byteLength("docs_prod")}:docs_proddelete`).digest("hex").slice(0, 16);
+      const deleteAlias = `${`mcp_${spell("docs_prod")}_${spell("delete")}`.slice(0, 47)}_${hash}`;
+      profile.script("Delete in prod.", [
+        () => fakeGatewayToolCall("load_both", "toolbox", { search: "delete" }),
+        () => fakeGatewayToolCall("run_delete", "toolbox", { run: deleteAlias, arguments: { text: "prod" } }),
+        () => fakeGatewayFinalText("DELETED_PROD"),
+      ]);
+      await shell.session.sendText("Delete in prod.");
+      await shell.session.waitForReplyAndTurnEnd("DELETED_PROD", TIMEOUT);
+      const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+      const last = String(profile.gateway.requests.at(-1)?.body ?? "");
+      expect({ docs_prod: called("docs_prod"), hookFor, replaced: last.includes("REPLACED_BY_HOOK") })
+        .toEqual({ docs_prod: ["delete"], hookFor: [deleteAlias], replaced: true });
+      await shell.quit();
+      expect(shell.stderrText()).toBe("");
+    } finally {
+      await profile.close(false);
+    }
   },
   TIMEOUT * 2,
 );

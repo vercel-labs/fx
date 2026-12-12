@@ -2844,7 +2844,7 @@ fn semanticFailureTexts(texts: model_context_encoding.ModelAndDisplay) ToolExecu
     return .{ .status = .failure, .model_output = texts.model, .display_output = texts.display };
 }
 
-/// Whether `name` is an alias this context's catalog gave a listed tool
+/// Whether `name` is the current alias of a tool on a list this context's catalog has loaded now
 /// (`tool_mcp_runtime.aliasListed`), for the hooks of a turn.
 pub fn mcpAliasListed(ctx: Context, name: []const u8) bool {
     return tool_mcp_runtime.aliasListed(mcpRuntimeCapabilities(ctx), name);
