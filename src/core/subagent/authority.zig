@@ -183,6 +183,9 @@ pub const LiveAuthority = struct {
     rules: types.PermissionRuleSet,
     grants: []const types.PermissionGrant,
     permission_mode: types.PermissionMode,
+    /// The child's view of MCP tools, which names each tool's permission name
+    /// and identity for its rules and grants (`decideToolAuthority`).
+    mcp_view: ?*const mcp_access.View = null,
 };
 
 pub const Snapshot = struct {
@@ -218,6 +221,7 @@ pub const Snapshot = struct {
             .rules = self.rules,
             .grants = self.grants,
             .permission_mode = self.permission_mode,
+            .mcp_view = if (self.mcp_view) |*mcp_view| mcp_view else null,
         };
     }
 };
@@ -672,6 +676,15 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
+    if (mcpCheckOf(live, tool_name, target)) |mcp| {
+        return switch (permissions.mcpRuleDecision(live.rules, mcp.select, mcp.names)) {
+            // A tool the child's view does not list has no known permission
+            // name, so an allow can't be checked against it and asks.
+            .allow => if (mcp.listed) .allow else .ask,
+            .deny => .deny,
+            .ask, .none => if (permissions.mcpGrantMatch(live.grants, mcp.grant_name, mcp.grant_target) != null) .allow else .ask,
+        };
+    }
     const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
@@ -688,6 +701,40 @@ pub fn decideToolAuthority(
             permission_name,
             target,
         )) .allow else .ask,
+    };
+}
+
+/// What a live check reads for an MCP tool, the way admission reads it: the
+/// rules by both of its names (`permissions.mcpRuleDecision`, which also holds
+/// a deny or ask by an older fx's alias), and a grant by its exact identity
+/// (`permissions.mcpGrantMatch`). A call of the tool comes as its alias; an
+/// open of it as `mcp_select_tool` with the alias as its target. A tool the
+/// child's view does not list keeps its alias for every name, and an allow
+/// of it asks. Null for any other call, and for an open of a server.
+const McpCheck = struct {
+    select: ?[]const u8,
+    names: permissions.McpNames,
+    grant_name: []const u8,
+    grant_target: []const u8,
+    /// Whether the child's view lists the tool, so its names are known.
+    listed: bool,
+};
+
+fn mcpCheckOf(live: LiveAuthority, tool_name: []const u8, target: []const u8) ?McpCheck {
+    const open = std.mem.eql(u8, tool_name, "mcp_select_tool");
+    const alias = if (open) target else tool_name;
+    if (!types.isMcpToolName(alias)) return null;
+    const known: ?mcp_access.ToolIdentity = if (live.mcp_view) |view| view.tool(alias) else null;
+    if (open and known == null) if (live.mcp_view) |view| {
+        for (view.servers) |server| if (std.mem.eql(u8, server.name, alias)) return null;
+    };
+    const permission_name = if (known) |tool| tool.permissionName() else alias;
+    return .{
+        .select = if (open) "mcp_select_tool" else null,
+        .names = .{ .alias = alias, .permission = permission_name },
+        .grant_name = if (open) "mcp_select_tool" else permission_name,
+        .grant_target = if (known) |tool| tool.identity orelse alias else alias,
+        .listed = known != null,
     };
 }
 
@@ -940,6 +987,69 @@ test "tool authority refuses a tool the host lacks" {
         .permission_mode = .yolo,
     }, "/tmp", "subagent", "subagent", .none);
     try std.testing.expectEqual(ToolAuthorityDecision.unavailable, decision);
+}
+
+test "a subagent's live check reads an MCP tool's rules by both names and its grants by exact identity" {
+    const alloc = std.testing.allocator;
+    // `read.page` on `files`: a hashed alias, the permission name `read_page` would have too.
+    const alias = "mcp_files_read_page_1ab767d02ee36b6a";
+    var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("files") }};
+    var tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast(alias),
+        .server_name = @constCast("files"),
+        .permission_name = @constCast("mcp_files_read_page"),
+        .identity = @constCast("5:filesread.page"),
+    }};
+    const view = mcp_access.View{
+        .runtime_generation = 1,
+        .owner_id = @constCast("child"),
+        .parent_id = @constCast("root"),
+        .servers = &servers,
+        .tools = &tools,
+    };
+    const rule = struct {
+        fn of(permission: []const u8, pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+            return .{ .permission = @constCast(permission), .pattern = @constCast(pattern), .action = action };
+        }
+    }.of;
+    const unlisted = "mcp_files_write_page_0123456789abcdef";
+    const Case = struct { rules: []const types.PermissionRule, grants: []const types.PermissionGrant = &.{}, tool: []const u8 = alias, target: []const u8 = "mcp_files_read_page", expected: ToolAuthorityDecision };
+    for ([_]Case{
+        // A deny of every MCP tool and an ask by the permission name: the later ask holds, so the child asks.
+        .{ .rules = &.{ rule("mcp_*", "*", .deny), rule("mcp_files_read_page", "*", .ask) }, .expected = .ask },
+        // An allow by the alias runs it; an allow by the permission name alone asks.
+        .{ .rules = &.{ rule("mcp_*", "*", .deny), rule(alias, "*", .allow) }, .expected = .allow },
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .allow)}, .expected = .ask },
+        // A deny by the permission name stops it beside a broad allow.
+        .{ .rules = &.{ rule("mcp_*", "*", .allow), rule("mcp_files_read_page", "*", .deny) }, .expected = .deny },
+        // A grant covers only the exact identity, never as a pattern.
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .ask)}, .grants = &.{.{ .tool_name = @constCast("mcp_files_read_page"), .target_path = @constCast("5:filesread.page"), .shell_epoch = 0 }}, .expected = .allow },
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .ask)}, .grants = &.{.{ .tool_name = @constCast("mcp_files_read_page"), .target_path = @constCast("5:filesread*"), .shell_epoch = 0 }}, .expected = .ask },
+        // An open is decided as mcp_select_tool on either name; a server's open is not an MCP tool's.
+        .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = alias, .expected = .deny },
+        .{ .rules = &.{ rule("mcp_select_tool", "*", .deny), rule("mcp_select_tool", "mcp_files_read_page", .ask) }, .tool = "mcp_select_tool", .target = alias, .expected = .ask },
+        .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = "files", .expected = .ask },
+        // A tool the view does not list, such as one whose server's list fx could not read: its names are unknown, so
+        // an allow asks, by its alias or a wildcard, for a call or an open; a deny by its alias still denies.
+        .{ .rules = &.{rule(unlisted, "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_*", "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_select_tool", unlisted, .allow)}, .tool = "mcp_select_tool", .target = unlisted, .expected = .ask },
+        .{ .rules = &.{ rule("mcp_*", "*", .allow), rule(unlisted, "*", .deny) }, .tool = unlisted, .target = unlisted, .expected = .deny },
+    }, 0..) |case, index| {
+        const live = LiveAuthority{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"mcp_select_tool"},
+            .integrations = &.{ alias, unlisted },
+            .rules = .{ .rules = @constCast(case.rules) },
+            .grants = case.grants,
+            .permission_mode = .ask,
+            .mcp_view = &view,
+        };
+        const decided = try decideToolAuthority(alloc, live, "/tmp/workspace", case.tool, case.target, .none);
+        if (decided != case.expected) std.debug.print("case {d}: {t}\n", .{ index, decided });
+        try std.testing.expectEqual(case.expected, decided);
+    }
 }
 
 test "a session approval lets an asked action run, and never a tool the child lacks or a denied one" {

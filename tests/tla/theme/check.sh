@@ -20,7 +20,8 @@
 # reads-mutant-*.cfg plants one of #5329's review bugs that its rule must catch;
 # reads-mutant-paint-before-read.cfg gives the terminal fx's background while a
 # read waits to ask, as the frames of a held switch did, so the read settles on
-# the guess.
+# the guess, and reads-mutant-paint-over-owed-read.cfg gives it while a query is
+# out and a second read is owed, so that read asks nothing.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -57,4 +58,5 @@ ThemeReads reads-mutant-keep-dirty-after-same DirtyHasReason
 ThemeReads reads-mutant-drop-held-writes HeldSent
 ThemeReads reads-mutant-held-after-read GuessLast
 ThemeReads reads-mutant-paint-before-read ReadsTerminal
+ThemeReads reads-mutant-paint-over-owed-read ReadsTerminal
 CHECKS

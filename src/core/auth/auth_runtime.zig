@@ -1,8 +1,10 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
 const credentials = @import("credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const gemini_api_key = @import("gemini_api_key.zig");
 const google_oauth = @import("google_oauth.zig");
@@ -133,6 +135,9 @@ pub const CredentialFailure = struct {
     source: credentials.Source,
     reason: CredentialFailureReason,
     damaged_google_session: bool = false,
+    /// Why the gateway endpoint setting or its key file cannot be used,
+    /// which names its own fix.
+    cause: ?gateway_endpoint.LoadError = null,
 
     pub fn retryable(self: CredentialFailure) bool {
         return self.reason == .temporary_unavailable;
@@ -147,6 +152,11 @@ pub fn classifyCredentialFailure(
     source: credentials.Source,
     err: anyerror,
 ) CredentialFailure {
+    if (gateway_endpoint.asLoadError(err)) |cause| return .{
+        .source = source,
+        .reason = .invalid_storage,
+        .cause = cause,
+    };
     return .{
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
@@ -313,7 +323,7 @@ pub fn refreshCredentialForAccount(
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
 ) !?credentials.Credential {
-    if (!credentials.sourceRefreshable(source)) return null;
+    if (!credentials.sourceRenewsAfterRejection(source)) return null;
 
     if (mode != .stored and source == .google_subscription) {
         if (expected_account_id) |expected| {
@@ -441,6 +451,12 @@ fn loadCredentialForRefresh(
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
 ) !?credentials.Credential {
+    // The key file is all there is: a reload or a stored read reads it
+    // again, and nothing can make a new key or needs one before a refusal.
+    if (source == credentials.gateway_endpoint_source and gateway_endpoint.isSet()) return switch (mode) {
+        .reload, .stored => credentials.loadSource(alloc, transport, host.unavailable_secret_store, source),
+        .if_needed, .force => null,
+    };
     return switch (source) {
         .fx_login => switch (mode) {
             .if_needed, .reload => credentials.loadFxLoginCredential(alloc, transport),
@@ -466,7 +482,7 @@ fn loadCredentialForRefresh(
     };
 }
 
-pub const CredentialPreparationError = Allocator.Error || error{
+pub const CredentialPreparationError = Allocator.Error || gateway_endpoint.LoadError || error{
     CredentialStorageUnavailable,
     CredentialTemporarilyUnavailable,
     CredentialRefreshPersistenceUncertain,
@@ -637,6 +653,7 @@ test "requested credential source follows provider authority" {
 }
 
 pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError {
+    if (failure.cause) |cause| return cause;
     return switch (failure.reason) {
         .invalid_credential => null,
         .invalid_storage => error.CredentialStorageUnavailable,
@@ -647,6 +664,7 @@ pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError 
 }
 
 pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
+    if (gateway_endpoint.failureText(err)) |text| return text;
     return switch (err) {
         error.CredentialStorageUnavailable => "Saved credential storage is unavailable. Check the saved credential, then retry.",
         error.CredentialTemporarilyUnavailable => "Credential refresh is temporarily unavailable. Retry shortly.",
@@ -668,6 +686,7 @@ pub fn preparationFailureText(alloc: Allocator, provider: model_provider.Provide
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
+    if (gateway_endpoint.failureText(err)) |text| return std.mem.concat(alloc, u8, &.{ label, ": ", text });
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
@@ -1810,6 +1829,13 @@ pub const ProviderPreparation = struct {
             if (self.credential == null) return;
         }
         if (self.cancel_requested.load(.seq_cst)) return;
+        // A sign-in such as a saved login's team goes to no Gateway address
+        // while the gateway endpoint is set, so neither the credits lookup
+        // nor the catalog request starts.
+        if (self.input.target() == .gateway and !self.host_managed and credentials.gatewayEndpointRefuses(self.credential.?.source)) {
+            self.failure = error.GatewayEndpointInUse;
+            return;
+        }
         const access: credentials.CatalogAccess = if (self.host_managed)
             .host_managed
         else
@@ -3622,7 +3648,9 @@ pub const Runtime = struct {
         self.team_list_task = null;
         const selection = task.selection;
         task.selection = error.TeamListTaken;
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
         task.deinit();
+        finished_wait.end();
         return selection;
     }
 
@@ -4569,7 +4597,13 @@ pub const Runtime = struct {
     ) !?bool {
         var credential = (try loader(ctx, alloc, source)) orelse return null;
         defer credential.deinit(alloc);
-        if (credential.source != source) return error.CredentialSourceMismatch;
+        if (credential.source != source) {
+            // While the gateway endpoint is set, every Gateway source loads
+            // as its key, so another Gateway sign-in waits until the setting
+            // is removed and the choice reads as unavailable.
+            if (credential.source == credentials.gateway_endpoint_source and gateway_endpoint.isSet()) return null;
+            return error.CredentialSourceMismatch;
+        }
         return self.adoptCredential(alloc, &credential);
     }
 
@@ -4763,6 +4797,8 @@ pub const Runtime = struct {
         for (self.remote_revocation_tasks.items, 0..) |task, index| {
             if (!task.done.isSet()) continue;
             _ = self.remote_revocation_tasks.swapRemove(index);
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.isSet());
+            defer finished_wait.end();
             return task.finish();
         }
         return null;
@@ -7946,6 +7982,47 @@ test "team preparation fetches credits in parallel with the model catalog" {
     }
 }
 
+test "team preparation sends a saved login nowhere while the gateway endpoint is set" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+
+    var catalog: PreparationTestCatalog = .{};
+    catalog.release.store(true, .release);
+    var credits: PreparationTestCredits = .{ .remaining = "79.92906" };
+    credits.release.store(true, .release);
+    var candidate: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "login-token"),
+        .source = .fx_login,
+        .team_id = try alloc.dupe(u8, "team_tp"),
+        .team_slug = try alloc.dupe(u8, "tp-team"),
+    };
+    defer candidate.deinit(alloc);
+
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .team = .{ .index = 0, .activate_gateway = false } },
+        .catalog_provider = catalog.provider(),
+        .credits_provider = credits.provider(),
+        .models_path = "/coding-agent/v1/models",
+        .candidate = candidate,
+    });
+    while (true) {
+        if (runtime.takeProviderPreparation()) |task| {
+            defer task.deinit();
+            try std.testing.expectEqual(@as(?anyerror, error.GatewayEndpointInUse), task.failure);
+            break;
+        }
+        // Yielding is best-effort while waiting for the worker thread to finish.
+        std.Thread.yield() catch {};
+    }
+    // Neither the credits lookup nor the catalog request started.
+    try std.testing.expect(!credits.entered.load(.acquire));
+    try std.testing.expect(!catalog.entered.load(.acquire));
+}
+
 test "team preparation cancels a slow credits lookup at its wait budget" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -8176,5 +8253,107 @@ test "performApiKeySave maps StoredKeyUnsupportedForKeychain for gateway and goo
         try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
         try std.testing.expectEqual(@as(usize, 0), fixture.load_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
+    }
+}
+
+test "a gateway endpoint failure keeps its cause and says its own fix" {
+    const failure = classifyCredentialFailure(credentials.gateway_endpoint_source, error.GatewayEndpointKeyFileInsecure);
+    try std.testing.expectEqual(@as(?gateway_endpoint.LoadError, error.GatewayEndpointKeyFileInsecure), failure.cause);
+    try std.testing.expect(!failure.retryable());
+    try std.testing.expect(!failure.requiresSignIn());
+    const text = gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?;
+    try std.testing.expectEqualStrings(text, preparationFailureNotice(preparationError(failure).?).?);
+    const snapshot: StatusSnapshot = .{ .failure = failure };
+    try std.testing.expectEqualStrings(text, snapshot.missingHelp(.cli).?);
+}
+
+test "the gateway endpoint key is read again from its file after a refusal, and only a reload or a stored read reads it" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    const writeKey = struct {
+        fn run(dir: std.Io.Dir, key: []const u8) !void {
+            const file = try dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+            defer file.close(io_mod.getIo());
+            try file.writeStreamingAll(io_mod.getIo(), key);
+        }
+    }.run;
+    try writeKey(tmp.dir, "vck_first\n");
+    const source = credentials.gateway_endpoint_source;
+    const transport = oauth_transport.unavailable_provider;
+
+    // Without the setting, an API key is never read again.
+    try std.testing.expect(!credentials.sourceRenewsAfterRejection(source));
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .reload, null, "vck_first") == null);
+
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(credentials.sourceRenewsAfterRejection(source));
+    try std.testing.expect(!credentials.sourceRefreshable(source));
+    // Nothing is read before a refusal, and nothing can make a new key.
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .if_needed, null, null) == null);
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .force, null, "vck_first") == null);
+    // A stored read of the key the gateway refused is no replacement.
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .stored, null, "vck_first") == null);
+
+    try writeKey(tmp.dir, "vck_second\n");
+    var reloaded = (try refreshCredentialForAccount(transport, alloc, source, .reload, null, null)).?;
+    defer reloaded.deinit(alloc);
+    try std.testing.expectEqualStrings("vck_second", reloaded.token);
+    try std.testing.expectEqual(source, reloaded.source);
+    var stored = (try refreshCredentialForAccount(transport, alloc, source, .stored, null, "vck_first")).?;
+    defer stored.deinit(alloc);
+    try std.testing.expectEqualStrings("vck_second", stored.token);
+
+    // A key file that can no longer be used fails the read; nothing stands in.
+    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", .fromMode(0o644), .{});
+    try std.testing.expectError(error.GatewayEndpointKeyFileInsecure, refreshCredentialForAccount(transport, alloc, source, .reload, null, null));
+}
+
+test "choosing another Gateway sign-in while the gateway endpoint is set keeps the endpoint key and does not fail" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    {
+        const file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), "vck_endpoint\n");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect((try runtime.selectSource(alloc, credentials.gateway_endpoint_source)).?);
+    for ([_]credentials.Source{ .fx_login, .stored_key, .vercel_oidc_token }) |other| {
+        try std.testing.expect(try runtime.selectSource(alloc, other) == null);
+        try std.testing.expectEqual(credentials.gateway_endpoint_source, runtime.credentialSource().?);
+        try std.testing.expectEqualStrings("vck_endpoint", runtime.apiKey().?);
     }
 }

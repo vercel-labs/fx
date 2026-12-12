@@ -1518,6 +1518,56 @@ test "response language context conflicts reads a CJK context message whole past
     try std.testing.expect(response_language_context_conflicts(.latin, &messages));
 }
 
+test "the response language hold reads no more than the request carries, however long the turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const latin: [response_language.probe_limit_bytes]u8 = @splat('a');
+    // A turn of 2,000 tool steps, after history of 100 messages; a compaction
+    // cut all but its last 10 out of the request.
+    const history = try arena.alloc(ChatMessage, 100);
+    for (history) |*message| message.* = .{ .role = .assistant, .content = &latin };
+    const suffix = try arena.alloc(ChatMessage, 2_000);
+    for (suffix) |*message| message.* = .{ .role = .tool, .content = &latin };
+    const handoff: ChatMessage = .{ .role = .user, .content = "summary" };
+    const window = requestWindow(history, suffix, handoff, &.{}, 1_990);
+    var prompt = try buildProviderPromptForCompactionWindow(arena, &.{}, &.{}, history, .{ .role = .user, .content = "go" }, suffix, handoff, &.{}, 1_990);
+    var carried: usize = 0;
+    for (prompt.messages.items) |message| carried += if (message.content) |content| content.len else 0;
+    test_language_probe_bytes = 0;
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, window));
+    try std.testing.expect(test_language_probe_bytes > 0);
+    try std.testing.expect(test_language_probe_bytes <= carried);
+    prompt.deinit(arena);
+}
+
+test "the response language hold reads text the request still carries, and not text a compaction cut out" {
+    const han = "中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文";
+    const latin = "plain words in the expected script, and enough of them to count as prose here";
+    const handoff: ChatMessage = .{ .role = .user, .content = "summary" };
+    var suffix = [_]ChatMessage{
+        .{ .role = .tool, .content = han },
+        .{ .role = .assistant, .content = latin },
+        .{ .role = .tool, .content = latin },
+    };
+    // No compaction: the whole turn is in the request.
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, null, &.{}, 0)));
+    // A compaction cut the other script's message out of the request.
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &.{}, 1)));
+    // It stays when the cut kept it, or when the history the compaction kept holds it.
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &.{}, 0)));
+    const kept = [_]ChatMessage{.{ .role = .assistant, .content = han }};
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &kept, 1)));
+    // The durable history a compaction replaced is not in the request.
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&kept, &suffix, handoff, &.{}, 1)));
+    // A provider's summary block reaches the request in the assistant role,
+    // so one in another script holds the reply, as later turns already do.
+    // fx's own summary is a user message, which the hold skips.
+    const assistant_summary: ChatMessage = .{ .role = .assistant, .content = han };
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, assistant_summary, &.{}, 1)));
+}
+
 test "legacy exec argument projection releases temporary allocations" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
@@ -3702,17 +3752,21 @@ fn resolveLiveToolAuthority(
     target_override: ?[]const u8,
 ) !LiveToolAuthorityResolution {
     const provider = deps.live_tool_authority orelse unreachable;
-    const target = target_override orelse
-        deps.permission_target_for_call(
-            deps.ctx,
-            arena,
-            call,
-            advertised_dynamic_tool_names,
-        ) catch |err| {
+    // An open of an MCP tool reads the tool's names first, as the main
+    // agent's admission does, so the live check finds the tool even when its
+    // server's list was not loaded yet; the open's target stays its alias.
+    const reads_names = target_override == null or opensMcpTool(call);
+    const resolved_target: ?[]const u8 = if (reads_names) deps.permission_target_for_call(
+        deps.ctx,
+        arena,
+        call,
+        advertised_dynamic_tool_names,
+    ) catch |err| {
         const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
-    };
+    } else null;
+    const target = target_override orelse resolved_target.?;
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
@@ -3725,6 +3779,11 @@ fn resolveLiveToolAuthority(
         target,
         target_kind,
     ) };
+}
+
+fn opensMcpTool(call: ToolCall) bool {
+    const lookup = call.toolbox_lookup orelse return false;
+    return std.mem.eql(u8, lookup.permission, "mcp_select_tool") and types.isMcpToolName(lookup.target);
 }
 
 fn liveAuthorityRejectsExecution(
@@ -3907,19 +3966,25 @@ fn toolboxSubject(
 /// Puts the names of the MCP tool a ready call runs, directly or through a
 /// toolbox run, on that call (`deps.mcp_permission_for_call`), so its tool
 /// hooks match either name and its admission reads the same names. Any other
-/// call, and a toolbox open, stays as it is.
-fn setHookMcpNames(deps: *const AgentRuntimeDeps, arena: Allocator, prepared: *runtime_lifecycle.PreparedToolCall, subject: *?ToolCall, advertised_names: []const []const u8) Allocator.Error!void {
-    const resolve = deps.mcp_permission_for_call orelse return;
+/// call, and a toolbox open, stays as it is. A lookup that fails for another
+/// reason keeps the names fx knows without the catalog
+/// (`tool_mcp_runtime.fallbackPermission`), so the call's hooks still treat
+/// it as an MCP tool. Returns `.cancelled` when the turn was cancelled while
+/// the lookup read a server's list, and the caller runs no more hooks.
+fn setHookMcpNames(deps: *const AgentRuntimeDeps, arena: Allocator, prepared: *runtime_lifecycle.PreparedToolCall, subject: *?ToolCall, advertised_names: []const []const u8) Allocator.Error!enum { named, cancelled } {
+    const resolve = deps.mcp_permission_for_call orelse return .named;
     const target: *ToolCall = if (subject.*) |*carried| carried else switch (prepared.*) {
         .ready => |*ready| ready,
-        else => return,
+        else => return .named,
     };
-    if (target.mcp_permission != null or !types.isMcpToolName(target.name)) return;
-    if (!tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_names, target.name)) return;
+    if (target.mcp_permission != null or !types.isMcpToolName(target.name)) return .named;
+    if (!tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_names, target.name)) return .named;
     target.mcp_permission = resolve(deps.ctx, arena, target.*, advertised_names) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => null,
+        error.Cancelled => return .cancelled,
+        else => try tool_mcp_runtime.fallbackPermission(arena, target.name, target.mcp_tool),
     };
+    return .named;
 }
 
 /// The call a subagent's live authority decides: a toolbox open or search as
@@ -5254,6 +5319,14 @@ test "compacted request keeps the pending user prompt after the handoff" {
     try agent_stream_provider.validate_prompt_lanes(projected.instructions.items, projected.messages.items);
 }
 
+/// The bytes `response_language_context_conflicts` gave `evidence`, counted
+/// in test builds only, so a test can bound the scan.
+var test_language_probe_bytes: usize = 0;
+
+/// The hold the turn loop last decided for a request it built; test builds
+/// only, so a test can drive the real call site.
+pub var test_last_language_hold: ?bool = null;
+
 fn response_language_context_conflicts(
     expected: ?response_language.Script,
     messages: []const ChatMessage,
@@ -5263,26 +5336,55 @@ fn response_language_context_conflicts(
         if (message.role == .user) continue;
         const content = message.content orelse continue;
         const probe = text_utils.utf8PrefixByBytes(content, response_language.probe_limit_bytes);
+        if (builtin.is_test) test_language_probe_bytes += probe.len;
         const actual = response_language.evidence(probe).script orelse continue;
         if (actual != expected_script) return true;
     }
     return false;
 }
 
+/// What a request carries after the turn's fixed prefix and overlay: the
+/// durable history, or once a compaction ran inside the turn its summary
+/// and the history it kept, and then the turn's messages after the cut.
+/// The request and the response language hold both read it here.
+const RequestWindow = struct {
+    handoff: ?ChatMessage,
+    history: []const ChatMessage,
+    suffix: []const ChatMessage,
+};
+
+fn requestWindow(
+    durable_history: []const ChatMessage,
+    within_turn_suffix: []const ChatMessage,
+    handoff: ?ChatMessage,
+    retained_history_tail: []const ChatMessage,
+    compacted_suffix_len: usize,
+) RequestWindow {
+    if (handoff == null) return .{ .handoff = null, .history = durable_history, .suffix = within_turn_suffix };
+    return .{
+        .handoff = handoff,
+        .history = retained_history_tail,
+        .suffix = within_turn_suffix[@min(compacted_suffix_len, within_turn_suffix.len)..],
+    };
+}
+
 /// Whether the reply waits for its completion in the response language: some
 /// context the request carries conflicts with the expected script. A request
 /// rebuilt after a steer joins it recomputes this, since the steer is new context.
+/// Text a compaction cut out of the request is not read, so the scan stays
+/// within the request's size however long the turn runs.
 fn responseLanguageHoldUntilCompletion(
     expected: ?response_language.Script,
     stable_prefix: []const ChatMessage,
     overlay: []const ChatMessage,
-    history: []const ChatMessage,
-    suffix: []const ChatMessage,
+    window: RequestWindow,
 ) bool {
+    const handoff: []const ChatMessage = if (window.handoff) |*message| message[0..1] else &.{};
     return response_language_context_conflicts(expected, stable_prefix) or
         response_language_context_conflicts(expected, overlay) or
-        response_language_context_conflicts(expected, history) or
-        response_language_context_conflicts(expected, suffix);
+        response_language_context_conflicts(expected, handoff) or
+        response_language_context_conflicts(expected, window.history) or
+        response_language_context_conflicts(expected, window.suffix);
 }
 
 fn recoveryToolEvidence(
@@ -8293,9 +8395,28 @@ fn appendPermissionFeedbackAfterToolResult(
         const event = worker_runtime.WorkerEvent{
             .append_user_feedback = try std.heap.c_allocator.dupe(u8, text),
         };
-        errdefer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        // push_event takes the event, so it frees the text when it fails.
         try deps.push_event(deps.ctx, event);
     }
+}
+
+test "a feedback event that push_event refuses is freed once" {
+    // From #5275's deep review: push_event frees the event when it fails,
+    // and an errdefer here freed it again.
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    fake.push_event_error = error.OutOfMemory;
+    const deps = fake.deps();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var batch: runtime_tool_batch.StepBatchState = .{};
+    // Text past the malloc caches, so the C allocator stops at a second free.
+    const feedback: [4096]u8 = @splat('x');
+    try std.testing.expectError(
+        error.OutOfMemory,
+        appendPermissionFeedbackAfterToolResult(&deps, arena_state.allocator(), &batch, "call_1", &.{&feedback}),
+    );
 }
 
 /// A model that takes effort changes as messages needs its listed efforts at
@@ -9784,25 +9905,26 @@ fn buildProviderPromptForCompactionWindow(
     retained_history_tail: []const ChatMessage,
     compacted_suffix_len: usize,
 ) !runtime_prompt_context.ProviderPrompt {
-    if (handoff == null) return runtime_prompt_context.buildProviderPrompt(
+    const window = requestWindow(durable_history, within_turn_suffix, handoff, retained_history_tail, compacted_suffix_len);
+    const summary = window.handoff orelse return runtime_prompt_context.buildProviderPrompt(
         alloc,
         stable_prefix,
         ephemeral_overlay,
-        durable_history,
+        window.history,
         current_user_message,
-        within_turn_suffix,
+        window.suffix,
     );
     var compacted_history: std.ArrayList(ChatMessage) = .empty;
     defer compacted_history.deinit(alloc);
-    try compacted_history.append(alloc, handoff.?);
-    try compacted_history.appendSlice(alloc, retained_history_tail);
+    try compacted_history.append(alloc, summary);
+    try compacted_history.appendSlice(alloc, window.history);
     return runtime_prompt_context.buildProviderPrompt(
         alloc,
         stable_prefix,
         ephemeral_overlay,
         compacted_history.items,
         current_user_message,
-        within_turn_suffix[@min(compacted_suffix_len, within_turn_suffix.len)..],
+        window.suffix,
     );
 }
 
@@ -11198,13 +11320,6 @@ fn processQueuedPromptLoop(
         last_gateway_message_count = gateway_instructions.items.len + gateway_messages.items.len +
             @intFromBool(initial_decision_pending);
         var current_user_message_index = provider_prompt.current_user_index;
-        const response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-            response_language_expectation,
-            stable_prefix,
-            ephemeral_overlay.items,
-            history_messages.items,
-            within_turn_suffix.items,
-        );
 
         debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
@@ -11217,7 +11332,8 @@ fn processQueuedPromptLoop(
             .turn_id = turn_id,
             .step_id = step_ctx.step_id,
             .response_language_expected = response_language_expectation,
-            .response_language_hold_until_completion = response_language_hold_until_completion,
+            // Each attempt decides it from the request it builds.
+            .response_language_hold_until_completion = false,
             .provisional_statuses = .{
                 .presentation_group_id = presentation_group_id,
             },
@@ -11432,6 +11548,15 @@ fn processQueuedPromptLoop(
             gateway_instructions = provider_prompt.instructions;
             gateway_messages = provider_prompt.messages;
             current_user_message_index = provider_prompt.current_user_index;
+            // The hold follows the request just built, also after a
+            // compaction inside this step cut text out of it.
+            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
+                response_language_expectation,
+                stable_prefix,
+                ephemeral_overlay.items,
+                requestWindow(history_messages.items, within_turn_suffix.items, active_compaction_handoff, active_compaction_history_tail, compacted_suffix_len),
+            );
+            if (builtin.is_test) test_last_language_hold = stream_ctx.response_language_hold_until_completion;
             debug_trace.eventf("agent", "before_provider_preflight", step_ctx, "model={s} messages={d}", .{ gateway_model, gateway_instructions.items.len + gateway_messages.items.len });
             try appendRecoveryConversationContext(
                 overlay_arena,
@@ -12146,14 +12271,8 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (try step_cancel.steerInStep(&stream_ctx)) {
-                            // The steering is new context for the response language.
-                            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-                                response_language_expectation,
-                                stable_prefix,
-                                ephemeral_overlay.items,
-                                history_messages.items,
-                                within_turn_suffix.items,
-                            );
+                            // The steering is new context for the response
+                            // language: the rebuilt request decides the hold.
                             // The rebuilt request's checkpoint saves the
                             // send's record (`reopenForRebuild`).
                             try request_recovery.reopenForRebuild();
@@ -12261,10 +12380,11 @@ fn processQueuedPromptLoop(
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
-                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
-                // The retry status names the wait in the same words.
+                const named_failure = named_wait orelse if (gateway_attempt_evidence.unreachable_text) |text| types.ModelFailureDiagnostic.init(text) else null;
+                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                // The retry status names the wait, or the connection fx could not make, in the same words.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else null;
+                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else gateway_attempt_evidence.unreachable_text;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -12455,7 +12575,7 @@ fn processQueuedPromptLoop(
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,
@@ -14319,6 +14439,11 @@ fn processQueuedPromptLoop(
             }
         }
 
+        // The step works on its tool calls from here, also ones the model
+        // sent whole, with no streamed arguments to publish this phase, so a
+        // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
+
         // A direct call of an MCP tool fx didn't send fails and points the
         // model at toolbox run: listing the tool now would change the tools
         // every earlier request sent (`Toolbox.tla` ToolsFixed).
@@ -14434,7 +14559,7 @@ fn processQueuedPromptLoop(
         @memset(hook_permissions, .none);
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
-                try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names);
+                if (try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names) == .cancelled) break;
                 const applied = try user_hooks.preToolUse(arena, prepared, subject);
                 hook_permissions[call_index] = applied.permission;
                 if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;
@@ -15826,15 +15951,24 @@ fn processQueuedPromptLoop(
             else
                 null;
             var live_target_failure: ?LiveTargetFailure = null;
+            // A cancel while the live check reads the tool's names ends the
+            // call as cancelled, in the same place as a cancelled permission
+            // check below, and never runs it.
+            var live_cancelled = false;
             var live_authority = if (deps.live_tool_authority != null) live: {
-                const resolved = switch (try resolveLiveToolAuthority(
+                const resolution = resolveLiveToolAuthority(
                     deps,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target orelse if (tool_call.toolbox_lookup) |lookup| lookup.target else null,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    live_cancelled = true;
+                    break :live null;
+                };
+                const resolved = switch (resolution) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         live_target_failure = failure;
@@ -15974,7 +16108,9 @@ fn processQueuedPromptLoop(
             if (live_target_failure == null and preserved_denial == null) {
                 if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
             }
-            const maybe_permission: ?command_admission.PermissionOutcome = if (live_target_failure) |failure|
+            const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
+                null
+            else if (live_target_failure) |failure|
                 .{ .tool_failure = failure.model, .display_output = failure.display }
             else if (effective_preserved_denial) |outcome|
                 outcome
@@ -16058,14 +16194,44 @@ fn processQueuedPromptLoop(
                 !permission_result.decision.isDenied() and
                 deps.live_tool_authority != null)
             {
-                const refreshed = switch (try resolveLiveToolAuthority(
+                const refreshed = switch (resolveLiveToolAuthority(
                     deps,
                     arena,
                     tool_call,
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    // Cancelled while the check read the tool's names again:
+                    // the same end as a cancelled check of the call below.
+                    runtime_telemetry.traceCancelObserved(step_ctx, true);
+                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
+                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
+                            deps,
+                            call_allocator,
+                            turn_id,
+                            null,
+                            execution_call,
+                            tool_display_target,
+                            advertised_dynamic_tool_names,
+                        );
+                    }
+                    try runtime_tool_presentation.finishDeniedToolStatus(
+                        deps,
+                        call_allocator,
+                        turn_id,
+                        execution_call,
+                        status_started,
+                        tool_display_target,
+                        "Cancelled",
+                        advertised_dynamic_tool_names,
+                    );
+                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                    finish_trace.finish("interrupted");
+                    return;
+                }) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };

@@ -94,6 +94,12 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
         },
         .regex => {},
     }
+    // Each name the matcher spells out whole it also matches, so a hook that runs for a name an older fx gave a
+    // tool names that name itself.
+    for (matcher.spelledNames()) |spelled| {
+        try testing.expect(spelled.len > 0);
+        try testing.expect(matcher.matches(spelled));
+    }
 }
 
 test "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {

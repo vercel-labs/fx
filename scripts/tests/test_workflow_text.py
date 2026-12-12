@@ -5,7 +5,15 @@ import re
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import comment_out, has_line, workflow_files, workflow_jobs
+from scripts.tests.test_ci_modules import CI, LIST, ci_runs_the_list, listed_modules
+from scripts.tests.workflow_text import (
+    WorkflowYamlError,
+    comment_out,
+    has_line,
+    read_workflow,
+    workflow_files,
+    workflow_jobs,
+)
 
 
 def named_script_tests(workflow: str) -> set[str]:
@@ -47,6 +55,9 @@ class ScriptTestsInCiTests(unittest.TestCase):
         named = set()
         for workflow in workflow_files():
             named |= named_script_tests(workflow.read_text(encoding="utf-8"))
+        # ci.yml runs the modules in scripts/tests/ci_modules.txt, one per line.
+        if ci_runs_the_list(CI.read_text(encoding="utf-8")):
+            named |= {module.removeprefix("scripts.tests.") for module in listed_modules(LIST.read_text(encoding="utf-8"))}
         modules = {path.stem for path in (pathlib.Path(__file__).parent).glob("test_*.py")}
         self.assertEqual([], sorted(modules - named))
 
@@ -139,6 +150,86 @@ class WorkflowJobsTests(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 with self.assertRaises(AssertionError):
                     workflow_jobs(workflow)
+
+
+class ReadWorkflowTests(unittest.TestCase):
+    def test_it_reads_mappings_sequences_and_scalars(self) -> None:
+        text = (
+            "name: Release  # a comment\n"
+            "on:\n"
+            "  push:\n"
+            "    branches: [main, v1]\n"
+            "  workflow_dispatch:\n"
+            "\n"
+            "jobs:\n"
+            "  build:\n"
+            "    needs: [check]\n"
+            "    if: needs.check.outputs.ok == 'true'\n"
+            "    steps:\n"
+            "      - name: Pick main's newest commit\n"
+            "        run: |\n"
+            "          echo a\n"
+            "\n"
+            "            echo b  # kept\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          ref: \"x: y\"\n"
+            "      -   run: |-\n"
+            "            echo c\n"
+            "    outputs:\n"
+            "    - one\n"
+            "    - two\n"
+        )
+        self.assertEqual(read_workflow(text), {
+            "name": "Release",
+            "on": {"push": {"branches": ["main", "v1"]}, "workflow_dispatch": None},
+            "jobs": {"build": {
+                "needs": ["check"],
+                "if": "needs.check.outputs.ok == 'true'",
+                "steps": [
+                    {"name": "Pick main's newest commit", "run": "echo a\n\n  echo b  # kept\n"},
+                    {"uses": "actions/checkout@v4", "with": {"ref": "x: y"}},
+                    {"run": "echo c"},
+                ],
+                "outputs": ["one", "two"],
+            }},
+        })
+
+    def test_it_refuses_what_yaml_refuses_or_it_does_not_read(self) -> None:
+        good = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a\n"
+        self.assertIsInstance(read_workflow(good), dict)
+        cases = {
+            "a tab in an indent": good.replace("    runs-on", "\truns-on"),
+            "a line deeper than its block": good.replace("    steps:", "      steps:"),
+            "a dedent that fits no block": good.replace("    steps:", "   steps:"),
+            "a repeated key": good + "jobs:\n",
+            "a repeated job key": good.replace("    steps:", "    runs-on: macos-15\n    steps:"),
+            "an unclosed quote": good.replace("ubuntu-latest", "'ubuntu-latest"),
+            "text after a quoted scalar": good.replace("ubuntu-latest", "'ubuntu' latest"),
+            "`: ` in a plain scalar": good.replace("echo a", "echo a: b"),
+            "a line that is not key: value": good.replace("    runs-on: ubuntu-latest", "    runs-on ubuntu-latest"),
+            "a sequence item inside a mapping": good.replace("    steps:", "    - x\n    steps:"),
+            "an unclosed flow list": good.replace("ubuntu-latest", "[ubuntu-latest"),
+            "an alias": good.replace("ubuntu-latest", "*runner"),
+            "a flow mapping": good.replace("ubuntu-latest", "{a: b}"),
+            "a quoted flow list item": good.replace("ubuntu-latest", "['a']"),
+            "a folded scalar": good.replace("run: echo a", "run: >\n          echo a"),
+            "a second document": good + "---\nname: x\n",
+            "a plain scalar over two lines": good.replace("echo a", "echo a\n          echo b"),
+            "an empty block scalar": good.replace("run: echo a", "run: |"),
+            "a block scalar line left of its indent": good.replace(
+                "run: echo a", "run: |\n            echo a\n          echo b"
+            ),
+        }
+        cases["a document that is a sequence"] = "- run: echo a\n"
+        cases["a document that does not start at column 0"] = "  " + good.replace("\n", "\n  ")
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(WorkflowYamlError):
+                read_workflow(text)
+        with self.assertRaisesRegex(WorkflowYamlError, "line 3: a tab in an indent"):
+            read_workflow(cases["a tab in an indent"])
+        with self.assertRaisesRegex(WorkflowYamlError, "line 3: a tab in an indent"):
+            read_workflow(good.replace("    runs-on", "  \t  runs-on"))
 
 
 if __name__ == "__main__":

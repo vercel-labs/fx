@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
 const app_session_runtime = @import("../app/app_session_runtime.zig");
+const app_commands = @import("../app/app_commands.zig");
 const app_agent_runtime = @import("../app/app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("../app/app_hook_gate_runtime.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
@@ -16,10 +17,12 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -37,6 +40,11 @@ const info_panel = @import("../input/info_panel.zig");
 const freeStringList = collections.freeStringList;
 const containsIgnoreCase = text_utils.containsIgnoreCase;
 const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
+
+/// The Gateway endpoint's address for `/status` while the setting is on.
+fn gatewayEndpointBase(provider: model_provider.ProviderId) ?[]const u8 {
+    return if (provider == .gateway) gateway_endpoint.shownBaseUrl() else null;
+}
 
 pub fn reportUserSettingsCommit(
     app: anytype,
@@ -344,9 +352,9 @@ pub fn Commands(comptime App: type) type {
                 .model = provider_runtime.modelOf(app, agent),
                 .provider = provider,
                 .provider_endpoint = if (comptime @hasField(App, "provider_selection"))
-                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else null
+                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else gatewayEndpointBase(provider)
                 else
-                    null,
+                    gatewayEndpointBase(provider),
                 .update_channel = update_channel_label(app),
                 .build_channel = if (@hasDecl(App, "build_update_channel")) App.build_update_channel.label() else "stable",
                 .build_revision = if (@hasDecl(App, "build_revision")) App.build_revision else "",
@@ -1418,7 +1426,7 @@ pub fn Commands(comptime App: type) type {
         fn endPickerOnSubmit(app: *App) void {
             clearModelChoiceTarget(app);
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
+            _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while
@@ -1905,13 +1913,19 @@ pub fn Commands(comptime App: type) type {
             app.token_pass_check.settle("model_choice");
         }
 
-        /// Puts `agent` on `model` at `fast_mode` for this run, without a
-        /// notice and without saving either: the model a new session starts
-        /// on for its team (`src/core/app/token_pass_runtime.zig`).
-        pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
+        /// Puts `agent` on `model` at `speeds` for this run, without a notice
+        /// and without saving any of them: the model a new session starts on
+        /// for its team, at the speeds `token_pass.runSpeeds` gives it
+        /// (`src/core/app/token_pass_runtime.zig`). The launch's flags stay
+        /// the person's choice.
+        pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, speeds: token_pass.Speeds) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            if (fastModeOf(app, agent) != fast_mode) try changeFastModeFrom(app, agent, fast_mode, fastAvailabilityOf(app, agent), false, false);
+            if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
+            if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
+                agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);
+                app.shell.render_requests.request(.footer);
+            }
         }
 
         /// The line a model change writes: the view's own for the agent on
@@ -3881,7 +3895,7 @@ test "session_commands a Token Pass start model keeps the launch's speed flags, 
     persistence.launch_choices = .{ .fast_mode = true, .ultrafast_mode = false };
 
     // fx picks the start model for the person at standard speed.
-    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", false);
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", .{ .fast_mode = false, .ultrafast_mode = false });
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
@@ -3894,6 +3908,22 @@ test "session_commands a Token Pass start model keeps the launch's speed flags, 
     try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
 }
 
+test "session_commands adoptStartModel turns ultrafast mode off for the start model without a notice or a save" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // Ultrafast mode from the settings, which no flag set.
+    app.main_agent.worker.syncQueuedPromptUltrafastMode(true);
+
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", .{ .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expect(!app.main_agent.worker.ultrafastMode());
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expect(std.mem.find(u8, app.text(), "ltrafast") == null);
+}
+
 test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
@@ -3904,7 +3934,7 @@ test "session_commands adoptStartModel keeps a hidden subagent's fast mode when 
     app.hidden_fast_mode = true;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", .{ .fast_mode = true, .ultrafast_mode = false });
 
     try std.testing.expect(!app.fast_mode);
     try std.testing.expect(app.hidden_fast_mode);
@@ -3923,7 +3953,7 @@ test "session_commands adoptStartModel changes only the hidden subagent's fast m
     app.hidden_fast_mode = false;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", .{ .fast_mode = true, .ultrafast_mode = false });
 
     try std.testing.expect(app.fast_mode);
     try std.testing.expect(app.hidden_fast_mode);

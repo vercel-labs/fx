@@ -161,11 +161,12 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
         .secret = if (tokens.client_secret.len != 0) tokens.client_secret else null,
         .method = method,
     };
-    var body: std.Io.Writer.Allocating = .init(alloc);
-    defer {
-        std.crypto.secureZero(u8, body.writer.buffer);
-        body.deinit();
-    }
+    // The body holds the token, and a `client_secret_post` client's secret,
+    // and the writer gives back each block it grows out of, so every block
+    // is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var body: std.Io.Writer.Allocating = .init(wiping.allocator());
+    defer body.deinit();
     oauth.writeTokenRequest(&body.writer, .{ .revoke = .{ .token = tokens.refresh_token, .hint = tokens.token_type_hint } }, "", client) catch return error.OutOfMemory;
     // `basicAuthorization` leaves its scratch to an arena, as the engine's
     // flow arena takes it. This one is zeroed after, since the scratch and
@@ -297,6 +298,26 @@ test "a kept sign-out is revoked as the engine's sign-out sends it" {
     });
     try testing.expectEqualStrings("token=at&token_type_hint=access_token&client_id=cid", public.payload.?);
     try testing.expect(public.authorization == null);
+}
+
+test "a kept sign-out's revocation gives back no block that still holds its token" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const needle = "SECRET_MARK_kept_revoke";
+    // The token's start comes first and its long rest after, so the body's writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    var fake: FakeTransport = .{};
+    defer fake.deinit();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    try revoke(scan.allocator(), fake.provider(), .{
+        .refresh_token = needle ++ padding,
+        .token_type_hint = "refresh_token",
+        .revocation_endpoint = "https://auth.example.com/revoke",
+        .client_id = "cid",
+        .client_auth = "none",
+        .server_url = "https://mcp.example.com/mcp",
+    });
+    try testing.expect(std.mem.startsWith(u8, fake.payload.?, "token=" ++ needle));
+    try scan.expectWiped();
 }
 
 test "any 2xx confirms a kept revocation, as it confirms the logout's own" {

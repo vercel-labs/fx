@@ -899,9 +899,10 @@ test "history pages joined from the top are a whole load's updates, at every pag
 }
 
 /// A server state with a saved chat from `seed` loaded whole, and that
-/// load's updates, for the tests below.
+/// load's updates, for the tests below. The state lives in `a` and never
+/// moves: the loaded session keeps a pointer to its store.
 const LoadedChat = struct {
-    state: server.ServerState,
+    state: *server.ServerState,
     whole: []const []const u8,
     id: []const u8,
     home: []const u8,
@@ -913,7 +914,8 @@ fn loadChat(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File, seed: u64, c
     try tmp.dir.createDirPath(io, "workspace");
     const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
     const workspace = try io_mod.dirRealpathAlloc(a, tmp.dir, "workspace");
-    var state = try sessions.initAcpSessionTestState(a, workspace, first);
+    const state = try a.create(server.ServerState);
+    state.* = try sessions.initAcpSessionTestState(a, workspace, first);
     errdefer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
@@ -933,7 +935,7 @@ fn loadChat(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File, seed: u64, c
         }
     };
     var load: Load = .{ .msg = &load_msg };
-    const whole_bytes = try capture(&state, a, tmp.dir, "whole.jsonl", &load);
+    const whole_bytes = try capture(state, a, tmp.dir, "whole.jsonl", &load);
     const whole = try normalized(a, try capturedUpdates(a, whole_bytes, &.{ "session_info_update", "available_commands_update" }));
     return .{ .state = state, .whole = whole, .id = id, .home = home };
 }
@@ -949,7 +951,10 @@ test "a history cursor keeps naming the same page while the chat grows" {
     defer first.close(io_mod.getIo());
     var chat = try loadChat(&tmp, a, first, 5, 20);
     defer chat.state.deinit();
-    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
+    // The loaded session reads its log through the store of the state the
+    // test holds, so a page read after the chat grows still finds it.
+    try testing.expect(chat.state.active_session.?.sink.v2.store == &chat.state.sessions_v2.?);
+    const ctx: Context = .{ .state = chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
     const end = (try ctx.sink.historyEnd()).at;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
@@ -979,7 +984,7 @@ test "a history cursor on a log rewritten since answers damaged, never other lin
     defer first.close(io_mod.getIo());
     var chat = try loadChat(&tmp, a, first, 9, 20);
     defer chat.state.deinit();
-    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
+    const ctx: Context = .{ .state = chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
     const end = (try ctx.sink.historyEnd()).at;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
