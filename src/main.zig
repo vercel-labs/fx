@@ -9697,8 +9697,8 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &child.agent, .notice));
     try waitClipboardReadDoneForTest(&app.clipboard_read);
 
-    // Its notice goes on the hidden child's transcript, which would be
-    // swapped onto the screen the handoff's rows still own.
+    // The read lands on the hidden child's draft, which would be swapped
+    // onto the screen the handoff's rows still own.
     app.shell.pending_session_scrollback_handoff = .{ .remaining_rows = 1, .total_rows = 2, .terminal_cols = 80, .terminal_rows = 24 };
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .done);
@@ -9707,7 +9707,9 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     app.shell.pending_session_scrollback_handoff = null;
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
-    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") != null);
+    // Its note shows in the status line, and no transcript holds it.
+    try std.testing.expectEqualStrings("no image found on clipboard", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") == null);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "no image found on clipboard") == null);
 }
 
@@ -9753,7 +9755,8 @@ test "closing the first instance makes its clipboard read finish without it and 
     try waitClipboardReadDoneForTest(&app.clipboard_read);
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") != null);
+    try std.testing.expectEqualStrings("clipboard image not attached: the agent that asked has closed", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") == null);
     try std.testing.expectEqual(@as(usize, 0), app.main_screen.draft.edit.input.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
 }
@@ -14256,7 +14259,9 @@ test "a second /trace while one runs says it is still running, and starts nothin
 
     try app.handleCommand("/trace");
 
-    try std.testing.expect(testNoticeShown(app, "/trace is still running. Wait for it to finish."));
+    // The answer shows in the status line, where "Preparing trace…" shows, and not in the transcript.
+    try std.testing.expectEqualStrings("/trace is still running. Wait for it to finish.", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(!testNoticeShown(app, "/trace is still running. Wait for it to finish."));
     try std.testing.expect(app.trace_job.job == running);
 }
 
