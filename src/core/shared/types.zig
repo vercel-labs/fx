@@ -5218,6 +5218,34 @@ pub fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAt
     alloc.free(attachments);
 }
 
+/// A copy of `grant`. The caller owns both strings.
+pub fn dupePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) std.mem.Allocator.Error!PermissionGrant {
+    const tool_name = try alloc.dupe(u8, grant.tool_name);
+    errdefer alloc.free(tool_name);
+    return .{
+        .tool_name = tool_name,
+        .target_path = try alloc.dupe(u8, grant.target_path),
+        .shell_epoch = grant.shell_epoch,
+    };
+}
+
+test "a grant's copy frees what it copied when an allocation fails" {
+    // From #5767's deep review: the one copy of a grant that every grant
+    // copy uses, with its own sweep.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            const copy = try dupePermissionGrant(alloc, grant);
+            defer {
+                alloc.free(copy.tool_name);
+                alloc.free(copy.target_path);
+            }
+            try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
+            try std.testing.expectEqual(@as(u64, 3), copy.shell_epoch);
+        }
+    }.run, .{});
+}
+
 pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const PermissionGrant) ![]PermissionGrant {
     const copy = try alloc.alloc(PermissionGrant, grants.len);
     errdefer alloc.free(copy);
@@ -5232,15 +5260,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     }
 
     for (grants, 0..) |grant, i| {
-        const tool_name = try alloc.dupe(u8, grant.tool_name);
-        errdefer alloc.free(tool_name);
-
-        const target_path = try alloc.dupe(u8, grant.target_path);
-        copy[i] = .{
-            .tool_name = tool_name,
-            .target_path = target_path,
-            .shell_epoch = grant.shell_epoch,
-        };
+        copy[i] = try dupePermissionGrant(alloc, grant);
         copied += 1;
     }
 

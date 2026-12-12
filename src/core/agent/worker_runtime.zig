@@ -7131,16 +7131,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .diff_block => |payload| .{ .diff_block = try boxOrFree(alloc, try dupeDiffEntryPayload(alloc, payload.*), diff_mod.freeDiffEntryPayload) },
         .context_compaction => |value| .{ .context_compaction = try boxOrFree(alloc, try dupeContextCompaction(alloc, value.*), freeContextCompaction) },
         .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
-        .session_grant => |grant| blk: {
-            const tool_name = try alloc.dupe(u8, grant.tool_name);
-            errdefer alloc.free(tool_name);
-            const target_path = try alloc.dupe(u8, grant.target_path);
-            break :blk .{ .session_grant = .{
-                .tool_name = tool_name,
-                .target_path = target_path,
-                .shell_epoch = grant.shell_epoch,
-            } };
-        },
+        .session_grant => |grant| .{ .session_grant = try types.dupePermissionGrant(alloc, grant) },
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .restore_failed_prompt => |text| .{ .restore_failed_prompt = try alloc.dupe(u8, text) },
     };
