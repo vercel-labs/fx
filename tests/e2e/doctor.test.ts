@@ -668,11 +668,11 @@ describe("fx doctor local checks", () => {
     expect(code).toBe(0);
     const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
     expect(warnings).toEqual([
-      "config: The rule deny capability_search still stops toolbox search, but fx no longer uses the name capability_search. To keep an MCP tool out of search, deny it by its name, such as mcp_files_*.",
+      "config: The rule deny capability_search still stops the agent from searching skills and tools, but fx no longer uses the name capability_search. To keep an MCP tool out of search, deny it by its name, such as mcp_files_*.",
       "config: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
       "profiles: Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?",
-      "profiles: Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search and open, and !skill to keep it from reading skills.",
-      expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so it never runs for it\. Match toolbox instead\.$/),
+      "profiles: Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.",
+      expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
     ]);
   });
 

@@ -702,10 +702,10 @@ describe("toolbox", () => {
     expect(shown.code).toBe(0);
     const warnings = shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "));
     expect(warnings).toEqual([
-      "[permissions] warning: the rule allow capability_search does nothing now: fx doesn't ask before a toolbox search. Remove the rule.",
-      "[permissions] warning: the rule deny mcp_select_tool still stops toolbox from opening MCP servers and tools, but fx no longer uses the name mcp_select_tool. To keep MCP tools from the agent, write deny mcp_*: that hides them from search and open and refuses to run them.",
-      `[permissions] warning: the rule allow mcp_select_tool for ${MCP_TOOL} only undoes an earlier rule for toolbox opens: fx doesn't ask before toolbox opens an MCP server or tool, and no longer uses the name mcp_select_tool.`,
-      "[permissions] warning: the rule ask mcp_select_tool for mcp_files_read_page still makes fx ask before toolbox opens it, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs that tool, write ask mcp_files_read_page.",
+      "[permissions] warning: the rule allow capability_search does nothing now: fx doesn't ask before the agent searches skills and tools. Remove the rule.",
+      "[permissions] warning: the rule deny mcp_select_tool still stops the agent from opening MCP servers and tools, but fx no longer uses the name mcp_select_tool. To keep MCP tools from the agent, write deny mcp_*: that hides them from search and refuses to run them.",
+      `[permissions] warning: the rule allow mcp_select_tool for ${MCP_TOOL} only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool.`,
+      "[permissions] warning: the rule ask mcp_select_tool for mcp_files_read_page still makes fx ask before the agent opens that tool, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs that tool, write ask mcp_files_read_page.",
       "[permissions] warning: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
     ]);
     // The JSON stays as it was: no field holds the warnings.

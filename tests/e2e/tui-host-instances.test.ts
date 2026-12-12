@@ -1479,7 +1479,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           const flat = (pane: string) => pane.replace(/\s+/g, " ");
           const shown = await session.waitForPane((pane) => flat(pane).includes("Profile worker lists toolbx") && flat(pane).includes("Profile worker lists mcp_select_tool"), 15_000);
           expect(flat(shown)).toContain("Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?");
-          expect(flat(shown)).toContain("Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search and open, and !skill to keep it from reading skills.");
+          expect(flat(shown)).toContain("Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
           expect(flat(shown)).not.toContain("lists read_file");
         });
       } finally {
