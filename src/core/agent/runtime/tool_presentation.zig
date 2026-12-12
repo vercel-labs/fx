@@ -2337,7 +2337,16 @@ fn failureStatusDetail(
         break :carried_mcp types.isMcpToolName(carried.name);
     };
     if (!mcp_call) return null;
-    return mcpFailureCause(arena, safe_result);
+    // Prefer an explicit human-facing display_output when set (such as a missing
+    // toolbox target); otherwise read the cause from the full uncut server reply
+    // before any model view cut it, falling back to `safe_result` only if empty.
+    const cause_source = if (result.display_output != null and result_store.storedPreview(safe_result) == null)
+        safe_result
+    else if (result.model_output.len > 0)
+        result.model_output
+    else
+        safe_result;
+    return mcpFailureCause(arena, cause_source);
 }
 
 /// Why an MCP call failed, from the result the model got, for its status
@@ -4641,10 +4650,10 @@ test "cancelled shell wait names the observation instead of the process" {
 const zod_limit_issue = "{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]}";
 const limit_cause = "arguments rejected: limit is a string, the schema wants a number";
 
-/// The text a refused MCP call gives the model, as the result cap's store gives it back: the first
-/// `preview_bytes` of `text` in a preview block, because `text` is over the cap.
+/// The text a refused MCP call gives the model when only a legacy 4 KiB head
+/// preview is available (for example, an old session with no full copy).
 fn storedFailureText(arena: Allocator, text: []const u8) ![]const u8 {
-    const head = try result_store.previewText(arena, text, result_store.preview_bytes);
+    const head = try result_store.previewText(arena, text, result_store.summary_preview_bytes);
     return result_store.formatStoredResultOutput(arena, "result-mcp-aaaa-bbbb.txt", head, text.len);
 }
 
@@ -4690,7 +4699,7 @@ test "failure status detail names the cause of a zod message that alone is over 
         "MCP protocol error -32602: Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
         .{filler},
     );
-    try std.testing.expect(text.len > 2000 and text.len < result_store.preview_bytes);
+    try std.testing.expect(text.len > 2000 and text.len < result_store.summary_preview_bytes);
     try std.testing.expectEqualStrings(limit_cause, (try mcpFailureDetail(arena, try storedFailureText(arena, text))).?);
 }
 
@@ -4702,7 +4711,7 @@ test "failure status detail never shows the preview block of a stored refusal" {
     var list: std.Io.Writer.Allocating = .init(arena);
     for (0..60) |_| try list.writer.print("{s},", .{zod_limit_issue});
     const cut = try arena.print("MCP protocol error -32602: Invalid arguments: [{s}{{}}]", .{list.written()});
-    try std.testing.expect(cut.len > result_store.preview_bytes);
+    try std.testing.expect(cut.len > result_store.summary_preview_bytes);
     try std.testing.expectEqualStrings(
         "the server rejected the call's parameters (-32602)",
         (try mcpFailureDetail(arena, try storedFailureText(arena, cut))).?,
@@ -4714,6 +4723,68 @@ test "failure status detail never shows the preview block of a stored refusal" {
     const detail = (try mcpFailureDetail(arena, try storedFailureText(arena, words))).?;
     try std.testing.expect(std.mem.startsWith(u8, detail, "the server could not run the tool: bbbb"));
     try std.testing.expect(std.mem.find(u8, detail, "tool_result_preview") == null);
+}
+
+test "a 20 KiB zod invalid-params reply gives exact cause when model view is cut to 16 KiB (saved and --no-save)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Build a valid >20 KiB zod invalid-params JSON-RPC error (> 16 KiB MCP view).
+    const filler = try arena.alloc(u8, 20 * 1024);
+    @memset(filler, 'y');
+    const zod_message = try arena.print(
+        "Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
+        .{filler},
+    );
+    const full_reply = try arena.print("MCP protocol error -32602: {s}", .{zod_message});
+    const call: ToolCall = .{ .id = "call_mcp_20k", .name = "mcp__fixture__echo", .arguments_json = "{}" };
+
+    // Saved path: result_store cuts the model view to 16 KiB head+tail while
+    // `result.model_output` still holds the full uncut server reply.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, ".");
+    const prepared = try result_store.prepare(arena, dir, call.id, call.name, full_reply.len, full_reply, 16 * 1024);
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.model_output.len <= 16 * 1024);
+    const saved_exec: ToolExecutionResult = .{ .model_output = full_reply, .status = .failure };
+    const saved_detail = (try failureStatusDetail(
+        arena,
+        call,
+        saved_exec,
+        prepared.model_output,
+        &.{"mcp__fixture__echo"},
+    )).?;
+    try std.testing.expectEqualStrings(limit_cause, saved_detail);
+
+    // --no-save path: `mcp_tool_result.extract` cuts `model_output` at 16 KiB
+    // while computing `status_detail` from the full uncut reply first.
+    var rpc: std.Io.Writer.Allocating = .init(arena);
+    try rpc.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":");
+    try text_utils.writeJsonCompact(zod_message, &rpc.writer);
+    try rpc.writer.writeAll("}}");
+    const extracted = try mcp_tool_result.extract(arena, .{
+        .server_name = "fixture",
+        .tool_name = "echo",
+        .response = rpc.writer.buffered(),
+        .max_tool_result_bytes = 16 * 1024,
+        .protocol = .legacy,
+    });
+    try std.testing.expect(extracted.model_output.len <= 16 * 1024);
+    const nosave_exec: ToolExecutionResult = .{
+        .model_output = extracted.model_output,
+        .status = .failure,
+        .status_detail = extracted.status_detail,
+    };
+    const nosave_detail = (try failureStatusDetail(
+        arena,
+        call,
+        nosave_exec,
+        extracted.model_output,
+        &.{"mcp__fixture__echo"},
+    )).?;
+    try std.testing.expectEqualStrings(limit_cause, nosave_detail);
 }
 
 test "failure status detail shows an MCP error's message and never its data, for a code other than -32602" {
