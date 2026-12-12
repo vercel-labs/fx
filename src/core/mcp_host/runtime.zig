@@ -4791,9 +4791,9 @@ const always_refusing_server_script =
     \\
 ;
 
-/// Asks for server `fake`'s tools until its status says `want`, for up to thirty seconds: the
-/// snapshot follows the engine a moment later, and a loaded machine can take longer. It stops as
-/// soon as the status is right.
+/// Asks for server `fake`'s tools until its status says the tools were refused, when `want_refused`,
+/// or were not, for up to thirty seconds: the snapshot follows the engine a moment later, and a
+/// loaded machine can take longer. It stops as soon as the status is right.
 fn statusAfterListing(r: *Runtime, arena: Allocator, want_refused: bool) !Status {
     var status: Status = undefined;
     for (0..600) |_| {
