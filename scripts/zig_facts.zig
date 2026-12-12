@@ -1,7 +1,7 @@
 //! Facts about Zig files, read with Zig's own parser, for the repository's
 //! Python checks. scripts/zig_facts.py builds and runs it:
 //!
-//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings] [--lookups]
+//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings] [--lookups] [--names]
 //!
 //! LIST holds the paths of the files to read, relative to ROOT, each ended
 //! by a NUL byte. OUTPUT gets one JSON line for each path, in the same
@@ -27,6 +27,9 @@
 //!      "switches": [[LINE, IN_TEST, [NAME, ...]], ...],  each switch
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...], START], ...],  only with --calls
 //!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
+//!      "names": [[START, NAME, [OBJECT, ...]], ...],    only with --names
+//!      "fn_spans": [[START, END, LINE, NAME, IN_TEST], ...], only with --names
+//!      "bindings": [[NAME, START, END, KIND, IN_TEST], ...], only with --names
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX,                     only with --strings
 //!      "lookups": COUNT}                   only with --lookups
@@ -108,6 +111,19 @@
 //!
 //! `lookups` is how many times the file's names were looked up in their
 //! scope, for the tests, which hold it to a bound: each name at most twice.
+//! `names` holds each name in the file as Zig reads it, by START, the byte
+//! it starts at, in that order: each identifier, a quoted one such as
+//! `@"open"` decoded, and, at its `@field` token, each name an @field call
+//! can give, as `fields` reads them. OBJECT is each name of what the name
+//! is a field of: `a` for `b` in `a.b`, and for `@field(x, "b")` each name
+//! `x` ends in, a plain name, a field's name, or an @field call's names;
+//! none for any other name. `fn_spans` holds each function, a member's too,
+//! by START: its bytes from START to END, the byte after its last token,
+//! the line and the name of its name, and whether a test holds it (1 or 0).
+//! `bindings` holds each `const` or `var` with a value, by START: its name,
+//! its value's bytes, the value's KIND, its node's tag such as `field_access`
+//! or, for a builtin call, the builtin's name such as `@field`, and whether
+//! a test holds it. A test here is any `test` block, a member's too.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
@@ -118,7 +134,7 @@ const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings] [--lookups]\n";
+const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings] [--lookups] [--names]\n";
 
 /// Which facts beyond the default ones a run reports.
 const Wanted = struct {
@@ -126,6 +142,7 @@ const Wanted = struct {
     calls: bool = false,
     strings: bool = false,
     lookups: bool = false,
+    names: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -143,6 +160,8 @@ pub fn main(init: std.process.Init) !void {
             wanted.strings = true;
         } else if (std.mem.eql(u8, flag, "--lookups")) {
             wanted.lookups = true;
+        } else if (std.mem.eql(u8, flag, "--names")) {
+            wanted.names = true;
         } else flags_known = false;
     };
     if (!flags_known) {
@@ -687,6 +706,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     try writeFields(out, fields);
     try writeSwitches(gpa, out, &source);
     if (wanted.calls) try writeCalls(gpa, out, &source);
+    if (wanted.names) try writeNameFacts(gpa, out, &source, fields);
     if (wanted.code) {
         try out.writeAll(",\"code\":");
         try writeHex(out, try codeView(gpa, text));
@@ -906,7 +926,7 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
 
 /// One @field call: the line of its first token, whether that token is in
 /// a top-level test, and the field names its second argument can give.
-const FieldFact = struct { line: u32, in_test: bool, names: []const []const u8 };
+const FieldFact = struct { line: u32, in_test: bool, names: []const []const u8, node: Ast.Node.Index };
 
 /// Each @field call in source order, as the file's comment says.
 fn fieldFacts(source: *const Source) FieldError![]const FieldFact {
@@ -926,7 +946,7 @@ fn fieldFacts(source: *const Source) FieldError![]const FieldFact {
         const params = tree.builtinCallParams(&buffer, entry[1]).?;
         var names: std.ArrayList([]const u8) = .empty;
         if (params.len == 2) try fieldNames(&walk, params[1], &names);
-        fact.* = .{ .line = entry[0], .in_test = source.inTest(tree.firstToken(entry[1])), .names = names.items };
+        fact.* = .{ .line = entry[0], .in_test = source.inTest(tree.firstToken(entry[1])), .names = names.items, .node = entry[1] };
     }
     return facts;
 }
@@ -964,6 +984,125 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
         try out.writeByte(']');
     }
     try out.writeByte(']');
+}
+
+/// One name of `names`: the byte it starts at, the name, and the names of
+/// what it is a field of.
+const NameAt = struct { start: u32, name: []const u8, objects: []const []const u8 };
+
+/// Writes `,"names":[...],"fn_spans":[...],"bindings":[...]`, as the file's
+/// comment says. `fields` holds each @field call's names.
+fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: []const FieldFact) !void {
+    const tree = &source.tree;
+    var field_names: std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8) = .empty;
+    for (fields) |fact| try field_names.put(gpa, fact.node, fact.names);
+    // The object of each field's name token: `a` for `b` in `a.b`.
+    var objects: std.AutoHashMapUnmanaged(Ast.TokenIndex, Ast.Node.Index) = .empty;
+    var tests: std.ArrayList([2]Ast.TokenIndex) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node = nodeAt(i);
+        switch (tree.nodeTag(node)) {
+            .field_access => {
+                const object, const field = tree.nodeData(node).node_and_token;
+                try objects.put(gpa, field, object);
+            },
+            .test_decl => try tests.append(gpa, .{ tree.firstToken(node), tree.lastToken(node) }),
+            else => {},
+        }
+    }
+
+    var names: std.ArrayList(NameAt) = .empty;
+    for (0..tree.tokens.len) |index| {
+        const token: Ast.TokenIndex = @intCast(index);
+        if (tree.tokenTag(token) != .identifier) continue;
+        const of: []const []const u8 = if (objects.get(token)) |object| try objectNames(source, &field_names, object) else &.{};
+        try names.append(gpa, .{ .start = tree.tokenStart(token), .name = try source.name(token), .objects = of });
+    }
+    for (fields) |fact| {
+        var buffer: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, fact.node).?;
+        const of: []const []const u8 = if (params.len == 2) try objectNames(source, &field_names, params[0]) else &.{};
+        const start = tree.tokenStart(tree.nodeMainToken(fact.node));
+        for (fact.names) |name| try names.append(gpa, .{ .start = start, .name = name, .objects = of });
+    }
+    std.mem.sort(NameAt, names.items, {}, struct {
+        fn lessThan(_: void, a: NameAt, b: NameAt) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
+    try out.writeAll(",\"names\":[");
+    for (names.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        try out.print("[{d},", .{entry.start});
+        try writeHex(out, entry.name);
+        try out.writeByte(',');
+        try writeNames(out, entry.objects);
+        try out.writeByte(']');
+    }
+
+    var spans: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
+    var bindings: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node = nodeAt(i);
+        if (tree.nodeTag(node) == .fn_decl) {
+            try spans.append(gpa, .{ tree.tokenStart(tree.firstToken(node)), node });
+        } else if (tree.fullVarDecl(node)) |decl| {
+            if (decl.ast.init_node != .none) try bindings.append(gpa, .{ tree.tokenStart(tree.firstToken(node)), node });
+        }
+    }
+    sortByLine(spans.items);
+    sortByLine(bindings.items);
+    try out.writeAll("],\"fn_spans\":[");
+    var written: usize = 0;
+    for (spans.items) |entry| {
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, entry[1]) orelse continue;
+        const name_token = proto.name_token orelse continue;
+        if (written > 0) try out.writeByte(',');
+        written += 1;
+        try out.print("[{d},{d},{d},", .{ entry[0], tokenEnd(tree, tree.lastToken(entry[1])), source.line(name_token) });
+        try writeHex(out, try source.name(name_token));
+        try out.print(",{d}]", .{@intFromBool(inAnyTest(tests.items, tree.firstToken(entry[1])))});
+    }
+    try out.writeAll("],\"bindings\":[");
+    for (bindings.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        const decl = tree.fullVarDecl(entry[1]).?;
+        const value = decl.ast.init_node.unwrap().?;
+        try out.writeByte('[');
+        try writeHex(out, try source.name(decl.ast.mut_token + 1));
+        try out.print(",{d},{d},", .{ tree.tokenStart(tree.firstToken(value)), tokenEnd(tree, tree.lastToken(value)) });
+        const tag = tree.nodeTag(value);
+        try writeHex(out, if (isBuiltinCall(tag)) tree.tokenSlice(tree.nodeMainToken(value)) else @tagName(tag));
+        try out.print(",{d}]", .{@intFromBool(inAnyTest(tests.items, tree.firstToken(entry[1])))});
+    }
+    try out.writeByte(']');
+}
+
+/// Each name `node`, the object of a field, ends in: a plain name, a
+/// field's name, or an @field call's names, through parentheses and
+/// `comptime`; none for anything else.
+fn objectNames(source: *const Source, field_names: *const std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8), node: Ast.Node.Index) Allocator.Error![]const []const u8 {
+    const tree = &source.tree;
+    const inner = withoutComptime(tree, node);
+    const token: Ast.TokenIndex = switch (tree.nodeTag(inner)) {
+        .identifier => tree.nodeMainToken(inner),
+        .field_access => tree.nodeData(inner).node_and_token[1],
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => return field_names.get(inner) orelse &.{},
+        else => return &.{},
+    };
+    return source.gpa.dupe([]const u8, &.{try source.name(token)});
+}
+
+/// The byte after `token`.
+fn tokenEnd(tree: *const Ast, token: Ast.TokenIndex) u32 {
+    return tree.tokenStart(token) + @as(u32, @intCast(tree.tokenSlice(token).len));
+}
+
+/// Whether one of `tests`, each a test's first and last tokens, holds `token`.
+fn inAnyTest(tests: []const [2]Ast.TokenIndex, token: Ast.TokenIndex) bool {
+    for (tests) |range| if (range[0] <= token and token <= range[1]) return true;
+    return false;
 }
 
 /// The most distinct joined names one `++` can give. Each part can give

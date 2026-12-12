@@ -2918,5 +2918,202 @@ class ResolveMemoryTests(unittest.TestCase):
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
+# The cases of the check that was session_sink.zig's targetPicksBesideStore
+# (#5215, #5704, #5812, #5814), as it read them: a pick in a function, a
+# member, by an alias, an architecture check, or an @field name, but not in
+# the allowed one, a test, a comment, or a string.
+TARGET_PICK_FIXTURE = (
+    'fn save(session: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try sessions.commitWasmSessionLocked(session);\n'
+    '}\n'
+    'fn dispatch(method: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n'
+    '}\n'
+    'fn hostKind() bool {\n'
+    '    return host_target.is_wasm;\n'
+    '}\n'
+    'fn store(sink: anytype) !void {\n'
+    '    // host_target.is_wasm\n'
+    '    _ = "is_wasm";\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'test "x" {\n'
+    '    if (host_target.is_wasm) try sink.createSnapshot(undefined, undefined, undefined);\n'
+    '}\n'
+    'const Nested = struct {\n'
+    '    fn openStore(alloc: anytype) void {\n'
+    '        if (comptime !host_target.is_wasm) _ = session_adapter.Store.open(alloc, "/h");\n'
+    '    }\n'
+    '};\n'
+    'const gate_on_wasm = host_target.is_wasm;\n'
+    'const no_logs = !gate_on_wasm;\n'
+    'fn flush(state: anytype) !void {\n'
+    '    if (comptime no_logs) return state.cfg.journal_flush.?();\n'
+    '}\n'
+    'fn arch(state: anytype) void {\n'
+    '    if (comptime @import("builtin").target.cpu.arch.isWasm()) state.store = openLogStore(state.alloc, null);\n'
+    '}\n'
+    'const tools = if (host_target.is_wasm) @import("tools.zig") else struct {};\n'
+    'fn useTools(sink: anytype) !void {\n'
+    '    tools.run();\n'
+    '    try sink.preferenceChosen(undefined, undefined, undefined, undefined);\n'
+    '}\n'
+    'fn open(file: anytype) void {\n'
+    '    if (host_target.is_wasm) file.open();\n'
+    '}\n'
+    'fn byField(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, "is_wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const field_pick = @field(host_target, "isW\\x61sm");\n'
+    'fn byFieldAlias(state: anytype) !void {\n'
+    '    if (comptime field_pick) return state.cfg.journal_flush.?();\n'
+    '}\n'
+    'fn byOtherField(sink: anytype) !void {\n'
+    '    _ = @field(sink, "name");\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+# A quoted name and a store call named by @field, as Zig reads them.
+TARGET_PICK_QUOTED = (
+    'fn quoted(sink: anytype) !void {\n'
+    '    if (comptime host_target.@"is_wasm") try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn byFieldStore(sink: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try @field(sink, "wholeSessionChanged")(undefined, undefined);\n'
+    '}\n'
+    'const @"quoted_pick" = host_target.is_wasm;\n'
+    'fn quotedAlias(sink: anytype) !void {\n'
+    '    if (comptime quoted_pick) try sink.createSnapshot(undefined, undefined, undefined);\n'
+    '}\n'
+    'fn otherField(sink: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(sink, "name");\n'
+    '}\n'
+)
+# A builtin call is an alias only when it is an @field call.
+TARGET_PICK_ALIASES = (
+    'const Chosen = @as(type, if (host_target.is_wasm) struct {} else struct {});\n'
+    'fn useChosen(sink: anytype) !void {\n'
+    '    _ = Chosen;\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const PickType = @TypeOf(host_target.is_wasm);\n'
+    'fn useType(sink: anytype) !void {\n'
+    '    _ = PickType;\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const by_field = @field(host_target, "is_wasm");\n'
+    'fn useField(sink: anytype) !void {\n'
+    '    if (comptime by_field) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+# The forms the hand-made reader missed (#5812 review, FXC-4071): Store.open
+# named by @field four ways, an @field name as a multiline string, joined
+# with ++, through a constant, and from an if.
+TARGET_PICK_FORMS = (
+    'const c = true;\n'
+    'const pick_name = "is_wasm";\n'
+    'fn storeOpenByField(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(session_adapter.Store, "open")(alloc, "/h");\n'
+    '}\n'
+    'fn storeOpenByFieldPlain(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(Store, "open")(alloc, "/h");\n'
+    '}\n'
+    'fn storeByFieldThenOpen(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(session_adapter, "Store").open(alloc, "/h");\n'
+    '}\n'
+    'fn storeByFieldTwice(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(@field(session_adapter, "Store"), "open")(alloc, "/h");\n'
+    '}\n'
+    'fn multilinePick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target,\n'
+    '        \\\\is_wasm\n'
+    '    )) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn multilineStore(sink: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try @field(sink,\n'
+    '        \\\\wholeSessionChanged\n'
+    '    )(undefined, undefined);\n'
+    '}\n'
+    'fn joinedPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, "is_" ++ "wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn constantPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, pick_name)) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn branchPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, if (c) "wasm32" else "is_wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn noPick(sink: anytype) !void {\n'
+    '    _ = @field(host_target, "is_" ++ "native");\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    # A function and an alias that a test holds are not checked.
+    'test "t" {\n'
+    '    const S = struct {\n'
+    '        fn inTest(sink: anytype) !void {\n'
+    '            if (comptime host_target.is_wasm) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '        }\n'
+    '    };\n'
+    '    const test_pick = host_target.is_wasm;\n'
+    '    _ = .{ S, test_pick };\n'
+    '}\n'
+    'fn usesTestPick(sink: anytype) !void {\n'
+    '    if (comptime test_pick) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+TARGET_PICK_FORMS_FOUND = (
+    "storeOpenByField",
+    "storeOpenByFieldPlain",
+    "storeByFieldThenOpen",
+    "storeByFieldTwice",
+    "multilinePick",
+    "multilineStore",
+    "joinedPick",
+    "constantPick",
+    "branchPick",
+)
+SESSION_SINK_STUB = "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n"
+
+
+def function_lines(text: str, names: tuple[str, ...]) -> list[int]:
+    """The line of each function of `names` in `text`."""
+    return [number for number, line in enumerate(text.splitlines(), 1) for name in names if line.startswith(f"fn {name}(")]
+
+
+class TargetPickScanTests(unittest.TestCase):
+    """The session-store rule's TargetPickScan, on zig_facts' names: no
+    function in src/acp picks the build target beside store work, but the
+    session/* dispatch in server.zig (FXC-4071)."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        repo = Repo(self)
+        repo.write({"src/acp/server.zig": "fn dispatch() void {}\n", **files, "src/core/session/session_sink.zig": SESSION_SINK_STUB})
+        result = repo.check("session-store")
+        lines: dict[str, set[int]] = {}
+        for path, number in re.findall(rb"\n(src/acp/[\w.]+):(\d+): ", result.stderr):
+            lines.setdefault(path.decode(), set()).add(int(number))
+        self.assertEqual(1 if lines else 0, result.returncode, result.stderr)
+        return lines
+
+    def test_the_cases_of_the_old_check_give_the_same_lines(self) -> None:
+        lines = self.found({"src/acp/server.zig": TARGET_PICK_FIXTURE, "src/acp/quoted.zig": TARGET_PICK_QUOTED, "src/acp/aliases.zig": TARGET_PICK_ALIASES})
+        self.assertEqual({1, 19, 25, 28, 39, 43}, lines.get("src/acp/server.zig"))
+        self.assertEqual({1, 4, 8}, lines.get("src/acp/quoted.zig"))
+        self.assertEqual({12}, lines.get("src/acp/aliases.zig"))
+
+    def test_store_open_and_picks_named_by_field_in_any_form_are_found(self) -> None:
+        lines = self.found({"src/acp/forms.zig": TARGET_PICK_FORMS})
+        self.assertEqual(set(function_lines(TARGET_PICK_FORMS, TARGET_PICK_FORMS_FOUND)), lines.get("src/acp/forms.zig"))
+
+    def test_the_allowed_function_is_read_by_its_quoted_name_too(self) -> None:
+        self.assertEqual({}, self.found({"src/acp/server.zig": 'fn @"dispatch"(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n'}))
+
+    def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
+        for rule in check_boundaries.RULES["session-store"]:
+            if isinstance(rule, check_boundaries.TargetPickScan):
+                for path, _function in rule.picks_allowed_in:
+                    self.assertTrue((ROOT / path).is_file(), path)
+
+
 if __name__ == "__main__":
     unittest.main()
