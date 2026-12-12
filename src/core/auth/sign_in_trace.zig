@@ -33,6 +33,8 @@ pub const Kind = enum {
     team_check,
     /// A step-up sign-in for one team, and how it ended.
     team_sso,
+    /// A sign-in the person asked to open that fx refused, and why.
+    sign_in_start,
 };
 
 pub const Event = struct {
