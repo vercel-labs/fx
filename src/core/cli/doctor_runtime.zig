@@ -588,7 +588,12 @@ fn appendResolvedStartupCheck(
     const detail = if (snapshot.agent_step_limit == 0)
         try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and no step limit", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode) })
     else
-        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and a limit of {d} steps", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode), snapshot.agent_step_limit });
+        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and a limit of {d} step{s}", .{
+            snapshot.model,
+            permissionModeLabel(snapshot.permission_mode),
+            snapshot.agent_step_limit,
+            if (snapshot.agent_step_limit == 1) "" else "s",
+        });
     try appendCheckOwned(checks, alloc, .startup, .ok, detail);
 }
 
