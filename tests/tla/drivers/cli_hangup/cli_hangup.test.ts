@@ -5,10 +5,10 @@
 // through non-controlling PTYs (`os.setsid()` without TIOCSCTTY so SIGHUP is
 // not delivered) and fake servers, and checks that every state key in TLC's
 // graph is either observed by a run or explicitly listed in UNREACHED_STATES.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { constants, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
@@ -64,8 +64,8 @@ const UNREACHED_STATES: Record<string, string> = {
 // and its commands here exit at most about 120 ms after it, also on a fully
 // loaded machine, so only fx that never ends reaches this. A runner that
 // stalls fx for a few seconds must not, as the old 3 s did (FXC-3792). It
-// keeps each test, with its other work, inside its 30 s test timeout, so a
-// real hang fails here with fx killed and its wait printed.
+// keeps each test, with its other work, inside its test timeout, so a real
+// hang fails here with fx killed and its wait printed.
 const CHILD_EXIT_BOUND_S = 15;
 
 // How long the driver waits for fx to show a case's needle, on its terminal
@@ -199,8 +199,10 @@ const PTY_DRIVER = [
   "    ended_at_file = proc.poll() is None and os.path.exists(end_file)",
   "# fx that never showed its needle by the bound has failed the case already, and fx that",
   "# keeps running has been waited for already: either is killed at once.",
+  "killed = False",
   `try: rc = proc.wait(timeout=0 if needle_timed_out or end_file else ${CHILD_EXIT_BOUND_S})`,
   "except subprocess.TimeoutExpired:",
+  "    killed = True",
   "    try: os.killpg(proc.pid, signal.SIGKILL)",
   "    except (ProcessLookupError, PermissionError):",
   "        try: proc.kill()",
@@ -212,7 +214,7 @@ const PTY_DRIVER = [
   "    os.close(err_master)",
   "else:",
   "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
-  "print(json.dumps({'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms, 'needle_ms': needle_ms, 'needle_in': needle_in, 'needle_missing': needle_missing, 'needle_timed_out': needle_timed_out, 'ended_at_file': ended_at_file}))",
+  "print(json.dumps({'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms, 'needle_ms': needle_ms, 'needle_in': needle_in, 'needle_missing': needle_missing, 'needle_timed_out': needle_timed_out, 'ended_at_file': ended_at_file, 'killed': killed}))",
 ].join("\n");
 
 async function loadGraphKeys(): Promise<Set<string>> {
@@ -245,6 +247,20 @@ async function loadGraphKeys(): Promise<Set<string>> {
   return keys;
 }
 
+// What ended a command, for its log line. Only the helper knows when it killed
+// the command, so a signal from elsewhere, such as the command's own SIGKILL,
+// is never named as the driver's kill (FXC-3856).
+function endNote(status: number, killed: boolean, endedAtFile: boolean, waitedForFile: boolean): string {
+  if (endedAtFile) return ", ended by the driver once its check's file existed";
+  if (killed && waitedForFile) return `, killed: its check's file did not appear within ${CHILD_EXIT_BOUND_S} s`;
+  if (killed) return `, killed: no exit within ${CHILD_EXIT_BOUND_S} s`;
+  if (status < 0) {
+    const name = Object.entries(constants.signals).find(([, number]) => number === -status)?.[0] ?? "unknown";
+    return `, ended by signal ${-status} (${name}), which the driver did not send`;
+  }
+  return "";
+}
+
 async function runPty(opts: {
   mode:
     | "immediate"
@@ -267,12 +283,14 @@ async function runPty(opts: {
   captureStdout?: boolean;
   /** For fx that keeps running in the case: the file that shows the case's check, such as a browser launch. fx is ended once it exists. */
   endWhenFile?: string;
+  /** A planted program to run in fx's place, for the driver's own tests. */
+  bin?: string;
 }): Promise<{ status: number; stderr: string; stdout?: string }> {
   const startedAt = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-")));
   const stderrPath = join(root, "stderr.log");
   const proc = Bun.spawn(
-    ["python3", "-c", PTY_DRIVER, opts.mode, binary, opts.cwd, stderrPath, opts.needle ?? "", opts.input ?? "", opts.endWhenFile ?? "", ...opts.argv],
+    ["python3", "-c", PTY_DRIVER, opts.mode, opts.bin ?? binary, opts.cwd, stderrPath, opts.needle ?? "", opts.input ?? "", opts.endWhenFile ?? "", ...opts.argv],
     { cwd: opts.cwd, env: testEnvironment(opts.env), stdout: "pipe", stderr: "pipe" },
   );
   const lines: string[] = [];
@@ -303,9 +321,10 @@ async function runPty(opts: {
       needle_missing: needleMissing,
       needle_timed_out: needleTimedOut,
       ended_at_file: endedAtFile,
+      killed,
       ...observed
     } = JSON.parse(lines[lines.length - 1]!);
-    const command = `fx ${opts.argv.join(" ")} (${opts.mode})`;
+    const command = `${[opts.bin ? basename(opts.bin) : "fx", ...opts.argv].join(" ")} (${opts.mode})`;
     if (needleMs !== null) console.log(`cli_hangup: ${command} showed ${JSON.stringify(opts.needle)} ${needleIn} after ${needleMs} ms`);
     if (needleMissing) {
       const why = needleTimedOut ? `within ${NEEDLE_BOUND_S} s, and was killed` : `before it ended ${observed.status}`;
@@ -314,13 +333,9 @@ async function runPty(opts: {
           `so it never reached the state this case hangs up in. Its stderr: ${JSON.stringify(observed.stderr.slice(-400))}`,
       );
     }
-    const killed = endedAtFile
-      ? ", ended by the driver once its check's file existed"
-      : observed.status === -9
-        ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s`
-        : "";
     const totalMs = Math.round(performance.now() - startedAt);
-    console.log(`cli_hangup: ${command} ended ${observed.status} ${waitMs} ms after its terminal closed, ${totalMs} ms in all${killed}`);
+    const why = endNote(observed.status, killed, endedAtFile, Boolean(opts.endWhenFile));
+    console.log(`cli_hangup: ${command} ended ${observed.status} ${waitMs} ms after its terminal closed, ${totalMs} ms in all${why}`);
     if (opts.captureStdout) observed.stdout = existsSync(`${stderrPath}.stdout`) ? readFileSync(`${stderrPath}.stdout`, "utf8") : "";
     return observed;
   } finally {
@@ -761,7 +776,12 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     const stale = Object.keys(UNREACHED_STATES).filter((k) => !graphKeys.has(k) || covered.has(k));
     expect(unmapped).toEqual([]);
     expect(stale).toEqual([]);
-  }, 30_000);
+    // Each command's end is checked before the next one starts, so the test
+    // waits on at most one that hangs: up to the 8 s needle bound, then the
+    // 15 s exit bound, then 2 s to reap it after the kill, 25 s in all. TLC's
+    // graph and the other commands take about 2 s more, and 60 s is twice that
+    // sum, so the driver prints the wait even on a slow runner (FXC-3856).
+  }, 60_000);
 });
 
 // A tool call that needs permission, asked with --json --prompt-permissions.
@@ -1393,6 +1413,24 @@ describe.skipIf(!PYTHON)("fx ask answer that streams after a hang-up", () => {
     } finally {
       releaseReply();
       gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe.skipIf(!PYTHON)("the driver's log line", () => {
+  test("names a child's own SIGKILL as its cause, not as a kill by the driver", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-planted-")));
+    const planted = join(root, "dies-of-its-own-sigkill");
+    writeFileSync(planted, "#!/bin/sh\nkill -9 $$\n", { mode: 0o700 });
+    const log = spyOn(console, "log");
+    try {
+      expect(await runPty({ mode: "immediate", bin: planted, argv: [], cwd: root, env: {} })).toEqual({ status: -9, stderr: "" });
+      const ends = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("cli_hangup: dies-of-its-own-sigkill (immediate) ended"));
+      expect(ends).toHaveLength(1);
+      expect(ends[0]).toEndWith(", ended by signal 9 (SIGKILL), which the driver did not send");
+    } finally {
+      log.mockRestore();
       rmSync(root, { recursive: true, force: true });
     }
   }, 30_000);

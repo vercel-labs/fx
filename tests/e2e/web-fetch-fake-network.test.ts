@@ -10,8 +10,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { dirname, join } from "node:path";
+import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";
@@ -861,7 +861,7 @@ function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
 // creation and no event for a write right after it.
 async function waitForMarkerFile(path: string, timeoutMs = 5_000): Promise<void> {
   if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
-    throw new Error(`Timed out after ${timeoutMs} ms waiting for ${path}`);
+    throw new Error(`Timed out after ${timeoutMs} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
 }
 

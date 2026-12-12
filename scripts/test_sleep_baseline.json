@@ -26,7 +26,7 @@
   "src/core/cli/cli_ask.zig": 1,
   "src/core/cli/doctor_probes.zig": 9,
   "src/core/execution/command_runner.zig": 14,
-  "src/core/execution/managed_execution.zig": 8,
+  "src/core/execution/managed_execution.zig": 3,
   "src/core/execution/process_tree.zig": 2,
   "src/core/gateway/gateway_provider.zig": 2,
   "src/core/hosts/native_keychain.zig": 3,
