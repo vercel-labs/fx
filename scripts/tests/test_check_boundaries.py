@@ -1788,6 +1788,15 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
             ('fn helper() void {}\ntest "t" {}\n', set()),
             # Two declarations that use only each other.
             ('fn ping() void {\n    pong();\n}\nfn pong() void {\n    ping();\n}\ntest "t" {}\n', set()),
+            # Two tests use it, or only the second test does.
+            ('fn helper() void {}\ntest "a" {\n    helper();\n}\ntest "b" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\ntest "a" {}\ntest "b" {\n    helper();\n}\n', {"helper"}),
+            # A comment or a string that names it is no use: one in production
+            # code leaves it the tests', and one in a test does not make it theirs.
+            ('fn helper() void {}\nfn run() void {\n    // helper();\n}\ntest "t" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\nfn run() void {\n    _ = "helper";\n}\ntest "t" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\ntest "t" {\n    // helper();\n}\n', set()),
+            ('fn helper() void {}\ntest "t" {\n    _ = "helper";\n}\n', set()),
         ):
             with self.subTest(source=source):
                 self.assertEqual(expected, test_only_declarations(zig_facts.read_text(source)))
