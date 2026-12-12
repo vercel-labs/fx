@@ -295,6 +295,7 @@ fn secretChange(options: Options, experiment: experiments.Experiment, problem: *
     var patch: settings_store.UserSettingsPatch = .{};
     switch (experiment) {
         .mods => patch.experimental_mods = enabled,
+        .inline_tool_images => patch.experimental_inline_tool_images = enabled,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
@@ -1669,11 +1670,12 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
 
 test "config set and unset change the secret experiments without naming them anywhere" {
     var problem: WriteProblem = .none;
-    for ([_][:0]const u8{"experimental.mods"}) |key| {
+    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images" }) |key| {
         const options = try parseForTest(&.{ "set", key, "true" });
         const set = try change(options, &problem);
         try std.testing.expect(set.value.?.bool);
-        try std.testing.expect(set.patch.experimental_mods.?);
+        const switched = if (std.mem.eql(u8, key, "experimental.mods")) set.patch.experimental_mods else set.patch.experimental_inline_tool_images;
+        try std.testing.expect(switched.?);
 
         const unset = try change(try parseForTest(&.{ "unset", key }), &problem);
         try std.testing.expectEqualStrings(key, unset.patch.remove.?);
