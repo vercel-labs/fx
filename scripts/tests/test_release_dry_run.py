@@ -258,7 +258,7 @@ class ReleaseParityTests(unittest.TestCase):
 
     def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
         ours = workflow_job(dry_run(), "check-macos-arm64")
-        theirs = workflow_job(release(), "sign-macos-arm64")
+        theirs = workflow_job(release(), "sign-macos")
         for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
             with self.subTest(name):
                 line = f"      - name: {name}\n"
@@ -282,12 +282,27 @@ class ReleaseParityTests(unittest.TestCase):
         runs_on = re.compile(r"(?m)^    runs-on: (.*)$")
         self.assertEqual(runs_on.search(theirs).group(1), runs_on.search(ours).group(1))
 
+    def test_the_linux_built_intel_binary_runs_on_an_intel_mac(self) -> None:
+        build = workflow_job(dry_run(), "build-macos-x86_64")
+        smoke = workflow_job(dry_run(), "smoke-macos-x86_64")
+        self.assertTrue(has_line(build, "runs-on: ubuntu-24.04", "    "))
+        self.assertTrue(has_line(smoke, "runs-on: macos-15-intel", "    "))
+        self.assertTrue(has_line(smoke, "needs: build-macos-x86_64", "    "))
+        self.assertIn('run: test "$(uname -m)" = x86_64', smoke)
+        upload = workflow_step(build, "      - name: Upload the unsigned Intel binary\n")
+        download = workflow_step(smoke, "      - name: Download the unsigned Intel binary\n")
+        self.assertTrue(has_line(upload, "name: unsigned-macos-x86_64"))
+        self.assertTrue(has_line(download, "name: unsigned-macos-x86_64"))
+        self.assertTrue(has_line(download, "path: zig-out/bin"))
+        self.assertTrue(has_line(smoke, "run: chmod +x zig-out/bin/fx"))
+        self.assertLess(smoke.index("chmod +x zig-out/bin/fx"), smoke.index("./zig-out/bin/fx --version"))
+
     def test_each_candidate_is_smoke_tested(self) -> None:
         workflow = dry_run()
         for job, step, binary in (
             ("package-linux", "Smoke-test the candidate", '"$RUNNER_TEMP/fx-pgso/candidate/fx"'),
             ("check-macos-arm64", "Smoke-test the unsigned candidate", '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
-            ("build-macos-x86_64", "Smoke-test the unsigned Intel binary", "./zig-out/bin/fx"),
+            ("smoke-macos-x86_64", "Smoke-test the unsigned Intel binary", "./zig-out/bin/fx"),
         ):
             with self.subTest(job):
                 text = workflow_step(workflow_job(workflow, job), f"      - name: {step}\n")

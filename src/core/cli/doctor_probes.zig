@@ -28,6 +28,7 @@ const doctor_areas = @import("doctor_areas.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -719,6 +720,15 @@ fn providerLabel(provider: model_provider.ProviderId) []const u8 {
     };
 }
 
+/// The name the checks give `provider`: the gateway endpoint, by its
+/// address, while that setting is on.
+fn checkedLabel(buf: []u8, provider: model_provider.ProviderId) []const u8 {
+    if (provider == .gateway) if (gateway_endpoint.shownBaseUrl()) |base| {
+        return std.mem.print(buf, "the gateway endpoint at {s}", .{base}) catch providerLabel(provider);
+    };
+    return providerLabel(provider);
+}
+
 /// The provider and model checks from the catalog slot, read after `wait`:
 /// a request that had not finished by the deadline is a provider that could
 /// not be reached. The credential counts as accepted only when the provider
@@ -730,7 +740,8 @@ pub fn catalogChecks(
     provider: model_provider.ProviderId,
     deadline_ms: i64,
 ) !void {
-    const label = providerLabel(provider);
+    var label_buf: [96]u8 = undefined;
+    const label = checkedLabel(&label_buf, provider);
     const login = doctor_runtime.loginCommand(provider);
     if (probe.start_error) |err| {
         try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "fx could not start the check of {s} ({s})", .{ label, @errorName(err) }), doctor_areas.Area.again(.auth));

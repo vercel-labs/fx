@@ -1020,11 +1020,11 @@ test "diff markers are monochrome by default and colored for selected themes" {
 test "initTheme sets light mode styles" {
     initTheme(true, null);
     try std.testing.expect(is_light);
-    try std.testing.expect(!std.mem.eql(u8, subtitle_style, "\x1b[1;38;5;255m"));
+    try std.testing.expect(!std.mem.eql(u8, subtitle_style, shared_theme.fx_dark.subtitle_style));
 
     initTheme(false, null);
     try std.testing.expect(!is_light);
-    try std.testing.expectEqualStrings("\x1b[1;38;5;255m", subtitle_style);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.subtitle_style, subtitle_style);
 }
 
 test "resume handoff puts the command alone on the line under its label" {
@@ -1034,7 +1034,7 @@ test "resume handoff puts the command alone on the line under its label" {
     var buffer: [128]u8 = undefined;
     const message = try formatResumeHandoff(&buffer, "session-123");
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;245mResume this session with:\nfx --resume session-123\x1b[0m\n",
+        shared_theme.fx_dark.dim_style ++ "Resume this session with:\nfx --resume session-123\x1b[0m\n",
         message,
     );
 }
@@ -1091,7 +1091,7 @@ test "initTheme selects the light inline code foreground" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "run `zig build` now\n", &out);
-    try std.testing.expectEqualStrings("run \x1b[38;5;235mzig build\x1b[39m now\n", out.items);
+    try std.testing.expectEqualStrings("run " ++ shared_theme.fx_light.inline_code_open ++ "zig build\x1b[39m now\n", out.items);
 }
 
 test "welcomeMessage shows version and help hint" {

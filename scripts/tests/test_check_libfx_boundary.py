@@ -16,11 +16,16 @@ from scripts import check_libfx_boundary, zig_facts
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
-def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
+def write_tree(root: pathlib.Path, files: dict[str, str], banned: bool = True) -> None:
+    """Writes `files` under `root`, with the check's banned folders, which
+    `main` needs, unless `banned` is false."""
     for path, text in files.items():
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
+    if banned:
+        for folder in check_libfx_boundary.BANNED:
+            (root / folder).mkdir(parents=True, exist_ok=True)
 
 
 ROOTS = {
@@ -401,8 +406,48 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         for gone in check_libfx_boundary.BANNED:
             with self.subTest(gone=gone), tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
-                write_tree(root, {f"{folder}placeholder.zig": "" for folder in check_libfx_boundary.BANNED if folder != gone})
+                write_tree(root, {**ROOTS, **{f"{folder}placeholder.zig": "" for folder in check_libfx_boundary.BANNED if folder != gone}}, banned=False)
                 self.assertEqual([gone], check_libfx_boundary.missing_banned(root))
+                # The #5561 deep review: the script alone passed with the folder gone.
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    status = check_libfx_boundary.main(["--repo", str(root)])
+                self.assertEqual(1, status)
+                self.assertIn(f"libfx boundary check: {gone} is named in the check but is not a folder in the tree", stderr.getvalue())
+
+    def test_a_banned_path_that_is_not_a_folder_is_named(self) -> None:
+        # The #5671 deep review: only a folder that is gone was tested.
+        first, *rest = check_libfx_boundary.BANNED
+        for kind in ("a file", "a link to nothing", "a link loop"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                write_tree(root, {**ROOTS, **{f"{folder}placeholder.zig": "" for folder in rest}}, banned=False)
+                path = root / first.rstrip("/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "a file":
+                    path.write_text("")
+                elif kind == "a link to nothing":
+                    path.symlink_to(root / "nowhere")
+                else:
+                    path.symlink_to(path)
+                self.assertEqual([first], check_libfx_boundary.missing_banned(root))
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    status = check_libfx_boundary.main(["--repo", str(root)])
+                self.assertEqual(1, status)
+                self.assertEqual(f"libfx boundary check: {first} is named in the check but is not a folder in the tree\n", stderr.getvalue())
+
+    def test_every_banned_folder_that_is_gone_is_named_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, ROOTS, banned=False)
+            self.assertEqual(list(check_libfx_boundary.BANNED), check_libfx_boundary.missing_banned(root))
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+            self.assertEqual(1, status)
+            names = " and ".join(check_libfx_boundary.BANNED)
+            self.assertEqual(f"libfx boundary check: {names} are named in the check but are not folders in the tree\n", stderr.getvalue())
 
     def test_this_repository_holds_every_banned_folder(self) -> None:
         # The #5542 deep review: a banned folder that moved left the check

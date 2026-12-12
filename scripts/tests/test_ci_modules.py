@@ -30,7 +30,8 @@ OLD_LINE = (
     "scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check "
     "scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries "
     "scripts.tests.test_child_process scripts.tests.test_process_state scripts.tests.test_shell_paths "
-    "scripts.tests.test_e2e_apt_install scripts.tests.test_themes scripts.tests.test_version_file"
+    "scripts.tests.test_e2e_apt_install scripts.tests.test_themes scripts.tests.test_version_file "
+    "scripts.tests.test_delete_older_caches"
 ).split()
 
 # The test modules another CI step runs by name, with the workflow it is in.

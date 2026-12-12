@@ -11,7 +11,9 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -439,6 +441,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
                 .handle_sandbox = commandHandleSandbox,
+                .handle_monitor = commandHandleMonitor,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
@@ -644,13 +647,12 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            closeFooterMenus(app);
-            setDraftAsideForQueryMenu(app);
             // A picker that does not open, such as while a response streams,
             // gives the draft back at once.
-            defer if (!agents.screenAgentOf(app).session_persistence.session_picker.active) {
-                _ = giveBackQueryMenuDraft(app, "menu_not_opened");
-            };
+            try openQueryMenuOverDraft(app, openSessionPickerOnScreen, .{});
+        }
+
+        fn openSessionPickerOnScreen(app: *App) !void {
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
         }
 
@@ -1169,6 +1171,59 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
+        fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            if (!enabled) {
+                try app.writeDomainNotice(.{
+                    .topic = "monitor",
+                    .tone = .neutral,
+                    .body = "Monitors are off. Turn them on with `fx config set experimental.monitor true`.",
+                }, true);
+                return;
+            }
+            const shown = agents.screenAgentOf(app);
+            if (comptime !@hasField(@TypeOf(shown.*), "monitors")) {
+                try app.writeDomainNotice(.{
+                    .topic = "monitor",
+                    .tone = .neutral,
+                    .body = "Monitors are only available in terminal UI instances.",
+                }, true);
+                return;
+            }
+            switch (monitor.schedule.parseSlashCommand(rest)) {
+                .list => {
+                    const text = try shown.monitors.listText(app.alloc);
+                    defer app.alloc.free(text);
+                    const trimmed = std.mem.trimEnd(u8, text, "\n");
+                    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+                    while (lines.next()) |line| {
+                        if (line.len == 0) continue;
+                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = line }, true);
+                    }
+                },
+                .stop => |id| {
+                    const stopped = app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
+                    if (stopped) {
+                        const msg = try app.alloc.print("Monitor {s} stopped.", .{id});
+                        defer app.alloc.free(msg);
+                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = msg }, true);
+                    } else {
+                        const msg = try app.alloc.print("No running monitor with id {s}.", .{id});
+                        defer app.alloc.free(msg);
+                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .warning, .body = msg }, true);
+                    }
+                },
+                .invalid => {
+                    try app.writeDomainNotice(.{
+                        .topic = "monitor",
+                        .tone = .warning,
+                        .body = "Usage: /monitor [list|stop <id>]",
+                    }, true);
+                },
+            }
+        }
+
         fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
             if (comptime !@hasField(App, "user_hooks")) return;
             const app: *App = @ptrCast(@alignCast(ctx));
@@ -1255,10 +1310,11 @@ pub fn Handlers(comptime App: type) type {
             // `fx mcp` has. The router trimmed `rest` and kept a blank after
             // a `\`, which is part of the last word.
             if (rest.len > 0) return app.runMcpVerbs(rest);
-            closeFooterMenus(app);
-            setDraftAsideForQueryMenu(app);
+            try openQueryMenuOverDraft(app, openMcpMenu, .{});
+        }
+
+        fn openMcpMenu(app: *App) !void {
             app.openMcpHostMenu();
-            app.shell.render_requests.request(.footer);
         }
 
         fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
@@ -1386,16 +1442,10 @@ pub fn Handlers(comptime App: type) type {
                 },
                 .show => |name| switch (skill_runtime.resolveSkill(app.skills.items, name, null)) {
                     .ambiguous_name => {
-                        closeFooterMenus(app);
                         // The name is the menu's query, so the draft is set
                         // aside first and comes back when the menu closes, or
                         // at once when the menu does not open.
-                        setDraftAsideForQueryMenu(app);
-                        errdefer _ = giveBackQueryMenuDraft(app, "menu_not_opened");
-                        try app.input_runtime.textReplacementState().replace(app.alloc, name);
-                        app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
-                        app.shell.render_requests.request(.footer);
-                        return;
+                        return openQueryMenuOverDraft(app, openSkillsMenuOn, .{name});
                     },
                     .found, .not_found, .name_location_mismatch => {},
                 },
@@ -1456,23 +1506,24 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
+        fn openSkillsMenu(app: *App) !void {
+            app.skills.openMenu(app.input_runtime.edit_state.input.items);
+        }
+
+        /// Opens the skills menu with `query`, such as a name two skills share.
+        fn openSkillsMenuOn(app: *App, query: []const u8) !void {
+            try app.input_runtime.textReplacementState().replace(app.alloc, query);
+            app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
+        }
+
+        fn openSkillsMenuFocusedOn(app: *App, name: []const u8) !void {
+            _ = app.skills.openMenuFocusedByName(name, app.input_runtime.edit_state.input.items);
+        }
+
         fn applySkillsCommandResult(app: *App, result: *const skill_commands.CommandResult) !void {
             switch (result.*) {
-                .open_menu => {
-                    closeFooterMenus(app);
-                    setDraftAsideForQueryMenu(app);
-                    app.skills.openMenu(app.input_runtime.edit_state.input.items);
-                    app.shell.render_requests.request(.footer);
-                },
-                .focus_menu => |name| {
-                    closeFooterMenus(app);
-                    setDraftAsideForQueryMenu(app);
-                    if (app.skills.openMenuFocusedByName(name, app.input_runtime.edit_state.input.items)) {
-                        app.shell.render_requests.request(.footer);
-                    } else {
-                        _ = giveBackQueryMenuDraft(app, "menu_not_opened");
-                    }
-                },
+                .open_menu => try openQueryMenuOverDraft(app, openSkillsMenu, .{}),
+                .focus_menu => |name| try openQueryMenuOverDraft(app, openSkillsMenuFocusedOn, .{name}),
                 .notice => |notice| {
                     if (notice.reload and comptime @hasDecl(App, "requestSkillsRefresh")) {
                         try queueSkillsNoticeAfterRefresh(app, notice.text);
@@ -1542,33 +1593,64 @@ pub fn Handlers(comptime App: type) type {
 
         /// Closes the model picker that set the person's draft aside, because
         /// another surface takes the composer (`closeComposerMenus`), and gives
-        /// the draft back. What the composer still holds is the picker's
-        /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
-        /// with a trace when there is any. A picker opened for an agent's
-        /// model lets go of that agent, so its card comes back. A worker's
-        /// Gemini API key prompt closes only once its field takes no more
-        /// keys; a field that still takes them is the sign-in picker's, and
-        /// closes with it (`provider_picker_runtime.closeKeyColumnPastEntry`).
-        /// False when no picker gave a draft back.
+        /// the draft back (`giveBackModelPickerDraftOf`). What the composer
+        /// still holds is the picker's query, or a Ctrl+P stage once its
+        /// catalog closed, so it is dropped, with a trace when there is any.
+        /// A worker's Gemini API key prompt closes only once its field takes
+        /// no more keys; a field that still takes them is the sign-in
+        /// picker's, and closes with it
+        /// (`provider_picker_runtime.closeKeyColumnPastEntry`). False when no
+        /// picker gave a draft back.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
-            if (comptime !@hasField(App, "input_runtime") or
-                !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
+            if (comptime !hasModelPickerDraft()) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
-            switch (picker) {
-                // Cleared before the draft comes back: a draft that itself
-                // reads `/model ...` would keep the picker's target, so the
-                // card would never return.
-                .agent_choice => if (comptime @hasField(App, "model_choice_target")) {
-                    app.model_choice_target = null;
-                },
-                .google_api_key => return provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app),
-                .ctrl_p => {},
-            }
+            if (picker == .google_api_key) return provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app);
             const query_bytes = app.input_runtime.edit_state.input.items.len;
             if (query_bytes > 0) {
                 debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            return app.input_runtime.giveBackModelPickerDraft(app.alloc);
+            return giveBackModelPickerDraftOf(app, picker);
+        }
+
+        /// Gives back the draft that `picker` set aside, or that any model
+        /// picker set aside when `picker` is null, drops what the picker left
+        /// in the composer, and paints the footer with the draft. A picker
+        /// opened for an agent's model lets go of that agent first, so its
+        /// card comes back: a draft that itself reads `/model ...` would keep
+        /// the target. A draft a newer picker set aside stays, since it would
+        /// land in that picker's query box. False when no such draft waits.
+        /// Every model picker's draft comes back through here.
+        pub fn giveBackModelPickerDraftOf(app: *App, picker: ?core_input_runtime.ModelPicker) bool {
+            if (comptime !hasModelPickerDraft()) return false;
+            const holder = app.input_runtime.modelPickerHoldingDraft() orelse return false;
+            if (picker != null and picker.? != holder) return false;
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (holder == .agent_choice) app.model_choice_target = null;
+            }
+            const given_back = app.input_runtime.giveBackModelPickerDraft(app.alloc);
+            std.debug.assert(given_back);
+            requestFooterPaint(app);
+            return true;
+        }
+
+        /// Opens a model picker that borrows the composer as its query box:
+        /// sets the person's draft aside for `picker`, then calls `open` with
+        /// `app` and `args`. When `open` fails, the draft comes back
+        /// (`giveBackModelPickerDraftOf`), and a picker for an agent's model
+        /// lets go of the agent the caller named, so no draft is left aside
+        /// with no picker open. Every model picker opens through here.
+        pub fn openModelPickerOverDraft(app: *App, picker: core_input_runtime.ModelPicker, comptime open: anytype, args: anytype) !void {
+            app.input_runtime.setDraftAsideForModelPicker(picker);
+            errdefer _ = giveBackModelPickerDraftOf(app, picker);
+            try @call(.auto, open, .{app} ++ args);
+        }
+
+        fn hasModelPickerDraft() bool {
+            return @hasField(App, "input_runtime") and @hasField(@FieldType(App, "input_runtime"), "model_picker_draft");
+        }
+
+        fn requestFooterPaint(app: *App) void {
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
         }
 
         /// Closes `menu`, which holds the composer, so the surface that
@@ -1712,19 +1794,36 @@ pub fn Handlers(comptime App: type) type {
             pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
         }
 
-        /// A menu that searches with the composer never takes the person's
-        /// draft as its query: one opened over a draft, such as the images a
-        /// command typed after them keeps, sets it aside first, as `/help`,
-        /// `/effort`, and `/usage` do, and gets it back when it closes
-        /// (`giveBackQueryMenuDraft`). The images stay staged meanwhile.
-        pub fn setDraftAsideForQueryMenu(app: *App) void {
-            if (comptime !@hasField(App, "input_runtime") or
-                !@hasDecl(@TypeOf(app.input_runtime), "setDraftAsideForQueryMenu")) return;
-            app.input_runtime.setDraftAsideForQueryMenu();
+        /// Opens a menu that searches with the composer. It never takes the
+        /// person's draft as its query: the footer's menus close, and a
+        /// draft, such as the images a command typed after them keeps, is set
+        /// aside, as `/help`, `/effort`, and `/usage` do. Then `open` runs
+        /// with `app` and `args`. When no menu holds the composer after it,
+        /// because `open` failed or did not open one, the draft comes back at
+        /// once (`giveBackQueryMenuDraft`); otherwise it comes back when the
+        /// menu closes. The images stay staged meanwhile. Every query menu
+        /// opens through here.
+        fn openQueryMenuOverDraft(app: *App, comptime open: anytype, args: anytype) !void {
+            closeFooterMenus(app);
+            if (comptime @hasField(App, "input_runtime") and @hasDecl(@FieldType(App, "input_runtime"), "setDraftAsideForQueryMenu")) {
+                app.input_runtime.setDraftAsideForQueryMenu();
+            }
+            defer if (!queryMenuOpen(app)) {
+                _ = giveBackQueryMenuDraft(app, "menu_not_opened");
+            };
+            try @call(.auto, open, .{app} ++ args);
+            requestFooterPaint(app);
         }
 
-        /// Gives back the draft a closed query menu set aside, with a trace.
-        /// False when none waits.
+        fn queryMenuOpen(app: *App) bool {
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            return composer_menu.Menus(App).active(app, agent) != null;
+        }
+
+        /// Gives back the draft a closed query menu set aside, drops the
+        /// query the menu left in the composer, and paints the footer with
+        /// the draft, with a trace. False when none waits. Every query menu's
+        /// draft comes back through here.
         pub fn giveBackQueryMenuDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return false;
@@ -1734,6 +1833,7 @@ pub fn Handlers(comptime App: type) type {
                 app.input_runtime.edit_state.input.items.len,
                 app.input_runtime.entities.image_tokens.items.len,
             });
+            requestFooterPaint(app);
             return true;
         }
 
@@ -1812,13 +1912,13 @@ pub fn Handlers(comptime App: type) type {
                     return;
                 };
                 settings.deinit(app.alloc);
-                closeFooterMenus(app);
-                setDraftAsideForQueryMenu(app);
-                app.input_runtime.settings_menu.open();
-                app.shell.render_requests.request(.footer);
-                return;
+                return openQueryMenuOverDraft(app, openSettingsMenu, .{});
             }
             try session_commands.Commands(App).handleSettings(app, rest);
+        }
+
+        fn openSettingsMenu(app: *App) !void {
+            app.input_runtime.settings_menu.open();
         }
 
         fn commandShowCredits(ctx: *anyopaque) !void {
@@ -3677,6 +3777,43 @@ test "a typed /skills over the images a command kept searches with its own query
         try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
         try std.testing.expect(app.input_runtime.query_menu_draft == null);
     }
+}
+
+test "a skills menu that does not open for the skill it was asked to show gives back the draft at once, and paints it" {
+    const alloc = std.testing.allocator;
+    var app = SkillsInstallReplayApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "[Image #1] ");
+    try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+    var name = "missing".*;
+    const result: skill_commands.CommandResult = .{ .focus_menu = &name };
+
+    try Handlers(SkillsInstallReplayApp).applySkillsCommandResult(&app, &result);
+
+    try std.testing.expect(!app.skills.menu.active);
+    try std.testing.expect(app.input_runtime.query_menu_draft == null);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "a model picker's draft comes back only to the picker that set it aside, and the footer paints it" {
+    const alloc = std.testing.allocator;
+    var app = SkillsInstallReplayApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+
+    // A draft that Ctrl+P set aside stays when a picker for an agent's model ends.
+    try std.testing.expect(!Handlers(SkillsInstallReplayApp).giveBackModelPickerDraftOf(&app, .agent_choice));
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .ctrl_p);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+
+    try std.testing.expect(Handlers(SkillsInstallReplayApp).giveBackModelPickerDraftOf(&app, .ctrl_p));
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
 test "an ambiguous /skills show that runs out of memory gives back the draft it set aside" {

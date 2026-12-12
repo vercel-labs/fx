@@ -260,6 +260,8 @@ test {
     _ = @import("core/gateway/token_pass_check.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/gateway/token_pass_team.zig");
+    _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
+    _ = @import("core/gateway_endpoint/key_file.zig");
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
@@ -405,6 +407,7 @@ test {
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
+    _ = @import("core/monitor/schedule.zig");
     _ = @import("core/notifications/sound.zig");
     _ = @import("core/output/activity_runtime.zig");
     _ = @import("core/output/activity_status.zig");
@@ -527,6 +530,7 @@ test {
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/entity_spans.zig");
+    _ = @import("core/shared/error_words.zig");
     _ = @import("core/shared/fmt_rt.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_base_url.zig");
@@ -544,6 +548,7 @@ test {
     _ = @import("core/shared/language_script.zig");
     _ = @import("core/shared/leased_lock.zig");
     _ = @import("core/shared/lexical_relevance.zig");
+    _ = @import("core/shared/link_rows.zig");
     _ = @import("core/shared/list_window.zig");
     _ = @import("core/shared/local_address.zig");
     _ = @import("core/shared/local_time.zig");
@@ -863,7 +868,6 @@ test {
     _ = @import("ui/render_engine/frame_retention.zig");
     _ = @import("ui/render_engine/frame_scroll_plan.zig");
     _ = @import("ui/render_engine/frame_surface.zig");
-    _ = @import("ui/render_engine/link_rows.zig");
     _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/paint_plan.zig");
     _ = @import("ui/render_engine/question_resolution.zig");

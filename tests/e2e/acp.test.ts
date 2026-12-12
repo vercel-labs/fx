@@ -2557,6 +2557,47 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   }
 }, 45000);
 
+test("ACP session/cancel stops a direct MCP call while its check that the tool exists waits on a tools/list that never answers", async () => {
+  const root = createIsolatedRoot("fx-acp-direct-stall-");
+  const wire = join(root.root, "wire.jsonl");
+  const gateway = startFakeGateway([fakeGatewayToolCall("direct_stalled", "mcp_fixture_echo", { text: "hi" }), finalText("Next prompt answered.")]);
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", {
+      cwd: root.workspace,
+      mcpServers: [{
+        name: "fixture",
+        command: process.execPath,
+        args: [join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+        env: [{ name: "FX_MCP_WIRE_LOG", value: wire }, { name: "FX_MCP_MODE", value: "stall_list" }, { name: "FX_MCP_PID_PATH", value: join(root.root, "mcp.pid") }],
+        // The list is read only when the model calls the tool, so the call's own check waits on it.
+        _meta: { fx: { alwaysLoaded: false } },
+      }],
+    }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    sendPrompt(client, 4, "Use the fixture tool.");
+    await waitForCondition("the call's tools/list sent", () => existsSync(wire) && readFileSync(wire, "utf8").includes("\"tools/list\""), 15_000);
+    await waitForCondition("the model asked", () => gateway.requests.length === 1, 15_000);
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+    // A bound, not a wait for an event: the prompt must end this soon after the cancel, where it waited for the
+    // server's operation timeout before.
+    const CANCEL_ANSWER_BOUND_MS = 5_000;
+    const { responses } = await readUntilResponses(client, [4], CANCEL_ANSWER_BOUND_MS);
+    expect(responses.get(4)?.result?.stopReason).toBe("cancelled");
+    expect(gateway.requests).toHaveLength(1);
+    sendPrompt(client, 5, "Are you there?");
+    const next = await readUntilResponses(client, [5]);
+    expect(next.responses.get(5)?.result?.stopReason).toBe("end_turn");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
 test("ACP finishes tool calls that a cancel stopped before they ran", async () => {
   const root = createIsolatedRoot("fx-acp-cancel-cards-");
   const gateway = startFakeGateway([
@@ -9003,14 +9044,11 @@ describe("acp: model-independent", () => {
         const firstNotices = first.messages.filter((message: any) =>
           message.method === "session/update" &&
           message.params?.update?.sessionUpdate === "agent_message_chunk" &&
-          message.params.update.content?.text?.includes("project instruction file")
+          message.params.update.content?.text?.includes("Project instructions in \"")
         );
         expect(firstNotices).toHaveLength(1);
         expect(firstNotices[0].params.update.content.text).toContain(
-          "effective=24 bytes",
-        );
-        expect(firstNotices[0].params.update.content.text).toContain(
-          "source=workspace settings",
+          "over 24 bytes, the project_instruction_file_bytes limit set in this workspace's settings",
         );
         expect(JSON.stringify(first)).toContain("ACP_CONTEXT_LIMIT_FIRST");
 
@@ -9018,7 +9056,7 @@ describe("acp: model-independent", () => {
         const secondNotices = second.messages.filter((message: any) =>
           message.method === "session/update" &&
           message.params?.update?.sessionUpdate === "agent_message_chunk" &&
-          message.params.update.content?.text?.includes("project instruction file")
+          message.params.update.content?.text?.includes("Project instructions in \"")
         );
         expect(secondNotices).toHaveLength(0);
         expect(JSON.stringify(second)).toContain("ACP_CONTEXT_LIMIT_SECOND");
@@ -9090,9 +9128,10 @@ describe("acp: model-independent", () => {
             .filter((message: any) => message.method === "session/update")
             .map((message: any) => acpContentText(message.params?.update?.content))
             .join("\n");
-          expect(notices).toContain("action=omitted");
-          expect(notices).toContain("reason=unsafe target");
-          expect(notices).toContain(`source_bytes=${remoteUri.length}`);
+          expect(notices).toContain("fx left out the project instructions in \"");
+          // The notice shows the long source cut short, before its reason.
+          expect(notices).toContain("...\" (not a safe local path); ");
+          expect(notices).not.toContain("source_bytes=");
           expect(notices).not.toContain("REMOTE_URI_TAIL_SENTINEL");
           expect(client.stderr).toBe("");
         } finally {
@@ -9133,8 +9172,9 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("reason=oversized rule file");
-        expect(notices).toContain("reason=selection cap");
+        expect(notices).toContain(" (too large); ");
+        expect(notices).toContain(" (too many files apply); ");
+        expect(notices).not.toContain("reason=");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -9201,8 +9241,8 @@ describe("acp: model-independent", () => {
             .map((message: any) => acpContentText(message.params?.update?.content))
             .join("\n");
           expect(notices.length).toBeLessThan(64 * 1024);
-          expect(notices).toContain("96 additional records");
-          expect(notices).toMatch(/records_sha256=[0-9a-f]{24}/);
+          expect(notices).toContain("fx left out 96 more project instruction files (not a safe local path: 96)");
+          expect(notices).not.toContain("records_sha256=");
           expect(notices).not.toContain("https://example.test/resource/127");
           expect(client.stderr).toBe("");
         } finally {
@@ -9394,7 +9434,7 @@ describe("acp: model-independent", () => {
         const notices = updates.filter((update) => update.sessionUpdate === "notice");
         expect(notices.length).toBeGreaterThan(0);
         expect(notices[0].severity).toBe("info");
-        expect(notices[0].title).toStartWith("MCP description for");
+        expect(notices[0].title).toStartWith("The description of Fixture to echo was cut");
         const texts = updates.filter((update) => update.sessionUpdate === "agent_message_chunk").map((update) => update.content?.text ?? "");
         expect(texts.join("")).not.toContain("[context]");
         expect(client.stderr).toBe("");
@@ -10558,7 +10598,8 @@ describe("acp: model-independent", () => {
         const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
         expect(updates.filter((update) => update.sessionUpdate === "notice")).toEqual([]);
         const texts = updates.filter((update) => update.sessionUpdate === "agent_message_chunk").map((update) => update.content?.text ?? "");
-        expect(texts.join("")).toContain("[context] MCP description for");
+        expect(texts.join("")).toContain("The description of Fixture to echo was cut");
+        expect(texts.join("")).not.toContain("[context]");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -19916,7 +19957,7 @@ describe("acp: model-independent", () => {
           expect(available).not.toContain("Omitted skills:");
           // The menu says once that it shortened to fit; the kept menu
           // doesn't say it again.
-          expect(JSON.stringify(result.messages).includes("toolbox menu shortened to fit skill_catalog_bytes")).toBe(index === 0);
+          expect(JSON.stringify(result.messages).includes("The list of skills and tools for the model was cut to fit")).toBe(index === 0);
           catalogs.push(available.replace(/skill:[0-9a-f]{16}:/g, "skill:turn:"));
         }
         expect(gateway.requests).toHaveLength(2);
@@ -20353,8 +20394,8 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("action=omitted");
-        expect(notices).toContain("reason=unsafe target");
+        expect(notices).toContain("fx left out the project instructions in \"");
+        expect(notices).toContain(" (not a safe local path); ");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -20513,7 +20554,7 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("reason=unreadable rule file");
+        expect(notices).toContain(" (fx can't read it); ");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

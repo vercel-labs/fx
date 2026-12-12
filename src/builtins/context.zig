@@ -270,14 +270,9 @@ const SelectionScratch = struct {
 
         var notice: std.Io.Writer.Allocating = .init(self.arena);
         defer notice.deinit();
-        try notice.writer.print("[context] project instructions action=omitted reason={s} source=\"", .{reason.label()});
-        const source_truncated = try writeBoundedOmissionSource(&notice.writer, source);
-        try notice.writer.writeAll("\"");
-        if (source_truncated) {
-            const digest = omissionSourceDigest(source);
-            try notice.writer.print(" source_bytes={d} source_sha256={s}", .{ source.len, digest });
-        }
-        try notice.writer.writeAll("; repair=");
+        try notice.writer.writeAll("fx left out the project instructions in \"");
+        _ = try writeBoundedOmissionSource(&notice.writer, source);
+        try notice.writer.print("\" ({s}); ", .{omissionReasonWords(reason)});
         try writeOmissionRepair(&notice.writer, reason);
         try self.addNotice(try notice.toOwnedSlice());
     }
@@ -1024,12 +1019,9 @@ fn appendOmissionSummaryNotice(scratch: *SelectionScratch) !void {
 
     var notice: std.Io.Writer.Allocating = .init(scratch.arena);
     defer notice.deinit();
-    try notice.writer.print(
-        "[context] project instructions action=omitted summary: {d} additional records; reasons=\"",
-        .{actionable_count},
-    );
-    try writeOmissionReasonCounts(&notice.writer, scratch.omission_summary.reason_counts, true);
-    try notice.writer.print("\" records_sha256={s}; repair=review the listed omission reasons", .{digest});
+    try notice.writer.print("fx left out {d} more project instruction files (", .{actionable_count});
+    try writeOmissionReasonWordCounts(&notice.writer, scratch.omission_summary.reason_counts);
+    try notice.writer.writeAll(")");
     try scratch.addNotice(try notice.toOwnedSlice());
 }
 
@@ -1044,6 +1036,38 @@ fn writeOmissionReasonCounts(
         if (count == 0 or (actionable_only and reason == .home_outside_workspace)) continue;
         if (wrote_any) try writer.writeAll(", ");
         try writer.print("{s}:{d}", .{ reason.label(), count });
+        wrote_any = true;
+    }
+}
+
+/// Why a project instruction file was left out, as a notice for a person
+/// says it. The model reads `OmissionReason.label` instead.
+fn omissionReasonWords(reason: context_contract.OmissionReason) []const u8 {
+    return switch (reason) {
+        .home_unavailable => "HOME is not available",
+        .home_outside_workspace => "the workspace is not below HOME",
+        .unsafe_target => "not a safe local path",
+        .unreadable => "fx can't read it",
+        .oversized => "too large",
+        .non_regular => "not a regular file",
+        .symlink => "a symlink",
+        .selection_cap => "too many files apply",
+        .host_unreadable => "the host can't read instruction files",
+        .hook_denied => "a hook left it out",
+    };
+}
+
+/// "a symlink: 2, too large: 1", for the reasons a person can act on.
+fn writeOmissionReasonWordCounts(
+    writer: *std.Io.Writer,
+    counts: [@typeInfo(context_contract.OmissionReason).@"enum".field_names.len]usize,
+) !void {
+    var wrote_any = false;
+    for (counts, 0..) |count, index| {
+        const reason: context_contract.OmissionReason = @fromBackingInt(@intCast(index));
+        if (count == 0 or reason == .home_outside_workspace) continue;
+        if (wrote_any) try writer.writeAll(", ");
+        try writer.print("{s}: {d}", .{ omissionReasonWords(reason), count });
         wrote_any = true;
     }
 }
@@ -1125,12 +1149,11 @@ fn appendProjectInstructionLimitMarker(
     );
     var notice: std.Io.Writer.Allocating = .init(scratch.arena);
     defer notice.deinit();
-    try notice.writer.writeAll("[context] project instruction file \"");
+    try notice.writer.writeAll("Project instructions in \"");
     try model_context_encoding.writeScalar(&notice.writer, source);
-    try notice.writer.print(
-        "\" truncated: observed={d} bytes effective={d} bytes source={s}; override with --context-limit project_instruction_file_bytes=BYTES|off",
-        .{ observed_bytes, limit.effectiveBytes(), limit.source.label() },
-    );
+    try notice.writer.print("\" were cut: the file is {d} bytes, over ", .{observed_bytes});
+    try context_limits.writeLimit(&notice.writer, .project_instruction_file_bytes, limit.effectiveBytes(), "bytes", limit.source);
+    try context_limits.writeChangeHint(&notice.writer, .project_instruction_file_bytes);
     try scratch.addNotice(try notice.toOwnedSlice());
 }
 
@@ -1226,10 +1249,14 @@ fn capProjectInstructionsTotal(
     if (capped.written().len > 0) try capped.writer.writeAll("\n\n");
     try capped.writer.writeAll(marker);
 
-    try scratch.addNotice(try arena.print(
-        "[context] project instructions omitted {d} source(s) ({s}): observed={d} bytes effective={d} bytes source={s}; override with --context-limit project_instructions_total_bytes=BYTES|off",
-        .{ omitted_count, omitted_names.written(), observed_bytes, effective_limit, limit.source.label() },
-    ));
+    var notice: std.Io.Writer.Allocating = .init(arena);
+    try notice.writer.print(
+        "fx left out {d} project instruction file{s} ({s}): together the files are {d} bytes, over ",
+        .{ omitted_count, if (omitted_count == 1) "" else "s", omitted_names.written(), observed_bytes },
+    );
+    try context_limits.writeLimit(&notice.writer, .project_instructions_total_bytes, effective_limit, "bytes", limit.source);
+    try context_limits.writeChangeHint(&notice.writer, .project_instructions_total_bytes);
+    try scratch.addNotice(try notice.toOwnedSlice());
     return try capped.toOwnedSlice();
 }
 
@@ -1357,8 +1384,9 @@ test "project instruction file cap keeps a line-safe prefix and reports source f
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "PROJECT-ONE") != null);
     try std.testing.expect(std.mem.find(u8, context.modelVisibleBytes(), "project_instruction_file_bytes") != null);
     try std.testing.expectEqual(@as(usize, 2), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "effective=12 bytes") != null);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "source=workspace settings") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "\" were cut: the file is ") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], " bytes, over 12 bytes, the project_instruction_file_bytes limit set in this workspace's settings; change it with --context-limit project_instruction_file_bytes=BYTES|off") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "effective=") == null);
 }
 
 test "project instruction file cap bounds retained memory across large candidates" {
@@ -1409,7 +1437,7 @@ test "project instruction file cap bounds retained memory across large candidate
         @as(usize, 8),
         std.mem.count(u8, context.modelVisibleBytes(), "<context_limit name=\"project_instruction_file_bytes\""),
     );
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "observed=131072 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "the file is 131072 bytes, over 64 bytes") != null);
 }
 
 test "project instruction limit notices encode untrusted source paths" {
@@ -2523,8 +2551,10 @@ test "host workspace without instruction file access reports the omission once" 
         context.modelVisibleBytes(),
     );
     try std.testing.expectEqual(@as(usize, 1), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "reason=host cannot read instruction files") != null);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "repair=add readFile to the host workspace adapter") != null);
+    try std.testing.expectEqualStrings(
+        "fx left out the project instructions in \"/workspace/AGENTS.md\" (the host can't read instruction files); add readFile to the host workspace adapter",
+        context.notices[0],
+    );
 
     var later = try selectApplicableProjectContext(alloc, .{
         .workspace_root = "/workspace",
@@ -2572,7 +2602,7 @@ test "host instruction reads apply the file limit and report truncation" {
     try std.testing.expect(std.mem.find(u8, visible, "PROJECT-TWO") == null);
     try std.testing.expect(std.mem.find(u8, visible, "observed_bytes=\"24\" effective_bytes=\"12\"") != null);
     try std.testing.expectEqual(@as(usize, 1), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "effective=12 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "the file is 24 bytes, over 12 bytes") != null);
     // The prompt names the file relative to the workspace; the user notice keeps the full path.
     try std.testing.expect(std.mem.find(u8, visible, "source_file=\"AGENTS.md\"") != null);
     try std.testing.expect(std.mem.find(u8, context.notices[0], "/workspace/AGENTS.md") != null);
@@ -2899,8 +2929,8 @@ test "hosts without instruction files skip home probes and still report carried-
         "<project-rules-omitted from=\"https://example.test/context.txt\" reason=\"unsafe target\" />",
     ) != null);
     try std.testing.expectEqual(@as(usize, 1), context.notices.len);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "home unavailable") == null);
-    try std.testing.expect(std.mem.find(u8, context.notices[0], "unsafe target") != null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "HOME is not available") == null);
+    try std.testing.expect(std.mem.find(u8, context.notices[0], "(not a safe local path)") != null);
 }
 
 test "HOME availability failures and non-ancestor diagnostics stay explicit" {
@@ -3081,9 +3111,9 @@ test "project omission consequences bound oversized sources independently of the
         try std.testing.expectEqual(@as(usize, 1), context.notices.len);
         try std.testing.expect(context.notices[0].len < 4096);
         try std.testing.expect(std.mem.find(u8, context.notices[0], "REMOTE_URI_TAIL_SENTINEL") == null);
-        try std.testing.expect(std.mem.find(u8, context.notices[0], "source_bytes=262144") != null);
-        try std.testing.expect(std.mem.find(u8, context.notices[0], "action=omitted") != null);
-        try std.testing.expect(std.mem.find(u8, context.notices[0], "reason=unsafe target") != null);
+        try std.testing.expect(std.mem.startsWith(u8, context.notices[0], "fx left out the project instructions in \""));
+        try std.testing.expect(std.mem.find(u8, context.notices[0], "...\" (not a safe local path); ") != null);
+        try std.testing.expect(std.mem.find(u8, context.notices[0], "source_bytes=") == null);
     }
 }
 
@@ -3136,8 +3166,10 @@ test "project omission consequences stay bounded across many sources" {
         var notice_bytes: usize = 0;
         for (context.notices) |notice| notice_bytes += notice.len;
         try std.testing.expect(notice_bytes < 64 * 1024);
-        try std.testing.expect(std.mem.find(u8, context.notices[context.notices.len - 1], "96 additional") != null);
-        try std.testing.expect(std.mem.find(u8, context.notices[context.notices.len - 1], "records_sha256=") != null);
+        try std.testing.expectEqualStrings(
+            "fx left out 96 more project instruction files (not a safe local path: 96)",
+            context.notices[context.notices.len - 1],
+        );
     }
 }
 
@@ -3152,10 +3184,9 @@ test "project omission notices dedupe and explain selection and emergency size f
 
     try std.testing.expectEqual(@as(usize, 2), scratch.omissions.items.len);
     try std.testing.expectEqual(@as(usize, 2), scratch.notices.items.len);
-    try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "action=omitted") != null);
-    try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "reason=selection cap") != null);
+    try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "fx left out the project instructions in \"/work/deep/AGENTS.md\" (too many files apply); ") != null);
     try std.testing.expect(std.mem.find(u8, scratch.notices.items[0], "reduce applicable AGENTS.md files") != null);
-    try std.testing.expect(std.mem.find(u8, scratch.notices.items[1], "reason=oversized rule file") != null);
+    try std.testing.expect(std.mem.find(u8, scratch.notices.items[1], "\"/work/AGENTS.md\" (too large); ") != null);
     try std.testing.expect(std.mem.find(u8, scratch.notices.items[1], "smaller than 67108864 bytes") != null);
 }
 

@@ -107,6 +107,7 @@ const SurfaceFrameShell = struct {
     shadow_vt: ?*vt_emulator.Grid,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
+    frame_presentation: render_engine.frame_builder.FramePresentation,
     paste_events_enabled: bool,
 
     fn init(
@@ -121,6 +122,7 @@ const SurfaceFrameShell = struct {
             .shadow_vt = output.shadow_vt,
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
+            .frame_presentation = output.frame_presentation,
             .paste_events_enabled = paste_events_enabled,
         };
     }
@@ -660,6 +662,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn keepsTerminalBackground(app: *App) bool {
             if (comptime !@hasField(App, "terminal_input_runtime")) return false;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            // A frame since the loop last looked can have given the terminal
+            // its own background back, which owes a read, as when one loop
+            // pass draws a give-back and then a replayed switch.
+            if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
             if (!monitor.keepsTerminalBackground()) return false;
             monitor.noteBackgroundKept();
             return true;

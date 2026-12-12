@@ -1678,8 +1678,11 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForText("first answer", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/quit");
-      await session.waitForText("PR7_STATUS=", TIMEOUT);
-      expect(await session.captureFullScrollback()).toContain("PR7_STATUS=0");
+      // The typed command line shows `"PR7_STATUS=$?"` from the start, so only the shell's line with a number shows
+      // that fx has exited.
+      const statusLine = /PR7_STATUS=(\d+)/;
+      const pane = await session.waitForText(statusLine, TIMEOUT);
+      expect(pane.match(statusLine)?.[1]).toBe("0");
       expect(readFileSync(stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
     } finally {
       cleanStuckExit(run);
