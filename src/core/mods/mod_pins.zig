@@ -428,25 +428,6 @@ pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
 }
 
 /// Takes ownership of `root` and `names`, freeing both with `alloc` once
-/// done. Runs best-effort store cleanup on a detached thread so callers on
-/// input, render, or runtime threads never wait on another fx's store lock.
-/// Logs under `"mods"` when the background job cannot start.
-pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
-    const job = CleanupJob.create(alloc, root, names, ops) orelse return;
-    if (comptime builtin.single_threaded) {
-        job.release();
-        debug_trace.logf("mods", "mod cleanup not started: threads are unavailable; the next change of the mod collects", .{});
-        return;
-    }
-    const thread = std.Thread.spawn(.{}, CleanupJob.run, .{job}) catch {
-        job.release();
-        debug_trace.logf("mods", "mod cleanup not started: thread unavailable; the next change of the mod collects", .{});
-        return;
-    };
-    thread.detach();
-}
-
-/// Takes ownership of `root` and `names`, freeing both with `alloc` once
 /// done, and runs best-effort store cleanup as a task of `group`, so the
 /// caller never waits on another fx's store lock and the group's owner awaits
 /// or cancels it (`RULES.md` R3.9). `alloc` must be thread-safe. Logs under
