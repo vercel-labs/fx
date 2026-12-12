@@ -1317,7 +1317,7 @@ tmuxTest(
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
-    expect(finalUserText()).toBe("[Image #2][Image #3]");
+    expect(finalUserText()).toBe("[Image #2] [Image #3] ");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
     expectCleanRuntime(active);
   },
@@ -1336,7 +1336,7 @@ tmuxTest(
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
-    expect(finalUserText()).toBe("[Image #2]");
+    expect(finalUserText()).toBe("[Image #2] ");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
     expectCleanRuntime(active);
   },
@@ -1658,6 +1658,33 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a pasted image placeholder keeps one space before the text typed after it",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await active.sendLiteralText("a");
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] a"), TIMEOUT);
+    // A space the person types after it is the one fx added, not a second one.
+    await active.sendKeys("BSpace");
+    await active.sendLiteralText(" ");
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 2]", TIMEOUT);
+    await active.sendLiteralText(" ");
+    for (const key of Array.from("look")) await active.sendLiteralText(key);
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] [Image 2] look"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] [Image #2] look");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "Alt+D keeps the space and the registered image after the word",
   async () => {
     const active = await startFx(true);
@@ -1846,6 +1873,28 @@ test(
     // No byte of the reply reached the composer or the screen.
     expect(visibleText(ptyOutput)).not.toContain("status=");
     expect(visibleText(ptyOutput)).not.toContain(ONE_PIXEL_PNG_BASE64.slice(0, 16));
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl+V puts one space between the clipboard image and the text typed after it",
+  async () => {
+    await startFxOnPty();
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+    writeToFx(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`);
+    writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(() => visibleText(ptyOutput).includes("[Image 1]"), "the image badge");
+
+    writeToFx("a");
+    writeToFx("\r");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] a");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
     expect(ptyFx!.exitCode).toBeNull();
   },
   TIMEOUT,
