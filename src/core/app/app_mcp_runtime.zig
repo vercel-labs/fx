@@ -484,14 +484,14 @@ pub const State = struct {
         return lease.host.catalog.permissionOnlyNames(alloc, names);
     }
 
-    /// The permission names of the tools the catalog has listed, for the
-    /// warnings `/permissions` gives about rules that name an MCP tool the way
-    /// an older fx did. In `alloc`, which should be an arena; empty when there
-    /// is no host.
-    pub fn permissionNames(self: *State, alloc: Allocator) Allocator.Error![]const []const u8 {
+    /// The names the catalog's listed tools own (`Catalog.ownedNames`), for
+    /// the warnings `/permissions` gives about rules that name an MCP tool the
+    /// way an older fx did, by the same rule the checks use. In `alloc`, which
+    /// should be an arena; empty when there is no host.
+    pub fn ownedNames(self: *State, alloc: Allocator) Allocator.Error![]const []const u8 {
         const lease = self.leaseHost() orelse return &.{};
         defer lease.deinit();
-        return lease.host.catalog.permissionNames(alloc);
+        return lease.host.catalog.ownedNames(alloc);
     }
 
     /// Who serves the MCP tool `name` (`Catalog.toolIdentity`), copied into

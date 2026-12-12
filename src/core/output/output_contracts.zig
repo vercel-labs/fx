@@ -3279,10 +3279,10 @@ pub const PermissionsSnapshot = struct {
     /// The open saved session's remembered rules, which only the
     /// `/permissions` panel shows. `fx permissions` leaves it null.
     saved_rules: ?[]const SavedRule = null,
-    /// The permission names of the MCP tools fx has listed, so a rule that
-    /// names one is never taken for an older fx's name of a tool
-    /// (`tool_names.ruleNamesOlderAlias`).
-    mcp_permission_names: []const []const u8 = &.{},
+    /// The names the MCP tools fx has listed own, so a rule that names one is
+    /// never taken for an older fx's name of a tool
+    /// (`tool_names.ruleNamesOlderAlias`, the rule the checks use).
+    mcp_owned_names: []const []const u8 = &.{},
     /// The names exact allow rules give that are an MCP tool's permission
     /// name and not its alias, so the allow no longer runs it and fx asks.
     mcp_permission_only_names: []const []const u8 = &.{},
@@ -3391,7 +3391,7 @@ pub const PermissionsSnapshot = struct {
     /// name.
     fn namesOlderAlias(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
         if (std.mem.findScalar(u8, rule.permission, '*') != null) return false;
-        return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_permission_names);
+        return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_owned_names);
     }
 
     /// Whether a configured rule allows, by one exact name, an MCP tool's
@@ -6033,7 +6033,7 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
         .mode = .auto,
         .grants = &.{},
         .rules = .{ .rules = @constCast(&rules) },
-        .mcp_permission_names = &.{ "mcp_my-srv_step_2", "mcp_a_b_c", "mcp_fixture_get_item" },
+        .mcp_owned_names = &.{ "mcp_my-srv_step_2", "mcp_a_b_c", "mcp_fixture_get_item" },
         .mcp_permission_only_names = &.{"mcp_fixture_get_item"},
     };
     const text = try snapshot.renderText(arena);

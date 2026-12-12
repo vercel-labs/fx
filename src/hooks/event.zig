@@ -208,13 +208,19 @@ pub const Event = struct {
     /// A second name matchers test, such as an MCP tool's permission name
     /// beside its alias; null when the event has one name.
     alt_match_value: ?[]const u8 = null,
-    /// Whether a name a hook spells out in a list of names, such as `A|B`, is
-    /// one an older fx gave the tool whose permission name is the second
-    /// argument (`alt_match_value`, or `match_value` when that is null): an MCP
-    /// alias cut at 64 bytes or numbered. A hook that matches only that way
-    /// runs and can deny or ask, but its allow never stands. Null when the
-    /// event's tool never had such a name.
-    older_name: ?*const fn (name: []const u8, permission_name: []const u8) bool = null,
+    /// Whether a name a hook spells out whole, such as one of `A|B`, is one an
+    /// older fx gave the tool whose permission name is the second argument
+    /// (`alt_match_value`, or `match_value` when that is null), an MCP alias
+    /// cut at 64 bytes or numbered, and no name in the third argument
+    /// (`owned_names`). A hook that matches only that way runs every action
+    /// but an allow: it can deny or ask, change the input or the output, or
+    /// add context, but its allow counts as no decision. Null when the event's
+    /// tool never had such a name.
+    older_name: ?*const fn (name: []const u8, permission_name: []const u8, owned: []const []const u8) bool = null,
+    /// The names listed tools own, which `older_name` never reads as the
+    /// event's tool's older name: a hook written for such a tool runs for it
+    /// alone. Empty when the host read no list.
+    owned_names: []const []const u8 = &.{},
     /// Whether an allow from a hook stands, for an MCP tool: given whether
     /// the hook matched `match_value` (the alias), whether it matched the
     /// permission name (`alt_match_value`, or `match_value` when that is

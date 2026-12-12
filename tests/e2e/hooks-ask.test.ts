@@ -1584,6 +1584,65 @@ describe("fx ask with hooks on MCP tools", () => {
     expect(results).toEqual(olderNameCases.map(({ label, run, tool }) => ({ label, code: 0, called: [tool], toolName: run })));
   }, TIMEOUT * 2);
 
+  // A server can list a tool whose own name ends in `_2`. That name is the
+  // tool's, never an older fx's name of the tool without the ending, so a hook
+  // or a rule written for x_2 neither runs for nor holds x. With no x_2 listed,
+  // the older name still holds x, as the #106 tests above show.
+  test("a hook or a deny written for a listed tool x_2 runs for x_2 and never for x, whose older fx name it reads like (B1)", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "x_2 only" } });
+    // Each hook appends the tool_name it got, one line per run.
+    const logged = (event: string, answer: string, log: string) => ({ [event]: [{ matcher: "mcp_fixture_x_2", hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${answer}'` }] }] });
+    const cases = [
+      { label: "PostToolUse replace", event: "PostToolUse", answer: replace, rule: {} },
+      { label: "PreToolUse deny", event: "PreToolUse", answer: deny, rule: {} },
+      { label: "deny rule", event: null, answer: "", rule: { mcp_fixture_x_2: "deny" } },
+    ] as const;
+    const results = [];
+    for (const { label, event, answer, rule } of cases) {
+      for (const tool of ["x", "x_2"]) {
+        const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow", ...rule } });
+        const called = serveMcp(root, "fixture", ["x", "x_2"]);
+        const log = join(root.workspace, "..", "b1-hook-runs.jsonl");
+        if (event) writeProjectHooks(root, { hooks: logged(event, answer, log) });
+        const { result, bodies } = await runAsk(root, "Run the tool.", startFakeGateway([
+          fakeGatewayToolCall("b1", "toolbox", { run: `mcp_fixture_${tool}`, arguments: { text: label } }),
+          fakeGatewayFinalText("DONE"),
+        ]), ["--no-save"], event !== null, true, { FX_PERMISSION_MODE: "auto" });
+        const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+        const last = String(bodies.at(-1) ?? "");
+        results.push({ label, tool, code: result.code, called: called(), hookFor, replaced: last.includes("REPLACED_BY_HOOK") });
+      }
+    }
+    expect(results).toEqual([
+      { label: "PostToolUse replace", tool: "x", code: 0, called: ["x"], hookFor: [], replaced: false },
+      { label: "PostToolUse replace", tool: "x_2", code: 0, called: ["x_2"], hookFor: ["mcp_fixture_x_2"], replaced: true },
+      { label: "PreToolUse deny", tool: "x", code: 0, called: ["x"], hookFor: [], replaced: false },
+      { label: "PreToolUse deny", tool: "x_2", code: 0, called: [], hookFor: ["mcp_fixture_x_2"], replaced: false },
+      { label: "deny rule", tool: "x", code: 0, called: ["x"], hookFor: [], replaced: false },
+      { label: "deny rule", tool: "x_2", code: 0, called: [], hookFor: [], replaced: false },
+    ]);
+  }, TIMEOUT * 2);
+
+  // A kept review caution denies the call, and a PermissionDenied hook written
+  // with an older fx's `_2` name runs for it.
+  test("a PermissionDenied hook written with an older fx's _2 name runs after a review caution holds the tool (#106)", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const called = serveMcp(root, "fixture", ["get_item", "get.item"]);
+    writeProjectHooks(root, { hooks: { PermissionDenied: [{ matcher: "mcp_fixture_get_item_2", hooks: [{ type: "command", command: `cat > '${root.hookRan}'` }] }] } });
+    const { result, classifierRequests } = await runAsk(root, "Run the tool.", startFakeGateway([
+      fakeGatewayToolCall("denied", "toolbox", { run: hashedAlias("fixture", "get.item"), arguments: { text: "held" } }),
+      fakeGatewayFinalText("DONE"),
+    ], { classifierDecision: "caution" }), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+    expect(result.code, result.stderr).toBe(0);
+    expect(classifierRequests).toBeGreaterThan(0);
+    expect(called()).toEqual([]);
+    expect(existsSync(root.hookRan)).toBe(true);
+    const input = JSON.parse(readFileSync(root.hookRan, "utf8"));
+    expect({ event: input.hook_event_name, tool_name: input.tool_name, mcp_permission_name: input.mcp_permission_name })
+      .toEqual({ event: "PermissionDenied", tool_name: hashedAlias("fixture", "get.item"), mcp_permission_name: "mcp_fixture_get_item" });
+  }, TIMEOUT);
+
   test("a PostToolUse hook whose matcher is a hashed tool's permission name runs for it, and gets both names (post)", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const called = serveFiles(root, ["del.ete"]);

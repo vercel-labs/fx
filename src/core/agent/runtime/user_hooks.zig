@@ -158,11 +158,14 @@ pub const TurnHooks = struct {
 
     /// The event hooks match for `name` and `match_value`, with no fields
     /// yet. For an MCP tool, `mcp` holds its names: a matcher on its
-    /// permission name fires too, and so does a list of names that spells a
-    /// name an older fx cut short or numbered, to deny or ask. An allow from
-    /// a hook stands only as `permissions.mcpAllowStands` says. The scope
-    /// holds the turn's captured mode; a dispatch puts in the live one, which
-    /// no matcher reads.
+    /// permission name fires too, and so does one that spells whole a name an
+    /// older fx cut short or numbered, unless a listed tool owns that name
+    /// (`mcp_tool_names.isOlderAliasOf` with `owned_names`). A hook matched
+    /// only by an older name runs every action but an allow: it can deny or
+    /// ask, change the input or the output, and add context, and its allow
+    /// counts as no decision. Any other allow stands only as
+    /// `permissions.mcpAllowStands` says. The scope holds the turn's captured
+    /// mode; a dispatch puts in the live one, which no matcher reads.
     fn matchingEvent(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8, mcp: ?types.McpPermission) hooks_engine.Event {
         const alt: ?[]const u8 = if (mcp) |permission|
             if (match_value != null and std.mem.eql(u8, permission.name, match_value.?)) null else permission.name
@@ -173,7 +176,10 @@ pub const TurnHooks = struct {
             .scope = self.scope(self.captured_mode),
             .match_value = match_value,
             .alt_match_value = alt,
-            .older_name = if (mcp != null) mcp_tool_names.olderFxAliasOf else null,
+            .older_name = if (mcp != null) mcp_tool_names.isOlderAliasOf else null,
+            // The host's lookup lists the names listed tools own; with no list read it lists none, and every
+            // older name still runs its hooks, which can only deny or ask (fail closed).
+            .owned_names = if (mcp) |permission| permission.owned_names else &.{},
             // The alias names one tool; the permission name can be several tools', so it only denies or asks.
             .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
         };
@@ -2844,6 +2850,41 @@ test "hooks written with a name an older fx cut or numbered run for the tool's P
     try expectOlderNameHooksRun(long[0..64], long[0..47] ++ "_0123456789abcdef", long);
     try expectOlderNameHooksRun("mcp_fixture_get_item_2", "mcp_fixture_get_item_8010c6f790f03b57", "mcp_fixture_get_item");
     try expectOlderNameHooksRun("Read|mcp_fixture_get_item_2", "mcp_fixture_get_item", "mcp_fixture_get_item");
+}
+
+/// Runs the PreToolUse deny and PostToolUse replace hooks of `older_name_hooks_template` with matcher
+/// `mcp_fixture_x_2` for a call of `mcp_fixture_x`, whose lookup found `owned`. True when they ran: the call is
+/// blocked and its output replaced. False when neither touched it.
+fn x2HooksTouchX(owned: []const []const u8) !bool {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const text = try std.mem.replaceOwned(u8, alloc, older_name_hooks_template, "MATCHER", "mcp_fixture_x_2");
+    defer alloc.free(text);
+    try writeHookFile(alloc, &fixture, text);
+    runtime.refresh();
+
+    const permission: types.McpPermission = .{ .name = "mcp_fixture_x", .alias = "mcp_fixture_x", .owned_names = owned };
+    const call = types.ToolCall{ .id = "call-1", .name = "mcp_fixture_x", .arguments_json = "{}", .mcp_permission = permission };
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = call };
+    var subject: ?types.ToolCall = null;
+    _ = try turn.preToolUse(arena, &prepared, &subject);
+    const blocked = prepared == .blocked;
+    var batch = runtime_tool_batch.StepBatchState{};
+    const applied = turn.postToolResult(arena, &batch, call, "RAN_x", true);
+    try std.testing.expectEqual(blocked, applied.replaced);
+    return blocked;
+}
+
+test "hooks written for a listed tool x_2 never touch x, and still hold x when fx read no list" {
+    try std.testing.expect(!try x2HooksTouchX(&.{"mcp_fixture_x_2"}));
+    try std.testing.expect(try x2HooksTouchX(&.{}));
 }
 
 test "hooks written with a hyphenated name an older fx numbered run for the tool, though `-` makes the matcher a regular expression" {
