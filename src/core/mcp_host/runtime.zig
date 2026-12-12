@@ -22,6 +22,7 @@ const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_opener = @import("../hosts/url_opener.zig");
@@ -123,6 +124,7 @@ const retire_poll_ms: u32 = 5;
 
 /// Waits until every retired runtime's servers are gone, its store cleanups have ended, and its host is freed.
 pub fn waitRetired() void {
+    if (retired_unfreed.load(.acquire) != 0) input_loop_guard.noteBlockingWork(.mcp_retired_wait);
     while (retired_unfreed.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
@@ -1238,6 +1240,7 @@ pub const Runtime = struct {
     pub fn statuses(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
+        if (!r.credentials_restored.isSet()) input_loop_guard.noteBlockingWork(.mcp_credentials_restored);
         r.credentials_restored.waitUncancelable(r.io);
         return r.statusesNow(alloc);
     }
@@ -1454,6 +1457,7 @@ pub const Runtime = struct {
             req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
             return;
         };
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
         const io = r.io;
