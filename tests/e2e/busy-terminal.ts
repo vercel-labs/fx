@@ -6,6 +6,11 @@
 // control report, and a write that took no byte alike. These read only that
 // line, so a new kind of owed write needs no change here.
 
+/// A perl program that sets `O_NONBLOCK` on the terminal fx writes to, then
+/// runs its arguments, as a program that shares the terminal can leave it.
+/// Writes then refuse with `EAGAIN` while the terminal's reader is stopped.
+export const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+
 /// The trace scope of fx's tty writer, whose `terminal_state` lines these read.
 export const TERMINAL_SCOPE = "terminal";
 

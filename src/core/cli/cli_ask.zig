@@ -172,6 +172,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // The session's cancel marker writes the turn's durable cancel
         // mark; this handler only wakes it, one write(2) (D108).
         session_adapter.wakeCancelMarker();
+        // A wait of the presentation for a terminal that does not read ends
+        // too, so the cancel ends fx ask at once (R2.5).
+        ask_presentation.stopWaitingForTerminal();
     }
 
     /// The close's last step: the terminal gets back what the presentation

@@ -14637,6 +14637,12 @@ pub const TranscriptRuntime = struct {
         return transcript_io.hasOwedBytes(self);
     }
 
+    /// Whether a frame may go out now, after what the terminal is owed went
+    /// out (`transcript_io.frameMayGoOut`).
+    pub fn frameMayGoOut(self: *TranscriptRuntime, metrics: *Metrics) !bool {
+        return transcript_io.frameMayGoOut(self, metrics);
+    }
+
     pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
         return transcript_io.hasOwedFrameBytes(self);
     }

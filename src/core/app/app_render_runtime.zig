@@ -1294,13 +1294,13 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             // Owed bytes go out as soon as the terminal takes bytes, before
-            // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
-            // At most one frame is in flight: while an in-flight frame tail is
-            // still owed, plan no new frame; changes coalesce into the next
-            // frame once the tail lands.
-            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
-                if (app.shell.hasOwedFrameBytes()) return;
+            // and without any frame. At most one frame is in flight: while a
+            // frame's tail is still owed, or a busy terminal still cannot take
+            // bytes, plan no new frame; the requests stay, the loop keeps
+            // reading keys, and changes coalesce into the next frame
+            // (`transcript_io.frameMayGoOut`, which fx ask follows too).
+            if (comptime @hasDecl(@TypeOf(app.shell), "frameMayGoOut")) {
+                if (!try app.shell.frameMayGoOut(&app.metrics)) return;
             }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
@@ -1310,12 +1310,6 @@ pub fn Runtime(comptime App: type) type {
                 @hasField(@TypeOf(app.shell), "pending_resize_observation");
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
-            }
-            // A busy terminal that took only part of the last write gets no
-            // new frame until it can take bytes again; the requests stay, and
-            // the loop keeps reading keys.
-            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
-                if (!app.shell.terminalTakesBytes()) return;
             }
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
