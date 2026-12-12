@@ -3783,6 +3783,36 @@ fn speedInputs(state: *const ServerState) session_pair.SpeedInputs {
     };
 }
 
+/// `speedInputs` without the environment's ultrafast mode: what a new
+/// session's saved speeds come from. A flag still counts, since the person
+/// chose it.
+fn savedSpeedInputs(state: *const ServerState) session_pair.SpeedInputs {
+    var inputs = speedInputs(state);
+    inputs.settings.ultrafast_mode = state.configured_ultrafast_mode;
+    return inputs;
+}
+
+test "savedSpeedInputs leaves out FX_ULTRAFAST and keeps the settings and the flags" {
+    var state = ServerState{
+        .alloc = std.testing.allocator,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+        .configured_fast_mode = true,
+        .configured_ultrafast_mode = false,
+        .process_ultrafast_override = true,
+    };
+    state.cfg.fast_override = null;
+    state.cfg.ultrafast_override = null;
+    // FX_ULTRAFAST=1 runs ultrafast, and the session saves the settings' fast mode.
+    try std.testing.expect(session_pair.runSpeeds(speedInputs(&state), false).ultrafast_mode);
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false } }, savedSpeedInputs(&state));
+    try std.testing.expect(session_pair.runSpeeds(savedSpeedInputs(&state), false).fast_mode);
+    // `--ultrafast` is the person's choice and still counts.
+    state.cfg.fast_override = false;
+    state.cfg.ultrafast_override = true;
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false }, .fast_flag = false, .ultrafast_flag = true }, savedSpeedInputs(&state));
+}
+
 test "speedInputs takes the settings' speeds, the environment's ultrafast mode, and fx acp's speed flags" {
     const Case = struct {
         name: []const u8,
@@ -4907,6 +4937,10 @@ pub const SessionPair = struct {
     provider: model_provider.ProviderId,
     model: []u8,
     speeds: session_pair.Speeds,
+    /// The fast mode a new session saves: the rule over the settings' own
+    /// speeds and the flags, without FX_ULTRAFAST, which a session never
+    /// keeps (`savedSpeedInputs`), as the terminal's sessions save.
+    saved_fast_mode: bool,
     seed_model: ?[]u8,
     flag_provider_model: ?[]u8,
 
@@ -4967,6 +5001,7 @@ pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan)
         .start_model => .start_model,
     };
     const done = session_pair.finish(model, state.cfg.default_model, has_pass, speedInputs(state));
+    const saved = session_pair.finish(model, state.cfg.default_model, has_pass, savedSpeedInputs(state));
     const owned_model = switch (plan.model) {
         .chosen => |chosen| chosen,
         .start_model => try alloc.dupe(u8, done.model),
@@ -4975,6 +5010,7 @@ pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan)
         .provider = plan.provider,
         .model = owned_model,
         .speeds = done.speeds,
+        .saved_fast_mode = saved.speeds.fast_mode,
         .seed_model = plan.seed_model,
         .flag_provider_model = plan.flag_provider_model,
     };

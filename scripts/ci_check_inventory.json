@@ -33,7 +33,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }\ncommand -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }\necho 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null"
+      "run": "command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }\necho 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null"
     },
     {
       "job": "zig_mode",
@@ -1295,7 +1295,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm\nenv LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs\nnode --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm\nnode --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm\nnode --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs\nnode --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs"
+      "run": "node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm\nenv LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs\nnode --experimental-wasm-jspi sdk/tests/test-core-steering-tools.mjs\nnode --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm\nnode --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm\nnode --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs\nnode --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs"
     },
     {
       "job": "sdk-node-wasm",

@@ -32,6 +32,7 @@ import {
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stopBusyReader } from "./busy-terminal";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
 
@@ -208,32 +209,40 @@ async function fullDisplayClearCount(tapePath: string): Promise<number> {
   return count;
 }
 
+/// The approval screen closes inside one synchronized update: the update
+/// that holds the alternate screen's only leave hides the cursor, restores
+/// the modes, and resets the screen when it does, before it ends. Read over
+/// the joined writes, so an update the terminal took in two writes reads
+/// whole (FXC-4005).
 async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
-  const frames = (await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart);
-  const leaveFrames = frames.filter((frame) =>
-    frame.payload.includes("\x1b[?1049l")
-  );
-  expect(leaveFrames).toHaveLength(1);
-  const payload = leaveFrames[0]!.payload;
-  const restoreIndex = payload.indexOf(
-    "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l",
-  );
-  const syncStart = payload.indexOf("\x1b[?2026h");
-  const syncEnd = payload.indexOf("\x1b[?2026l");
+  const stdout = joinStdout((await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart)).text;
+  const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
+  const leaves = [...stdout.matchAll(/\x1b\[\?1049l/g)];
+  expect(leaves).toHaveLength(1);
+  const leaveAt = leaves[0]!.index;
+  const syncStart = stdout.lastIndexOf("\x1b[?2026h", leaveAt);
+  const syncEnd = stdout.indexOf("\x1b[?2026l", leaveAt);
+  expect(syncStart).toBeGreaterThanOrEqual(0);
+  expect(syncEnd).toBeGreaterThan(leaveAt);
+  // The update is still open at the leave.
+  expect(stdout.indexOf("\x1b[?2026l", syncStart)).toBe(syncEnd);
+  // A reset after the update's end, before the next update, is outside it.
+  const nextBegin = stdout.indexOf("\x1b[?2026h", syncEnd);
+  const lateReset = stdout.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H", syncEnd);
+  expect(lateReset < 0 || (nextBegin >= 0 && lateReset > nextBegin)).toBe(true);
+  const payload = stdout.slice(syncStart, syncEnd + "\x1b[?2026l".length);
+  const restoreIndex = payload.indexOf(restore);
   const cursorHide = payload.indexOf("\x1b[?25l");
   const resetClear = payload.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-  expect(syncStart).toBeGreaterThanOrEqual(0);
-  expect(cursorHide).toBeGreaterThan(syncStart);
+  const end = payload.length - "\x1b[?2026l".length;
+  expect(cursorHide).toBeGreaterThan(0);
   if (resetClear >= 0) {
     expect(resetClear).toBeGreaterThan(cursorHide);
     expect(resetClear).toBeGreaterThan(restoreIndex);
-    expect(resetClear).toBeLessThan(syncEnd);
   }
-  expect(restoreIndex).toBeGreaterThan(syncStart);
-  expect(syncEnd).toBeGreaterThan(restoreIndex);
-  expect(payload.length).toBeGreaterThan(
-    Buffer.byteLength("\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l"),
-  );
+  expect(restoreIndex).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(restoreIndex);
+  expect(payload.length).toBeGreaterThan(restore.length);
 }
 
 function sessionIdFromHome(root: IsolatedRoot): string {
@@ -3176,4 +3185,47 @@ describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () =
       activeSession = null;
     }
   }, TIMEOUT * 4);
+});
+
+// FXC-4005: the check read the leave's own write, so an update the terminal
+// took in two writes failed it, and a leave that two writes split was not
+// found at all.
+describe("expectAtomicApprovalExit over the joined writes", () => {
+  const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
+  const exit = `\x1b[?2026h\x1b[?25l${restore}\x1b[0m\x1b[2J\x1b[3J\x1b[Hrows\x1b[?2026l\x1b[?25h`;
+  let dir: string | null = null;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = null;
+  });
+  const tapeOf = (payloads: string[]): string => {
+    dir ??= mkdtempSync(join(tmpdir(), "fx-approval-exit-joined-"));
+    const path = join(dir, `tape-${payloads.join("").length}-${payloads[0]!.length}.fxtape`);
+    writeFileSync(path, tapeBytes(payloads.map((payload) => ({ kind: 1, payload }))));
+    return path;
+  };
+
+  test("an exit the terminal took in two writes still reads as one update", async () => {
+    for (let cut = 1; cut < exit.length; cut += 1) {
+      await expectAtomicApprovalExit(tapeOf([exit.slice(0, cut), exit.slice(cut)]), 0);
+    }
+  });
+
+  test("a leave outside the update that holds the restore still fails", async () => {
+    const paint = "\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
+    await expect(expectAtomicApprovalExit(tapeOf([paint, restore, paint]), 0)).rejects.toThrow();
+    await expect(expectAtomicApprovalExit(tapeOf([restore, paint]), 0)).rejects.toThrow();
+  });
+
+  test("a screen reset after the update ends fails, in the same write or a later one", async () => {
+    const reset = "\x1b[0m\x1b[2J\x1b[3J\x1b[H";
+    const update = `\x1b[?2026h\x1b[?25l${restore}rows\x1b[?2026l`;
+    const late = `${update}${reset}\x1b[?25h`;
+    await expect(expectAtomicApprovalExit(tapeOf([late]), 0)).rejects.toThrow();
+    for (let cut = 1; cut < late.length; cut += 1) {
+      await expect(expectAtomicApprovalExit(tapeOf([late.slice(0, cut), late.slice(cut)]), 0)).rejects.toThrow();
+    }
+    // A reset in a later update is that update's own.
+    await expectAtomicApprovalExit(tapeOf([update, `\x1b[?2026h${reset}more\x1b[?2026l`]), 0);
+  });
 });

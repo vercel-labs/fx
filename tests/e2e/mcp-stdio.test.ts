@@ -89,22 +89,22 @@ function startDynamicFakeGateway(...args: Parameters<typeof startDynamicFakeGate
 
 let tui: TmuxSession | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
-let cleanupRoot: string | null = null;
+/** Every folder the running test made, which `afterEach` removes, also when a test makes more than one. */
+const cleanupRoots: string[] = [];
 
 afterEach(async () => {
   const activeTui = tui;
   const activeGateway = gateway;
-  const activeCleanupRoot = cleanupRoot;
+  const activeCleanupRoots = cleanupRoots.splice(0);
   tui = null;
   gateway = null;
-  cleanupRoot = null;
 
   if (activeTui) await activeTui.kill();
   activeGateway?.stop();
   // A gateway the test stopped itself stops again here, which does nothing.
   for (const started of startedGateways.splice(0)) started.stop();
-  if (activeCleanupRoot) {
-    rmSync(activeCleanupRoot, { recursive: true, force: true });
+  for (const dir of activeCleanupRoots) {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -217,7 +217,7 @@ function createRoot(
 ): FixtureRoot {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-${label}-`)));
-  cleanupRoot = root;
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const wireLogPath = join(root, "mcp-wire.jsonl");
@@ -643,7 +643,7 @@ describe("modern MCP stdio compatibility", () => {
 
   test("repository-local MCP configuration never launches a process or network request", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-project-trust-")));
-    cleanupRoot = root;
+    cleanupRoots.push(root);
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     const marker = join(root, "project-mcp-launched");
@@ -1095,7 +1095,6 @@ describe("modern MCP stdio compatibility", () => {
     "after an idle stop, /mcp, /mcp list and /mcp show say idle with the tool count, and that it starts on demand",
     async () => {
       const root = createRoot("idle-words", MODERN_FIXTURE);
-      cleanupRoot = root.root;
       gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "300" };
       tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
@@ -1138,7 +1137,6 @@ describe("modern MCP stdio compatibility", () => {
     "an open /mcp shows the idle stop as it happens, with no key pressed",
     async () => {
       const root = createRoot("idle-redraw", MODERN_FIXTURE);
-      cleanupRoot = root.root;
       gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       // Long enough for the open list to show the server ready before it stops.
       const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "2000" };
@@ -1158,7 +1156,6 @@ describe("modern MCP stdio compatibility", () => {
     "Ctrl+O over /mcp gives the frame back to the menu, and Esc then closes the menu",
     async () => {
       const root = createRoot("ctrl-o-menu", MODERN_FIXTURE);
-      cleanupRoot = root.root;
       gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       const env = { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,full_transcript" };
       const trace = () => (existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "");
@@ -1625,7 +1622,9 @@ describe("modern MCP stdio compatibility", () => {
         },
       );
       if (result.code !== 0) {
-        cleanupRoot = null;
+        // The failed run's folder stays for its diagnostics; the test's other folders still go.
+        const kept = cleanupRoots.indexOf(root.root);
+        if (kept >= 0) cleanupRoots.splice(kept, 1);
         writeFileSync(join(root.root, "scoped-refresh-stdout.log"), result.stdout);
         writeFileSync(join(root.root, "scoped-refresh-stderr.log"), result.stderr);
         writeFileSync(

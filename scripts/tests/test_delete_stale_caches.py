@@ -10,7 +10,9 @@ answers only the first 100 entries unless the call asks for every page with
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import delete_stale_caches as stale
 from scripts.tests.workflow_text import WORKFLOWS, has_line, top_level_block, workflow_job, workflow_jobs
@@ -92,6 +95,65 @@ class RuleTests(unittest.TestCase):
             stale.parse_time("2026-12-12T08:08:21Z"),
         )
 
+    def test_a_time_with_an_offset_is_converted_to_utc_at_the_boundary(self) -> None:
+        # NOW is 08:00 UTC, so 20:01 UTC the day before is 11h59 old and
+        # stays, and 19:59 UTC is 12h01 old and goes, in every zone.
+        times = {
+            "Z": ("2026-12-11T20:01:00Z", "2026-12-11T19:59:00Z"),
+            "+00:00": ("2026-12-11T20:01:00+00:00", "2026-12-11T19:59:00+00:00"),
+            "-05:00": ("2026-12-11T15:01:00-05:00", "2026-12-11T14:59:00-05:00"),
+            "+05:30": ("2026-12-12T01:31:00+05:30", "2026-12-12T01:29:00+05:30"),
+            "-05:00 with a fraction": ("2026-12-11T15:01:00.123456789-05:00", "2026-12-11T14:59:00.5-05:00"),
+        }
+        for zone, (stays, goes) in times.items():
+            with self.subTest(zone=zone):
+                kept = stale.Entry(1, key("x86_64-linux", "1" * 40), stale.MAIN, stale.parse_time(stays))
+                gone = stale.Entry(2, key("x86_64-linux", "2" * 40), stale.MAIN, stale.parse_time(goes))
+                self.assertEqual([gone], stale.stale_entries([kept, gone], PREFIX, KEEP, NOW))
+                self.assertEqual(datetime.timezone.utc, kept.last_accessed.tzinfo)
+
+    def test_text_that_is_not_an_api_time_is_refused(self) -> None:
+        for text in ("", "yesterday", "2026-12-12T08:00:00.Z", "2026-12-12T08:00:00+0500", "2026-12-12 08:00:00Z", "2026-12-12T08:00:00Zjunk"):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    stale.parse_time(text)
+
+    def test_a_line_nested_too_deeply_is_skipped_alone(self) -> None:
+        with mock.patch.object(stale.json, "loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+            self.assertEqual(
+                "it is nested too deeply to read (RecursionError: maximum recursion depth exceeded)",
+                stale.parse_entry("[[[]]]"),
+            )
+
+    def test_any_exception_while_reading_a_line_skips_only_that_line(self) -> None:
+        # Any exception, of any type, while reading one line only skips that
+        # line, such as OverflowError from a time outside years 1 to 9999.
+        class Planted(Exception):
+            pass
+
+        good = [json.dumps({"id": id, "key": key("x86_64-linux", str(id) * 40), "ref": stale.MAIN, "last_accessed_at": "2026-12-11T08:00:00Z"}) for id in (1, 2)]
+        marked = json.dumps({"id": 3, "key": key("x86_64-linux", "3" * 40), "ref": stale.MAIN, "last_accessed_at": "2026-12-11T09:00:00Z"})
+        real_parse_time = stale.parse_time
+
+        def parse_time(text: str) -> datetime.datetime:
+            if text == "2026-12-11T09:00:00Z":
+                raise Planted("planted in parse_time")
+            return real_parse_time(text)
+
+        with mock.patch.object(stale, "parse_time", side_effect=parse_time):
+            entries, skipped = stale.parse_entries("\n".join([good[0], marked, good[1]]))
+        self.assertEqual([1, 2], [entry.id for entry in entries])
+        self.assertEqual([(marked, "its last_accessed_at is not a time (Planted: planted in parse_time)")], skipped)
+        # Raised outside the time, it is caught around the whole line.
+        with mock.patch.object(stale.json, "loads", side_effect=Planted("planted in loads")):
+            self.assertEqual("reading it raised Planted: planted in loads", stale.parse_entry(good[0]))
+
+    def test_a_time_outside_years_1_to_9999_in_utc_is_not_a_time(self) -> None:
+        for text in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+            with self.subTest(text=text):
+                line = json.dumps({"id": 1, "key": key("x86_64-linux", "1" * 40), "ref": stale.MAIN, "last_accessed_at": text})
+                self.assertEqual("its last_accessed_at is not a time (OverflowError: date value out of range)", stale.parse_entry(line))
+
     def test_a_listed_item_that_is_not_a_cache_entry_is_skipped_with_its_reason(self) -> None:
         good = {"id": 7, "key": key("x86_64-linux", "7" * 40), "ref": "refs/heads/main", "last_accessed_at": "2026-12-12T08:00:00Z"}
         self.assertEqual(stale.Entry(7, good["key"], "refs/heads/main", NOW), stale.parse_entry(json.dumps(good)))
@@ -111,7 +173,10 @@ class RuleTests(unittest.TestCase):
         }
         for line, why in cases.items():
             with self.subTest(line=line):
-                self.assertEqual(why, stale.parse_entry(line))
+                reason = stale.parse_entry(line)
+                self.assertIsInstance(reason, str)
+                # A reason from an exception names it after the reason.
+                self.assertTrue(reason == why or reason.startswith(f"{why} ("), reason)
         entries, skipped = stale.parse_entries(f"5\n\n{json.dumps(good)}\nnull\n")
         self.assertEqual([stale.parse_entry(json.dumps(good))], entries)
         self.assertEqual([("5", "it is not an object"), ("null", "it is not an object")], skipped)
@@ -224,6 +289,76 @@ class ScriptTests(unittest.TestCase):
                 self.assertIn(f"::warning::skipped a listed item under {PREFIX}, because ", result.stdout)
                 self.assertIn(f", so it stays: {line[:200]}\n", result.stdout)
         self.assertIn(f"{PREFIX}: 1 entries, 1 deleted, 0 not deleted, 0 kept, 7 items skipped", result.stdout)
+
+    def test_a_time_that_overflows_utc_skips_only_that_line(self) -> None:
+        good = json.loads(api_line(3, key("x86_64-linux", "3" * 40), hours(20)))
+        lines = [
+            api_line(1, key("x86_64-linux", "1" * 40), hours(20)),
+            json.dumps({**good, "last_accessed_at": "0001-01-01T00:00:00+01:00"}) + "\n",
+            json.dumps({**good, "last_accessed_at": "9999-12-31T23:59:59-01:00"}) + "\n",
+            api_line(2, key("x86_64-linux", "2" * 40), hours(20)),
+        ]
+        result = self.run_script(lines)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("stopped", result.stdout)
+        self.assertEqual(["1", "2"], self.deleted())
+        self.assertEqual(2, result.stdout.count("because its last_accessed_at is not a time (OverflowError: date value out of range)"))
+        self.assertIn(f"{PREFIX}: 2 entries, 2 deleted, 0 not deleted, 0 kept, 2 items skipped", result.stdout)
+
+    def test_a_deeply_nested_line_skips_only_that_line(self) -> None:
+        # Some Python versions raise RecursionError for this line, others read
+        # it as a list; either way only this line is skipped.
+        deep = "[" * 100_000 + "]" * 100_000
+        lines = [
+            api_line(1, key("x86_64-linux", "1" * 40), hours(20)),
+            deep + "\n",
+            api_line(2, key("x86_64-linux", "2" * 40), hours(20)),
+        ]
+        result = self.run_script(lines)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("stopped", result.stdout)
+        self.assertEqual(["1", "2"], self.deleted())
+        self.assertIn(f"{PREFIX}: 2 entries, 2 deleted, 0 not deleted, 0 kept, 1 items skipped", result.stdout)
+
+    def test_an_exception_message_with_a_newline_prints_one_line(self) -> None:
+        # A newline in an exception message, printed raw, would start a line
+        # that GitHub reads as a workflow command.
+        class Planted(Exception):
+            pass
+
+        marked = json.loads(api_line(3, key("x86_64-linux", "3" * 40), hours(20)))
+        lines = [api_line(1, key("x86_64-linux", "1" * 40), hours(20)), json.dumps(marked) + "\n"]
+        (self.tmp / "entries").write_text("".join(lines))
+        real_loads = json.loads
+
+        def loads(text: str) -> object:
+            if '"id": 3,' in text:
+                raise Planted("boom\n::error::x")
+            return real_loads(text)
+
+        env = {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_DIR": str(self.tmp), "GITHUB_REPOSITORY": "vercel-labs/fx"}
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(stale.json, "loads", side_effect=loads), contextlib.redirect_stdout(output):
+            self.assertEqual(0, stale.main(["--prefix", PREFIX, f"--keep-suffix={KEEP}"]))
+        printed = output.getvalue().splitlines()
+        self.assertEqual([], [line for line in printed if line.startswith("::error::")], printed)
+        skips = [line for line in printed if line.startswith("::warning::skipped a listed item")]
+        self.assertEqual(1, len(skips), printed)
+        self.assertIn("because reading it raised Planted: boom\\x0a::error::x, so it stays", skips[0])
+        self.assertEqual(["1"], self.deleted())
+
+    def test_a_key_with_a_lone_surrogate_prints_escaped_and_the_prune_goes_on(self) -> None:
+        # JSON can hold a lone surrogate, which a UTF-8 print refuses.
+        odd = PREFIX + "0.17.1-\ud800" + "1" * 40
+        lines = [
+            json.dumps({**json.loads(api_line(1, key("x86_64-linux", "0" * 40), hours(20))), "key": odd}) + "\n",
+            api_line(2, key("x86_64-linux", "2" * 40), hours(20)),
+        ]
+        result = self.run_script(lines)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("stopped", result.stdout)
+        self.assertEqual(["1", "2"], self.deleted())
+        self.assertIn(f"deleted {PREFIX}0.17.1-\\ud800{'1' * 40}, last read 20.0 h ago", result.stdout)
 
     def test_any_other_error_only_warns_and_passes(self) -> None:
         env_less = {key: value for key, value in os.environ.items() if key != "GITHUB_REPOSITORY"}
