@@ -13995,6 +13995,154 @@ tmuxTest(
   60_000,
 );
 
+const ENDPOINT_IN_USE = "A gateway endpoint in ~/.fx/settings.json is in use;";
+const ENDPOINT_KEY = "vck_gateway_endpoint_tui";
+
+/** A fake gateway that stands in for the endpoint, and every bearer it saw. */
+function startEndpointGateway(): { fake: ReturnType<typeof startFakeGateway>; bearers: string[] } {
+  const bearers: string[] = [];
+  const seen = (request: Request) => bearers.push(request.headers.get("authorization") ?? "none");
+  const fake = startFakeGateway([], {
+    models: (request) => {
+      seen(request);
+      return tokenPassCatalog(false);
+    },
+    usage: (_url, request) => {
+      seen(request);
+      return Response.json({ balance: "12.50", token_pass: null });
+    },
+  });
+  return { fake, bearers };
+}
+
+function writeEndpointSettings(testHome: string, baseUrl: string, extra: Record<string, unknown> = {}): void {
+  mkdirSync(join(testHome, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(testHome, ".fx", "endpoint.key"), `${ENDPOINT_KEY}\n`, { mode: 0o600 });
+  chmodSync(join(testHome, ".fx", "endpoint.key"), 0o600);
+  writeFileSync(
+    join(testHome, ".fx", "settings.json"),
+    JSON.stringify({ ...extra, gateway_endpoint: { base_url: baseUrl, key_file: "endpoint.key" } }) + "\n",
+    { mode: 0o600 },
+  );
+}
+
+profileStoredKeyTmuxTest(
+  "an API key pasted while a gateway endpoint is set is saved and kept for when the setting is removed",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-key-paste-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const endpoint = startEndpointGateway();
+    gateway = endpoint.fake;
+    writeEndpointSettings(home, gateway.baseUrl);
+
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_DISABLE_KEYCHAIN: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/provider vercel api-key new");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText("vck_pasted_key_for_later");
+    await session.sendKeys("Enter");
+    await session.waitForText("Saved the API key to profile file.", TIMEOUT);
+    await session.waitForText(ENDPOINT_IN_USE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("could not make it active");
+    expect(savedCredentialSource(home)).toBe("stored_key");
+    expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toContain("vck_pasted_key_for_later");
+
+    // The endpoint's key stays in use.
+    const panel = await readStatusPanel(session, TIMEOUT, (text) => panelAuth(text) === "gateway endpoint");
+    expect(panelAuth(panel)).toBe("gateway endpoint");
+    expect(endpoint.bearers.filter((bearer) => bearer !== `Bearer ${ENDPOINT_KEY}`)).toEqual([]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+profileStoredKeyTmuxTest(
+  "a saved key chosen while a gateway endpoint is set is kept for when the setting is removed",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-saved-key-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const endpoint = startEndpointGateway();
+    gateway = endpoint.fake;
+    writeEndpointSettings(home, gateway.baseUrl);
+    writeFileSync(join(home, ".fx", "api-key"), "vck_saved_key_for_later\n", { mode: 0o600 });
+    chmodSync(join(home, ".fx", "api-key"), 0o600);
+
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_DISABLE_KEYCHAIN: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/provider vercel api-key");
+    await session.waitForPane((pane) => pane.includes("saved by fx") && pane.includes("paste a key"), TIMEOUT);
+    // The rows are env, saved, and new.
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForText(ENDPOINT_IN_USE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(savedCredentialSource(home)).toBe("stored_key");
+
+    const panel = await readStatusPanel(session, TIMEOUT, (text) => panelAuth(text) === "gateway endpoint");
+    expect(panelAuth(panel)).toBe("gateway endpoint");
+    expect(endpoint.bearers.filter((bearer) => bearer !== `Bearer ${ENDPOINT_KEY}`)).toEqual([]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "picking a Vercel team on another provider while a gateway endpoint is set keeps the team for when the setting is removed",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-team-codex-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const endpoint = startEndpointGateway();
+    gateway = endpoint.fake;
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teams: [
+        { id: "team_plain", slug: "plain-team", name: "Plain Team" },
+        { id: "team_tp", slug: "tp-team", name: "Token Pass Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_plain");
+    writeEndpointSettings(home, gateway.baseUrl, { provider: "codex", models: { codex: "gpt-5.6-sol" } });
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+      FX_MODEL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login vercel oauth");
+    const teamList = await session.waitForText("tp-team", TIMEOUT);
+    // No team was checked with the login, so none reads as busy.
+    expect(teamList).not.toContain("AI Gateway busy");
+    const seen = await scrollbackCount(session, ENDPOINT_IN_USE);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await waitForNewScrollbackText(session, ENDPOINT_IN_USE, seen);
+    await session.waitForComposer(TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("could not reach AI Gateway");
+    expect(scrollback).not.toContain("could not be loaded");
+    const auth = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+    expect(auth.team_id).toBe("team_tp");
+    expect(savedCredentialSource(home)).toBe("fx_login");
+    // The provider is unchanged: the team applies once the setting is removed.
+    expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).provider).toBe("codex");
+    expect(endpoint.bearers.filter((bearer) => bearer !== `Bearer ${ENDPOINT_KEY}`)).toEqual([]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "picking a Vercel team with catalog Token Pass marks confirms active when credits fails",
   async () => {
