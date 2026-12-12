@@ -94,11 +94,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
 
       - name: Test signing and release routing
         if: matrix.shard == 0
@@ -142,11 +143,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-build-ReleaseSafe-baseline
 
       # The E2E shards run this binary on other runners, so build for the
       # baseline CPU rather than the build runner's.

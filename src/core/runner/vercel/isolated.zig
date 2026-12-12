@@ -194,12 +194,13 @@ fn cursorOf(scratch: Allocator, pagination: ?std.json.Value) reply.ParseError!?[
 
 /// I1: a leftover is swept only when its name has this host's prefix, its status is known and is not
 /// `running`, and it was created more than an hour before `now_ms`. A sandbox that is still live is
-/// never swept, even when it is old: a run whose runner died stops at its own timeout.
+/// never swept, even when it is old: a run whose runner died stops at its own timeout. The reply
+/// names `created_ms`, so its age is held at the ends of i64 rather than overflowing (R3.1).
 pub fn shouldDelete(item: Listed, prefix: []const u8, now_ms: i64) bool {
     const status = item.status orelse return false;
     return std.mem.startsWith(u8, item.name, prefix) and
         !std.mem.eql(u8, status, "running") and
-        now_ms - item.created_ms > sweep_age_ms;
+        now_ms -| item.created_ms > sweep_age_ms;
 }
 
 /// I1: deletes this host's leftover isolated sandboxes, reading at most `sweep_list_limit` entries. A
@@ -384,6 +385,10 @@ fn fuzzListPage(_: void, smith: *std.testing.Smith) !void {
     for (page.items) |item| {
         try testing.expect(item.name.len > 0 and item.name.len <= max_name_bytes);
         if (item.status) |status| try testing.expect(status.len > 0 and status.len <= max_name_bytes);
+        // The sweep judges each one; any creation time and clock reading gives an answer.
+        for ([_]i64{ std.math.minInt(i64), 0, 1_792_257_545_742, std.math.maxInt(i64) }) |now_ms| {
+            _ = shouldDelete(item, "fx-iso-", now_ms);
+        }
     }
     if (page.next) |next| try testing.expect(next.len > 0 and next.len <= api.max_cursor_bytes);
 }
@@ -456,6 +461,24 @@ test "a list page reads its sandboxes, statuses and next cursor, and only this h
     try testing.expect(!shouldDelete(.{ .name = "fx-iso-bd06835f-edge", .created_ms = now - sweep_age_ms, .status = "stopped" }, prefix, now));
     const last = try parseListPage(arena, "{\"sandboxes\":[]}");
     try testing.expectEqual(@as(?[]const u8, null), last.next);
+}
+
+test "a sandbox created at either end of i64 is judged by its age without an overflow: the far past is old, the far future is new (I1)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page = try parseListPage(arena, "{\"sandboxes\":[" ++
+        "{\"name\":\"fx-iso-bd06835f-past\",\"createdAt\":-9223372036854775808,\"status\":\"stopped\"}," ++
+        "{\"name\":\"fx-iso-bd06835f-future\",\"createdAt\":9223372036854775807,\"status\":\"stopped\"}]}");
+    try testing.expectEqual(std.math.minInt(i64), page.items[0].created_ms);
+    try testing.expectEqual(std.math.maxInt(i64), page.items[1].created_ms);
+    const prefix = "fx-iso-bd06835f-";
+    for ([_]i64{ 1_792_257_545_742, 0, std.math.maxInt(i64) }) |now| {
+        try testing.expect(shouldDelete(page.items[0], prefix, now));
+    }
+    for ([_]i64{ 1_792_257_545_742, 0, -2, std.math.minInt(i64) }) |now| {
+        try testing.expect(!shouldDelete(page.items[1], prefix, now));
+    }
 }
 
 test "the newest twenty runs are kept, and the older ones are returned for deletion (I1)" {

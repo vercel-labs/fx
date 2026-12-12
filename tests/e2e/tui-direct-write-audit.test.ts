@@ -106,8 +106,6 @@ describe("tui: direct-write audit", () => {
     expect(output).toMatch(
       /path=src\/core\/terminal\/native_session\.zig .*function=runLauncher .*category=subprocess_protocol_transport/,
     );
-    expect(output).toContain("function=clearTmuxScreenAndHistory");
-    expect(output).toContain("category=terminal_reset");
     expect(output).toContain("path=src/core/app/app_entry_runtime.zig");
     expect(output).toContain("function=writeRealStdout");
   });
@@ -134,9 +132,9 @@ describe("tui: direct-write audit", () => {
           }`,
       },
       {
-        name: "tmux history reset",
+        name: "tmux history reset outside the frame",
         path: "src/ui/shell_runtime.zig",
-        accepted: true,
+        accepted: false,
         source: `const std = @import("std");
           fn clearTmuxScreenAndHistory() !void {
             const stdout_file = std.Io.File.stdout();

@@ -50,6 +50,7 @@ pub const ParsedCommand = union(enum) {
     workspace: []const u8,
     shell: []const u8,
     sandbox: []const u8,
+    monitor: []const u8,
     version,
     unknown,
 };
@@ -162,6 +163,7 @@ pub const CommandHandlers = struct {
     handle_workspace: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_shell: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_sandbox: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_monitor: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     show_version: *const fn (ctx: *anyopaque) anyerror!void,
     unknown: *const fn (ctx: *anyopaque, cmd: []const u8) anyerror!void,
 };
@@ -224,6 +226,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .workspace => .{ .workspace = payload },
         .shell => .{ .shell = payload },
         .sandbox => .{ .sandbox = payload },
+        .monitor => .{ .monitor = payload },
         .version => .version,
     };
 }
@@ -295,6 +298,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .workspace => |rest| try handlers.handle_workspace(handlers.ctx, rest),
         .shell => |rest| try handlers.handle_shell(handlers.ctx, rest),
         .sandbox => |rest| try handlers.handle_sandbox(handlers.ctx, rest),
+        .monitor => |rest| try handlers.handle_monitor(handlers.ctx, rest),
         .version => try handlers.show_version(handlers.ctx),
         .unknown => try handlers.unknown(handlers.ctx, cmd),
     }
@@ -689,6 +693,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .handle_workspace = unexpectedPayload,
         .handle_shell = unexpectedPayload,
         .handle_sandbox = unexpectedPayload,
+        .handle_monitor = unexpectedPayload,
         .show_version = unexpectedNoPayload,
         .unknown = unexpectedPayload,
     };

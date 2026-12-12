@@ -774,8 +774,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     if (!frame_owed_tail) {
         debug_trace.logf(
             "frame_commit",
-            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
-            .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none) },
+            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} reset={s}",
+            .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none), @tagName(movement.reset) },
         );
     }
 
@@ -2127,6 +2127,13 @@ fn appendFrameReset(
         ));
         sync_prefix_offset = bytes.written().len;
     }
+    // The only history clear fx sends, in tmux too. 2J comes first because
+    // tmux with scroll-on-clear moves the cleared screen into its history,
+    // and 3J then drops it. Inside the frame's bytes, the clear lands before
+    // the rows the frame draws, however slowly the terminal reads them
+    // (`tests/e2e/tui-resize.test.ts` "a tmux that does not answer holds
+    // neither typed text nor the resize and Ctrl+L repaints, which still
+    // clear the scrollback").
     try bytes.writer.writeAll("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
     const segment = try feedMovementSegment(bytes, post_movement, start, null);
     if (segment.scroll_rows != 0) return error.InvalidFrameScrollPlan;

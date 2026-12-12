@@ -6023,6 +6023,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "test_plant_busy_phase",
     "test_plant_kept",
     "test_tty",
+    "test_replays_ending_on_area_bottom",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "frame_presentation",
@@ -6157,6 +6158,10 @@ pub const TranscriptRuntime = struct {
     /// A busy terminal for tests (`transcript_io.TestTty`): the one tty
     /// writer writes to it instead of `stdout_file`.
     test_tty: if (@import("builtin").is_test) ?*transcript_io.TestTty else void = if (@import("builtin").is_test) null else {},
+    /// The reset replays whose flow's last row lands on the transcript area's
+    /// last row, with a line feed of its own after it, where the cursor stays
+    /// on that row (FXC-3766): tests check that their chains reach the case.
+    test_replays_ending_on_area_bottom: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     /// How the frames show the cells fx owns. The frame builder and the
@@ -12968,6 +12973,12 @@ pub const TranscriptRuntime = struct {
         target_history_visual_offset: u32,
         proof: FrameProof,
     ) !?TransitionAppendBase {
+        // A frame that resets the terminal writes the whole retained flow
+        // from the screen's top, so no row the terminal held before the reset
+        // is a base for it, from an anchor or a receipt alike
+        // (`resolveTransitionTarget`; `tests/tla/flow_ledger/FlowLedger.tla`
+        // Replay).
+        if (self.terminal_reset_pending) return null;
         switch (self.transcript_commit_state) {
             .stable => |anchor| {
                 const replay_from_history = stableHistoryReplayWanted(
@@ -13026,8 +13037,7 @@ pub const TranscriptRuntime = struct {
             .recovering => |receipt| {
                 if (receipt.retention_identity.publication_entries.len > 0 and
                     self.committed_frame_layout.terminal_cols == self.layout.cols and
-                    self.committed_frame_layout.terminal_rows == self.layout.rows and
-                    !self.terminal_reset_pending)
+                    self.committed_frame_layout.terminal_rows == self.layout.rows)
                 {
                     const committed_flow = flowPrefixBeforeTail(receipt.flow, receipt.retention_identity.lines);
                     if (compatibleHistoryReplayRange(prepared, self.layout.cols, target_flow, committed_flow, receipt.accepted_history_visual_offset, target_history_visual_offset)) |replay| {
@@ -13605,7 +13615,9 @@ pub const TranscriptRuntime = struct {
             alloc.free(document_append_bytes);
         };
         if (plan.reset_terminal and !self.installedFlowStartsUnwritten()) {
-            const replay_padding_rows = target_layout.terminal_rows -| target.cursor_row;
+            // The replay's last row lands where the frame paints the view's
+            // last row; the cursor may stay on that row (the area's last), so
+            // it does not say how far the replay moves down (FXC-3766).
             const replay = try transcript_painter.prepareResetReplayDocumentWithSkip(
                 self,
                 alloc,
@@ -13613,9 +13625,12 @@ pub const TranscriptRuntime = struct {
                 prepared.sourceVisibleLines(),
                 prepared.sourceVisualRows(),
                 prepared.transcript_ends_with_newline,
-                replay_padding_rows,
+                target_layout.terminal_rows -| target.selection.last_visible_row,
                 target_layout.terminal_rows,
             );
+            if (comptime @import("builtin").is_test) {
+                if (replay.ends_last_line and target.cursor_row == target.selection.last_visible_row) self.test_replays_ending_on_area_bottom += 1;
+            }
             document_append_bytes = replay.bytes;
             document_append = .{
                 .bytes = replay.document(),
@@ -18412,13 +18427,16 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
     }
 }
 
-test "history replay starts at committed source top and follows resize eligibility" {
-    const alloc = std.testing.allocator;
-    const committed_flow =
-        "source-row-01\nsource-row-02\nsource-row-03\nsource-row-04\n";
-    const target_flow = committed_flow ++
-        "target-row-05\ntarget-row-06\ntarget-row-07\ntarget-row-08\n" ++
-        "target-row-09\ntarget-row-10\ntarget-row-11\ntarget-row-12\n";
+const history_replay_committed_flow =
+    "source-row-01\nsource-row-02\nsource-row-03\nsource-row-04\n";
+const history_replay_target_flow = history_replay_committed_flow ++
+    "target-row-05\ntarget-row-06\ntarget-row-07\ntarget-row-08\n" ++
+    "target-row-09\ntarget-row-10\ntarget-row-11\ntarget-row-12\n";
+
+/// A stable anchor that owes rows behind its view, over the rows its flow
+/// shows at the transcript area: the next frame replays the history from
+/// the committed source top. The caller deinits `runtime`.
+fn initStableHistoryReplayForTest(runtime: *TranscriptRuntime, alloc: Allocator) !void {
     const layout: Layout = .{
         .rows = 12,
         .cols = 40,
@@ -18428,7 +18446,7 @@ test "history replay starts at committed source top and follows resize eligibili
         .divider_bottom_row = 11,
         .hint_row = 12,
     };
-    var runtime = TranscriptRuntime{
+    runtime.* = TranscriptRuntime{
         .layout = layout,
         .owned_top_row = 5,
         .viewport_top_row = 5,
@@ -18456,7 +18474,7 @@ test "history replay starts at committed source top and follows resize eligibili
             .visual_offset = 0,
             .history_visual_offset = 0,
             .total_visual_rows = 4,
-            .flow = try alloc.dupe(u8, committed_flow),
+            .flow = try alloc.dupe(u8, history_replay_committed_flow),
             .cursor_row = 8,
             .cursor_col = 1,
             .occupied_last_row = 8,
@@ -18465,8 +18483,52 @@ test "history replay starts at committed source top and follows resize eligibili
             .history_catchup_pending = true,
         } },
     };
+    errdefer runtime.deinit(alloc);
+    try paintFlowIntoShadowForTest(runtime, history_replay_committed_flow, runtime.committed_frame_layout.transcript_area);
+}
+
+test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
+    // The anchor's publication defers its invalidation, so the anchor stays
+    // and owes its history: a frame with no reset replays it from there. A
+    // frame that resets the terminal writes the whole flow itself, so it
+    // gets no base from the anchor, as from a receipt.
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = undefined;
+    try initStableHistoryReplayForTest(&runtime, alloc);
     defer runtime.deinit(alloc);
-    try paintFlowIntoShadowForTest(&runtime, committed_flow, runtime.committed_frame_layout.transcript_area);
+    runtime.transcript_commit_state.stable.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+    runtime.invalidateTranscriptAnchor("test");
+    try std.testing.expectEqual(.stable, runtime.transcriptCommitDiagnostic().state);
+
+    var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, history_replay_target_flow));
+    defer source.deinit(alloc);
+    var metrics: Metrics = .{};
+    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, .{ .top = 1, .bottom = 8 });
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+
+    for ([_]bool{ false, true }) |reset| {
+        errdefer std.debug.print("terminal reset pending: {}\n", .{reset});
+        runtime.terminal_reset_pending = reset;
+        var proof_save: ?FlowBoundary = null;
+        defer if (proof_save) |*boundary| boundary.deinit(alloc);
+        const proof = try runtime.frameProof(alloc, &prepared, source.bytes, prepared.projectionArea(), &proof_save);
+        const base = try runtime.resolveTransitionAppendBase(&prepared, facts, false, source.bytes, facts.target_visual_offset, proof);
+        if (reset) {
+            try std.testing.expect(base == null);
+        } else {
+            const replay = base orelse return error.TestExpectedHistoryReplay;
+            try std.testing.expect(replay.history_replay != null);
+        }
+    }
+}
+
+test "history replay starts at committed source top and follows resize eligibility" {
+    const alloc = std.testing.allocator;
+    const target_flow = history_replay_target_flow;
+    var runtime: TranscriptRuntime = undefined;
+    try initStableHistoryReplayForTest(&runtime, alloc);
+    defer runtime.deinit(alloc);
 
     var source = try runtime.prepareFullTranscriptViewportSource(
         alloc,

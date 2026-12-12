@@ -29,7 +29,8 @@ const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 // The words fixture (a) sends.
 const FIXTURE_A_WORDS = /\b(?:pa\d{2}|ps\d{2})\b/g;
 // Fixture (d) counts only the line after the rule. Before #5614 its words
-// showed 9 or 10 at once; paced, they show at most 2 a frame.
+// showed 9 or 10 at once; paced, they show a few a frame: about 2 in a
+// release build, and up to 4 in a Debug build, whose frames are slower.
 const FIXTURE_D_WORDS = /\bpe\d{2}\b/g;
 const MAX_NEW_WORDS_PER_FRAME_D = 6;
 
