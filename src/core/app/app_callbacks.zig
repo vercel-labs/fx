@@ -3547,6 +3547,51 @@ test "worker bridge binds model picker callback to current completion selection"
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
+test "a worker's model picker that runs out of memory gives back the draft it set aside and lets go of its agent" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    // The main agent's worker opens the picker for the model in use, and a
+    // subagent's worker opens it for that subagent's model.
+    for ([_]bool{ false, true }) |subagent| {
+        // Each allocation the open makes is refused once, in turn.
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+            const alloc = once.allocator();
+            var app = FakeApp.init(alloc);
+            defer app.deinit();
+            app.model_completion_values = &completions;
+            try app.selected_model.appendSlice(alloc, current_model);
+            if (subagent) app.agent().role = .subagent;
+            try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+            once.fail_index = once.index + fail_index;
+            const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+
+            const result = deps.open_model_picker(deps.ctx);
+            if (result) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+
+            // The draft waits aside only while the picker holds the composer,
+            // and is in the composer otherwise, with no agent the picker serves.
+            if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
+                try std.testing.expect(picker == .agent_choice);
+                try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+            } else {
+                try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+                try std.testing.expect(app.model_choice_target == null);
+            }
+            if (!once.induced) {
+                try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+                try std.testing.expect(app.model_choice_target == if (subagent) app.agent() else null);
+                break;
+            }
+        }
+    }
+}
+
 test "worker bridge model picker callback stays out of the borrowed composer" {
     const current_model = "anthropic/claude-opus-4.8";
     const completions = [_][]const u8{
