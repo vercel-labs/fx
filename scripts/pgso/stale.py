@@ -29,7 +29,10 @@ record for every function, compiles a function that never ran as `cold` and
 `-pgo-warn-missing-function`, names every such function, and each gets a
 record of zero counts with its own control-flow hash and counter count, from
 an instrumentation of this commit's bitcode, merged into the night's profile.
-Profile use then gives it the nightly's own cold treatment. Marking the
+Profile use then gives it the nightly's own cold treatment. A renumbered Zig
+generic instead takes the counts of the night's records with its base name,
+control-flow hash, and counter count (`generic_counts`), since the nightly
+profiled the same code under another number. Marking the
 functions in the IR instead changes the inliner's choices for their callers
 before profile use, and with them the callers' hashes. On a target with
 startup scenarios, the night's startup-exempt functions get no record: the
@@ -332,32 +335,149 @@ class InstrumentedFunctions:
         return None
 
 
-def zero_records(functions: Sequence[str], instrumented: InstrumentedFunctions) -> tuple[str, list[str]]:
-    """A text profile with a record of zero counts for each of `functions`,
-    and the functions the instrumented module has no data for."""
+@dataclasses.dataclass(frozen=True)
+class NightRecord:
+    function_hash: int
+    counts: tuple[int, ...]
+
+
+def _profile_number(text: str, name: str, what: str) -> int:
+    try:
+        return int(text)
+    except ValueError:
+        raise PgsoError(f"the night's text profile gives {name!r} a {what} that is not a number: {text!r}") from None
+
+
+def night_records(lines: Sequence[str]) -> dict[str, NightRecord]:
+    """Every function record of a text profile, as `llvm-profdata merge
+    --text` writes it, by profile name. It refuses text it cannot read whole:
+    a record cut short, with fewer or more counter values than it says, or
+    with a field that is not a number, and text with no record at all, since
+    the night's profile is never empty."""
+    lines = [line.rstrip("\r") for line in lines]
+    records: dict[str, NightRecord] = {}
+    for index, line in enumerate(lines):
+        if line != "# Func Hash:":
+            continue
+        name = lines[index - 1] if index > 0 else ""
+        fields = lines[index : index + 5]
+        if not name or len(fields) < 5 or fields[2] != "# Num Counters:" or fields[4] != "# Counter Values:":
+            raise PgsoError(f"the night's text profile has a record cut short: {name!r}")
+        function_hash = _profile_number(fields[1], name, "hash")
+        count = _profile_number(fields[3], name, "counter count")
+        start = index + 5
+        values = lines[start : start + count]
+        if len(values) < count:
+            raise PgsoError(f"the night's text profile gives {name!r} {len(values)} of its {count} counter values")
+        after = lines[start + count] if start + count < len(lines) else ""
+        if after.strip() and not after.startswith("#"):
+            raise PgsoError(f"the night's text profile gives {name!r} more than its {count} counter values")
+        records[name] = NightRecord(function_hash, tuple(_profile_number(value, name, "counter value") for value in values))
+    if not records:
+        raise PgsoError("the night's text profile holds no function record")
+    return records
+
+
+def generic_base(name: str) -> str:
+    """A Zig generic's name without the numbers Zig gives its instances."""
+    return _RENUMBERED_GENERIC.sub("__func_", name)
+
+
+# How a renumbered generic with no record got its counts: from the one night
+# record of the same base name, control-flow hash, and counter count; from the
+# element-wise maximum of several such records, which errs hotter and so
+# larger; or none matched, and it gets zero counts.
+UNIQUE, AMBIGUOUS, UNMATCHED = "unique", "ambiguous", "unmatched"
+# A renumbered generic the instrumented module has no data for gets no record.
+NO_INSTRUMENTATION = "no_instrumentation"
+
+
+def generic_counts(name: str, function_hash: int, count: int, generics: Mapping[str, Sequence[NightRecord]]) -> tuple[tuple[int, ...], str]:
+    """The counts for the renumbered generic `name` of this commit, from the
+    night's generic records grouped by base name, and how they were found."""
+    candidates = [record for record in generics.get(generic_base(name), ()) if record.function_hash == function_hash and len(record.counts) == count]
+    if not candidates:
+        return (0,) * count, UNMATCHED
+    if len(candidates) == 1:
+        return candidates[0].counts, UNIQUE
+    return tuple(max(column) for column in zip(*(record.counts for record in candidates))), AMBIGUOUS
+
+
+def stale_records(
+    functions: Sequence[str],
+    instrumented: InstrumentedFunctions,
+    *,
+    renumbered: frozenset[str] = frozenset(),
+    night: Mapping[str, NightRecord] | None = None,
+) -> tuple[str, list[str], dict[str, int]]:
+    """A text profile with a record for each of `functions`: zero counts, but
+    for a renumbered generic, the counts `generic_counts` finds in the night's
+    records. Also the functions the instrumented module has no data for, and
+    how many renumbered generics were unique, ambiguous, unmatched, or had no
+    instrumentation data."""
+    generics: dict[str, list[NightRecord]] = {}
+    for record_name, record in (night or {}).items():
+        if is_renumbered_generic(record_name):
+            generics.setdefault(generic_base(record_name), []).append(record)
     lines = ["# IR level Instrumentation Flag", ":ir", ""]
     unknown = []
+    found_by = {UNIQUE: 0, AMBIGUOUS: 0, UNMATCHED: 0, NO_INSTRUMENTATION: 0}
     for function in functions:
         found = instrumented.record_name(function)
         if found is None:
             unknown.append(function)
+            if function in renumbered:
+                found_by[NO_INSTRUMENTATION] += 1
             continue
         name, function_hash, count = found
-        lines += [name, "# Func Hash:", str(function_hash), "# Num Counters:", str(count), "# Counter Values:", *(["0"] * count), ""]
-    return "\n".join(lines) + "\n", unknown
+        counts: tuple[int, ...] = (0,) * count
+        if function in renumbered:
+            counts, how = generic_counts(name, function_hash, count, generics)
+            found_by[how] += 1
+        lines += [name, "# Func Hash:", str(function_hash), "# Num Counters:", str(count), "# Counter Values:", *map(str, counts), ""]
+    return "\n".join(lines) + "\n", unknown, found_by
 
 
-def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleRecords) -> tuple[int, list[str]]:
-    """Gives every function without a usable record a record of zero counts,
-    merged into the night's profile, so profile use gives it what it gives the
-    nightly's functions that never ran: `cold`, `minsize`
-    (`-pgo-cold-func-opt=minsize`), and an entry count of zero. The record
-    holds the function's control-flow hash and counter count from an
-    instrumentation of this commit's bitcode, as the nightly instruments it.
-    Returns how many records it added, and the functions it found no data for."""
+def zero_records(functions: Sequence[str], instrumented: InstrumentedFunctions) -> tuple[str, list[str]]:
+    """A text profile with a record of zero counts for each of `functions`,
+    and the functions the instrumented module has no data for."""
+    text, unknown, _ = stale_records(functions, instrumented)
+    return text, unknown
+
+
+def read_night_records(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, NightRecord]:
+    """The night's profile records, from its text form."""
+    text = paths.logs / "stale-night-profile.proftext"
+    try:
+        run_checked(
+            (str(toolchain.llvm_profdata), "merge", "--text", str(paths.merged_profile), "-o", str(text)),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "stale-night-profile-text.json",
+            require_empty_stderr=True,
+        )
+        return night_records(read_text(text, "night's text profile").splitlines())
+    finally:
+        remove_file(text, "night's text profile", missing_ok=True)
+
+
+def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleRecords) -> tuple[int, list[str], dict[str, int]]:
+    """Gives every function without a usable record a record, merged into the
+    night's profile. Most get zero counts, so profile use gives them what it
+    gives the nightly's functions that never ran: `cold`, `minsize`
+    (`-pgo-cold-func-opt=minsize`), and an entry count of zero. A renumbered
+    Zig generic gets the counts of the night's records that match it
+    (`generic_counts`), since the nightly profiled the same code under another
+    number. The record holds the function's control-flow hash and counter
+    count from an instrumentation of this commit's bitcode, as the nightly
+    instruments it. Returns how many records it added, the functions it found
+    no data for, and how many renumbered generics were unique, ambiguous,
+    unmatched, or had no instrumentation data."""
     names = records.unusable
     if not names:
-        return 0, []
+        return 0, [], {UNIQUE: 0, AMBIGUOUS: 0, UNMATCHED: 0, NO_INSTRUMENTATION: 0}
+    night = read_night_records(toolchain, paths) if records.renumbered else {}
     run_checked(
         instrumentation_argv(toolchain, paths),
         cwd=paths.root,
@@ -380,7 +500,7 @@ def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleR
     finally:
         remove_file(listing, "instrumented IR text", missing_ok=True)
         remove_file(paths.instrumented_bitcode, "instrumented bitcode", missing_ok=True)
-    text, unknown = zero_records(names, instrumented)
+    text, unknown, found_by = stale_records(names, instrumented, renumbered=frozenset(records.renumbered), night=night)
     zero = paths.logs / "stale-zero-records.proftext"
     write_text(zero, text, "stale zero-count records")
     merged = paths.merged_profile.with_name("stale-merged.profdata")
@@ -393,7 +513,12 @@ def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleR
         require_empty_stderr=True,
     )
     move_file(merged, paths.merged_profile, "stale candidate profile")
-    return len(names) - len(unknown), unknown
+    emit_progress(
+        f"stale profile: renumbered Zig generics: {found_by[UNIQUE]} took one night record's counts,"
+        f" {found_by[AMBIGUOUS]} the maximum of several, {found_by[UNMATCHED]} matched none and got zero counts,"
+        f" and {found_by[NO_INSTRUMENTATION]} had no instrumentation data and got no record"
+    )
+    return len(names) - len(unknown), unknown, found_by
 
 
 def profiled_function_count(toolchain: Toolchain, profile: pathlib.Path, log_dir: pathlib.Path) -> int:
@@ -485,7 +610,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     )
     records = probe_profile_use(toolchain, paths, exempt)
     share = records.check_share(profiled_functions)
-    added, unknown = add_zero_records(toolchain, paths, records)
+    added, unknown, generics = add_zero_records(toolchain, paths, records)
     apply_profile(
         toolchain,
         paths,
@@ -518,7 +643,11 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
                 "renumbered_generics": len(records.renumbered),
                 "drifted_functions": len(records.drifted),
                 "unusable_functions": len(records.unusable),
-                "zero_records": added,
+                "zero_records": added - generics[UNIQUE] - generics[AMBIGUOUS],
+                # The renumbered generics given the counts of one matching
+                # night record, the maximum of several, or zero counts, and
+                # those with no instrumentation data, which get no record.
+                "renumbered_generic_records": generics,
                 "functions_without_instrumentation": unknown,
                 "share": share,
                 "limit_share": MAX_STALE_MISMATCH_SHARE,
