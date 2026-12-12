@@ -637,6 +637,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_THEME",
   "FX_AUTO_UPGRADE",
   "FX_HOME",
+  // A developer's FX_SYNC_UPDATES=0 would turn off every test fx's
+  // synchronized updates, which tests that read ESC[?2026h look for. A test
+  // that needs a value sets it.
+  "FX_SYNC_UPDATES",
   // A developer's terminal recording would start on every test's fx, and the
   // bridge of the fx session that started their tmux server would point
   // `fx mcp call` at that session.
