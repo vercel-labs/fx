@@ -1691,6 +1691,168 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// What a slow exit shows where the footer was once it gave the terminal back (`render.stopping_line_text`).
+const STOPPING_LINE = "Stopping fx \u00b7 ctrl+c to stop waiting";
+const RESUME_LABEL = "Resume this session with:";
+
+type ExitShell = { session: TmuxSession; tracePath: string; stderrPath: string; fxPid: number };
+
+// fx at an interactive shell's prompt with one turn saved, so its exit prints a resume line. With `slow`, a
+// SessionEnd hook sleeps, so the exit runs until its handover, past the stopping line's grace (`wait.wait_grace_ms`).
+async function startExitShell(slow: boolean): Promise<ExitShell> {
+  const fixture = makeFixture();
+  const tracePath = join(fixture.root, "exit-trace.log");
+  const stderrPath = join(fixture.root, "fx-stderr.log");
+  if (slow) {
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-slow", "exec sleep 30"));
+    await trust(fixture, "end-slow");
+  }
+  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("first answer"), { models: () => catalog });
+  const session = await TmuxSession.create({
+    cmd: "/bin/sh -i",
+    cwd: fixture.workspace,
+    isolated: true,
+    width: 120,
+    height: 40,
+    env: {
+      ...fxEnv(fixture, gateway, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "shutdown,hooks,app" }),
+      PS1: SHELL_PROMPT,
+      ENV: undefined,
+    },
+  });
+  shell = { session, gateway, fixture };
+  await session.waitForPane(atShellPrompt, TIMEOUT);
+  const shellPid = session.processPid();
+  await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}; echo "PR8_STATUS=$?"`);
+  await session.waitForComposer(TIMEOUT);
+  const fxPid = onlyChild(shellPid);
+  if (fxPid === null) throw new Error("fx is not running under the pane's shell");
+  await session.sendText("first turn");
+  await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
+  return { session, tracePath, stderrPath, fxPid };
+}
+
+// The pane's whole scrollback without its escapes, once fx has ended and the shell's prompt is back.
+async function scrollbackAfterExit(run: ExitShell, after: string): Promise<string> {
+  await expectShellPromptBack(run.session, after);
+  return (await run.session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+}
+
+function countIn(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
+
+// The trace time of the first line that holds `needle`, or null.
+function tracedAt(trace: string, needle: string): number | null {
+  const line = trace.split("\n").find((entry) => entry.includes(needle));
+  return line ? Number(line.split(" ")[0]) : null;
+}
+
+// The stopping line's grace (`wait.wait_grace_ms`).
+const STOPPING_GRACE_MS = 300;
+
+test.skipIf(!tmuxAvailable())(
+  "a slow exit says fx is stopping where the footer was, then erases that line and prints the resume line once after it",
+  async () => {
+    const run = await startExitShell(true);
+    await run.session.sendText("/quit");
+    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
+    const scrollback = await scrollbackAfterExit(run, "after the slow /quit");
+    expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
+    expect(scrollback).not.toContain("Stopping fx");
+    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
+    // The line was written past its grace and before the last words, which took its place: the exit's own end
+    // writes them, or, on a machine slow enough, the cut at its deadline does.
+    const trace = readFileSync(run.tracePath, "utf8");
+    const begunAt = tracedAt(trace, "event=exit_begun")!;
+    const shownAt = tracedAt(trace, "event=exit_stopping_line_shown");
+    const wordsAt = tracedAt(trace, "stage_begin name=resume_line_write") ?? tracedAt(trace, "exit_ready cause=cut");
+    expect(shownAt).not.toBeNull();
+    expect(wordsAt).not.toBeNull();
+    expect(shownAt! - begunAt).toBeGreaterThanOrEqual(STOPPING_GRACE_MS);
+    expect(shownAt!).toBeLessThanOrEqual(wordsAt!);
+    expect(readFileSync(run.stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a fast exit never writes the stopping line",
+  async () => {
+    const run = await startExitShell(false);
+    await run.session.sendText("/quit");
+    const scrollback = await scrollbackAfterExit(run, "after the fast /quit");
+    expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
+    expect(scrollback).not.toContain("Stopping fx");
+    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
+    // An exit that ended inside the grace writes no line, and none comes before the grace on a machine slow enough
+    // that the exit outlasts it.
+    const trace = readFileSync(run.tracePath, "utf8");
+    const begunAt = tracedAt(trace, "event=exit_begun")!;
+    const endedAt = tracedAt(trace, "exit_ready")!;
+    const shownAt = tracedAt(trace, "event=exit_stopping_line_shown");
+    console.log(`fast exit: ${endedAt - begunAt} ms, stopping line ${shownAt === null ? "not written" : `at ${shownAt - begunAt} ms`}`);
+    if (endedAt - begunAt < STOPPING_GRACE_MS) expect(shownAt).toBeNull();
+    else if (shownAt !== null) expect(shownAt - begunAt).toBeGreaterThanOrEqual(STOPPING_GRACE_MS);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an exit begun by Ctrl+C twice on fx 2/2 shows the stopping line too, and the resume line once after it",
+  async () => {
+    const run = await startExitShell(true);
+    await run.session.sendText("/launch");
+    await run.session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+    await run.session.waitForComposer(TIMEOUT);
+    await run.session.sendKeys("C-c");
+    await run.session.waitForText("press ctrl+c again to exit", TIMEOUT);
+    await run.session.sendKeys("C-c");
+    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
+    const scrollback = await scrollbackAfterExit(run, "after Ctrl+C twice on fx 2/2");
+    expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
+    expect(scrollback).not.toContain("Stopping fx");
+    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
+  },
+  TEST_TIMEOUT,
+);
+
+for (const cut of ["a third Ctrl+C", "SIGTERM"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `${cut} while the stopping line shows cuts the exit: the line is gone, the terminal is cooked, and the resume line shows once`,
+    async () => {
+      const run = await startExitShell(true);
+      await run.session.sendText("/quit");
+      await run.session.waitForText(STOPPING_LINE, TIMEOUT);
+      if (cut === "SIGTERM") process.kill(run.fxPid, "SIGTERM");
+      else run.session.sendKeysImmediate(["C-c"]);
+      const exited = await exitedAt(run.fxPid, TIMEOUT);
+      expect(exited).not.toBeNull();
+      const scrollback = await scrollbackAfterExit(run, `after ${cut}`);
+      // The shell runs the status echo after a SIGTERM; after its own Ctrl+C it may drop the rest of the line. On a
+      // machine slow enough the cut at the deadline comes first, and fx ends with status 0.
+      if (cut === "SIGTERM") {
+        const status = scrollback.match(/^PR8_STATUS=(\d+)$/m)?.[1];
+        if (status === "0") expect(readFileSync(run.tracePath, "utf8")).toContain("exit_cut reason=deadline");
+        else expect(status).toBe("143");
+      }
+      expect(scrollback).not.toContain("Stopping fx");
+      expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
+      expect(readFileSync(run.tracePath, "utf8")).toContain("event=exit_stopping_line_shown");
+      // The terminal echoes what is typed, and stty reports cooked mode.
+      await run.session.sendLiteralText("pr8typed");
+      await run.session.waitForText("pr8typed", 5_000);
+      await run.session.sendKeys("C-u");
+      await run.session.sendText("stty -a | tr ' ;' '\\n\\n' | grep -x -e icanon -e -icanon -e echo -e -echo | tr '\\n' ' '; echo PR8_STTY");
+      const sttyLine = /^((?:-?(?:icanon|echo) )+)PR8_STTY$/m;
+      const pane = await run.session.waitForText(sttyLine, 5_000);
+      expect(pane.match(sttyLine)![1]!.trim().split(" ").sort()).toEqual(["echo", "icanon"]);
+      expect(readFileSync(run.stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
+    },
+    TEST_TIMEOUT,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "a third Ctrl+C during that exit ends fx at once, leaves the terminal in cooked mode, and ends the hook",
   async () => {

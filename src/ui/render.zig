@@ -966,6 +966,16 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
 /// The resume line in fx's own theme for the terminal's mode, as the exit
 /// prints it once it released a named theme: for the line a cut of the exit
 /// writes, kept before that release.
+/// What a slow exit shows where the footer was once it gave the terminal
+/// back, in fx's own theme and with no newline, so the exit erases it before
+/// its last words. Another Ctrl+C cuts the exit's waits
+/// (`closer.signal_cut_waits_ms`).
+pub const stopping_line_text = "Stopping fx · ctrl+c to stop waiting";
+
+pub fn formatOwnStoppingLine(buffer: []u8) ![]const u8 {
+    return std.mem.print(buffer, "{s}{s}{s}", .{ shared_theme.builtin(is_light).dim_style, stopping_line_text, reset_style });
+}
+
 pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
     return std.mem.print(
         buffer,
