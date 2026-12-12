@@ -47,6 +47,7 @@ pub const ParseError = Allocator.Error || error{
     InvalidEffortLevel,
     InvalidHeader,
     InvalidHeaderName,
+    InvalidSessionIdHeader,
     ReservedHeader,
     InvalidTimeout,
     InvalidConnectionOption,
@@ -166,6 +167,7 @@ pub const Definition = struct {
     /// the connection has no image fallback.
     vision_model: ?[]const u8 = null,
     headers: []const Header = &.{},
+    session_id_header: ?[]const u8 = null,
     timeouts: Timeouts = .{},
     /// Ask the server for its model list (`GET {base_url}/models`). Off unless
     /// the settings turn it on, so fx never probes a server on its own
@@ -318,6 +320,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ReservedRequestField => "fx writes this field itself; remove it",
         error.ReservedHeader => "fx sets this header itself; remove it",
+        error.InvalidSessionIdHeader => "session_id_header takes a header name or null on an openai-responses connection",
         error.InvalidHeader => "a header's value is {\"env\": \"VARIABLE\"}, the environment variable that holds it",
         error.InvalidHeaderName => "a header's name uses letters, digits, and !#$%&'*+-.^_`|~",
         error.DuplicateField => "another key here names the same thing, perhaps in other letter case; keep one",
@@ -506,7 +509,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
     // A mod is new, so it has no old connection to keep: fx's later own
     // providers are refused like the first ones, not skipped with a warning.
     if (mod_source != null and is_late_reserved_id(id)) return error.ReservedProviderId;
-    try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata" }, at);
+    try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "session_id_header", "timeouts", "fetch_models", "model_defaults", "model_metadata" }, at);
     enter(at, "protocol");
     const protocol_name = try required(value, "protocol");
     if (protocol_name != .string) return error.InvalidProtocol;
@@ -538,6 +541,20 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
     const title_model = try optional_model(owned, value, "title_model", at);
     const vision_model = try optional_model(owned, value, "vision_model", at);
     const headers = if (value.object.get("headers")) |headers| try parse_headers(owned, headers, at) else &.{};
+    var session_id_header: ?[]const u8 = if (protocol == .@"openai-responses") "session-id" else null;
+    if (value.object.get("session_id_header")) |header| {
+        enter(at, "session_id_header");
+        if (protocol != .@"openai-responses") return error.InvalidSessionIdHeader;
+        session_id_header = switch (header) {
+            .null => null,
+            .string => |name| blk: {
+                try validateHeaderName(name);
+                break :blk try owned.dupe(u8, name);
+            },
+            else => return error.InvalidSessionIdHeader,
+        };
+        leave(at);
+    }
     const timeouts = if (value.object.get("timeouts")) |timeouts| try parse_timeouts(timeouts, at) else Timeouts{};
     var model_defaults: ?ModelMetadata = null;
     if (value.object.get("model_defaults")) |defaults| {
@@ -556,6 +573,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         .title_model = title_model,
         .vision_model = vision_model,
         .headers = headers,
+        .session_id_header = session_id_header,
         .timeouts = timeouts,
         .fetch_models = fetch_models,
         .model_defaults = model_defaults,
@@ -653,6 +671,15 @@ pub fn is_reserved_header(name: []const u8) bool {
     return false;
 }
 
+fn validateHeaderName(name: []const u8) ParseError!void {
+    if (name.len > max_header_name_bytes) return error.LimitExceeded;
+    if (name.len == 0) return error.InvalidHeaderName;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return error.InvalidHeaderName;
+    }
+    if (is_reserved_header(name)) return error.ReservedHeader;
+}
+
 fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) ParseError![]const Header {
     enter(at, "headers");
     if (value != .object) return error.InvalidObject;
@@ -663,12 +690,7 @@ fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) Par
     while (iterator.next()) |entry| : (index += 1) {
         const name = entry.key_ptr.*;
         enter(at, name);
-        if (name.len > max_header_name_bytes) return error.LimitExceeded;
-        if (name.len == 0) return error.InvalidHeaderName;
-        for (name) |byte| {
-            if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return error.InvalidHeaderName;
-        }
-        if (is_reserved_header(name)) return error.ReservedHeader;
+        try validateHeaderName(name);
         // Header names are case-insensitive, so two spellings are one header.
         for (headers[0..index]) |earlier| {
             if (std.ascii.eqlIgnoreCase(earlier.name, name)) return error.DuplicateField;
@@ -1529,6 +1551,15 @@ test "configured provider refuses fx's own fields and headers, and malformed opt
             registry.deinit(std.testing.allocator);
         }
     }
+}
+
+test "configured provider validates the Responses session header name" {
+    const prefix = "{\"c\":{\"protocol\":\"openai-responses\",\"base_url\":\"https://example.com\",\"auth\":{\"type\":\"none\"},\"session_id_header\":";
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.ReservedHeader, Registry.parse_json(alloc, prefix ++ "\"AUTHORIZATION\"}}"));
+    try std.testing.expectError(error.InvalidHeaderName, Registry.parse_json(alloc, prefix ++ "\"Bad Name\"}}"));
+    try std.testing.expectError(error.InvalidSessionIdHeader, Registry.parse_json(alloc, prefix ++ "true}}"));
+    try std.testing.expectError(error.InvalidSessionIdHeader, Registry.parse_json(alloc, "{\"c\":{" ++ test_required_fields ++ ",\"session_id_header\":\"X-Thread\"}}"));
 }
 
 test "configured provider refuses a Responses fragment that names instructions" {

@@ -1509,6 +1509,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       expect(request.body.top_p).toBe(0.9);
       expect(request.body[limitField]).toBe(8192);
       expect(request.headers["x-org"]).toBe("org-fixture-123");
+      expect(request.headers["session-id"]).toBeUndefined();
       expect(request.authorization).toBe("Bearer own-provider-token");
       if (protocol === "anthropic-messages") expect(request.headers["anthropic-version"]).toBe("2023-06-01");
 
@@ -1746,6 +1747,46 @@ describe("custom connection limits", () => {
       expect(JSON.stringify(f.requests[2].body.messages)).toContain("first reply");
     } finally { f.close(); }
   }, 45000);
+});
+
+describe("custom Responses session header", () => {
+  test("a saved session keeps its ID across requests and resume, and a new session gets its own", async () => {
+    const f = fixture(undefined, { [responsesFake.path]: body => responsesFake.completion(body.model) });
+    try {
+      connection(f).protocol = "openai-responses";
+      f.save();
+      const ask = async (...args: string[]) => {
+        const result = await runFx(["ask", "--json", ...args, "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        return JSON.parse(result.stdout).session_id;
+      };
+      const first = await ask();
+      expect(first).toBeTruthy();
+      await ask("--resume", first);
+      const second = await ask();
+      expect(second).toBeTruthy();
+      expect(second).not.toBe(first);
+      expect(f.requests.map(r => r.headers["session-id"])).toEqual([first, first, second]);
+    } finally { f.close(); }
+  }, 60000);
+
+  test.each([
+    { name: "rename", settings: { session_id_header: "X-Thread" }, header: "x-thread" },
+    { name: "disable", settings: { session_id_header: null }, header: null },
+    { name: "explicit header", settings: { headers: { "Session-ID": { env: "FX_TEST_PROVIDER_ORG" } } }, header: "session-id" },
+  ])("$name", async ({ settings, header }) => {
+    const f = fixture(undefined, { [responsesFake.path]: body => responsesFake.completion(body.model) });
+    try {
+      Object.assign(connection(f), { protocol: "openai-responses" }, settings);
+      f.save();
+      const env = { ...f.env, FX_TEST_PROVIDER_ORG: "chosen" };
+      const result = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const headers = f.requests[0].headers;
+      expect(headers["session-id"]).toBe(header === "session-id" ? "chosen" : undefined);
+      expect(headers["x-thread"]).toBe(header === "x-thread" ? JSON.parse(result.stdout).session_id : undefined);
+    } finally { f.close(); }
+  }, 25000);
 });
 
 // OpenAI's Responses API answers 400 when a request asks for encrypted
