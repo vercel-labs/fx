@@ -85,7 +85,9 @@ pub const Source = enum {
 /// Writes "300 bytes, the skill_catalog_bytes limit set on the command line",
 /// the words a notice uses for a limit that cut or left something out.
 pub fn writeLimit(writer: *std.Io.Writer, name: Name, amount: usize, unit: []const u8, source: Source) std.Io.Writer.Error!void {
-    try writer.print("{d} {s}, the {s} limit {s}", .{ amount, unit, @tagName(name), source.phrase() });
+    // "1 byte", not "1 bytes": a person can set a limit of 1.
+    const shown = if (amount == 1 and std.mem.endsWith(u8, unit, "s")) unit[0 .. unit.len - 1] else unit;
+    try writer.print("{d} {s}, the {s} limit {s}", .{ amount, shown, @tagName(name), source.phrase() });
 }
 
 /// Writes "; change it with --context-limit <name>=BYTES|off".
@@ -102,6 +104,13 @@ test "a limit reads in words, with where its value came from" {
         "300 bytes, the skill_catalog_bytes limit set on the command line; change it with --context-limit skill_catalog_bytes=BYTES|off",
         writer.buffered(),
     );
+}
+
+test "a limit of one byte reads in the singular" {
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeLimit(&writer, .skill_catalog_bytes, 1, "bytes", .command_line);
+    try std.testing.expectEqualStrings("1 byte, the skill_catalog_bytes limit set on the command line", writer.buffered());
 }
 
 pub const Value = union(enum) {
