@@ -678,7 +678,9 @@ pub fn decideToolAuthority(
     if (live.permission_mode == .yolo) return .allow;
     if (mcpCheckOf(live, tool_name, target)) |mcp| {
         return switch (permissions.mcpRuleDecision(live.rules, mcp.select, mcp.names)) {
-            .allow => .allow,
+            // A tool the child's view does not list has no known permission
+            // name, so an allow can't be checked against it and asks.
+            .allow => if (mcp.listed) .allow else .ask,
             .deny => .deny,
             .ask, .none => if (permissions.mcpGrantMatch(live.grants, mcp.grant_name, mcp.grant_target) != null) .allow else .ask,
         };
@@ -707,13 +709,15 @@ pub fn decideToolAuthority(
 /// a deny or ask by an older fx's alias), and a grant by its exact identity
 /// (`permissions.mcpGrantMatch`). A call of the tool comes as its alias; an
 /// open of it as `mcp_select_tool` with the alias as its target. A tool the
-/// child's view does not list keeps its alias for every name. Null for any
-/// other call, and for an open of a server.
+/// child's view does not list keeps its alias for every name, and an allow
+/// of it asks. Null for any other call, and for an open of a server.
 const McpCheck = struct {
     select: ?[]const u8,
     names: permissions.McpNames,
     grant_name: []const u8,
     grant_target: []const u8,
+    /// Whether the child's view lists the tool, so its names are known.
+    listed: bool,
 };
 
 fn mcpCheckOf(live: LiveAuthority, tool_name: []const u8, target: []const u8) ?McpCheck {
@@ -730,6 +734,7 @@ fn mcpCheckOf(live: LiveAuthority, tool_name: []const u8, target: []const u8) ?M
         .names = .{ .alias = alias, .permission = permission_name },
         .grant_name = if (open) "mcp_select_tool" else permission_name,
         .grant_target = if (known) |tool| tool.identity orelse alias else alias,
+        .listed = known != null,
     };
 }
 
@@ -1007,6 +1012,7 @@ test "a subagent's live check reads an MCP tool's rules by both names and its gr
             return .{ .permission = @constCast(permission), .pattern = @constCast(pattern), .action = action };
         }
     }.of;
+    const unlisted = "mcp_files_write_page_0123456789abcdef";
     const Case = struct { rules: []const types.PermissionRule, grants: []const types.PermissionGrant = &.{}, tool: []const u8 = alias, target: []const u8 = "mcp_files_read_page", expected: ToolAuthorityDecision };
     for ([_]Case{
         // A deny of every MCP tool and an ask by the permission name: the later ask holds, so the child asks.
@@ -1023,12 +1029,18 @@ test "a subagent's live check reads an MCP tool's rules by both names and its gr
         .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = alias, .expected = .deny },
         .{ .rules = &.{ rule("mcp_select_tool", "*", .deny), rule("mcp_select_tool", "mcp_files_read_page", .ask) }, .tool = "mcp_select_tool", .target = alias, .expected = .ask },
         .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = "files", .expected = .ask },
+        // A tool the view does not list, such as one whose server's list fx could not read: its names are unknown, so
+        // an allow asks, by its alias or a wildcard, for a call or an open; a deny by its alias still denies.
+        .{ .rules = &.{rule(unlisted, "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_*", "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_select_tool", unlisted, .allow)}, .tool = "mcp_select_tool", .target = unlisted, .expected = .ask },
+        .{ .rules = &.{ rule("mcp_*", "*", .allow), rule(unlisted, "*", .deny) }, .tool = unlisted, .target = unlisted, .expected = .deny },
     }, 0..) |case, index| {
         const live = LiveAuthority{
             .generation = 1,
             .root_id = "root",
             .tools = &.{"mcp_select_tool"},
-            .integrations = &.{alias},
+            .integrations = &.{ alias, unlisted },
             .rules = .{ .rules = @constCast(case.rules) },
             .grants = case.grants,
             .permission_mode = .ask,

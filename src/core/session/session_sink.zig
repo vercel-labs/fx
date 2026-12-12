@@ -1793,6 +1793,41 @@ fn namesStoreCall(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) bool 
         tree.tokenTag(token - 1) == .period and std.mem.eql(u8, tree.tokenSlice(token - 2), "Store");
 }
 
+/// Adds to `tokens` each string token that names one of `target_pick_names`
+/// as the field name of an `@field` call, such as `"is_wasm"` in
+/// `@field(host_target, "is_wasm")`, its escapes decoded. Another string is
+/// text, not a pick.
+fn addFieldPicks(alloc: Allocator, tree: *const std.zig.Ast, tokens: *std.ArrayList(std.zig.Ast.TokenIndex)) !void {
+    for (0..tree.nodes.len) |index| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        switch (tree.nodeTag(node)) {
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
+            else => continue,
+        }
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) continue;
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, node) orelse continue;
+        if (params.len != 2 or tree.nodeTag(params[1]) != .string_literal) continue;
+        const token = tree.nodeMainToken(params[1]);
+        const name = std.zig.string_literal.parseAlloc(alloc, tree.tokenSlice(token)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => continue,
+        };
+        defer alloc.free(name);
+        if (isOneOf(name, &target_pick_names)) try tokens.append(alloc, token);
+    }
+}
+
+/// Whether `token` picks the build target: a name in `picks`, or one of
+/// the `@field` names in `field_picks`.
+fn namesPick(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex, picks: []const []const u8, field_picks: []const std.zig.Ast.TokenIndex) bool {
+    return switch (tree.tokenTag(token)) {
+        .identifier => isOneOf(tree.tokenSlice(token), picks),
+        .string_literal => std.mem.findScalar(std.zig.Ast.TokenIndex, field_picks, token) != null,
+        else => false,
+    };
+}
+
 /// Whether `node` lies in one of `source`'s tests.
 fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, node: std.zig.Ast.Node.Index) bool {
     const first = tree.firstToken(node);
@@ -1801,11 +1836,12 @@ fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, no
 }
 
 /// Adds to `picks` each name a declaration outside the tests gives a pick
-/// of the build target, such as `const on_wasm = host_target.is_wasm;` or
+/// of the build target, such as `const on_wasm = host_target.is_wasm;`,
+/// `const on_wasm = @field(host_target, "is_wasm");`, or
 /// `const logs = !on_wasm;`, until no new name comes. A declaration whose
 /// value only depends on the pick, such as an import that `if` chooses, is
 /// no alias.
-fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, picks: *std.ArrayList([]const u8)) !void {
+fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, field_picks: []const std.zig.Ast.TokenIndex, picks: *std.ArrayList([]const u8)) !void {
     var added = true;
     while (added) {
         added = false;
@@ -1815,14 +1851,14 @@ fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]
             if (inTest(tree, tests, node)) continue;
             const value = decl.ast.init_node.unwrap() orelse continue;
             switch (tree.nodeTag(value)) {
-                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma => {},
+                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma, .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
                 else => continue,
             }
             const name = tree.tokenSlice(decl.ast.mut_token + 1);
             if (isOneOf(name, picks.items)) continue;
             var token = tree.firstToken(value);
             while (token <= tree.lastToken(value)) : (token += 1) {
-                if (tree.tokenTag(token) == .identifier and isOneOf(tree.tokenSlice(token), picks.items)) {
+                if (namesPick(tree, token, picks.items, field_picks)) {
                     try picks.append(alloc, name);
                     added = true;
                     break;
@@ -1836,8 +1872,8 @@ fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]
 /// members too, that pick the build target beside one of
 /// `target_store_calls`, but `allowed_function`'s: each picks the build
 /// target beside store work, which the sink picks once instead. A pick is
-/// one of `target_pick_names` or a name a declaration gives one
-/// (`addPickAliases`). Zig's own parser reads the file, so a comment or a
+/// one of `target_pick_names`, such a name as an `@field` call's field name
+/// (`addFieldPicks`), or a name a declaration gives one (`addPickAliases`). Zig's own parser reads the file, so a comment or a
 /// string is never counted.
 fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_function: ?[]const u8, found: *std.ArrayList(usize)) !void {
     var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
@@ -1848,10 +1884,13 @@ fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_functi
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         if (tree.nodeTag(node) == .test_decl) try tests.append(alloc, .{ tree.firstToken(node), tree.lastToken(node) });
     }
+    var field_picks: std.ArrayList(std.zig.Ast.TokenIndex) = .empty;
+    defer field_picks.deinit(alloc);
+    try addFieldPicks(alloc, &tree, &field_picks);
     var picks: std.ArrayList([]const u8) = .empty;
     defer picks.deinit(alloc);
     try picks.appendSlice(alloc, &target_pick_names);
-    try addPickAliases(alloc, &tree, tests.items, &picks);
+    try addPickAliases(alloc, &tree, tests.items, field_picks.items, &picks);
     for (0..tree.nodes.len) |index| {
         const decl: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         if (tree.nodeTag(decl) != .fn_decl or inTest(&tree, tests.items, decl)) continue;
@@ -1863,16 +1902,15 @@ fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_functi
         var stores = false;
         var token = tree.firstToken(decl);
         while (token <= tree.lastToken(decl)) : (token += 1) {
-            if (tree.tokenTag(token) != .identifier) continue;
-            if (isOneOf(tree.tokenSlice(token), picks.items)) picked = true;
-            if (namesStoreCall(&tree, token)) stores = true;
+            if (namesPick(&tree, token, picks.items, field_picks.items)) picked = true;
+            if (tree.tokenTag(token) == .identifier and namesStoreCall(&tree, token)) stores = true;
         }
         if (picked and stores) try found.append(alloc, tree.tokenLocation(0, name_token).line + 1);
     }
     sort_utils.sort(usize, found.items, {}, std.sort.asc(usize));
 }
 
-test "a build target pick beside store work is found in a function, a member, by an alias or an architecture check, but not in the allowed one, a test, a comment, or a string" {
+test "a build target pick beside store work is found in a function, a member, by an alias, an architecture check, or an @field name, but not in the allowed one, a test, a comment, or a string" {
     const alloc = std.testing.allocator;
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(alloc);
@@ -1915,8 +1953,19 @@ test "a build target pick beside store work is found in a function, a member, by
         \\fn open(file: anytype) void {
         \\    if (host_target.is_wasm) file.open();
         \\}
+        \\fn byField(sink: anytype) !void {
+        \\    if (comptime @field(host_target, "is_wasm")) try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+        \\const field_pick = @field(host_target, "isW\x61sm");
+        \\fn byFieldAlias(state: anytype) !void {
+        \\    if (comptime field_pick) return state.cfg.journal_flush.?();
+        \\}
+        \\fn byOtherField(sink: anytype) !void {
+        \\    _ = @field(sink, "name");
+        \\    try sink.wholeSessionChanged(undefined, undefined);
+        \\}
     , "dispatch", &found);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 19, 25, 28 }, found.items);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 19, 25, 28, 39, 43 }, found.items);
 }
 
 const TargetPickCheck = struct {

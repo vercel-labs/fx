@@ -147,6 +147,9 @@ pub const CommandAction = struct {
     /// what the command does, and the reviewer is told. It has no default, so
     /// every caller states it.
     environment: command_environment.Environment,
+    monitor_kind: command_environment.MonitorKind = .none,
+    monitor_every: ?[]const u8 = null,
+    monitor_until: ?[]const u8 = null,
 };
 
 pub const FileMutationAction = struct {
@@ -1765,6 +1768,8 @@ const copied_field_labels = [_][]const u8{
     "receiver_cwd",
     "receiver_screen_untrusted",
     "shell",
+    "every",
+    "stop_conditions",
 };
 const prior_result_label_prefix = "prior_tool_result[";
 const review_row_label_prefix = "review[";
@@ -2265,6 +2270,18 @@ fn serializeEvidence(
                 .{ command.background, @tagName(command.target_os) },
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
+            if (command.monitor_kind != .none) {
+                try out.writer.print("monitor_kind: {s}\n", .{@tagName(command.monitor_kind)});
+                if (command.monitor_every) |every| {
+                    try writeBoundedField(&out.writer, alloc, "every", every, max_action_field_bytes, &action_complete);
+                }
+                const stop_conditions = if (command.monitor_until) |until|
+                    try alloc.print("until a line matches \"{s}\", or until stopped, ends, or 100 events", .{until})
+                else
+                    try alloc.dupe(u8, "until stopped, ends, or 100 events");
+                defer alloc.free(stop_conditions);
+                try writeBoundedField(&out.writer, alloc, "stop_conditions", stop_conditions, max_action_field_bytes, &action_complete);
+            }
         },
         .file_mutation => |file| {
             try out.writer.writeAll("action: prepared_file_mutation\n");

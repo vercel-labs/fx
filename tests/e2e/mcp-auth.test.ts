@@ -4668,6 +4668,68 @@ describe("MCP login", () => {
     expect(JSON.parse(readFileSync(storePath, "utf8")).servers).toEqual([]);
   }, 120_000);
 
+  // From the deep review of #5600: a second sign-in whose save also failed forgot the saved login the first
+  // replaced. After a logout in another fx, the shell saved a login back; with the first login still saved, the
+  // shell took it back in place of refreshing its own.
+  async function twoFailedSignIns() {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rotateAuthorizationToken?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    const storePath = join(root.home, ".fx", "mcp-credentials", "credentials-v3.json");
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("call", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "after two sign-ins" } }),
+      fakeGatewayFinalText("Call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 120, height: 40,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    // The shell signs in twice more while another fx keeps the store busy, so neither login is saved.
+    options.rotateAuthorizationToken = true;
+    const notSaved = (scrollback: string) => scrollback.split("Couldn't save fixture's new login").length - 1;
+    const holder = await holdStoreLock(root, 60);
+    try {
+      for (const times of [1, 2]) {
+        await tui.waitForComposer(10_000);
+        await tui.sendText("/mcp login fixture");
+        await tui.waitForStableScrollback((scrollback) => notSaved(scrollback) >= times, 30_000);
+      }
+    } finally {
+      holder.kill();
+    }
+    expect(readFileSync(storePath, "utf8")).toContain(REFRESH_INITIAL);
+    return { root, env, storePath };
+  }
+
+  test.skipIf(!tmuxAvailable())("two sign-ins whose saves failed stay logged out after another fx logs out of the first login", async () => {
+    const { root, env, storePath } = await twoFailedSignIns();
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    auth.validTokens.delete(ACCESS_REFRESHED);
+    await tui.waitForComposer(10_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("Call done.", 20_000);
+    // The shell signs out too: it refreshes nothing, and saves no login.
+    expect(auth.refreshes).toBe(0);
+    expect(JSON.parse(readFileSync(storePath, "utf8")).servers).toEqual([]);
+  }, 150_000);
+
+  test.skipIf(!tmuxAvailable())("two sign-ins whose saves failed refresh the shell's own login, not the first one still saved", async () => {
+    await twoFailedSignIns();
+    const before = auth.requests.length;
+    auth.validTokens.delete(ACCESS_REFRESHED);
+    await tui.waitForComposer(10_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("Call done.", 20_000);
+    // The first login is the one the sign-ins replaced: the shell never sends it, and refreshes its own.
+    expect(auth.requests.slice(before).some((r) => r.authorization === `Bearer ${ACCESS_INITIAL}`)).toBe(false);
+    expect(auth.refreshes).toBe(1);
+  }, 150_000);
+
   // A login that asked for more access still works for what it had, so when it drops later, that is news:
   // the transcript says so once, as for any other drop.
   test.skipIf(!tmuxAvailable())("a login that asked for more access and then drops says so once", async () => {

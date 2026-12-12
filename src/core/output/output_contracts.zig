@@ -4,6 +4,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const doctor_runtime = @import("../cli/doctor_runtime.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -3386,8 +3387,8 @@ pub const PermissionsSnapshot = struct {
     }
 
     /// Whether a configured rule names one MCP tool the way only an older fx
-    /// did, so it may cover no tool now; false for a rule with a pattern in
-    /// its name.
+    /// did (`writeOlderAliasWarning`); false for a rule with a pattern in its
+    /// name.
     fn namesOlderAlias(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
         if (std.mem.findScalar(u8, rule.permission, '*') != null) return false;
         return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_permission_names);
@@ -4457,7 +4458,7 @@ pub const DoctorSnapshot = struct {
             value.clearRetainingCapacity();
             try v.print("{d} server{s}", .{ mcp.servers.len, if (mcp.servers.len == 1) "" else "s" });
             if (mcp.configuration_issues.len > 0) try v.print(" \u{00b7} {d} config issue{s}", .{ mcp.configuration_issues.len, if (mcp.configuration_issues.len == 1) "" else "s" });
-            if (mcp.inspection_error) |error_name| try v.print(" \u{00b7} could not be read: {s}", .{error_name});
+            if (mcp.inspection_error) |error_name| try v.print(" \u{00b7} could not be read: {f}", .{error_words.named(error_name)});
             try writeDoctorField(w, alloc, "MCP", value.written(), style.columns);
         }
 
@@ -4997,10 +4998,20 @@ fn displayGrantTarget(alloc: Allocator, workspace_root: []const u8, grant: types
 }
 
 /// What `/permissions` and `fx permissions` say of a rule that names an MCP
-/// tool the way only an older fx did. `article` is "the" or "The".
-/// Terminal-safe.
+/// tool the way only an older fx did. Such a name never allows, but a deny or
+/// ask still holds each tool an older fx could have given it
+/// (`tool_names.olderFxAliasOf`): for a name of 64 bytes, every tool whose
+/// permission name starts with what it kept, and for a shorter numbered
+/// name, only the tool whose permission name is what it kept. The words
+/// say "each tool an older fx could have given that name", which is true in
+/// both cases. `article` is "the" or "The". Terminal-safe.
 fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
-    try writer.print("{s} rule {s} {f} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.", .{ article, @tagName(rule.action), text_utils.terminalSafe(rule.permission) });
+    try writer.print("{s} rule {s} {f} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, ", .{ article, @tagName(rule.action), text_utils.terminalSafe(rule.permission) });
+    try writer.writeAll(switch (rule.action) {
+        .allow => "this rule allows no tool now, and fx asks before it runs that tool. To allow it without asking, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
+        .deny => "this rule still denies each tool an older fx could have given that name. To deny only the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
+        .ask => "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
+    });
 }
 
 /// What `/permissions` and `fx permissions` say of an exact allow of a
@@ -6006,6 +6017,8 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
     const rules = [_]types.PermissionRule{
         .{ .permission = @constCast(cut), .pattern = @constCast("*"), .action = .allow },
         .{ .permission = @constCast("mcp_a_b_c_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_a_b_c_3"), .pattern = @constCast("*"), .action = .ask },
+        .{ .permission = @constCast(cut[0..62] ++ "_2"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_my-srv_step_2"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .deny },
         .{ .permission = @constCast("mcp_Team_notes_echo"), .pattern = @constCast("*"), .action = .deny },
@@ -6024,19 +6037,25 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
         .mcp_permission_only_names = &.{"mcp_fixture_get_item"},
     };
     const text = try snapshot.renderText(arena);
-    const words = " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.\n";
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ words) != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ words) != null);
+    const older = " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, ";
+    const in_full = " add the rule again with mcp_, its server, _, and the tool's own name, in full.\n";
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ older ++ "this rule allows no tool now, and fx asks before it runs that tool. To allow it without asking," ++ in_full) != null);
+    const denies = "this rule still denies each tool an older fx could have given that name. To deny only the tool you mean,";
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ older ++ denies ++ in_full) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny " ++ cut[0..62] ++ "_2" ++ older ++ denies ++ in_full) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule ask mcp_a_b_c_3" ++ older ++ "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean," ++ in_full) != null);
+    // A short numbered name holds only the tool whose permission name is what it kept, so no word claims more.
+    try std.testing.expect(std.mem.find(u8, text, "starts the same way") == null);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.\n") != null);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "[permissions] warning:"));
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;
     for (rows) |row| if (std.mem.eql(u8, row.label, "Warning")) {
         warned += 1;
         try std.testing.expect(std.mem.startsWith(u8, row.value, "The rule "));
     };
-    try std.testing.expectEqual(@as(usize, 4), warned);
+    try std.testing.expectEqual(@as(usize, 6), warned);
     try std.testing.expect(std.mem.find(u8, try snapshot.renderJson(arena), "arning") == null);
 }
 

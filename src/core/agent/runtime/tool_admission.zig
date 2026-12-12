@@ -1230,11 +1230,35 @@ fn fileMutationToolName(input: file_mutation_contract.FileMutationInput) []const
 
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
     try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path, grant.shell_epoch);
-    try hooks.push_event(hooks.ctx, .{ .session_grant = .{
-        .tool_name = try std.heap.c_allocator.dupe(u8, grant.tool_name),
-        .target_path = try std.heap.c_allocator.dupe(u8, grant.target_path),
+    try hooks.push_event(hooks.ctx, .{ .session_grant = try ownedGrant(std.heap.c_allocator, grant) });
+}
+
+/// A copy of `grant` for a worker event. The caller owns both strings.
+fn ownedGrant(alloc: Allocator, grant: PermissionGrant) Allocator.Error!PermissionGrant {
+    const tool_name = try alloc.dupe(u8, grant.tool_name);
+    errdefer alloc.free(tool_name);
+    return .{
+        .tool_name = tool_name,
+        .target_path = try alloc.dupe(u8, grant.target_path),
         .shell_epoch = grant.shell_epoch,
-    } });
+    };
+}
+
+test "a grant's event copy frees what it copied when an allocation fails" {
+    // From #5517's deep review: when the target path's copy failed, the tool
+    // name's copy was never freed.
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            const owned = try ownedGrant(alloc, grant);
+            defer {
+                alloc.free(owned.tool_name);
+                alloc.free(owned.target_path);
+            }
+            try std.testing.expectEqualStrings("/tmp/a", owned.target_path);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
