@@ -191,3 +191,36 @@ test "a build waits for the app's thread, and the agent's end fails it and every
     var late: Build = .{ .arena = arena_state.allocator() };
     try std.testing.expectError(error.AgentEnded, agent.request(&late));
 }
+
+test "an agent's close on the input loop whose running command is the bridge's last stops the bridge off the input loop" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    const io = io_mod.getIo();
+    var agent: McpCallAgent = .{};
+    const NoRequests = struct {
+        fn open(_: *anyopaque, _: Allocator, _: capability_mod.Opening) anyerror!capability_mod.Capability {
+            return error.TestUnexpectedRequest;
+        }
+    };
+    const registration = try mcp_call_bridge.register(.{ .context = &agent, .id = agent.agentId(), .open_fn = NoRequests.open }, null, "", null);
+    var socket_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const socket = registration.environment()[0].value;
+    const socket_path = socket_buffer[0..socket.len];
+    @memcpy(socket_path, socket);
+    // The shell call returned while its command still runs, as a background
+    // terminal's does, so the agent's close ends the bridge's last
+    // registration. A close of agents runs on the terminal's input loop
+    // (`app_agents_runtime` `closeInContext`), which must not wait for the
+    // bridge's accept loop or its connections.
+    mcp_call_bridge.unfollow(registration);
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    agent.end();
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, after);
+    // The bridge's own task stops it and removes the socket.
+    mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
+}

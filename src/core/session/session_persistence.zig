@@ -2422,8 +2422,8 @@ pub const Persistence = struct {
         self.fork_copies.shrinkRetainingCapacity(kept);
         const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
         self.fork_copies.append(alloc, task) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_awaited err={s}", .{@errorName(err)});
-            task.finish();
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={s}", .{@errorName(err)});
+            task.leave();
         };
     }
 
@@ -2431,6 +2431,9 @@ pub const Persistence = struct {
     /// freeing thousands of cached sessions one by one only delays exit.
     pub fn deinitForProcessExit(self: *Persistence, alloc: Allocator) void {
         self.deinitWithCatalog(alloc, .abandon);
+        // The fork copies still running, this session's and those closed
+        // agents left, each end within their own deadline.
+        turn_capture.finishLeftForkCopies();
     }
 
     fn deinitWithCatalog(self: *Persistence, alloc: Allocator, catalog: enum { free, abandon }) void {
@@ -2459,7 +2462,9 @@ pub const Persistence = struct {
         self.tool_identities.deinit(std.heap.c_allocator);
         self.switch_recorded_input_ids.deinit(alloc);
         if (self.v2) |v2| v2.close();
-        for (self.fork_copies.items) |copy| copy.finish();
+        // An agent's close runs this on the input loop: a fork copy still
+        // running is left, never waited for (`ForkCopy.leave`).
+        for (self.fork_copies.items) |copy| copy.leave();
         self.fork_copies.deinit(alloc);
         if (self.workspace_preferences) |*preferences| preferences.deinit(alloc);
         if (self.session_preferences) |*preferences| preferences.deinit(alloc);
@@ -3247,6 +3252,25 @@ test "Esc on an open whose read finished before the tick took it frees it on the
     input_loop_guard.leave();
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expect(open.task == null);
+}
+
+test "an agent's close leaves a fork copy still running, so the input loop never waits for it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var hold: turn_capture.TestHold = .{};
+    try hold.begin();
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    try persistence.fork_copies.append(std.testing.allocator, try turn_capture.ForkCopy.startEmptyForTest());
+
+    // A closed agent's state is freed on the input loop (`freeInContext`).
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    persistence.deinit(std.testing.allocator);
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    hold.release();
+    turn_capture.finishLeftForkCopies();
+    try std.testing.expectEqual(reports, after);
 }
 
 test "a pending input restore that a session switch retired is freed on the input loop as a finished wait" {

@@ -178,8 +178,8 @@ const Bridge = struct {
     listener: ?std.Io.net.Server = null,
     /// The accept loop, awaited when the bridge stops.
     accept_task: ?std.Io.Future(void) = null,
-    /// The task that stopped the bridge after a request's task ended its last
-    /// registration (`endUnusedLocked`), awaited by the next start.
+    /// The task that stops the bridge after its last registration went
+    /// (`stopLocked`), awaited by the next start.
     closer: ?std.Io.Future(void) = null,
     /// One task per open connection, cancelled and awaited when the bridge
     /// stops. Only the accept loop adds to it.
@@ -427,6 +427,43 @@ pub fn agentEnded(agent_id: u32) void {
     bridge.mutex.unlock(io);
 }
 
+/// How long a clean end with no exit deadline of its own, such as `fx ask`'s,
+/// gives the bridge's stop (`leaveStopForExit`).
+pub const clean_end_stop_ms: i64 = 2_000;
+
+/// The process's clean end, after its agents ended (`agentEnded`): waits
+/// until a stop that the bridge's own task runs (`stopLocked`) has closed the
+/// listener and removed the socket, or until `deadline_ms` on the awake
+/// clock, and collects that task once it ended. A stop that has not ended by
+/// then is left, and the next start's sweep removes its folder (`sweep.zig`).
+/// A bridge that still runs a command is left as it is. Never called on the
+/// terminal's input loop, which the process has left by then.
+pub fn leaveStopForExit(deadline_ms: i64) void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    while (bridge.phase == .stopping) {
+        const remaining = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (remaining <= 0) {
+            bridge.mutex.unlock(io);
+            debug_trace.logf("mcp-call", "the bridge's stop did not end by the exit's deadline; the next start removes its folder", .{});
+            return;
+        }
+        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => {
+                bridge.mutex.unlock(io);
+                return;
+            },
+        };
+    }
+    var closer = bridge.closer;
+    bridge.closer = null;
+    bridge.mutex.unlock(io);
+    // The bridge is not stopping, so a closer has ended: the await only
+    // collects it.
+    if (closer) |*task| task.await(io);
+}
+
 /// Whether a request of a command of agent `agent_id` still uses the agent's
 /// capability. Called with `bridge.mutex` held.
 fn agentInUseLocked(agent_id: u32) bool {
@@ -455,26 +492,27 @@ fn finishLocked(io: std.Io, registration: *Registration) void {
         bridge.mutex.unlock(io);
         return;
     }
-    if (!removeLocked(registration)) {
-        bridge.mutex.unlock(io);
-        return;
-    }
-    beginStopLocked(io);
-    const accept_task = bridge.accept_task;
-    bridge.accept_task = null;
+    if (removeLocked(registration)) stopLocked(io);
     bridge.mutex.unlock(io);
-    completeStop(io, accept_task);
 }
 
 /// Ends `registration` when its last request ends after its command ended
-/// and no shell call follows it. That request's task is one of the bridge's
-/// connections, so it cannot stop the bridge, which waits for every
-/// connection: when it was the last registration, a task of the bridge's own
-/// stops it (`closeBridge`). Called with `bridge.mutex` held.
+/// and no shell call follows it, and stops the bridge after the last one.
+/// Called with `bridge.mutex` held.
 fn endUnusedLocked(io: std.Io, registration: *Registration) void {
-    if (!removeLocked(registration)) return;
+    if (removeLocked(registration)) stopLocked(io);
+}
+
+/// Stops the bridge after its last registration went, in a task of the
+/// bridge's own (`closeBridge`) that the next start awaits, since the stop
+/// waits for the accept loop and every connection. No caller can wait for
+/// them: a request's task is one of those connections, and an agent that
+/// closes on the terminal's input loop ends its commands' registrations
+/// there (`agentEnded`, RULES.md R2.1). When that task cannot start, the
+/// bridge stays open with no command, and the next registration uses it.
+/// Called with `bridge.mutex` held.
+fn stopLocked(io: std.Io) void {
     const closer = std.Io.concurrent(io, closeBridge, .{}) catch |err| {
-        // The next command's registration reuses the open bridge.
         debug_trace.logf("mcp-call", "the bridge stays open with no command: its stop could not start err={s}", .{@errorName(err)});
         return;
     };
@@ -499,7 +537,7 @@ fn removeLocked(registration: *Registration) bool {
 }
 
 /// Marks the bridge stopping after its last registration went. `register`
-/// waits until `completeStop` makes it idle. Called with `bridge.mutex` held.
+/// waits until `closeBridge` makes it idle. Called with `bridge.mutex` held.
 fn beginStopLocked(io: std.Io) void {
     _ = step(.stopped);
     bridge.phase = .stopping;
@@ -508,15 +546,20 @@ fn beginStopLocked(io: std.Io) void {
     bridge.changed.broadcast(io);
 }
 
-/// Stops a stopping bridge: its accept loop, its connections, and its
-/// listener. Called without `bridge.mutex`, and never from a connection's task.
-fn completeStop(io: std.Io, accept_task: ?std.Io.Future(void)) void {
+/// The bridge's own task that stops a stopping bridge (`stopLocked`): its
+/// accept loop, its connections, and its listener. The next start awaits it
+/// (`startLocked`).
+fn closeBridge() void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    var accept_task = bridge.accept_task;
+    bridge.accept_task = null;
+    bridge.mutex.unlock(io);
     // The wake byte ends the accept loop's wait at once; after it ends nothing adds
     // a connection. No owner is left, so the connections still open are
     // unadmitted ones, or a request's that is ending; cancelling ends their
     // wait for a request line.
-    var task = accept_task;
-    if (task) |*value| value.await(io);
+    if (accept_task) |*task| task.await(io);
     bridge.connection_tasks.cancel(io);
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
@@ -524,17 +567,6 @@ fn completeStop(io: std.Io, accept_task: ?std.Io.Future(void)) void {
     bridge.stop.store(false, .release);
     bridge.phase = .idle;
     bridge.changed.broadcast(io);
-}
-
-/// The bridge's own task that stops it after a request's task ended its last
-/// registration. The next start awaits it (`startLocked`).
-fn closeBridge() void {
-    const io = io_mod.getIo();
-    bridge.mutex.lockUncancelable(io);
-    const accept_task = bridge.accept_task;
-    bridge.accept_task = null;
-    bridge.mutex.unlock(io);
-    completeStop(io, accept_task);
 }
 
 fn nextOwnerLocked() mcp_call.OwnerId {
@@ -1060,7 +1092,7 @@ fn refuse(stream: std.Io.net.Stream, operation: wire.Operation, refusal: mcp_cal
     _ = writeReply(stream, .refused, wire.Reason.fromRefusal(refusal), refusalText(refusal));
 }
 
-// `completeStop` awaits this task before closeListenerLocked closes wake_read.
+// `closeBridge` awaits this task before closeListenerLocked closes wake_read.
 fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const io = io_mod.getIo();
     defer finishConnection(io, stream);
@@ -1840,6 +1872,8 @@ test "the bridge removes its socket after the last command ends" {
     commandEnded(id1);
     try std.Io.Dir.cwd().access(io, socket_path, .{});
     commandEnded(id2);
+    // The bridge's own task removes it.
+    try settle();
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
 }
 

@@ -94,6 +94,16 @@ pub const KnownWait = enum {
     /// or osascript child and waits for it, such as for `/logout`. The E2E
     /// runs turn the Keychain off, so no test reaches it.
     keychain_child,
+    /// N987: `/skills install` from a GitHub source runs `git clone` and
+    /// waits for it (`installFromGitHub`). It needs the network, so no test
+    /// reaches it.
+    skills_install_clone,
+    /// N1008: a scheduled monitor command outside the user's shell
+    /// environment is planned on the input loop at each launch
+    /// (`app_monitor_runtime.pollScheduledCommand`), and planning a git
+    /// command runs safe git's own checks with no deadline
+    /// (`safe_git.runCaptured`). No E2E test schedules such a command.
+    safe_git_check,
 };
 
 /// Marks the calling thread as the input loop until `leave`.

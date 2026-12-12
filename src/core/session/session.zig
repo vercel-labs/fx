@@ -1585,6 +1585,16 @@ pub const SessionRuntime = struct {
         warmer.destroy();
     }
 
+    /// `closeCacheWarmer` for an agent's close on the input loop: warming
+    /// stops at once, and its task is never waited for there
+    /// (`cache_warmer.Warmer.leave`).
+    pub fn leaveCacheWarmer(self: *SessionRuntime) void {
+        if (comptime host_target.is_wasm) return;
+        const warmer = self.cache_warmer orelse return;
+        self.cache_warmer = null;
+        warmer.leave();
+    }
+
     fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
         if (comptime host_target.is_wasm) return;
         if (self.cache_warmer) |warmer| warmer.disarm(why);

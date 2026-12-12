@@ -555,20 +555,40 @@ fn buildForkPlan(arena: Allocator, home: []const u8, source_id: []const u8, fork
 /// fork's id, and each copied subagent's under its copy's id. A failure is
 /// traced and the fork stands without those captures. Runs as a `std.Io`
 /// task, so a fork never waits on git or on a store lock another fx holds: each copy
-/// may take up to `deadline_ms`. The owner keeps it until `done`, or until
-/// its own teardown, then calls `finish`, which skips the copies not begun
-/// and waits for the one running. Only the plan is read on the caller's
-/// thread; the task touches no session.
+/// may take up to `deadline_ms`. The owner keeps it until `done`, then
+/// calls `finish`, or, at its own teardown, `leave`, which never waits for
+/// the copy running. Only the plan is read on the caller's thread; the task
+/// touches no session, so it can outlive its owner.
 pub const ForkCopy = struct {
     arena: std.heap.ArenaAllocator,
     plan: ForkPlan,
     cancel: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
     future: std.Io.Future(void) = undefined,
+    /// The next copy in `left_copies`, while this one is there.
+    left_next: ?*ForkCopy = null,
+
+    /// Tests only: holds each copy's task until it is set (`TestHold`).
+    /// Atomic, since a copy's task reads it while its test sets it.
+    var test_hold: std.atomic.Value(?*std.Io.Event) = .init(null);
+
+    /// Tests only: a copy with nothing to copy, started as `start` starts one.
+    pub fn startEmptyForTest() !*ForkCopy {
+        if (comptime !builtin.is_test) @compileError("startEmptyForTest is for tests");
+        const task = try std.heap.c_allocator.create(ForkCopy);
+        task.* = .{ .arena = .init(std.heap.c_allocator), .plan = .{ .profile_root = "", .pairs = &.{} } };
+        task.future = io_mod.getIo().concurrent(run, .{task}) catch |err| {
+            task.arena.deinit();
+            std.heap.c_allocator.destroy(task);
+            return err;
+        };
+        return task;
+    }
 
     /// Starts the copy for a fork just made; null, traced, when it cannot
     /// start. Owned by the caller until `finish`.
     pub fn start(home: []const u8, source_id: []const u8, fork: *Session, copies: []const Session.ChildCopy) ?*ForkCopy {
+        freeLeftCopiesDone();
         const task = std.heap.c_allocator.create(ForkCopy) catch |err| {
             debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
             return null;
@@ -590,6 +610,7 @@ pub const ForkCopy = struct {
 
     fn run(self: *ForkCopy) void {
         defer self.finished.store(true, .release);
+        if (builtin.is_test) if (test_hold.load(.acquire)) |hold| hold.waitUncancelable(io_mod.getIo());
         for (self.plan.pairs) |pair| {
             if (self.cancel.load(.acquire)) {
                 debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err=Canceled", .{ pair.from, pair.to });
@@ -618,7 +639,94 @@ pub const ForkCopy = struct {
         self.arena.deinit();
         std.heap.c_allocator.destroy(self);
     }
+
+    /// The owner's teardown, which can run on the input loop, such as an
+    /// agent's close: skips the copies not begun, and frees the task at once
+    /// when it has run. A task still running joins `left_copies` instead of
+    /// being waited for (RULES.md R2.1): the next fork's start frees it once
+    /// it has run, and the process's end awaits it (`finishLeftForkCopies`).
+    pub fn leave(self: *ForkCopy) void {
+        self.cancel.store(true, .release);
+        if (self.done()) return self.finish();
+        const io = io_mod.getIo();
+        left_copies.mutex.lockUncancelable(io);
+        defer left_copies.mutex.unlock(io);
+        self.left_next = left_copies.first;
+        left_copies.first = self;
+    }
 };
+
+/// The fork copies whose owner went while they ran (`ForkCopy.leave`), owned
+/// here until each is awaited.
+var left_copies: struct {
+    mutex: std.Io.Mutex = .init,
+    first: ?*ForkCopy = null,
+} = .{};
+
+/// Frees each left copy that has run. Its await returns at once, so on the
+/// input loop, where a fork starts, it is a finished wait (`ForkCopy.finish`).
+fn freeLeftCopiesDone() void {
+    const io = io_mod.getIo();
+    var done: ?*ForkCopy = null;
+    left_copies.mutex.lockUncancelable(io);
+    var link = &left_copies.first;
+    while (link.*) |copy| {
+        if (copy.done()) {
+            link.* = copy.left_next;
+            copy.left_next = done;
+            done = copy;
+        } else link = &copy.left_next;
+    }
+    left_copies.mutex.unlock(io);
+    while (done) |copy| {
+        done = copy.left_next;
+        copy.finish();
+    }
+}
+
+/// Tests only: holds every fork copy's task until `release`, and lets it go at
+/// the first wait the input loop guard reports, so a teardown that waits for
+/// a held copy fails its test instead of hanging.
+pub const TestHold = struct {
+    event: std.Io.Event = .unset,
+    stop: std.atomic.Value(bool) = .init(false),
+    reports: u32 = 0,
+    watcher: ?std.Io.Future(void) = null,
+
+    pub fn begin(self: *TestHold) !void {
+        self.reports = input_loop_guard.reportCountForTest();
+        ForkCopy.test_hold.store(&self.event, .release);
+        self.watcher = try io_mod.getIo().concurrent(watch, .{self});
+    }
+
+    fn watch(self: *TestHold) void {
+        var spins: u64 = 0;
+        while (!self.stop.load(.acquire) and input_loop_guard.reportCountForTest() == self.reports and spins < 1 << 34) : (spins += 1) std.atomic.spinLoopHint();
+        self.event.set(io_mod.getIo());
+    }
+
+    /// Lets every held copy go. Call it off the input loop.
+    pub fn release(self: *TestHold) void {
+        self.stop.store(true, .release);
+        if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
+        self.watcher = null;
+        ForkCopy.test_hold.store(null, .release);
+    }
+};
+
+/// The process's end, off the input loop: awaits each fork copy its owner
+/// left, which ends within its own `deadline_ms`, and frees it.
+pub fn finishLeftForkCopies() void {
+    const io = io_mod.getIo();
+    left_copies.mutex.lockUncancelable(io);
+    var left = left_copies.first;
+    left_copies.first = null;
+    left_copies.mutex.unlock(io);
+    while (left) |copy| {
+        left = copy.left_next;
+        copy.finish();
+    }
+}
 
 fn copyRefs(arena: Allocator, profile_root: []const u8, from: []const u8, to: []const u8) void {
     const copied = capture_store.copySessionRefs(arena, .{
@@ -908,6 +1016,42 @@ pub fn finishMaintenance() void {
     if (comptime !supported) return;
     process_maintenance.finish(exit_grace_ms);
 }
+
+/// Tests only: the process's maintenance, started with a run that holds until
+/// `end`, or until a finish cancels it.
+pub const HeldMaintenanceForTest = struct {
+    var release: std.atomic.Value(bool) = .init(false);
+    var entered: std.atomic.Value(bool) = .init(false);
+
+    /// Starts it for `home` and returns once its run holds.
+    pub fn start(home: []const u8) !void {
+        if (comptime !builtin.is_test) @compileError("HeldMaintenanceForTest is for tests");
+        release.store(false, .release);
+        entered.store(false, .release);
+        process_maintenance.work = &hold;
+        if (process_maintenance.start(home, home, "held") != .started) return error.TestUnexpectedResult;
+        var spins: u64 = 0;
+        while (!entered.load(.acquire) and running() and spins < 1 << 34) : (spins += 1) std.atomic.spinLoopHint();
+        if (!entered.load(.acquire)) return error.TestUnexpectedResult;
+    }
+
+    pub fn running() bool {
+        return process_maintenance.running();
+    }
+
+    /// Lets the run end, and finishes the maintenance off the input loop.
+    pub fn end() void {
+        release.store(true, .release);
+        finishMaintenance();
+        process_maintenance.work = &capture_retention.admit;
+    }
+
+    fn hold(_: Allocator, config: capture_retention.Config) Allocator.Error!capture_retention.Admission {
+        entered.store(true, .release);
+        while (!release.load(.acquire) and !config.cancel.?.load(.acquire)) std.atomic.spinLoopHint();
+        return .{ .admit = true };
+    }
+};
 
 /// One maintenance and what it needs, owned by its `Maintenance` until
 /// reaped. It opens its own session store, so it touches no host's.
@@ -1878,6 +2022,54 @@ test "the next fork frees a fork copy that has run on the input loop as a finish
     task.finish();
     input_loop_guard.leave();
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "an owner's teardown on the input loop leaves a fork copy still running, and the next fork frees it once it has run" {
+    if (!supported) return error.SkipZigTest;
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const fork = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = @import("../shared/types.zig").ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer fork.close();
+    var hold: TestHold = .{};
+    try hold.begin();
+    const task = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
+
+    // An agent's close, on the input loop, while the copy still runs.
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    task.leave();
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    hold.release();
+    try std.testing.expectEqual(reports, after);
+
+    // The copy runs on; once it has run, the next fork's start frees it.
+    var spins: u64 = 0;
+    while (!task.done() and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(left_copies.first == task);
+    const next = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(left_copies.first == null);
+    next.finish();
+}
+
+test "the process's end awaits every fork copy an owner left" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var hold: TestHold = .{};
+    try hold.begin();
+    const first = try ForkCopy.startEmptyForTest();
+    const second = try ForkCopy.startEmptyForTest();
+    first.leave();
+    second.leave();
+    try std.testing.expect(left_copies.first == second);
+    hold.release();
+    finishLeftForkCopies();
+    try std.testing.expect(left_copies.first == null);
 }
 
 test "a fork keeps the source's and a copied subagent's captures, even once the source's are evicted" {
