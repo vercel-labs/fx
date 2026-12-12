@@ -8,10 +8,12 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const error_words = @import("../shared/error_words.zig");
 const settings_messages = @import("settings_messages.zig");
 const host = @import("../hosts/host.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -281,19 +283,11 @@ fn appendConfigDiagnosticChecks(
             try appendCheckPrintedFix(checks, alloc, .env, .fail, detail, "fix or unset {s}, then " ++ Area.again(.config), .{override.variable()});
             continue;
         }
-        const file = switch (diagnostic.layer) {
-            .user => profile_paths.displayText("~/.fx/settings.json"),
-            .project => ".fx.json",
-        };
-        const rejected = causeRejectsLayer(diagnostic.cause);
+        const file = config_runtime.diagnosticFile(diagnostic.layer);
+        const rejected = diagnostic.ignoresFile();
         var detail_writer: std.Io.Writer.Allocating = .init(alloc);
         defer detail_writer.deinit();
-        try fmt_rt.print(
-            &detail_writer.writer,
-            "{s}{s}: {s}",
-            .{ file, if (rejected) " is ignored" else "", @tagName(diagnostic.cause) },
-        );
-        try config_runtime.writeDiagnosticMetadata(&detail_writer.writer, diagnostic);
+        try config_runtime.writeDiagnosticLine(&detail_writer.writer, diagnostic);
         const detail = try detail_writer.toOwnedSlice();
         if (rejected) {
             try appendCheckPrintedFix(checks, alloc, .config, .fail, detail, "fix or remove {s}, then " ++ Area.again(.config), .{file});
@@ -424,45 +418,9 @@ fn configLayerRejected(
     layer: config_runtime.ConfigLayer,
 ) bool {
     for (diagnostics) |diagnostic| {
-        if (diagnostic.layer == layer and causeRejectsLayer(diagnostic.cause)) return true;
+        if (diagnostic.layer == layer and diagnostic.ignoresFile()) return true;
     }
     return false;
-}
-
-/// Whether startup ignores the whole file for this cause.
-fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")) bool {
-    {
-        switch (cause) {
-            .malformed_settings,
-            .settings_too_large,
-            .durable_path_unsafe,
-            .private_state_permissions_unsupported,
-            .invalid_model_id,
-            .retired_skill_match_fuzzy,
-            .invalid_context_limits,
-            .invalid_tool_placement,
-            .invalid_skill_symlink_authorities,
-            => return true,
-            .invalid_additional_directories,
-            .invalid_shortcuts,
-            .ignored_project_user_only_setting,
-            .legacy_workspace_preferences,
-            .manual_backup_available,
-            .private_state_permissions_tightened,
-            .reserved_provider_id,
-            .mod_provider_problem,
-            .unsupported_proxy,
-            .refused_gateway_base_url,
-            .invalid_ultrafast_mode_override,
-            .invalid_provider_order_override,
-            .invalid_provider_strict_override,
-            .invalid_review_model_override,
-            .invalid_permission_mode_override,
-            .invalid_max_agent_steps_override,
-            .invalid_auto_compact_percent_override,
-            => return false,
-        }
-    }
 }
 
 /// The command that signs in to `provider`.
@@ -499,7 +457,11 @@ fn appendAuthCheck(
         }
     }
     if (auth.missingHelp(.cli)) |help| {
-        try checks.append(alloc, .{ .name = .auth, .status = .fail, .detail = help, .fix = loginCommand(provider) });
+        const fix = if (provider == .gateway and gateway_endpoint.isSet())
+            profile_paths.displayText("check gateway_endpoint in ~/.fx/settings.json and its key file")
+        else
+            loginCommand(provider);
+        try checks.append(alloc, .{ .name = .auth, .status = .fail, .detail = help, .fix = fix });
         return;
     }
 
@@ -615,7 +577,7 @@ fn appendResolvedStartupCheck(
             error.ConfiguredModelNotSelected => profile_paths.displayText("save a model under \"models\" in ~/.fx/settings.json"),
         };
         const checks = checks_or_null orelse return;
-        try checks.append(alloc, .{ .name = .startup, .status = .fail, .detail = config_runtime.modelNotSelectedMessage(err) orelse @errorName(err), .fix = fix });
+        try checks.append(alloc, .{ .name = .startup, .status = .fail, .detail = config_runtime.modelNotSelectedMessage(err) orelse "no model is selected", .fix = fix });
         return;
     };
     const model = try alloc.dupe(u8, config_runtime.modelEnvOverride() orelse selected.model);
@@ -623,11 +585,10 @@ fn appendResolvedStartupCheck(
     snapshot.owned_model = model;
     const checks = checks_or_null orelse return;
 
-    const detail = try fmt_rt.allocPrint(
-        alloc,
-        "resolved model={s}, permission_mode={s}, agent_step_limit={d}",
-        .{ snapshot.model, permissionModeLabel(snapshot.permission_mode), snapshot.agent_step_limit },
-    );
+    const detail = if (snapshot.agent_step_limit == 0)
+        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and no step limit", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode) })
+    else
+        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and a limit of {d} steps", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode), snapshot.agent_step_limit });
     try appendCheckOwned(checks, alloc, .startup, .ok, detail);
 }
 
@@ -641,7 +602,7 @@ fn formatConfigLoadFailure(alloc: Allocator, prefix: []const u8, err: anyerror) 
         defer alloc.free(message);
         return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ prefix, message });
     }
-    return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ prefix, @errorName(err) });
+    return alloc.print("{s}: {f}", .{ prefix, error_words.of(err) });
 }
 
 /// How `appendStateChecks` checks the saved sessions.
@@ -747,7 +708,7 @@ fn appendStateFailure(checks: *std.ArrayList(Check), alloc: Allocator, status: C
         error.PrivateStatePermissionsUnsupported => profile_paths.displayText("make ~/.fx private with chmod -R go-rwx ~/.fx, then " ++ Area.again(.sessions)),
         else => profile_paths.displayText("check that you own ~/.fx and can read it, then " ++ Area.again(.sessions)),
     };
-    try appendCheckOwnedStaticFix(checks, alloc, .state, status, try fmt_rt.allocPrint(alloc, "failed to inspect sessions: {s}", .{@errorName(err)}), fix);
+    try appendCheckOwnedStaticFix(checks, alloc, .state, status, try alloc.print("failed to inspect sessions: {f}", .{error_words.of(err)}), fix);
 }
 
 /// A session an older fx saved that can't be converted, with what
@@ -1121,7 +1082,7 @@ fn appendHooksCheck(
     };
     const summary = summarize(arena, enabled, home, workspace_root) catch |err| {
         debug_trace.logf("hooks", "doctor did not read the hooks: {s}", .{@errorName(err)});
-        const detail = try fmt_rt.allocPrint(alloc, "could not read the hook files: {s}", .{@errorName(err)});
+        const detail = try alloc.print("could not read the hook files: {f}", .{error_words.of(err)});
         return appendCheckOwnedStaticFix(checks, alloc, .hooks, .warn, detail, hook_list_hint);
     };
     if (!summary.trust_refused and summary.problems.len == 0) {
@@ -1187,11 +1148,7 @@ fn appendMcpConfigCheck(
             return;
         },
         .failed => |err| {
-            const detail = try fmt_rt.allocPrint(
-                alloc,
-                "failed to load {s}/mcp.json: {s}",
-                .{ profile_paths.displayRoot(), @errorName(err) },
-            );
+            const detail = try alloc.print("failed to load {s}/mcp.json: {f}", .{ profile_paths.displayRoot(), error_words.of(err) });
             try appendCheckOwnedStaticFix(checks, alloc, .mcp_config, .fail, detail, profile_paths.displayText("fix or remove ~/.fx/mcp.json, then " ++ Area.again(.mcp)));
             return;
         },
@@ -1394,7 +1351,7 @@ test "MCP config diagnostic maps only failures to one doctor check" {
     try std.testing.expectEqual(CheckName.mcp_config, checks.items[0].name);
     try std.testing.expectEqual(CheckStatus.fail, checks.items[0].status);
     try std.testing.expectEqualStrings(
-        "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
+        "failed to load ~/.fx/mcp.json: it is not valid JSON",
         checks.items[0].detail,
     );
 }
@@ -2131,7 +2088,7 @@ test "golden byte-exact doctor_runtime check details and fixes" {
     const expected = [_]struct { name: CheckName, detail: []const u8, fix: ?[]const u8 }{
         .{ .name = .session, .detail = "session s-1 has a damaged log; `fx session recover s-1` copies its good turns", .fix = "fx session recover s-1" },
         .{ .name = .session, .detail = "3 old terminal or side folder(s) whose session is gone can be removed", .fix = "fx doctor sessions --fix" },
-        .{ .name = .state, .detail = "failed to inspect sessions: AccessDenied", .fix = "check that you own ~/.fx and can read it, then run fx doctor sessions again" },
+        .{ .name = .state, .detail = "failed to inspect sessions: access was denied", .fix = "check that you own ~/.fx and can read it, then run fx doctor sessions again" },
         .{ .name = .session, .detail = "session old-1 saved by an older fx can't be converted: bad json; nothing in it can be copied, so it is kept as it is", .fix = null },
         .{ .name = .session, .detail = "session old-2 saved by an older fx can't be converted: bad rules; `fx session recover old-2` copies its conversation without its saved permission rules", .fix = "fx session recover old-2" },
         .{ .name = .session, .detail = "session old-3 saved by an older fx can't be converted: truncated; `fx session recover old-3` copies its good turns", .fix = "fx session recover old-3" },
@@ -2140,7 +2097,7 @@ test "golden byte-exact doctor_runtime check details and fixes" {
         .{ .name = .sessions, .detail = "4 saved session(s); latest=latest-9", .fix = null },
         .{ .name = .install, .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead of this one", .fix = "remove the copy you do not use, so one fx is on PATH" },
         .{ .name = .themes, .detail = "Theme 'ocean' is defined by multiple mods (a, b), so neither loads", .fix = "fix it" },
-        .{ .name = .mcp_config, .detail = "failed to load ~/.fx/mcp.json: AccessDenied", .fix = "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again" },
+        .{ .name = .mcp_config, .detail = "failed to load ~/.fx/mcp.json: access was denied", .fix = "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again" },
     };
     try std.testing.expectEqual(expected.len, checks.items.len);
     for (expected, checks.items) |want, got| {

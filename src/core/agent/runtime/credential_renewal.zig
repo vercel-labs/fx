@@ -77,7 +77,7 @@ fn loadCheckingSignIn(
     google_sign_in_required: *bool,
 ) Allocator.Error!?RefreshedGatewayCredential {
     const source = sign_in.source orelse return null;
-    if (!credentials.sourceRefreshable(source)) return null;
+    if (!credentials.sourceRenewsAfterRejection(source)) return null;
     const refresh = deps.refresh_gateway_credential orelse return null;
     return refresh(deps.ctx, alloc, source, mode, sign_in.account_id, rejected_token) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;

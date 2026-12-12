@@ -4499,8 +4499,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
-      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · unavailable · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
-      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2 · no gen ID returned$/.test(row))).toHaveLength(1);
+      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · unavailable · server asked to wait 4 s")).toHaveLength(1);
+      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2$/.test(row))).toHaveLength(1);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -10491,14 +10491,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(resized).toContain(`Ran ${supportedCommand}`);
 
       await session.sendKeys("C-o");
-      // Ctrl+O gives each call its own line with its mark, without the tree marks.
+      // Ctrl+O gives each call its own line with its mark, without the tree
+      // marks, and a failed call says what it tried, as its compact row does.
       const full = await session.waitForText(
-        `● Failed ${unsupportedToolName}`,
+        `● Couldn't run ${unsupportedToolName}`,
         TIMEOUT,
       );
-      expect(full).toContain(`● Failed ${unsupportedToolName}`);
+      expect(full).toContain(`● Couldn't run ${unsupportedToolName}`);
       expect(full).toContain(`● Ran ${supportedCommand}`);
-      expect(countOccurrences(full, `Failed ${unsupportedToolName}`)).toBe(1);
+      expect(countOccurrences(full, `Couldn't run ${unsupportedToolName}`)).toBe(1);
+      expect(full).not.toContain(`Failed ${unsupportedToolName}`);
       expect(countOccurrences(full, `Ran ${supportedCommand}`)).toBe(1);
       await session.sendKeys("C-o");
       await session.waitForText(header, TIMEOUT);

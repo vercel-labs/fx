@@ -120,7 +120,7 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
 
 def missing_banned(repo: Path, banned: tuple[str, ...] = BANNED) -> list[str]:
     """Each banned folder that is not a folder in `repo`: a folder that moved
-    would leave the check nothing to guard. The real-tree test fails on one."""
+    would leave the check nothing to guard, so `main` fails on one."""
     return [folder for folder in banned if not (repo / folder).is_dir()]
 
 
@@ -143,6 +143,15 @@ def main(argv: list[str] | None = None) -> int:
     except CheckError as error:
         # The reason holds paths and import paths from the repository.
         print(f"libfx boundary check: {display(str(error))}", file=sys.stderr)
+        return 1
+    # A banned folder that moved would leave the check nothing to guard.
+    gone = missing_banned(args.repo)
+    if gone:
+        if len(gone) == 1:
+            message = f"{gone[0]} is named in the check but is not a folder in the tree"
+        else:
+            message = f"{' and '.join(gone)} are named in the check but are not folders in the tree"
+        print(f"libfx boundary check: {display(message)}", file=sys.stderr)
         return 1
     if not found:
         return 0

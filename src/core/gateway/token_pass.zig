@@ -98,6 +98,40 @@ pub fn startModelFor(current: []const u8, builtin_default: []const u8, has_pass:
     return startModel(builtin_default, has_pass);
 }
 
+pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
+
+/// What a new session's speeds come from: the settings', with the
+/// environment's ultrafast mode, and the launch's speed flags over them.
+pub const SpeedInputs = struct {
+    settings: Speeds,
+    /// `--fast` (true) or `--no-fast` (false); null for neither.
+    fast_flag: ?bool = null,
+    /// `--ultrafast` (true) or `--no-ultrafast` (false); null for neither.
+    ultrafast_flag: ?bool = null,
+};
+
+/// The speeds a new session runs at, for the terminal's start model and
+/// `fx acp`, by the rule `fx ask` applies (`cli_ask.zig`): the settings',
+/// then each flag, and turning one speed on turns the other off. A session
+/// on the Token Pass default (`token_pass_start`) runs at standard speed,
+/// which is all Token Pass credit pays for, unless a flag set the speed.
+/// Fast and ultrafast never run together: when both are on, ultrafast wins,
+/// as a fresh launch has it (`StartupState.applyLaunchTurnOverrides`).
+pub fn runSpeeds(in: SpeedInputs, token_pass_start: bool) Speeds {
+    var speeds: Speeds = if (token_pass_start) .{ .fast_mode = false, .ultrafast_mode = false } else in.settings;
+    if (in.fast_flag) |on| {
+        speeds.fast_mode = on;
+        if (on) speeds.ultrafast_mode = false;
+    }
+    if (in.ultrafast_flag) |on| {
+        speeds.ultrafast_mode = on;
+        if (on) speeds.fast_mode = false;
+    }
+    // The settings can name both, such as `fast_mode` with FX_ULTRAFAST.
+    if (speeds.ultrafast_mode) speeds.fast_mode = false;
+    return speeds;
+}
+
 /// Whether fx offers Fast mode for a model that `supports_fast_mode`, where
 /// `paid_by_pass` says the team's Token Pass pays for it. Token Pass credit
 /// does not pay for Fast mode, so such a model offers none.
@@ -611,4 +645,22 @@ test "token pass: team notice formats active credit, active fallback, and offers
     try std.testing.expectEqualStrings(plain_offer_line, plain_offer);
 
     try std.testing.expect((try formatTeamNotice(alloc, .none, .osc8)) == null);
+}
+
+const test_fast: Speeds = .{ .fast_mode = true, .ultrafast_mode = false };
+const test_ultrafast: Speeds = .{ .fast_mode = false, .ultrafast_mode = true };
+const test_standard: Speeds = .{ .fast_mode = false, .ultrafast_mode = false };
+
+test "runSpeeds: a flag that turns one speed on turns the other off, also over the settings and a Token Pass start model" {
+    // `fx acp`'s parser sets both flags, so the table never sets one alone.
+    try std.testing.expectEqual(test_fast, runSpeeds(.{ .settings = test_ultrafast, .fast_flag = true }, false));
+    try std.testing.expectEqual(test_ultrafast, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = true }, false));
+    try std.testing.expectEqual(test_fast, runSpeeds(.{ .settings = test_ultrafast, .fast_flag = true }, true));
+    try std.testing.expectEqual(test_ultrafast, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = true }, true));
+    // A flag that turns a speed off leaves the other to the settings, or to
+    // the Token Pass start model, which turns it off.
+    try std.testing.expectEqual(test_ultrafast, runSpeeds(.{ .settings = test_ultrafast, .fast_flag = false }, false));
+    try std.testing.expectEqual(test_standard, runSpeeds(.{ .settings = test_ultrafast, .fast_flag = false }, true));
+    try std.testing.expectEqual(test_fast, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = false }, false));
+    try std.testing.expectEqual(test_standard, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = false }, true));
 }

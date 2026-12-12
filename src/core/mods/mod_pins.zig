@@ -12,6 +12,7 @@ const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const manifest = @import("manifest.zig");
 const pins = @import("pins.zig");
 const store = @import("store.zig");
@@ -228,7 +229,8 @@ pub const ModPins = struct {
         var old = self.*;
         self.* = next;
         old.deinit(alloc);
-        collectEach(self.resolved_root orelse root_path, ops, collect_names.items);
+        // A cancel ends the cleanup and stays requested for the caller; the next change of each mod left collects it.
+        collectEach(self.resolved_root orelse root_path, ops, collect_names.items) catch ops.store_ops.io.recancel();
     }
 
     /// Releases every pin, then runs a best-effort cleanup for each mod whose
@@ -240,7 +242,8 @@ pub const ModPins = struct {
     pub fn releaseAndCollect(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops, current: ?*const ModPins) void {
         const names = self.releaseForCleanup(alloc, current);
         defer freeCleanupNames(alloc, names);
-        collectEach(root_path, ops, names);
+        // A cancel ends the cleanup and stays requested for the caller; the next change of each mod left collects it.
+        collectEach(root_path, ops, names) catch ops.store_ops.io.recancel();
     }
 
     /// The first half of `releaseAndCollect`, for a loader on the input or
@@ -405,11 +408,17 @@ fn freeNames(alloc: std.mem.Allocator, names: *collections.List([]u8)) void {
 /// another fx's store lock, up to the lock deadline in `ops`, so a loader on the
 /// input or render path runs it on another thread.
 pub fn collectNames(alloc: std.mem.Allocator, root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
-    collectEach(root_path, ops, names);
+    // A cancel ends the cleanup, the sweep too, and stays requested for the caller; the next change of each mod left
+    // collects it.
+    collectEach(root_path, ops, names) catch return ops.store_ops.io.recancel();
     var sweep_ops = ops.store_ops;
     sweep_ops.lock_deadline_ms = 0;
-    // A version that is still pinned or locked stays, and the next sweep collects it.
-    store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch {};
+    store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch |err| switch (err) {
+        // A cancel ends the sweep and stays requested for the caller.
+        error.Canceled => ops.store_ops.io.recancel(),
+        // A version that is still pinned or locked stays, and the next sweep collects it.
+        else => {},
+    };
 }
 
 /// Frees the names `releaseForCleanup` returned.
@@ -423,14 +432,10 @@ pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
 /// input, render, or runtime threads never wait on another fx's store lock.
 /// Logs under `"mods"` when the background job cannot start.
 pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
-    const job = alloc.create(CleanupJob) catch {
-        dropCleanup(alloc, root, names, "out of memory");
-        return;
-    };
-    job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
+    const job = CleanupJob.create(alloc, root, names, ops) orelse return;
     if (comptime builtin.single_threaded) {
-        alloc.destroy(job);
-        dropCleanup(alloc, root, names, "threads are unavailable");
+        job.release();
+        debug_trace.logf("mods", "mod cleanup not started: threads are unavailable; the next change of the mod collects", .{});
         return;
     }
     const thread = std.Thread.spawn(.{}, CleanupJob.run, .{job}) catch {
@@ -441,16 +446,79 @@ pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops:
     thread.detach();
 }
 
+/// Takes ownership of `root` and `names`, freeing both with `alloc` once
+/// done, and runs best-effort store cleanup as a task of `group`, so the
+/// caller never waits on another fx's store lock and the group's owner awaits
+/// or cancels it (`RULES.md` R3.9). `alloc` must be thread-safe. Logs under
+/// `"mods"` when the task cannot start; the next change of the mod collects.
+pub fn collectInGroup(group: *std.Io.Group, io: std.Io, alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
+    const job = CleanupJob.create(alloc, root, names, ops) orelse return;
+    if (builtin.is_test) {
+        job.counted = true;
+        countCleanup(.started);
+    }
+    group.concurrent(io, CleanupJob.run, .{job}) catch {
+        job.release();
+        debug_trace.logf("mods", "mod cleanup not started: no task available; the next change of the mod collects", .{});
+    };
+}
+
+/// Test only: the cleanups `collectInGroup` started that have not ended yet.
+var cleanups_running: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn countCleanup(comptime delta: enum { started, ended }) void {
+    switch (delta) {
+        .started => _ = cleanups_running.fetchAdd(1, .acq_rel),
+        .ended => _ = cleanups_running.fetchSub(1, .acq_rel),
+    }
+    io_mod.getIo().futexWake(u32, &cleanups_running.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many cleanups `collectInGroup` started that have not ended yet.
+pub fn cleanupsRunning() u32 {
+    if (!builtin.is_test) @compileError("cleanupsRunning is for tests");
+    return cleanups_running.load(.acquire);
+}
+
+/// Test only: waits until more than `count` cleanups run, at most `limit_ms`; whether they do.
+pub fn cleanupsRunningAbove(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("cleanupsRunningAbove is for tests");
+    const io = io_mod.getIo();
+    const deadline = io_mod.milliTimestamp() + limit_ms;
+    while (true) {
+        const now = cleanups_running.load(.acquire);
+        if (now > count) return true;
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        io.futexWaitTimeout(u32, &cleanups_running.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
+}
+
 const CleanupJob = struct {
     alloc: std.mem.Allocator,
     root: []u8,
     names: [][]u8,
     ops: ModPins.Ops,
+    /// Test only: `cleanups_running` counts it.
+    counted: bool = false,
+
+    /// Null when there is no memory for it; then `root` and `names` are freed.
+    fn create(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) ?*CleanupJob {
+        const job = alloc.create(CleanupJob) catch {
+            dropCleanup(alloc, root, names, "out of memory");
+            return null;
+        };
+        job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
+        return job;
+    }
 
     fn release(job: *CleanupJob) void {
         freeCleanupNames(job.alloc, job.names);
         job.alloc.free(job.root);
+        const counted = job.counted;
         job.alloc.destroy(job);
+        if (builtin.is_test and counted) countCleanup(.ended);
     }
 
     fn run(job: *CleanupJob) void {
@@ -467,10 +535,14 @@ fn dropCleanup(alloc: std.mem.Allocator, root: []u8, names: [][]u8, reason: []co
 
 /// Cleanup after a set's pins go is best-effort: another reader or a lock
 /// holder may keep a version busy, and the next change or collect sweeps it.
-fn collectEach(root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
+/// Stops at a cancel of its task, which can come while it waits on another fx's store lock.
+fn collectEach(root_path: []const u8, ops: ModPins.Ops, names: []const []u8) error{Canceled}!void {
     for (names) |mod_name| {
-        // A version that is still busy stays, and the next change or collect sweeps it.
-        _ = store.collect(.{ .root_path = root_path, .ops = ops.store_ops }, mod_name) catch {};
+        _ = store.collect(.{ .root_path = root_path, .ops = ops.store_ops }, mod_name) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            // A version that is still busy stays, and the next change or collect sweeps it.
+            else => {},
+        };
     }
 }
 
@@ -996,4 +1068,52 @@ test "ModPins roots returns only real subfolders and withPinnedMods releases on 
     };
     ex.unlock(std.testing.io);
     ex.close(std.testing.io);
+}
+
+test "a cancel during the sweep of uninstalled mods ends the sweep and stays requested for its task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A version folder of a mod that has no link: the sweep collects it under that mod's lock.
+    try tmp.dir.createDirPath(io, ".store/alpha-0123456789abcdef");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const Sweep = struct {
+        var waiting: std.Io.Event = .unset;
+        /// Never set: only a cancel ends a wait on it.
+        var released: std.Io.Event = .unset;
+
+        /// Another fx holds the mod's lock: the sweep waits for it until a cancel ends the wait.
+        fn acquire(_: ?*anyopaque, lock_io: std.Io, _: []const u8, _: []const u8, _: u64) anyerror!store.LockAttempt {
+            waiting.set(lock_io);
+            released.wait(lock_io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+            };
+            return .busy;
+        }
+
+        /// Whether a cancel of this task is still requested once the sweep returns.
+        fn run(sweep_root: []const u8) bool {
+            const ops: ModPins.Ops = .{
+                .store_ops = .{ .io = std.testing.io, .acquire_lock = acquire },
+                .pin_ops = .{ .io = std.testing.io },
+            };
+            collectNames(std.testing.allocator, sweep_root, ops, &.{});
+            std.testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    Sweep.waiting = .unset;
+    Sweep.released = .unset;
+    var sweeping = try io.concurrent(Sweep.run, .{root});
+    var cancelled = false;
+    defer if (!cancelled) {
+        _ = sweeping.cancel(io);
+    };
+    try Sweep.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    const still_requested = sweeping.cancel(io);
+    cancelled = true;
+    try std.testing.expect(still_requested);
 }

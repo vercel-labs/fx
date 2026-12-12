@@ -244,36 +244,15 @@ pub const WrappedTextLine = struct {
 pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize) WrappedTextLine {
     var content_start = start;
     var row = cutTextRow(text, content_start, content_width);
-    while (row.next_start < row.line_end and onlyZeroWidthCharacters(text[content_start..row.content_end])) {
+    while (row.next_start < row.line_end and display_width.onlyZeroWidthCharacters(text[content_start..row.content_end])) {
         content_start = row.next_start;
         row = cutTextRow(text, content_start, content_width);
     }
     var next_start = row.next_start;
-    if (next_start < row.line_end and onlyZeroWidthCharacters(text[next_start..row.line_end])) {
+    if (next_start < row.line_end and display_width.onlyZeroWidthCharacters(text[next_start..row.line_end])) {
         next_start = if (row.line_end < text.len) row.line_end + 1 else row.line_end;
     }
     return .{ .content_start = content_start, .content_end = row.content_end, .next_start = next_start };
-}
-
-/// Whether `text` holds a zero-width character, such as a joiner or a
-/// combining mark, and nothing else but break spaces and tabs, so a row of
-/// it draws no cell of its own. Text with an escape sequence is not.
-fn onlyZeroWidthCharacters(text: []const u8) bool {
-    var zero_width = false;
-    var index: usize = 0;
-    while (index < text.len) {
-        const byte = text[index];
-        if (byte == ' ' or byte == '\t') {
-            index += 1;
-            continue;
-        }
-        if (byte == 0x1b) return false;
-        const unit = display_width.displayUnitAt(text, index);
-        if (unit.byte_len == 0 or unit.cell_width > 0) return false;
-        zero_width = true;
-        index += unit.byte_len;
-    }
-    return zero_width;
 }
 
 const TextRow = struct {
@@ -421,6 +400,11 @@ test "a question row never holds only the zero-width characters that a break lef
         // line does, and so does a text of them.
         .{ .text = "abc\n\u{200b}\ndef", .width = 3, .rows = &.{ "abc", "\u{200b}", "def" } },
         .{ .text = "\u{200b}", .width = 3, .rows = &.{"\u{200b}"} },
+        // An escape draws no cell, but it is no zero-width character, so a
+        // row with one stays, and the escape is not lost (FXC-3840).
+        .{ .text = "aaaa \x1b\u{0301} bbbb", .width = 4, .rows = &.{ "aaaa", "\x1b\u{0301}", "bbbb" } },
+        .{ .text = "aaaa \x1b \u{0301} bbbb", .width = 4, .rows = &.{ "aaaa", "\x1b \u{0301}", "bbbb" } },
+        .{ .text = "aaaa \x1b\ncccc", .width = 4, .rows = &.{ "aaaa", "\x1b", "cccc" } },
     };
     for (cases) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.width });
@@ -430,6 +414,43 @@ test "a question row never holds only the zero-width characters that a break lef
         try std.testing.expectEqual(case.rows.len, rows.items.len);
         for (case.rows, rows.items) |expected, row| try std.testing.expectEqualStrings(expected, row);
     }
+}
+
+/// The column of the first cell of `row` that draws `codepoint`, at `cols`
+/// columns, or null when none does.
+fn columnOfForTest(alloc: Allocator, row: []const u8, cols: u16, codepoint: u21) !?u16 {
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+    defer grid.deinit();
+    try grid.feed(row);
+    var col: u16 = 1;
+    while (col <= cols) : (col += 1) {
+        if (grid.cellAt(1, col).?.codepoint == codepoint) return col;
+    }
+    return null;
+}
+
+// From #5544's ship gate (FXC-3840): the answered block starts each row at
+// `content_start`, past the zero-width characters that a break left alone.
+// Started at the row's own start, the row drew the break space after them as
+// a blank before its text.
+test "an answered row that a break starts past a lone mark starts under the answer's first column" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 15;
+    // The answer hangs under "  1) ", so each row has 10 columns.
+    const answers = [_]types.QuestionAnswer{.{ .question = "Which?", .answer = "aaaaaaaaaa \u{0301} bbbbbbbbbb" }};
+    const text = try compose(alloc, &answers, cols);
+    defer alloc.free(text);
+    errdefer std.debug.print("{f}\n", .{std.zig.fmtString(text)});
+    var rows = std.mem.splitScalar(u8, text, '\n');
+    var a_column: ?u16 = null;
+    var b_column: ?u16 = null;
+    while (rows.next()) |row| {
+        if (try columnOfForTest(alloc, row, cols, 'a')) |col| a_column = col;
+        if (try columnOfForTest(alloc, row, cols, 'b')) |col| b_column = col;
+    }
+    try std.testing.expectEqual(@as(?u16, 6), a_column);
+    try std.testing.expectEqual(a_column, b_column);
 }
 
 // FXC-3803: tmux 3.6 draws a mark right after a line break, at column 0,
