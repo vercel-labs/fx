@@ -2046,7 +2046,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
         for (const line of turn.full) expect(full).toContain(line);
       }
       expect(full).not.toContain("tool call T");
-    expect(full).not.toMatch(RECORD_ID);
+      expect(full).not.toMatch(RECORD_ID);
     }, 120_000);
   }
 
