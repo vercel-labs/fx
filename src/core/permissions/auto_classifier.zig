@@ -1985,15 +1985,19 @@ pub const Classifier = struct {
         alloc: std.mem.Allocator,
         request: ReviewRequest,
     ) error{ OutOfMemory, Cancelled }!ParseOutcome {
-        if (self.override_fn) |review_fn| {
-            return Reviewer.withOverride(
-                self.override_ctx orelse return .{ .invalid = .override_context_missing },
-                review_fn,
-            ).review(alloc, request) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Cancelled => return error.Cancelled,
-                else => return .{ .invalid = .override_failed },
-            };
+        // Only tests set an override, so release builds leave this path out
+        // rather than depend on the optimizer to drop it (libfx has no reviewer).
+        if (builtin.is_test) {
+            if (self.override_fn) |review_fn| {
+                return Reviewer.withOverride(
+                    self.override_ctx orelse return .{ .invalid = .override_context_missing },
+                    review_fn,
+                ).review(alloc, request) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Cancelled => return error.Cancelled,
+                    else => return .{ .invalid = .override_failed },
+                };
+            }
         }
         const provider = self.provider orelse return .{ .invalid = .reviewer_unconfigured };
         return provider.review_fn(
