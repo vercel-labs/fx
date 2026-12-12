@@ -299,6 +299,10 @@ const StaticLabelRows = struct {
         const continuation_indent_width: usize = if (prefix_width > 0)
             prefix_width
         else if (leavesRoomForWidest(row, 1, cols)) 1 else 0;
+        // Rows of only zero-width characters at the label's start, such as a
+        // combining mark before a break, go with the break after them
+        // (`display_width.zeroWidthRowsLen`).
+        const label = row[prefix_end..];
         return .{
             .row = row,
             .prefix = row[0..prefix_end],
@@ -306,7 +310,7 @@ const StaticLabelRows = struct {
             .continuation_indent_width = continuation_indent_width,
             .cols = cols,
             .max_rows = max_rows,
-            .remaining = row[prefix_end..],
+            .remaining = label[display_width.zeroWidthRowsLen(label, cols - prefix_width, true)..],
         };
     }
 
@@ -337,6 +341,10 @@ const StaticLabelRows = struct {
             chunk = remaining[0 .. first_cell + more.len];
         }
         var after = display_width.trimBreakWhitespace(remaining[chunk.len..]);
+        // Rows of only zero-width characters after the break, such as a
+        // combining mark between two spaces, go with it, so the next row
+        // starts at a character that draws.
+        after = after[display_width.zeroWidthRowsLen(after, self.cols - self.continuation_indent_width, false)..];
         var rest: []const u8 = "";
         if (after.len > 0 and link_rows.rowFirstCell(after, 0, after.len) == after.len) {
             // What the label holds after the break draws no cell, so it
@@ -1094,6 +1102,40 @@ test "a wrapped activity label at 1 column writes no row that draws nothing" {
     };
 }
 
+// From #5639's deep review (FXC-4027): a combining mark between two spaces,
+// which a break leaves alone, drew a blank row, or started the next row with
+// the space after it, which split the word after that space.
+test "a wrapped activity label draws no row for a zero-width character that a break leaves alone" {
+    const alloc = std.testing.allocator;
+    const Case = struct { label: []const u8, cols: u16, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .label = "\u{2022} a \u{301} b", .cols = 3, .drawn = "\u{2022} a\n  b" },
+        .{ .label = "\u{2022} a \u{301}\u{302}  \u{200b} b", .cols = 3, .drawn = "\u{2022} a\n  b" },
+        .{ .label = "\u{2022} aaaaaaaaaa \u{301} bbbbbbbbbb", .cols = 12, .drawn = "\u{2022} aaaaaaaaaa\n  bbbbbbbbbb" },
+        // At the label's start, after its marker or with none.
+        .{ .label = "\u{2022} \u{301} bbbbbb", .cols = 5, .drawn = "\u{2022} bbb\n  bbb" },
+        .{ .label = "\u{301} abc def", .cols = 3, .drawn = "abc\n de\n f" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |keep_end| {
+        const wrapped = try wrappedStaticActivityLabel(alloc, case.label, case.cols, 4, keep_end);
+        defer wrapped.deinit(alloc);
+        errdefer std.debug.print("label {f} at {d} columns, keep_end={}: {f}\n", .{ std.zig.fmtString(case.label), case.cols, keep_end, std.zig.fmtString(wrapped.bytes) });
+        try std.testing.expectEqualStrings(case.drawn, wrapped.bytes);
+        try std.testing.expectEqual(std.mem.count(u8, case.drawn, "\n") + 1, staticActivityLabelRows(case.label, case.cols, 4));
+    };
+    // At every width each row draws a character of the label.
+    for (cases) |case| for (1..41) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        const wrapped = try wrappedStaticActivityLabel(alloc, case.label, cols, 16, false);
+        defer wrapped.deinit(alloc);
+        errdefer std.debug.print("label {f} at {d} columns: {f}\n", .{ std.zig.fmtString(case.label), cols, std.zig.fmtString(wrapped.bytes) });
+        var rows = std.mem.splitScalar(u8, wrapped.bytes, '\n');
+        while (rows.next()) |row| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(std.mem.trim(u8, row, " ")) > 0);
+        }
+    };
+}
+
 // From #5471's deep review (FXC-3797): the activity band took its height
 // from a copy of the painter's wrap that had drifted from it, so the band
 // held a row that the label left empty, or too few rows for the label.
@@ -1120,6 +1162,11 @@ test "the activity band holds as many rows as a static status label paints, at e
         "\u{26a0} Error  ",
         "\u{26a0} Error \u{0301}",
         "\u{26a0} aaaa bbbbb  ",
+        // Zero-width characters that a break leaves alone (FXC-4027).
+        "\u{2022} a \u{301} b",
+        "\u{2022} aaaaaaaaaa \u{301} bbbbbbbbbb",
+        "\u{2022} \u{301} bbbbbb",
+        "\u{301} abc def",
     };
     const max_rows = render_input.max_static_status_activity_rows;
     for (labels) |label| for ([_]bool{ false, true }) |keeps_end| for (1..41) |cols_usize| {
