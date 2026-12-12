@@ -3056,6 +3056,7 @@ pub const StatusSnapshot = struct {
             try rows.append(alloc, .{ .label = "Auth", .value = auth.written() });
             if (self.auth_help) |help| try rows.append(alloc, .{ .label = "Auth help", .value = try safeText(alloc, help) });
             if (self.auth.team) |team| try rows.append(alloc, .{ .label = "Team", .value = try safeText(alloc, team) });
+            if (self.auth.account()) |account| try rows.append(alloc, .{ .label = "Account", .value = try safeText(alloc, account) });
         }
         try rows.append(alloc, .{ .label = "Permissions", .value = permissions.permissionModeDisplayLabel(self.permission_mode) });
         try rows.append(alloc, .{ .label = "Workspace", .value = try safeText(alloc, self.workspace_root) });
@@ -3123,6 +3124,7 @@ pub const StatusSnapshot = struct {
             .auth_expired = trueOnly(self.auth.expired),
             .auth_help = omitSafeStr(self.auth_help),
             .team = omitSafeStr(self.auth.team),
+            .account = omitSafeStr(self.auth.account()),
             .permission_mode = permissions.permissionModeDisplayLabel(self.permission_mode),
             .workspace = safeStr(self.workspace_root),
         });
@@ -3204,6 +3206,7 @@ pub const StatusSnapshot = struct {
             .auth_expired = trueOnly(self.auth.expired),
             .auth_help = omitStr(self.auth_help),
             .team = omitStr(self.auth.team),
+            .account = omitStr(self.auth.account()),
             .permission_mode = permissionModeLabel(self.permission_mode),
         });
         if (self.modes) |modes| {
@@ -8324,6 +8327,17 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
         "{\"kind\":\"status\",\"model\":\"custom-model\",\"model_source\":\"custom\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"configured provider\",\"connected_providers\":[\"custom\",\"google\"],\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
         configured_json,
     );
+
+    var with_account = plan_only;
+    const email = "user@example.com";
+    @memcpy(with_account.auth.google_email_buf[0..email.len], email);
+    with_account.auth.google_email_len = email.len;
+    const account_text = try with_account.renderText(alloc);
+    defer alloc.free(account_text);
+    try std.testing.expect(std.mem.find(u8, account_text, "[status] account=user@example.com\n") != null);
+    const account_json = try with_account.renderJson(alloc);
+    defer alloc.free(account_json);
+    try std.testing.expect(std.mem.find(u8, account_json, "\"account\":\"user@example.com\"") != null);
 
     // A Gemini API key, the other Google sign-in.
     const key_only = StatusSnapshot{
