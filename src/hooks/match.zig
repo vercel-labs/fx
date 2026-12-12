@@ -232,7 +232,6 @@ test "a name list matches whole names" {
 }
 
 fn expectSpelled(alloc: std.mem.Allocator, pattern: []const u8, want: []const []const u8) !void {
-    errdefer std.debug.print("pattern: {s}\n", .{pattern});
     var matcher = try compile(alloc, pattern);
     defer matcher.deinit(alloc);
     const got = matcher.spelledNames();
