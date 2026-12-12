@@ -69,7 +69,7 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -6487,6 +6487,15 @@ describe("cli: status", () => {
         );
         expect(startup.detail).toContain("and a limit of 3 steps");
         expect(startup.detail).not.toContain("agent_step_limit=");
+
+        // One step reads in the singular.
+        const one = await runFx(["doctor", "config", "--json"], {
+          cwd: realpathSync(workspace),
+          env: { ...env, FX_MAX_AGENT_STEPS: "1" },
+          timeoutMs: TIMEOUT,
+        });
+        const oneStartup = JSON.parse(one.stdout.trim()).checks.find((check: { name: string }) => check.name === "startup");
+        expect(oneStartup.detail).toEndWith("and a limit of 1 step");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -10550,6 +10559,8 @@ describe("cli: credits", () => {
         for (const send of held.splice(0)) send();
       };
       let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("SAVING_ASK"),
         async () => {
@@ -10561,6 +10572,7 @@ describe("cli: credits", () => {
             () => trace().includes("[credits] lookup finished"),
             10_000,
             "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
           );
           await lookupFinished.catch(() => {});
           return fakeGatewayFinalText("NO_PASS_ASK");
@@ -10623,6 +10635,7 @@ describe("cli: credits", () => {
         expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
         expect(snapshotTree(home)).toEqual(before);
       } finally {
+        stopLookupWait.abort();
         releaseHeld();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
@@ -10643,6 +10656,8 @@ describe("cli: credits", () => {
       let creditsDown = false;
       let creditsFailed = 0;
       let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("SAVING_ASK"),
         async () => {
@@ -10652,6 +10667,7 @@ describe("cli: credits", () => {
             () => trace().includes("[credits] lookup finished"),
             10_000,
             "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
           );
           await lookupFinished.catch(() => {});
           return fakeGatewayFinalText("CREDITS_DOWN_ASK");
@@ -10711,6 +10727,7 @@ describe("cli: credits", () => {
         expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
         expect(snapshotTree(home)).toEqual(before);
       } finally {
+        stopLookupWait.abort();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
       }
@@ -10917,6 +10934,59 @@ describe("cli: replay failures", () => {
         expect(json.code).toBe(1);
         expect(json.stderr).toBe("");
         expect(JSON.parse(json.stdout.trim())).toMatchObject({ kind: "replay", code: "TerminalTooLarge" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx replay refuses a tape whose bytes its grid does not read, in a plain sentence",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-replay-refused-bytes-"));
+      try {
+        // The engine reads at most 2 intermediate bytes and 16 parameters in a
+        // control sequence, and buffers at most 1 MiB of a synchronized update.
+        const longUpdate = "\x1b[?2026h" + "x".repeat(1024 * 1024 + 1);
+        const cases = [
+          {
+            name: "intermediates",
+            reads: ["hi", "\x1b[   "],
+            code: "TooManyCsiIntermediates",
+            sentence: "fx replay: bad tape: frame 2 writes a control sequence with more intermediate bytes than fx reads.\n",
+          },
+          {
+            name: "parameters",
+            reads: ["\x1b[" + ";".repeat(16) + "m"],
+            code: "TooManyCsiParameters",
+            sentence: "fx replay: bad tape: frame 1 writes a control sequence with more parameters than fx reads.\n",
+          },
+          {
+            name: "synchronized-update",
+            reads: [longUpdate.slice(0, 1024), longUpdate.slice(1024)],
+            code: "SynchronizedUpdateTooLarge",
+            sentence: "fx replay: bad tape: frame 2 writes a synchronized update longer than fx buffers.\n",
+          },
+        ];
+        for (const tape of cases) {
+          const tapePath = join(root, `${tape.name}.fxtape`);
+          writeFileSync(tapePath, stdoutTape(80, 24, tape.reads));
+          const text = await runFx(["replay", tapePath]);
+          expect({ tape: tape.name, code: text.code, stdout: text.stdout, stderr: text.stderr }).toEqual({
+            tape: tape.name,
+            code: 1,
+            stdout: "",
+            stderr: tape.sentence,
+          });
+          const json = await runFx(["replay", tapePath, "--json"]);
+          expect({ tape: tape.name, code: json.code, stderr: json.stderr }).toEqual({ tape: tape.name, code: 1, stderr: "" });
+          expect(JSON.parse(json.stdout.trim())).toMatchObject({
+            kind: "replay",
+            code: tape.code,
+            error: tape.sentence.trimEnd(),
+          });
+        }
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -16054,9 +16124,11 @@ describe("cli: ask stream events", () => {
         const headDonePath = join(home, "head.done");
         const errPath = join(home, "fx.err");
         const statusPath = join(home, "fx.status");
+        // The case's end stops the head.done wait, so it does not poll a removed folder.
+        const stopHeadWait = new AbortController();
         const gateway = startDynamicFakeGateway(async () => {
-          if (!(await waitForCondition(() => existsSync(headDonePath), 5000))) {
-            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}`);
+          if (!(await waitForCondition(() => existsSync(headDonePath), 5000, 25, stopHeadWait.signal))) {
+            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}; its folder holds:\n${shownFileState(dirname(headDonePath))}`);
           }
           return fakeGatewayFinalText("DONE_AFTER_HEAD");
         });
@@ -16099,6 +16171,7 @@ describe("cli: ask stream events", () => {
           const trace = readFileSync(tracePath, "utf8");
           expect(trace).toContain("stream result dropped reason=OutputReaderGone");
         } finally {
+          stopHeadWait.abort();
           gateway.stop();
           cleanupIsolatedTestHome(home);
         }

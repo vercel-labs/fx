@@ -1983,12 +1983,11 @@ pub fn mcpRunWords(alloc: Allocator, call: ToolCall) Allocator.Error!?[]const u8
     return mcp_tool_words.guess(alloc, alias, "");
 }
 
-/// A tool row's status line: a bold label, then the value in tool text.
-/// The words before the name of a tool fx doesn't have, which the model
-/// called: while it runs, and after.
+/// The words before the name of a tool fx doesn't have, while the model's
+/// call of it waits. Such a call fails, so its row ends as "Couldn't run".
 pub const unknown_tool_active_label = "Trying a tool fx doesn't have:";
-pub const unknown_tool_completed_label = "Used a tool fx doesn't have:";
 
+/// A tool row's status line: a bold label, then the value in tool text.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
     return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
 }

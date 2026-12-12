@@ -10,6 +10,7 @@ import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helper
 import { PtySession } from "./pty-session";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
+import { bearer, fxLoginPath, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -2534,6 +2535,88 @@ describe("mods change a running fx", () => {
       held?.locks.release();
       if (held) await held.session.kill();
       issuer.stop(true);
+      f.close();
+    }
+  }, 90000);
+
+  /** The Vercel provider for `f`, with the saved fx login as its credential (no `AI_GATEWAY_API_KEY`). */
+  function useVercelLogin(f: Fixture, issuerUrl: string, gateway: ReturnType<typeof startFakeGateway>): Record<string, string | undefined> {
+    delete (f.settings as Record<string, unknown>).provider;
+    f.save();
+    writeFxLogin(f.home, issuerUrl, "launch-token");
+    return {
+      AI_GATEWAY_API_KEY: undefined, FX_DISABLE_KEYCHAIN: "1", FX_MODEL: FAKE_GATEWAY_MODEL, FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl, FX_OAUTH_CLIENT_ID: "test-client",
+    };
+  }
+
+  const signOutWaits = "Sign out is unavailable until active and queued work finishes.";
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its fx login from /logout: the sign-out waits, the login file stays, and the prompt goes out with the same bearer", async () => {
+    // The prompt passed its credential check on the saved fx login. /logout would delete that login under it, so it
+    // waits (`src/core/app/app_auth_runtime.zig` refuseCredentialChange, `.sign_out`, R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply after the refused sign-out")]);
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
+      expect(existsSync(fxLoginPath(f.home))).toBe(true);
+      expect(storedFxLoginToken(f.home)).toBe("launch-token");
+
+      // The prompt goes out once its wait for the skill refresh ends, with the login its check chose.
+      await session.waitForReplyAndTurnEnd("vercel reply after the refused sign-out", TIMEOUT_MS);
+      const sent = gateway.requests.filter(request => request.body.includes("vercel prompt waits"));
+      expect(sent.length).toBeGreaterThan(0);
+      expect(sent.map(request => bearer(request.headers))).toEqual(sent.map(() => "launch-token"));
+      expect(issuer.refreshes).toHaveLength(0);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
+      issuer.stop();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("while a prompt waits for a skill refresh, /logout codex still runs and the Vercel /logout waits, and once the prompt went out /logout signs out of fx", async () => {
+    // Only a sign-out of the selected provider changes the credential the prompt would use; a Codex sign-out leaves
+    // it as it is, and once the prompt went out nothing holds the fx login.
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply before the sign-out")]);
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      await session.sendText("/logout codex");
+      expect(await waitForPane(session, p => p.includes("No Codex login session found.") || p.includes(signOutWaits))).toContain("No Codex login session found.");
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
+      expect(existsSync(fxLoginPath(f.home))).toBe(true);
+
+      await session.waitForReplyAndTurnEnd("vercel reply before the sign-out", TIMEOUT_MS);
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes("Signed out of fx"))).toContain("Signed out of fx");
+      expect(existsSync(fxLoginPath(f.home))).toBe(false);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
+      issuer.stop();
       f.close();
     }
   }, 90000);
