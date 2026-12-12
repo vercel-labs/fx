@@ -175,7 +175,7 @@ pub fn closeOnHangup(turn_running: bool) void {
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
     // closes: when the signal came first, its closer ends fx.
-    closer.claimClose(std.posix.SIG.HUP);
+    closer.claimClose();
     const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     if (io_mod.getenv("TMUX") != null) {
@@ -239,17 +239,32 @@ fn installAbnormalExitHandlersWithProgress(
     close_handlers_installed = true;
 }
 
+/// The exit's last words, which every end of it writes: its own end, a cut,
+/// and a close signal's handler.
+pub const ExitLastWords = struct {
+    /// How many prompts the exit dropped before they started (R3.8).
+    unsent_prompts: usize,
+    /// The resume line the exit's close prints, in fx's own theme, or null
+    /// when it prints none.
+    resume_line: ?[]const u8,
+};
+
 /// Begins the app's own exit (`closer.beginExit`): from here one deadline
 /// bounds it, and past it, or on a close signal such as a third Ctrl+C, the
 /// closer cuts it, saves and stops, and ends fx with the exit's last words.
-pub fn beginExit() void {
+/// The words are a fact of the exit's start, so they are kept before the
+/// closer can see the exit: a cut at once after it still writes them
+/// (`tests/tla/tui_close/TuiClose.tla` LastWords).
+pub fn beginExit(words: ExitLastWords) void {
+    noteExitUnsentPrompts(words.unsent_prompts);
+    if (words.resume_line) |line| keepExitResumeLine(line);
     exit_began.store(true, .release);
     closer.beginExit(exitCutFinish);
 }
 
 /// Keeps the resume line that a cut of the exit writes as the exit would
 /// have, once the exit gave the terminal back and fx's own theme styles it.
-pub fn keepExitResumeLine(line: []const u8) void {
+fn keepExitResumeLine(line: []const u8) void {
     const len = @min(line.len, cut_resume_line.len);
     @memcpy(cut_resume_line[0..len], line[0..len]);
     cut_resume_line_len.store(len, .release);
@@ -262,7 +277,7 @@ pub fn noteTerminalGivenBack() void {
 
 /// How many prompts the exit dropped before they started, for the cut's
 /// notice.
-pub fn noteExitUnsentPrompts(count: usize) void {
+fn noteExitUnsentPrompts(count: usize) void {
     const line = unsentPromptsLine(&cut_unsent_line, count) orelse "";
     // The literal for one prompt is not in the buffer yet.
     if (line.ptr != &cut_unsent_line) @memcpy(cut_unsent_line[0..line.len], line);
@@ -669,6 +684,9 @@ pub fn shutdownInteractiveShellForProcessExit(
     terminal_title: host.TerminalTitle,
 ) void {
     shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, false);
+    // Also on an error path, which gives the terminal back before the exit
+    // begins: a cut or a close signal then leaves it as it is.
+    noteTerminalGivenBack();
 }
 
 fn shutdownInteractiveShellWithOptions(
@@ -2758,4 +2776,61 @@ test "the exit's last words are claimed once, by the exit's end or by a cut, and
     try std.testing.expectEqual(@as(usize, 0), cut_unsent_line_len.load(.seq_cst));
     writeExitLines();
     try std.testing.expect(!claimExitLines());
+}
+
+/// A closer `Finish` that records its signal and returns, so the test binary
+/// goes on.
+const CutFinishForTest = struct {
+    var signal: std.atomic.Value(i32) = .init(0);
+
+    fn finish(sig: std.posix.SIG) callconv(.c) void {
+        signal.store(@intCast(@backingInt(sig)), .seq_cst);
+    }
+};
+
+test "a close signal at once after the exit began still writes both of the exit's last words" {
+    resetExitLinesForTest();
+    closer.resetForTest();
+    CutFinishForTest.signal.store(0, .seq_cst);
+    defer {
+        closer.resetForTest();
+        close_latch.resetForTest();
+        process_group.resetStopForTest();
+        resetExitLinesForTest();
+        terminal_given_back.store(false, .seq_cst);
+    }
+    // The exit gave the terminal back, so the cut writes only the words.
+    terminal_given_back.store(true, .seq_cst);
+    // The words go to a pipe in place of stdout, which here is the test
+    // runner's.
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdout_copy >= 0);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    _ = std.c.close(pipe[1]);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    try std.testing.expect(closer.start(CutFinishForTest.finish));
+    beginExit(.{ .unsent_prompts = 2, .resume_line = "Resume this session with:\nfx --resume session-123\n" });
+    // A third Ctrl+C, before the exit took any other step.
+    closer.handler(.INT);
+    while (CutFinishForTest.signal.load(.seq_cst) == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    // Stdout back, so the pipe's last writer is gone and its read ends.
+    try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
+    var buffer: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const read = std.c.read(pipe[0], buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    try std.testing.expectEqualStrings(
+        "2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
+        buffer[0..len],
+    );
 }

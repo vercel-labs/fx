@@ -5,7 +5,6 @@ export type Category =
   | "frame_commit"
   | "interactive_terminal_owner"
   | "initialization_teardown"
-  | "terminal_reset"
   | "crash_recovery"
   | "terminal_probe"
   | "noninteractive_output"
@@ -26,7 +25,6 @@ export type AllowRule = {
 export const allowlist: AllowRule[] = [
   rule("src/ui/transcript/io.zig", "writeFrameBytes", /stdio_write/, "frame_commit", "normal interactive frame delivery"),
   rule("src/ui/transcript/runtime.zig", "<top-level>", /stdio_acquisition/, "interactive_terminal_owner", "stored interactive stdout handle"),
-  rule("src/ui/shell_runtime.zig", "clearTmuxScreenAndHistory", /stdio_(?:acquisition|write)/, "terminal_reset", "tmux pane reset before history cleanup"),
   rule("src/ui/shell_runtime.zig", "enableThemeNotifications", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal theme notification control"),
   rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
   rule("src/ui/shell_runtime.zig", "disablePasteEvents", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal paste events session disable"),

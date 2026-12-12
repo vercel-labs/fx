@@ -9044,14 +9044,11 @@ describe("acp: model-independent", () => {
         const firstNotices = first.messages.filter((message: any) =>
           message.method === "session/update" &&
           message.params?.update?.sessionUpdate === "agent_message_chunk" &&
-          message.params.update.content?.text?.includes("project instruction file")
+          message.params.update.content?.text?.includes("Project instructions in \"")
         );
         expect(firstNotices).toHaveLength(1);
         expect(firstNotices[0].params.update.content.text).toContain(
-          "effective=24 bytes",
-        );
-        expect(firstNotices[0].params.update.content.text).toContain(
-          "source=workspace settings",
+          "over 24 bytes, the project_instruction_file_bytes limit set in this workspace's settings",
         );
         expect(JSON.stringify(first)).toContain("ACP_CONTEXT_LIMIT_FIRST");
 
@@ -9059,7 +9056,7 @@ describe("acp: model-independent", () => {
         const secondNotices = second.messages.filter((message: any) =>
           message.method === "session/update" &&
           message.params?.update?.sessionUpdate === "agent_message_chunk" &&
-          message.params.update.content?.text?.includes("project instruction file")
+          message.params.update.content?.text?.includes("Project instructions in \"")
         );
         expect(secondNotices).toHaveLength(0);
         expect(JSON.stringify(second)).toContain("ACP_CONTEXT_LIMIT_SECOND");
@@ -9131,9 +9128,10 @@ describe("acp: model-independent", () => {
             .filter((message: any) => message.method === "session/update")
             .map((message: any) => acpContentText(message.params?.update?.content))
             .join("\n");
-          expect(notices).toContain("action=omitted");
-          expect(notices).toContain("reason=unsafe target");
-          expect(notices).toContain(`source_bytes=${remoteUri.length}`);
+          expect(notices).toContain("fx left out the project instructions in \"");
+          // The notice shows the long source cut short, before its reason.
+          expect(notices).toContain("...\" (not a safe local path); ");
+          expect(notices).not.toContain("source_bytes=");
           expect(notices).not.toContain("REMOTE_URI_TAIL_SENTINEL");
           expect(client.stderr).toBe("");
         } finally {
@@ -9174,8 +9172,9 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("reason=oversized rule file");
-        expect(notices).toContain("reason=selection cap");
+        expect(notices).toContain(" (too large); ");
+        expect(notices).toContain(" (too many files apply); ");
+        expect(notices).not.toContain("reason=");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -9242,8 +9241,8 @@ describe("acp: model-independent", () => {
             .map((message: any) => acpContentText(message.params?.update?.content))
             .join("\n");
           expect(notices.length).toBeLessThan(64 * 1024);
-          expect(notices).toContain("96 additional records");
-          expect(notices).toMatch(/records_sha256=[0-9a-f]{24}/);
+          expect(notices).toContain("fx left out 96 more project instruction files (not a safe local path: 96)");
+          expect(notices).not.toContain("records_sha256=");
           expect(notices).not.toContain("https://example.test/resource/127");
           expect(client.stderr).toBe("");
         } finally {
@@ -9435,7 +9434,7 @@ describe("acp: model-independent", () => {
         const notices = updates.filter((update) => update.sessionUpdate === "notice");
         expect(notices.length).toBeGreaterThan(0);
         expect(notices[0].severity).toBe("info");
-        expect(notices[0].title).toStartWith("MCP description for");
+        expect(notices[0].title).toStartWith("The description of Fixture to echo was cut");
         const texts = updates.filter((update) => update.sessionUpdate === "agent_message_chunk").map((update) => update.content?.text ?? "");
         expect(texts.join("")).not.toContain("[context]");
         expect(client.stderr).toBe("");
@@ -10599,7 +10598,8 @@ describe("acp: model-independent", () => {
         const updates = prompt.messages.map((message) => message.params?.update).filter(Boolean);
         expect(updates.filter((update) => update.sessionUpdate === "notice")).toEqual([]);
         const texts = updates.filter((update) => update.sessionUpdate === "agent_message_chunk").map((update) => update.content?.text ?? "");
-        expect(texts.join("")).toContain("[context] MCP description for");
+        expect(texts.join("")).toContain("The description of Fixture to echo was cut");
+        expect(texts.join("")).not.toContain("[context]");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -19957,7 +19957,7 @@ describe("acp: model-independent", () => {
           expect(available).not.toContain("Omitted skills:");
           // The menu says once that it shortened to fit; the kept menu
           // doesn't say it again.
-          expect(JSON.stringify(result.messages).includes("toolbox menu shortened to fit skill_catalog_bytes")).toBe(index === 0);
+          expect(JSON.stringify(result.messages).includes("The list of skills and tools for the model was cut to fit")).toBe(index === 0);
           catalogs.push(available.replace(/skill:[0-9a-f]{16}:/g, "skill:turn:"));
         }
         expect(gateway.requests).toHaveLength(2);
@@ -20394,8 +20394,8 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("action=omitted");
-        expect(notices).toContain("reason=unsafe target");
+        expect(notices).toContain("fx left out the project instructions in \"");
+        expect(notices).toContain(" (not a safe local path); ");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -20554,7 +20554,7 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("reason=unreadable rule file");
+        expect(notices).toContain(" (fx can't read it); ");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

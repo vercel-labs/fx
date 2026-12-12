@@ -2,6 +2,7 @@
   "targets": [
     {"name": "snapshot_state", "module": "session_manager", "test": "a snapshot state decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 1000000},
+    {"name": "monitor_every", "module": "fx", "test": "a monitor every duration parses or is refused on fuzzed bytes", "iterations": 400000},
     {"name": "kept_sign_outs", "module": "fx", "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "dropped_logins", "module": "fx", "test": "a dropped logins file parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "gemini_interactions_stream", "module": "fx", "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly", "iterations": 400000},
@@ -21,6 +22,7 @@
     {"name": "dev_manifest", "module": "fx", "test": "a dev manifest parses into a safe target or is refused on fuzzed bytes", "iterations": 1500000},
     {"name": "stable_target", "module": "fx", "test": "a stable latest.txt parses into a safe target or is refused on fuzzed bytes", "iterations": 3000000},
     {"name": "checksum_hex", "module": "fx", "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes", "iterations": 3000000},
+    {"name": "gateway_endpoint_settings", "module": "fx", "test": "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes", "iterations": 1500000},
     {"name": "token_pass_memory", "module": "fx", "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes", "iterations": 1000000},
     {"name": "host_record_decode", "module": "fx", "test": "a host record file decodes or is refused on fuzzed bytes", "iterations": 1500000},
     {"name": "control_dir_command", "module": "fx", "test": "control dir command decoder parses or rejects fuzzed bytes", "iterations": 1000000},

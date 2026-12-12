@@ -512,6 +512,7 @@ const App = struct {
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slashRegistry();
+        if (!self.monitor_enabled) registry = registry.withoutMonitorInMenu();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
@@ -1441,23 +1442,30 @@ const App = struct {
         self.mcp.cancelReload();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
+        // The exit's last words are a fact of its start, so all they depend
+        // on is decided here, before the closer can see the exit
+        // (`tests/tla/tui_close/TuiClose.tla` LastWords). The resume request
+        // moves from a subagent's screen to its instance, and from an
+        // instance that saved nothing to one that saved a turn.
+        AgentsAppRuntime.liftResumeIntent(self);
+        // Counted now, so every end of the exit, a cut too, says how many
+        // prompts had not started (R3.8). No worker takes them from here on:
+        // only the event loop, which the exit ended, sends a waiting prompt.
+        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+            AgentsAppRuntime.discardChildSubmissions(self);
+        var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
         // and the turn this exit did not finish stays open for the next
         // launch (`closer.beginExit`, `tests/tla/tui_close/TuiClose.tla`
         // KeyExit, ExitWithinBudget, SessionResumable). Nothing below joins a
         // thread that can wait past it, and nothing is freed: the process
-        // ends next.
-        app_lifecycle.beginExit();
-        // A cut from here on, also one while the terminal is given back,
-        // ends with this line.
-        keepCutResumeLine(main_agent);
-        // Counted now, so every end of the exit, a cut too, says how many
-        // prompts had not started (R3.8). No worker takes them from here on:
-        // only the event loop, which the exit ended, sends a waiting prompt.
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
-            AgentsAppRuntime.discardChildSubmissions(self);
-        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
+        // ends next. A cut from here on, also one while the terminal is given
+        // back, ends with these words.
+        app_lifecycle.beginExit(.{
+            .unsent_prompts = unsent_prompts,
+            .resume_line = self.exitResumeLine(&resume_line_buffer),
+        });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1519,8 +1527,6 @@ const App = struct {
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
         self.model_cache.dropHeldModelQuery("shutdown");
-        // Quitting from a subagent's screen resumes its instance.
-        AgentsAppRuntime.liftResumeIntent(self);
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
@@ -1757,13 +1763,15 @@ const App = struct {
         );
     }
 
-    /// Keeps the resume line a cut of the exit writes: main's saved
-    /// session's, as its own close would name, in fx's own theme, as the exit
-    /// prints it once it released a named one (`releaseAppliedThemes`).
-    fn keepCutResumeLine(agent: *agents.Agent) void {
-        var buffer: [512]u8 = undefined;
-        const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return;
-        app_lifecycle.keepExitResumeLine(ui_render.formatOwnResumeHandoff(&buffer, id) catch return);
+    /// The resume line a cut of the exit writes, formatted into `buffer`:
+    /// the saved session of the instance that holds the resume request, as
+    /// its own close would name it, in fx's own theme, as the exit prints it
+    /// once it released a named one (`releaseAppliedThemes`). Null when that
+    /// close would name none.
+    fn exitResumeLine(self: *App, buffer: []u8) ?[]const u8 {
+        const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
+        const id = SessionAppRuntime.exitResumeSessionId(holder) orelse return null;
+        return ui_render.formatOwnResumeHandoff(buffer, id) catch null;
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit
@@ -7946,6 +7954,7 @@ test {
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/upgrade/upgrade_runtime.zig");
     _ = @import("core/shared/types.zig");
+    _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
     _ = @import("core/input/composer_history.zig");
     _ = @import("core/input/kill_ring.zig");
     _ = @import("core/input/horizontal_navigation.zig");
@@ -17501,6 +17510,67 @@ test "wait card: the picker opened for the subagent's wait keeps the card out of
     try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
+}
+
+test "a card's model picker left without a choice gives the draft back and paints the footer with it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    try app.openModelPickerFor(&payer.agent);
+    // The person leaves the picker without a choice, as Esc does. The draft
+    // comes back on the next tick, after the key's own frame.
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
+    app.shell.render_requests = .{};
+
+    App.AgentsAppRuntime.settleModelChoiceTarget(&app);
+
+    try std.testing.expect(app.model_choice_target == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "a subagent that closes while a card's model picker serves it gives the draft back and paints the footer with it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const payer = try addTestChildAgent(&app, "payer");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    try app.openModelPickerFor(&payer.agent);
+
+    // Its parent's `close` leaves its id with the parent's host. Only the
+    // fields that path reads are set.
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, payer.id));
+    parent_host.closed_waiting.store(true, .release);
+    app.main_agent.session_persistence.subagent_host = &parent_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+    app.shell.render_requests = .{};
+
+    try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+
+    try std.testing.expect(app.model_choice_target == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
 test "wait card: the card comes back with its choices once the picker closes without a choice" {
