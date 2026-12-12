@@ -169,6 +169,35 @@ pub fn teardownCanceledSince(count: u32, limit_ms: i64) bool {
     }
 }
 
+/// Test only: how many cancels a `submit` caught while it waited for the owner to end a request.
+var submit_cancels: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteSubmitCancel() void {
+    _ = submit_cancels.fetchAdd(1, .acq_rel);
+    io_mod.getIo().futexWake(u32, &submit_cancels.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many cancels a `submit` caught while it waited for the owner, for `submitCanceledSince`.
+pub fn submitCancels() u32 {
+    if (!builtin.is_test) @compileError("submitCancels is for tests");
+    return submit_cancels.load(.acquire);
+}
+
+/// Test only: waits until a `submit` caught a cancel while it waited for the owner after `submitCancels` was
+/// `count`, at most `limit_ms`; whether one did.
+pub fn submitCanceledSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("submitCanceledSince is for tests");
+    const deadline = io_mod.milliTimestamp() + limit_ms;
+    while (true) {
+        const now = submit_cancels.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        io_mod.getIo().futexWaitTimeout(u32, &submit_cancels.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
+}
+
 pub const State = enum {
     idle,
     connecting,
@@ -1467,8 +1496,17 @@ pub const Runtime = struct {
         var cancel_tried = false;
         var cancel_sent = false;
         var hung_up = false;
+        // Only the owner ends the request, so a cancel of the caller's task does not end this wait; it stays
+        // requested for the caller once the request ended. A timeout only goes back to the check.
+        var canceled = false;
         while (!req.done.isSet()) {
-            req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+            req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
             if (req.asker) |asker| {
                 r.askWaiting(req, if (hung_up) null else asker) catch {
                     hung_up = true;
@@ -1485,6 +1523,7 @@ pub const Runtime = struct {
                 };
             }
         }
+        if (canceled) io.recancel();
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
         // A note that came with the end is shown too, and freed.
         if (req.progress) |sink| r.reportProgress(req, sink);
@@ -8340,4 +8379,46 @@ test "reload releases old pin and runs store cleanup detached without waiting on
         try testing.io.sleep(.fromMilliseconds(50), .awake);
     }
     try testing.expect(cleaned);
+}
+
+test "a cancel of a task that waits on the owner for its request stays requested once the request ends" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const Caller = struct {
+        /// Whether the task's cancel is still requested once its call ended.
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) bool {
+            var a: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer a.deinit();
+            // The fake server never answers a call that mentions "slow": only the call's own cancel ends it.
+            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", flag, null) catch {};
+            testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    const Ender = struct {
+        /// Ends the call once the caller's wait caught the task's cancel, or after a limit so the test ends; whether
+        /// it caught one.
+        fn run(flag: *std.atomic.Value(bool), cancels: u32) bool {
+            const caught = submitCanceledSince(cancels, 10_000);
+            flag.store(true, .release);
+            return caught;
+        }
+    };
+    const cancels = submitCancels();
+    var calling = try testing.io.concurrent(Caller.run, .{ &r, &cancel });
+    var ending = testing.io.concurrent(Ender.run, .{ &cancel, cancels }) catch |err| {
+        cancel.store(true, .release);
+        _ = calling.cancel(testing.io);
+        return err;
+    };
+    const still_requested = calling.cancel(testing.io);
+    try testing.expect(ending.await(testing.io));
+    try testing.expect(still_requested);
 }

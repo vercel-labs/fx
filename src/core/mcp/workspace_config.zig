@@ -11,7 +11,9 @@ const max_config_bytes: usize = 1024 * 1024;
 /// can't block the read. Null when there is none. When it exists but fx
 /// won't read it, `error.ConfigNotRegularFile` for a file of another kind or a
 /// link, `error.ConfigTooLarge` for more than 1 MiB, and
-/// `error.UnreadableConfig` for any other error. Caller owns the bytes.
+/// `error.UnreadableConfig` for any other error but `error.Canceled`, which a
+/// cancel of the caller's task passes up so that its load ends. Caller owns the
+/// bytes.
 pub fn readFile(alloc: std.mem.Allocator, workspace_root: []const u8) !?[]u8 {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), workspace_root, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
@@ -21,6 +23,7 @@ pub fn readFile(alloc: std.mem.Allocator, workspace_root: []const u8) !?[]u8 {
     var file = io_mod.openExistingRegularFile(dir, ".mcp.json", .read_only) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.DurablePathUnsafe, error.IsDir => return error.ConfigNotRegularFile,
+        error.Canceled => return error.Canceled,
         else => return error.UnreadableConfig,
     };
     defer file.close(io_mod.getIo());
@@ -28,10 +31,14 @@ pub fn readFile(alloc: std.mem.Allocator, workspace_root: []const u8) !?[]u8 {
     if (stat.size > max_config_bytes) return error.ConfigTooLarge;
     // `readFileToEnd` refuses a file of `max_bytes` or more, so one byte more
     // lets a file of exactly 1 MiB through.
-    return io_mod.readFileToEnd(alloc, &file, max_config_bytes + 1) catch |err| switch (err) {
+    var reader_err: ?anyerror = null;
+    return io_mod.readFileToEndWithReaderErr(alloc, &file, max_config_bytes + 1, &reader_err) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return error.ConfigTooLarge,
-        else => return error.UnreadableConfig,
+        else => {
+            if (reader_err) |read_err| if (read_err == error.Canceled) return error.Canceled;
+            return error.UnreadableConfig;
+        },
     };
 }
 

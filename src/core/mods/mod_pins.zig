@@ -291,16 +291,25 @@ pub const ModPins = struct {
             var mod_dir = std.Io.Dir.openDirAbsolute(self.io, p.path, .{
                 .iterate = false,
                 .follow_symlinks = false,
-            }) catch continue;
+            }) catch |err| {
+                store.keepCancel(self.io, err);
+                continue;
+            };
             defer mod_dir.close(self.io);
 
-            const stat = mod_dir.statFile(self.io, sub, .{ .follow_symlinks = false }) catch continue;
+            const stat = mod_dir.statFile(self.io, sub, .{ .follow_symlinks = false }) catch |err| {
+                store.keepCancel(self.io, err);
+                continue;
+            };
             if (stat.kind != .directory) continue;
 
             var sub_dir = mod_dir.openDir(self.io, sub, .{
                 .iterate = false,
                 .follow_symlinks = false,
-            }) catch continue;
+            }) catch |err| {
+                store.keepCancel(self.io, err);
+                continue;
+            };
             sub_dir.close(self.io);
 
             const mod_name = try alloc.dupe(u8, p.name);
@@ -340,7 +349,10 @@ pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
         .follow_symlinks = true,
     }) catch |err| switch (err) {
         error.FileNotFound => return emptyOrMissingStamp(0),
-        else => return errorStamp(@errorName(err)),
+        else => {
+            store.keepCancel(io, err);
+            return errorStamp(@errorName(err));
+        },
     };
     defer dir.close(io);
 
@@ -352,7 +364,10 @@ pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
 
     var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var it = dir.iterate();
-    while (it.next(io) catch return errorStamp("IterateFailed")) |entry| {
+    while (it.next(io) catch |err| {
+        store.keepCancel(io, err);
+        return errorStamp("IterateFailed");
+    }) |entry| {
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
 
         var h = std.hash.Wyhash.init(0);
@@ -366,6 +381,7 @@ pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
                 const clamped = @min(target_len, link_buf.len);
                 h.update(link_buf[0..clamped]);
             } else |err| {
+                store.keepCancel(io, err);
                 h.update(&.{1});
                 h.update(@errorName(err));
             }
@@ -1116,4 +1132,56 @@ test "a cancel during the sweep of uninstalled mods ends the sweep and stays req
     const still_requested = sweeping.cancel(io);
     cancelled = true;
     try std.testing.expect(still_requested);
+}
+
+test "a mods folder's stamp and a pin set's roots keep a cancel that reaches them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "mods");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, "mods", alloc);
+    defer alloc.free(root);
+    const src = try writeTestMod(alloc, &tmp, "src_a", "alpha", "1.0.0", &.{"skills"});
+    defer alloc.free(src);
+    var lock_state: TestLockState = .{};
+    const s = testStore(root, &lock_state);
+    try std.testing.expectEqual(store.Outcome.ok, try store.add(alloc, s, "alpha", src, null));
+
+    const stamps = [_]store.testing_cancel.Plan{
+        .{ .cancel = .open_dir, .cancel_path = root },
+        .{ .cancel = .dir_read },
+        .{ .cancel = .read_link, .cancel_path = "alpha" },
+    };
+    for (stamps) |stamp| for ([_]@TypeOf(stamp.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("stamp, at: {t}, answer: {t}\n", .{ stamp.cancel, answer });
+        var plan = stamp;
+        plan.answer = answer;
+        _ = computeStamp(store.testing_cancel.io(&plan), root);
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
+
+    var set = try ModPins.load(alloc, root, .{
+        .store_ops = s.ops,
+        .pin_ops = .{ .io = std.testing.io, .lock_deadline_ms = 20 },
+    });
+    defer set.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), set.pins.len);
+    const lookups = [_]store.testing_cancel.Plan{
+        .{ .cancel = .open_dir, .cancel_path = set.pins[0].path },
+        .{ .cancel = .stat_file, .cancel_path = "skills" },
+        .{ .cancel = .open_dir, .cancel_path = "skills" },
+    };
+    for (lookups) |lookup| for ([_]@TypeOf(lookup.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("roots, at: {t} {s}, answer: {t}\n", .{ lookup.cancel, lookup.cancel_path, answer });
+        var plan = lookup;
+        plan.answer = answer;
+        const real_io = set.io;
+        set.io = store.testing_cancel.io(&plan);
+        defer set.io = real_io;
+        var found = try set.roots(alloc, .skills);
+        found.deinit(alloc);
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 }
