@@ -370,8 +370,12 @@ class DetectMacosNeedTests(unittest.TestCase):
         for path in (
             "scripts/detect-macos-need.sh",
             "scripts/zig_platform_code.py",
+            "scripts/child_process.py",
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
+            "scripts/unit_test_shards.py",
+            "scripts/zig_imports.py",
+            "scripts/zig_text.py",
             "tests/e2e/ci-run-files.sh",
             "tests/e2e/ci-retry-filter.ts",
             "tests/e2e/ci-shards.ts",
