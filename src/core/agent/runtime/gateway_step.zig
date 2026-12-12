@@ -5,13 +5,14 @@ const image_route = @import("../../images/image_route.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
-const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 const runtime_telemetry = @import("telemetry.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const secret = @import("../../auth/secret.zig");
+const chat_completions_protocol = @import("../../../gateway/chat_completions_protocol.zig");
 
 const Allocator = std.mem.Allocator;
 const TraceContext = debug_trace.TraceContext;
@@ -509,16 +510,16 @@ test "the trace names the provider of a finished and a failed call" {
 /// The provider's words for `/trace`, clipped the way fx shows them, with
 /// the credential this call sent masked. Not every provider masks its error
 /// body, a provider can quote the request's key back, and trace output gets
-/// pasted into chats, so this masks it for every provider: in the body, and
-/// again after decoding, which can undo a JSON escape. The caller owns the
+/// pasted into chats, so this masks it for every provider, in the whole
+/// body, with its JSON escapes decoded, before the clip. The caller owns the
 /// result.
 fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const u8, credential: ?[]const u8) ![]u8 {
-    const masked = try alloc.dupe(u8, detail);
-    defer alloc.free(masked);
-    if (credential) |secret| text_utils.maskLiteral(masked, secret);
-    const message = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
-    if (credential) |secret| text_utils.maskLiteral(message, secret);
-    return message;
+    var key_slot: [1][]const u8 = undefined;
+    const secrets = chat_completions_protocol.secretList(&key_slot, credential);
+    if (secrets.len == 0) return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, detail);
+    const masked = try chat_completions_protocol.redact_error_detail(alloc, detail, secrets);
+    defer secret.zeroAndFree(alloc, masked);
+    return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
 }
 
 test "the trace's error message masks the key before clipping and after decoding" {
@@ -537,6 +538,32 @@ test "the trace's error message masks the key before clipping and after decoding
     defer alloc.free(clipped);
     try std.testing.expect(clipped.len < long.len);
     try std.testing.expect(std.mem.find(u8, clipped, "fixture") == null);
+}
+
+test "the trace's error message masks a JSON-escaped key before the clip of the decoded message splits it" {
+    const alloc = std.testing.allocator;
+    const key = "fixture-secret-key";
+    const escaped_key = "fixture\\u002dsecret\\u002dkey";
+    // The clip keeps 600 bytes of the decoded message, so some of these
+    // starts split the key, and the clip keeps only its first bytes.
+    for (560..600) |start| {
+        errdefer std.debug.print("failed case: key at byte {d} of the message\n", .{start});
+        const filler = try alloc.alloc(u8, start);
+        defer alloc.free(filler);
+        @memset(filler, 'x');
+        const body = try alloc.print("{{\"error\":{{\"message\":\"{s}{s} refused\"}}}}", .{ filler, escaped_key });
+        defer alloc.free(body);
+        const message = try traceErrorMessage(alloc, .unauthorized, body, key);
+        defer alloc.free(message);
+        for (0..key.len - 3) |piece| try std.testing.expect(std.mem.find(u8, message, key[piece..][0..4]) == null);
+    }
+}
+
+test "the trace's error message wipes the decoded key it masks" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "fixture-secret-key" };
+    const message = try traceErrorMessage(scan.allocator(), .unauthorized, "{\"error\":{\"message\":\"key fixture\\u002dsecret\\u002dkey refused\"}}", "fixture-secret-key");
+    scan.allocator().free(message);
+    try scan.expectWiped();
 }
 
 fn failureMetricCode(kind: agent_stream_provider.FailureKind) u16 {

@@ -4846,19 +4846,19 @@ fn deinitGatewayCompletion(alloc: std.mem.Allocator, completion: *types.ModelCom
 const FailureDetail = struct {
     /// Owned, at most `provider_failure_detail_max_bytes`.
     text: ?[]u8 = null,
-    /// The key the request sent. The detail masks it before the cut, so a
-    /// cut that splits it shows none of its bytes (RULES.md R4.8).
+    /// The key the request sent. The detail masks it before the trim and the
+    /// cut, so a cut that splits it shows none of its bytes (RULES.md R4.8).
     key: ?[]const u8 = null,
 };
 
 fn replaceProviderFailureDetail(alloc: std.mem.Allocator, current: *FailureDetail, text: []const u8) !void {
-    const trimmed = std.mem.trim(u8, text, " \r\n\t");
-    if (trimmed.len == 0) return;
     var key_slot: [1][]const u8 = undefined;
     const keys = chat_completions_protocol.secretList(&key_slot, current.key);
-    const masked = try chat_completions_protocol.maskedForCut(alloc, trimmed, keys, provider_failure_detail_max_bytes);
+    const masked = try chat_completions_protocol.maskedForCut(alloc, text, keys);
     defer secret.zeroAndFree(alloc, masked);
-    const owned = try alloc.dupe(u8, masked[0..@min(masked.len, provider_failure_detail_max_bytes)]);
+    const trimmed = std.mem.trim(u8, masked, " \r\n\t");
+    if (trimmed.len == 0) return;
+    const owned = try alloc.dupe(u8, trimmed[0..@min(trimmed.len, provider_failure_detail_max_bytes)]);
     if (current.text) |old| alloc.free(old);
     current.text = owned;
 }
@@ -6585,7 +6585,7 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, null, &cancelled, null, null, null, null, .{}, null);
+    var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, null, &cancelled, null, null, null, null, .{}, stream_fuzz.held_key);
     defer deinitGatewayCompletion(std.testing.allocator, &completion);
 
     try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
@@ -6672,6 +6672,65 @@ fn fuzzGatewayEventClass(_: void, smith: *std.testing.Smith) !void {
 test "a Gateway event that is not JSON is resent, a too-deep or duplicate-key one ends the turn, however its bytes arrive" {
     try std.testing.fuzz({}, fuzzGatewayEventClass, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").gateway_event_class.*),
+    });
+}
+
+fn fuzzGatewayErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try stream_fuzz.heldKeyText(arena, smith, 2 * provider_failure_detail_max_bytes);
+    const shapes = [_][]const u8{
+        "data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":{f}}}}}\n\n",
+        "data: {{\"type\":\"error\",\"error\":{f}}}\n\n",
+        "data: {{\"type\":\"error\",\"error\":{{\"message\":{f}}}}}\n\n",
+    };
+    const wire = switch (smith.index(shapes.len)) {
+        inline 0...shapes.len - 1 => |shape| try arena.print(shapes[shape], .{std.json.fmt(text, .{})}),
+        else => unreachable,
+    };
+    const read_buffer = try stream_fuzz.readBuffer(arena, smith);
+    var fixed = std.Io.Reader.fixed(try std.mem.concat(arena, u8, &.{ wire, test_error_finish }));
+    var source = fixed.limited(.unlimited, read_buffer);
+    var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
+    var cancelled = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, null, &cancelled, null, null, null, null, .{}, stream_fuzz.held_key);
+    defer deinitGatewayCompletion(std.testing.allocator, &completion);
+    try stream_fuzz.expectNoPieceOf(completion.provider_failure_detail orelse "", stream_fuzz.held_key);
+}
+
+test "a Gateway error detail masks a key that starts or ends with a space before it trims the detail" {
+    // A trim before the mask would take the key's edge space and leave the
+    // rest of the key, which no mask then finds whole.
+    const cases = [_]struct { key: []const u8, wire: []const u8 }{
+        // A message ends the detail, so its trailing space is the detail's last byte.
+        .{ .key = "QZJX0VWKY7 ", .wire = "data: {\"type\":\"error\",\"error\":\"refused QZJX0VWKY7 \"}\n\n" },
+        // A code alone is the whole detail, so its leading space is the detail's first byte.
+        .{ .key = " QZJX0VWKY7", .wire = "data: {\"type\":\"error\",\"error\":{\"code\":\" QZJX0VWKY7\"}}\n\n" },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.wire});
+        var fixed = std.Io.Reader.fixed(case.wire ++ test_error_finish);
+        var deltas: stream_fuzz.Deltas = .{ .alloc = std.testing.allocator };
+        var cancelled = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStreamTraced(std.testing.allocator, &fixed, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, null, &cancelled, null, null, null, null, .{}, case.key);
+        defer deinitGatewayCompletion(std.testing.allocator, &completion);
+        const detail = completion.provider_failure_detail orelse return error.TestExpectedDetail;
+        try stream_fuzz.expectNoPieceOf(detail, "QZJX0VWKY7");
+    }
+}
+
+test "a Gateway error event shows no piece of the held key, wherever the key falls and however the stream is read" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        // The key across the detail's cut, after the code.
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 25 }, .{ .int = 0 }, .{ .int = 7 } }),
+        // Spaces before the key, which the detail trims.
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([40]u8, @splat(0xc0)) }, .{ .int = 2 }, .{ .int = 40 }, .{ .int = 40 }, .{ .int = 1 }, .{ .int = 1 } }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzGatewayErrorShowsNoKeyPiece, &seeds);
+    try std.testing.fuzz({}, fuzzGatewayErrorShowsNoKeyPiece, .{
+        .corpus = &(.{""} ++ seeds ++ @import("fuzz_corpus").gateway_error_key.*),
     });
 }
 

@@ -1200,7 +1200,7 @@ fn fetchCreditsWithFetch(
     if (result.status != .ok) {
         // The refusal can quote the key the request sent. Only the masked copy
         // is parsed and formatted; `result.deinit` wipes the raw body.
-        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, key) catch {
+        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{key}) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         } else null;
         defer if (masked) |detail| alloc.free(detail);

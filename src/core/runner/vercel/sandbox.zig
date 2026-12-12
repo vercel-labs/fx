@@ -726,7 +726,7 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
 
 pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Response) Error {
     // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (R4.8).
-    const masked = try chat_completions_protocol.redact_error_detail(ctx.alloc, response.body, transport.bearerToken(ctx.base, ctx.token));
+    const masked = try chat_completions_protocol.redact_error_detail(ctx.alloc, response.body, &.{transport.bearerToken(ctx.base, ctx.token)});
     const message = try errorMessage(ctx.alloc, masked);
     const names_vcpus = response.status == 400 and
         (std.mem.find(u8, response.body, "vcpus") != null or std.mem.find(u8, response.body, "resources") != null);

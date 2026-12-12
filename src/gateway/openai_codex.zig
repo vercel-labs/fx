@@ -1350,7 +1350,7 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, .{}, null, .{}, &.{});
+    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, .{}, null, .{}, &.{stream_fuzz.held_key});
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
         types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));
@@ -1365,6 +1365,71 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
 test "Responses streams give the same result however they are cut into events and reads" {
     try std.testing.fuzz({}, fuzzResponsesChunkedStream, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").responses_stream.*),
+    });
+}
+
+/// The completion of a Responses stream read from `reader` by a request that
+/// sent `secrets`. Free it with `freeCodexFailedCompletion`.
+fn consumeCodexTestSseSending(reader: *std.Io.Reader, secrets: []const []const u8) !types.ModelCompletion {
+    var cancelled = std.atomic.Value(bool).init(false);
+    var callback_context: u8 = 0;
+    const ignore = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    }.chunk;
+    return consumeSse(std.testing.allocator, reader, &callback_context, ignore, null, null, null, null, &cancelled, null, .{}, null, .{}, secrets);
+}
+
+fn freeCodexFailedCompletion(completion: types.ModelCompletion) void {
+    if (completion.provider_failure_detail) |value| std.testing.allocator.free(@constCast(value));
+    freeOpenAICodexTestCompletion(completion);
+}
+
+test "a Responses error masks a held secret whole when another sits inside it or overlaps it, whichever comes first" {
+    const quoted = "tenantA-inner-key-suffix";
+    const wire = "data: {\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused " ++ quoted ++ "\"}\n\n";
+    const stars: [quoted.len]u8 = @splat('*');
+    const orders = [_][]const []const u8{
+        &.{ "inner-key", quoted },
+        &.{ quoted, "inner-key" },
+        &.{ "tenantA-inner", "inner-key-suffix" },
+    };
+    for (orders) |secrets| {
+        errdefer std.debug.print("failed case: {s} then {s}\n", .{ secrets[0], secrets[1] });
+        var reader: std.Io.Reader = .fixed(wire);
+        const completion = try consumeCodexTestSseSending(&reader, secrets);
+        defer freeCodexFailedCompletion(completion);
+        try std.testing.expectEqualStrings("invalid_api_key: refused " ++ &stars, completion.provider_failure_detail.?);
+    }
+}
+
+fn fuzzResponsesErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const code = try stream_fuzz.heldKeyText(arena, smith, 64);
+    const message = try stream_fuzz.heldKeyText(arena, smith, 2 * types.ModelFailureDiagnostic.max_bytes);
+    // A custom connection also sends a header value, which can sit inside the key.
+    const secrets: []const []const u8 = if (smith.boolWeighted(1, 1)) &.{ stream_fuzz.inner_key, stream_fuzz.held_key } else &.{stream_fuzz.held_key};
+    const wire = try arena.print("data: {{\"type\":\"error\",\"code\":{f},\"message\":{f}}}\n\n", .{ std.json.fmt(code, .{}), std.json.fmt(message, .{}) });
+    const read_buffer = try stream_fuzz.readBuffer(arena, smith);
+    var fixed = std.Io.Reader.fixed(wire);
+    var source = fixed.limited(.unlimited, read_buffer);
+    const completion = try consumeCodexTestSseSending(&source.interface, secrets);
+    defer freeCodexFailedCompletion(completion);
+    try stream_fuzz.expectNoPieceOf(completion.provider_failure_detail orelse "", stream_fuzz.held_key);
+}
+
+test "a Responses error event shows no piece of a held secret, wherever it falls and whatever secret sits inside it" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        // The key across the message's cut, with the header value inside it masked first.
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, .{ .int = 0 }, .{ .bytes = &@as([300]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = 240 }, .{ .int = 1 }, .{ .int = 64 } }),
+        // The key in the code and early in the message, read a byte at a time.
+        fuzz_seed.encode(&.{ .{ .bytes = "bad" }, .{ .int = 1 }, .{ .int = 3 }, .{ .bytes = &@as([20]u8, @splat(0xc0)) }, .{ .int = 1 }, .{ .int = 10 }, .{ .int = 0 }, .{ .int = 1 } }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzResponsesErrorShowsNoKeyPiece, &seeds);
+    try std.testing.fuzz({}, fuzzResponsesErrorShowsNoKeyPiece, .{
+        .corpus = &(.{""} ++ seeds ++ @import("fuzz_corpus").responses_error_key.*),
     });
 }
 

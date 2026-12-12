@@ -1863,6 +1863,59 @@ describe("automatic permission review on a custom connection", () => {
       f.close();
     }
   }, 45000);
+
+  // The trace's error message is the provider's words with the held key masked
+  // over the whole body before it is decoded and cut (RULES.md R4.8). The key's
+  // first byte is a JSON escape, so only the decoded message spells it: once
+  // across the 200 bytes a trace keeps of the message, once across the 600 the
+  // message is clipped to.
+  test.skipIf(!tmuxAvailable())("the trace shows no piece of a JSON-escaped key that a refusal quotes across its cuts", async () => {
+    // No four bytes in a row of it are words a trace writes.
+    const key = "QZJX0VWKY7HQ8PMB3RTFLNC5";
+    const escaped = `\\u00${key.charCodeAt(0).toString(16)}${key.slice(1)}`;
+    const pieces = Array.from({ length: key.length - 3 }, (_, at) => key.slice(at, at + 4));
+    for (const start of [190, 590]) {
+      const f = fixture(() => new Response(`{"error":{"message":"${"x".repeat(start)}${escaped} refused"}}`, { status: 401, headers: { "content-type": "application/json" } }));
+      const traceDir = join(f.home, "traces");
+      mkdirSync(traceDir);
+      const stderrPath = join(f.home, "trace-key-stderr.log");
+      writeFileSync(stderrPath, "");
+      const traceLog = join(f.home, "trace.log");
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: f.workspace,
+          env: { ...f.env, FX_PROVIDER: "remote", FX_TEST_PROVIDER_TOKEN: key, TMPDIR: traceDir, FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "gateway,agent" },
+          stderrPath,
+          width: 120,
+          height: 40,
+        });
+        await tui.waitForComposer(30000);
+        await tui.sendText("Trigger the refusal");
+        expect(await waitForCondition(() => f.requests.some(request => request.path === "/v1/chat/completions"), 30000)).toBe(true);
+        await tui.waitForText("401", 30000);
+        await tui.waitForComposer(30000);
+        await tui.sendText("/trace");
+        const report = await waitForNewTraceReport(traceDir);
+        const refused = report.all("network_call").filter(call => call.status === 401) as Array<{ gateway_error?: string }>;
+        expect(refused.length).toBeGreaterThan(0);
+        for (const call of refused) expect(call.gateway_error ?? "").toContain("HTTP 401");
+        expect(f.requests.at(-1)!.authorization).toBe(`Bearer ${key}`);
+        const traceText = existsSync(traceLog) ? readFileSync(traceLog, "utf8") : "";
+        for (const piece of pieces) {
+          expect(report.text).not.toContain(piece);
+          expect(traceText).not.toContain(piece);
+          expect(readFileSync(stderrPath, "utf8")).not.toContain(piece);
+        }
+        await tui.sendText("/quit");
+        expect(await tui.waitForSessionEnd()).toBe(true);
+      } finally {
+        await tui?.kill();
+        f.close();
+      }
+    }
+  }, 90000);
 });
 
 // What a person reads when a custom connection's settings are wrong: the file,
