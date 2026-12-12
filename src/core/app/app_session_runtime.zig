@@ -3598,15 +3598,17 @@ pub fn Runtime(comptime App: type) type {
                 stop,
             );
             defer checkpoint.deinit(app.alloc);
+            const stopped_base = try session_codec.continuationBase(app.alloc, &entry.execution);
             // An answer that waited in the control dir answers the question the stop left open.
             const resumed_answer = if (comptime @hasDecl(App, "takeResumedAskAnswer")) app.takeResumedAskAnswer(agent, &checkpoint.execution) else null;
             const v2 = agent.session_persistence.v2;
             // The log's stopped turn answers that call as one that may have
             // partly run (D28), and a continuation that extends it would keep
             // that answer. An empty base writes the turn in full instead, the
-            // copy format, which replaces the stopped turn on replay.
+            // copy format, which replaces the stopped turn on replay. So does
+            // one whose open question the turn asks again (D116).
             const no_base: types.ExecutionMemory = .{};
-            const base = if (resumed_answer != null) &no_base else &entry.execution;
+            const base = if (resumed_answer != null) &no_base else stopped_base;
             if (v2) |v2_session| v2_session.setContinuesYielded(base, resumed.crashes);
             app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
                 if (v2) |v2_session| v2_session.setContinuesYielded(null, 0);

@@ -53,6 +53,8 @@ const secret = @import("../auth/secret.zig");
 const types = @import("../shared/types.zig");
 const permissions = @import("../permissions/permissions.zig");
 const continuation = @import("../continuation/continuation.zig");
+const session_codec = @import("../session/session_codec.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
@@ -722,24 +724,24 @@ fn answersResumedCall(cmd: Command, open_call_id: []const u8) bool {
     return std.mem.eql(u8, want, open_call_id);
 }
 
-/// The `ask_user_question` call a stopped turn left open. Replay answers
-/// such a call as one that may have partly run, as the last step of the turn.
+/// The `ask_user_question` call a stopped turn left open
+/// (`session_codec.isStoppedQuestion`), with the question's own arguments,
+/// also when `toolbox` ran it.
 const OpenAskCall = struct {
     result: *types.PersistedToolResult,
     arguments_json: []const u8,
 };
 
-fn openAskCall(execution: *types.ExecutionMemory) ?OpenAskCall {
+/// Allocates in `scratch`, which owns the returned arguments of a call that
+/// `toolbox` ran.
+fn openAskCall(scratch: Allocator, execution: *types.ExecutionMemory) Allocator.Error!?OpenAskCall {
     if (execution.tool_steps.len == 0) return null;
     const step = &execution.tool_steps[execution.tool_steps.len - 1];
     for (step.tool_results) |*result| {
-        if (!std.mem.eql(u8, result.tool_name, "ask_user_question")) continue;
-        if (result.status != .failure) continue;
-        if (!std.mem.eql(u8, result.output, continuation.unfinished_call_output)) continue;
         for (step.tool_calls) |call| {
-            if (std.mem.eql(u8, call.id, result.tool_call_id)) {
-                return .{ .result = result, .arguments_json = call.arguments_json };
-            }
+            if (!try session_codec.isStoppedQuestion(scratch, call, result.*)) continue;
+            const carried = try toolbox.carriedCall(scratch, call.name, call.arguments_json);
+            return .{ .result = result, .arguments_json = if (carried) |run| run.arguments_json else call.arguments_json };
         }
     }
     return null;
@@ -1391,14 +1393,14 @@ pub fn Runtime(comptime App: type) type {
         /// control dir is off, no call is open, or no signed answer waits for it.
         pub fn takeResumedAnswer(app: *App, agent: *AppAgent, execution: *types.ExecutionMemory) ?ResumedAnswer {
             if (!app.control.enabled() or agent != &app.main_agent) return null;
-            const open = openAskCall(execution) orelse return null;
+            var arena_state = std.heap.ArenaAllocator.init(app.alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const open = (openAskCall(arena, execution) catch return null) orelse return null;
             const session_id = SessionRt.activeSessionId(agent) orelse return null;
             if (!ensureSessionReady(app, session_id)) return null;
             const dirs = app.control.dirs orelse return null;
 
-            var arena_state = std.heap.ArenaAllocator.init(app.alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
             for (inboxNames(arena, dirs.inbox)) |name| {
                 // A refused file is the poll's to ack and keep.
                 const cmd = switch (verifyInboxFile(app, arena, dirs.inbox, name) orelse continue) {
@@ -2023,16 +2025,24 @@ test "openAskCall finds only the ask_user_question call a stopped turn left open
     };
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     var execution: types.ExecutionMemory = .{ .tool_steps = &steps };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    const open = openAskCall(&execution).?;
+    const open = (try openAskCall(arena, &execution)).?;
     try std.testing.expectEqualStrings("call_ask", open.result.tool_call_id);
     try std.testing.expectEqualStrings(ask_args, open.arguments_json);
 
+    // A question `toolbox` ran is open with the question's own arguments.
+    calls[1] = .{ .id = "call_ask", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" };
+    results[1] = unfinishedResult("call_ask", "toolbox");
+    try std.testing.expectEqualStrings(ask_args, (try openAskCall(arena, &execution)).?.arguments_json);
+
     // An answered call is not open.
     results[1].status = .success;
-    try std.testing.expect(openAskCall(&execution) == null);
+    try std.testing.expect(try openAskCall(arena, &execution) == null);
     var empty: types.ExecutionMemory = .{};
-    try std.testing.expect(openAskCall(&empty) == null);
+    try std.testing.expect(try openAskCall(arena, &empty) == null);
 }
 
 test "a waiting answer gives the open call the result a live answer gives" {
