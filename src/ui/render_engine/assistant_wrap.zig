@@ -449,7 +449,14 @@ fn wrapAssistantTextWithBaseGutter(
                 };
                 try closeAssistantRowStyles(alloc, &out, row_sgr, row_hyperlink);
                 i += unit.byte_len;
-                if (!literal_command) i = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
+                if (!literal_command) {
+                    // The run goes in one step, so its bytes count as work.
+                    // A closed line's rest-of-line scan read them already,
+                    // but an open line makes none (R2.1).
+                    const run_end = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
+                    try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i, run_end));
+                    i = run_end;
+                }
                 // The next row opens the link before its first cell, which
                 // can be past a close or another link.
                 col = try openAssistantContinuationRow(
@@ -1174,14 +1181,22 @@ fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
 /// (vercel-labs/fx/115). The bytes a scan reads count as work (R2.1).
 const RestOfLineScans = struct {
     none_until: ?usize = null,
+    /// The end of the bytes that the scans read, which counted as work.
+    counted_until: usize = 0,
 
     fn find(self: *RestOfLineScans, text: []const u8, start: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !?usize {
         if (self.none_until) |until| if (start <= until) return null;
         const scan = scanRestOfLine(text, start);
         try build_checkpoint.consume(checkpoint, scan.end - start);
+        self.counted_until = @max(self.counted_until, scan.end);
         if (scan.zero_width_rest) return scan.end;
         self.none_until = scan.end;
         return null;
+    }
+
+    /// How many of the bytes from `start` to `end` no scan counted as work.
+    fn uncountedLen(self: RestOfLineScans, start: usize, end: usize) usize {
+        return end -| @max(start, self.counted_until);
     }
 };
 
@@ -3165,6 +3180,50 @@ test "a pending key stops the reply and tool wraps while they drop the marks aft
         } else |err| try std.testing.expectEqual(error.InputPending, err);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
+}
+
+// From #5705's deep review (FXC-4040): the plain wrap drops the spaces,
+// escapes, and marks after a space that does not fit in one step. On a
+// closed line the rest-of-line scan at that break counts those bytes
+// (vercel-labs/fx/115), but an open line makes no such scan, so a key
+// pressed while a streaming reply dropped a long run stopped nothing (R2.1).
+test "a pending key stops the reply wrap while it drops a long run of spaces and marks at a break" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        pending: bool,
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return self.pending;
+        }
+    };
+    // More bytes in the run than the checkpoint's work between two polls.
+    // At 4 columns `ab` fills the row, so the space after it wraps.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "ab ");
+    for (0..8192) |_| try text.appendSlice(alloc, " \u{301}");
+    try text.append(alloc, 'z');
+    for ([_]LastLine{ .closed, .open }) |last_line| {
+        errdefer std.debug.print("{t} line\n", .{last_line});
+        var probe = Probe{ .pending = true };
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+        if (wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text.items, 4, &checkpoint, last_line)) |wrapped| {
+            alloc.free(wrapped.bytes);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+    // The closed line counts the run's bytes once, in its scan's one step,
+    // which polls once; a second count of them would poll again.
+    var probe = Probe{ .pending = false };
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+    const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, 4, &checkpoint);
+    defer alloc.free(wrapped);
+    try std.testing.expectEqualStrings("  ab\n  z", wrapped);
+    try std.testing.expectEqual(@as(usize, 1), probe.polls);
 }
 
 // FXC-3864, left out by #5572: a tab after the zero-width characters that
