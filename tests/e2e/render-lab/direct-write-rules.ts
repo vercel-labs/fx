@@ -36,6 +36,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/shell_runtime.zig", "askLaunchCursor", /stdio_(?:acquisition|write)/, "terminal_probe", "launch cursor-position query before the shell has a writer"),
   rule("src/ui/shell_runtime.zig", "(?:requestThemeColorScheme|requestThemeResponseFence|requestThemeBackground)", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal theme query"),
   rule("src/ui/shell_runtime.zig", "requestClipboardImage", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal clipboard image request"),
+  rule("src/ui/shell_runtime.zig", "requestImageSupport", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal image support query"),
   rule("src/ui/shell_runtime.zig", "requestClipboardPasteRead", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal clipboard paste-event read request"),
   rule("src/ui/terminal/theme_detection.zig", "queryTerminalBackground", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal background query"),
   rule("src/ui/ask_presentation.zig", "init", /fixed_descriptor/, "terminal_probe", "ask stdout geometry probe"),
