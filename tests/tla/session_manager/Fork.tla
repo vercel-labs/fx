@@ -31,10 +31,9 @@ VARIABLES
     links,   \* [Ids -> SUBSET Blobs]: files present in {id}/blobs/
     base,    \* [Ids -> Seq(entry)]: prefix copied at fork time (<<>> for roots)
     lost,    \* [Ids -> SUBSET Blobs]: blob files the disk lost in that session
-    cut,     \* [Ids -> Nat]: the length of a fork's log when it was made (0 for roots)
     carried  \* [Ids -> RuleValues \cup {NoRules}]: its source's newest rules then
 
-vars == <<st, lg, links, base, lost, cut, carried>>
+vars == <<st, lg, links, base, lost, carried>>
 
 E(k, b) == [k |-> k, b |-> b]
 
@@ -54,7 +53,6 @@ TypeOK ==
     /\ st \in [Ids -> {"none", "live", "deleted"}]
     /\ links \in [Ids -> SUBSET Blobs]
     /\ lost \in [Ids -> SUBSET Blobs]
-    /\ cut \in [Ids -> Nat]
     /\ carried \in [Ids -> RuleValues \cup {NoRules}]
 
 Init ==
@@ -63,35 +61,34 @@ Init ==
     /\ links = [s \in Ids |-> {}]
     /\ base = [s \in Ids |-> <<>>]
     /\ lost = [s \in Ids |-> {}]
-    /\ cut = [s \in Ids |-> 0]
     /\ carried = [s \in Ids |-> NoRules]
 
 Create(s) ==
     /\ st[s] = "none"
     /\ st' = [st EXCEPT ![s] = "live"]
     /\ lg' = [lg EXCEPT ![s] = <<E("created", NoBlob)>>]
-    /\ UNCHANGED <<links, base, lost, cut, carried>>
+    /\ UNCHANGED <<links, base, lost, carried>>
 
 Start(s) ==
     /\ st[s] = "live"
     /\ Len(lg[s]) < MaxLen
     /\ ~IsOpen(lg[s])
     /\ lg' = [lg EXCEPT ![s] = Append(@, E("start", NoBlob))]
-    /\ UNCHANGED <<st, links, base, lost, cut, carried>>
+    /\ UNCHANGED <<st, links, base, lost, carried>>
 
 Commit(s) ==
     /\ st[s] = "live"
     /\ Len(lg[s]) < MaxLen
     /\ IsOpen(lg[s])
     /\ lg' = [lg EXCEPT ![s] = Append(@, E("commit", NoBlob))]
-    /\ UNCHANGED <<st, links, base, lost, cut, carried>>
+    /\ UNCHANGED <<st, links, base, lost, carried>>
 
 \* put_blob(): the file is installed before any line can reference it.
 PutBlob(s, b) ==
     /\ st[s] = "live"
     /\ b \notin links[s]
     /\ links' = [links EXCEPT ![s] = @ \cup {b}]
-    /\ UNCHANGED <<st, lg, base, lost, cut, carried>>
+    /\ UNCHANGED <<st, lg, base, lost, carried>>
 
 \* append(item{blob}): the manager checks the blob exists in this session.
 Item(s, b) ==
@@ -100,7 +97,7 @@ Item(s, b) ==
     /\ IsOpen(lg[s])
     /\ b \in links[s]
     /\ lg' = [lg EXCEPT ![s] = Append(@, E("item", b))]
-    /\ UNCHANGED <<st, links, base, lost, cut, carried>>
+    /\ UNCHANGED <<st, links, base, lost, carried>>
 
 \* `/permissions remember` or `revoke` saves the session's whole rule set
 \* as one setting, in a turn or between turns. A save changes the value.
@@ -110,7 +107,7 @@ SaveRules(s, r) ==
     /\ Cardinality({i \in 1..Len(lg[s]) : lg[s][i].k \in RuleValues}) < MaxSaves
     /\ r # Rules(lg[s])
     /\ lg' = [lg EXCEPT ![s] = Append(@, E(r, NoBlob))]
-    /\ UNCHANGED <<st, links, base, lost, cut, carried>>
+    /\ UNCHANGED <<st, links, base, lost, carried>>
 
 \* append(set{blobs}): a setting may list blobs, inside a turn or outside it,
 \* under the item's rule: the manager checks the blob exists in this
@@ -123,7 +120,7 @@ SetBlob(s, b) ==
     /\ Count(lg[s], "set") = 0
     /\ b \in links[s]
     /\ lg' = [lg EXCEPT ![s] = Append(@, E("set", b))]
-    /\ UNCHANGED <<st, links, base, lost, cut, carried>>
+    /\ UNCHANGED <<st, links, base, lost, carried>>
 
 \* open(.fork{src, at}): only at a turn boundary, and only over lines
 \* whose blobs the source still has (`.last_good` ends before the first
@@ -141,7 +138,6 @@ Fork(src, f, at) ==
            carry == IF newest = Rules(SubSeq(lg[src], 1, at)) THEN <<>> ELSE <<E(newest, NoBlob)>> IN
           /\ lg' = [lg EXCEPT ![f] = <<E("created", NoBlob)>> \o copied \o carry]
           /\ base' = [base EXCEPT ![f] = copied]
-          /\ cut' = [cut EXCEPT ![f] = 1 + Len(copied) + Len(carry)]
           /\ carried' = [carried EXCEPT ![f] = newest]
     /\ links' = [links EXCEPT ![f] = links[src]]
     /\ st' = [st EXCEPT ![f] = "live"]
@@ -154,7 +150,7 @@ Delete(s) ==
     /\ lg' = [lg EXCEPT ![s] = <<>>]
     /\ links' = [links EXCEPT ![s] = {}]
     /\ lost' = [lost EXCEPT ![s] = {}]
-    /\ UNCHANGED <<base, cut, carried>>
+    /\ UNCHANGED <<base, carried>>
 
 \* The disk loses one blob file of a live session (D39).
 Lose(s, b) ==
@@ -162,7 +158,7 @@ Lose(s, b) ==
     /\ b \in links[s]
     /\ links' = [links EXCEPT ![s] = @ \ {b}]
     /\ lost' = [lost EXCEPT ![s] = @ \cup {b}]
-    /\ UNCHANGED <<st, lg, base, cut, carried>>
+    /\ UNCHANGED <<st, lg, base, carried>>
 
 Next ==
     \E s \in Ids :
@@ -197,9 +193,15 @@ ForkAtBoundary == \A f \in Ids : ~IsOpen(base[f])
 \* Line 1 of every live log is `created`.
 FirstLine == \A s \in Ids : st[s] = "live" => lg[s][1].k = "created"
 
+\* The length of a fork's log when it was made: line 1, the copied
+\* prefix, and the carried rules line when the prefix's rules were not the
+\* newest. A root has no prefix and carries none, so its length is 1.
+ForkLen(f) == 1 + Len(base[f]) + IF carried[f] = Rules(base[f]) THEN 0 ELSE 1
+
 \* A fork starts with the rules its source had when it forked, whatever
 \* either session saves later (D116).
 ForkTakesNewestRules ==
-    \A f \in Ids : st[f] = "live" /\ cut[f] > 0 =>
-        Rules(SubSeq(lg[f], 1, cut[f])) = carried[f]
+    \A f \in Ids : st[f] = "live" =>
+        /\ ForkLen(f) <= Len(lg[f])
+        /\ Rules(SubSeq(lg[f], 1, ForkLen(f))) = carried[f]
 =============================================================================
