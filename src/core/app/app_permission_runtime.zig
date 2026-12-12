@@ -328,6 +328,19 @@ pub fn Runtime(comptime App: type) type {
             syncQueuedPermissionSnapshot(app, agent);
         }
 
+        /// A fork that opens in an instance of its own takes `source`'s mode
+        /// and whether the person chose it, as an in-place fork keeps its
+        /// agent's (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`),
+        /// never the launch's. Runs before the fork's worker starts.
+        pub fn carryForkMode(app: *App, source: *AppAgent, fork: *AppAgent) void {
+            if (comptime !per_instance) return;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const owner = permissionOwner(app, source);
+            fork.permission_mode = owner.permission_mode;
+            if (comptime agents.hasAgentField(App, "permission_mode_chosen")) fork.permission_mode_chosen = owner.permission_mode_chosen;
+        }
+
         /// Whether the person chose `agent`'s instance mode in this run
         /// (`setMode`, or the reset), rather than startup or a profile.
         pub fn chosenMode(app: *App, agent: *AppAgent) bool {

@@ -246,9 +246,9 @@ pub fn Runtime(comptime App: type) type {
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             const agent = agents.screenAgentOf(app);
             // As with a bracketed paste, a sign-in that takes a code opens its
-            // code entry for the paste, unless a prompt hides it.
+            // code entry for the paste, unless a prompt or a turn hides it.
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
-                if (!input_rt.modalPromptShows(app, agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
+                if (input_rt.authPickerShows(app, agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
             }
             const limits = inputLimitsForApp(App);
             const capture = paste_rt.pasteCaptureTarget(app, agent, limits.composer_bytes);
@@ -389,6 +389,7 @@ const ClipboardTestFakeApp = struct {
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
         wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
+        stream: TestTypes.StreamState = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     notice_count: usize = 0,
@@ -654,6 +655,32 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+}
+
+test "terminal clipboard paste event under a turn that hides the sign-in pastes into the composer and opens no code entry" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    try enterTestSignIn(&app, true);
+    // A turn that does not wait for the sign-in hides it
+    // (`composer_menu.SignInPicker.place`).
+    app.main_agent.stream.active = true;
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
+    try TestStd.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "pasted under the turn");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    try TestStd.testing.expectEqualStrings("pasted under the turn", app.input_runtime.edit_state.input.items);
+    // The sign-in waits for the turn's end, its code entry still closed.
+    try TestStd.testing.expect(app.auth.signInEntryActive());
+    try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
 }
 
 const TestPromptOverPicker = enum { freeform_question, amending_approval };
