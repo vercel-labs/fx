@@ -61,7 +61,7 @@
   "src/core/shared/testing_event.zig": 1,
   "src/core/shared/testing_listener.zig": 4,
   "src/core/shell_command/safe_git.zig": 2,
-  "src/core/skills/skill_runtime.zig": 3,
+  "src/core/skills/skill_runtime.zig": 2,
   "src/core/subagent/execution.zig": 1,
   "src/core/subagent/tool_host.zig": 1,
   "src/core/terminal/client.zig": 3,
