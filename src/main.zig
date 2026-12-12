@@ -6799,7 +6799,7 @@ test "partial session handoff resize cancels the pending transition without exit
         .api_key = try worker_alloc.dupe(u8, "test-key"),
         .history = &.{},
     });
-    app.screenAgent().worker.holdSessionTransition();
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
     try std.testing.expect((try app.screenAgent().worker.tryTakeNextWork(worker_alloc)) == null);
 
     try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
@@ -6831,7 +6831,7 @@ test "deferred session transition replays later input only after the fresh sessi
     };
     defer app.deinit();
     app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
-    app.screenAgent().worker.holdSessionTransition();
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
 
     for ("hello") |byte| try app.handleTerminalInputByte(byte);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -6866,7 +6866,7 @@ test "deferred session input stops replay after quit" {
     };
     defer app.deinit();
     app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
-    app.screenAgent().worker.holdSessionTransition();
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
     for ("/quit\r/status\r") |byte| {
         try std.testing.expect(try app.terminal_input_runtime.deferSessionInputByte(alloc, byte, App.input_limits.composer_bytes));
     }
@@ -7143,7 +7143,7 @@ test "deferred paste settles before input from the next delivery epoch" {
     };
     defer app.deinit();
     app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
-    app.screenAgent().worker.holdSessionTransition();
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
     for ("\x1b[200~hello\x1b[201~") |byte| try app.handleTerminalInputByte(byte);
     try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -9059,18 +9059,35 @@ fn startDeferredSwitch(app: *App) ![2]*app_agents_runtime.ChildAgent {
     return children;
 }
 
+/// A `NullSinkApp` for the deferred switch tests, which run main's turn and type keys: its end lets go of both.
+const SwitchTestApp = struct {
+    fixture: NullSinkApp,
+
+    fn init(self: *SwitchTestApp, alloc: Allocator) !void {
+        try self.fixture.init(alloc);
+    }
+
+    fn app(self: *SwitchTestApp) *App {
+        return &self.fixture.app;
+    }
+
+    fn deinit(self: *SwitchTestApp) void {
+        self.fixture.app.main_agent.worker.worker_processing = false;
+        self.fixture.app.terminal_input_runtime.deinit(self.fixture.app.alloc);
+        self.fixture.deinit();
+    }
+};
+
 /// How a deferred switch is cancelled, for `cancelDeferredSwitch`.
 const SwitchCancel = enum { input_limit, resize_timeout, worker_timeout, ctrl_c_then_worker_timeout };
 
 /// Starts a deferred switch (`startDeferredSwitch`), cancels it by `how`, and checks that main and both
 /// subagents go on (`expectSubagentsGoOn`) (R3.8).
 fn cancelDeferredSwitch(how: SwitchCancel) !void {
-    var fixture: NullSinkApp = undefined;
-    try fixture.init(std.testing.allocator);
-    defer fixture.deinit();
-    const app = &fixture.app;
-    defer app.terminal_input_runtime.deinit(std.testing.allocator);
-    defer app.main_agent.worker.worker_processing = false;
+    var switch_app: SwitchTestApp = undefined;
+    try switch_app.init(std.testing.allocator);
+    defer switch_app.deinit();
+    const app = switch_app.app();
     const children = try startDeferredSwitch(app);
 
     const switch_runtime = app_session_runtime.Runtime(App);
@@ -9103,6 +9120,11 @@ fn expectSubagentsGoOn(app: *App, children: [2]*app_agents_runtime.ChildAgent) !
     try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
     try std.testing.expect(!app.main_agent.worker.session_transition_held);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Session change cancelled") != null);
+    try expectHeldPromptsStartOnce(&children);
+}
+
+/// Checks that each subagent a switch held is let go, and starts its one held prompt exactly once.
+fn expectHeldPromptsStartOnce(children: []const *app_agents_runtime.ChildAgent) !void {
     const c_alloc = std.heap.c_allocator;
     for (children) |child| {
         try std.testing.expect(!child.agent.worker.parent_switch_held);
@@ -9130,12 +9152,10 @@ test "a deferred switch with a deferred Ctrl+C lets main and both held subagents
 }
 
 test "a deferred switch that goes ahead counts both held subagents' prompts and drops the subagents" {
-    var fixture: NullSinkApp = undefined;
-    try fixture.init(std.testing.allocator);
-    defer fixture.deinit();
-    const app = &fixture.app;
-    defer app.terminal_input_runtime.deinit(std.testing.allocator);
-    defer app.main_agent.worker.worker_processing = false;
+    var switch_app: SwitchTestApp = undefined;
+    try switch_app.init(std.testing.allocator);
+    defer switch_app.deinit();
+    const app = switch_app.app();
     _ = try startDeferredSwitch(app);
 
     // Main's turn ends and the resize settles, so the switch goes ahead.
@@ -9174,12 +9194,10 @@ test "a deferred switch writes one held and one released trace line for its two 
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "host");
 
-    var fixture: NullSinkApp = undefined;
-    try fixture.init(alloc);
-    defer fixture.deinit();
-    const app = &fixture.app;
-    defer app.terminal_input_runtime.deinit(alloc);
-    defer app.main_agent.worker.worker_processing = false;
+    var switch_app: SwitchTestApp = undefined;
+    try switch_app.init(alloc);
+    defer switch_app.deinit();
+    const app = switch_app.app();
     const switch_runtime = app_session_runtime.Runtime(App);
     // Every frame and every key lets go of a switch hold, also when no switch runs.
     const idle_frames = 3;
@@ -9222,15 +9240,8 @@ test "a /resume that fails before it stops the subagents lets main and both held
 
     // The switch's own release let go of main and of both subagents, which the failed switch kept.
     try std.testing.expect(!app.main_agent.worker.session_transition_held);
-    try std.testing.expectEqual(@as(usize, 2), app.child_agents.items.len);
-    const c_alloc = std.heap.c_allocator;
-    for (children) |child| {
-        try std.testing.expect(!child.agent.worker.parent_switch_held);
-        const job = (try child.agent.worker.tryTakeNextWork(c_alloc)) orelse return error.TestExpectedPrompt;
-        try std.testing.expect(job == .prompt);
-        worker_runtime.freeWorkItem(c_alloc, job);
-        try std.testing.expect((try child.agent.worker.tryTakeNextWork(c_alloc)) == null);
-    }
+    try std.testing.expectEqual(children.len, app.child_agents.items.len);
+    try expectHeldPromptsStartOnce(&children);
 }
 
 test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
