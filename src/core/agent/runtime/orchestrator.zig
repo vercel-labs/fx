@@ -3752,17 +3752,21 @@ fn resolveLiveToolAuthority(
     target_override: ?[]const u8,
 ) !LiveToolAuthorityResolution {
     const provider = deps.live_tool_authority orelse unreachable;
-    const target = target_override orelse
-        deps.permission_target_for_call(
-            deps.ctx,
-            arena,
-            call,
-            advertised_dynamic_tool_names,
-        ) catch |err| {
+    // An open of an MCP tool reads the tool's names first, as the main
+    // agent's admission does, so the live check finds the tool even when its
+    // server's list was not loaded yet; the open's target stays its alias.
+    const reads_names = target_override == null or opensMcpTool(call);
+    const resolved_target: ?[]const u8 = if (reads_names) deps.permission_target_for_call(
+        deps.ctx,
+        arena,
+        call,
+        advertised_dynamic_tool_names,
+    ) catch |err| {
         const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
-    };
+    } else null;
+    const target = target_override orelse resolved_target.?;
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
@@ -3775,6 +3779,11 @@ fn resolveLiveToolAuthority(
         target,
         target_kind,
     ) };
+}
+
+fn opensMcpTool(call: ToolCall) bool {
+    const lookup = call.toolbox_lookup orelse return false;
+    return std.mem.eql(u8, lookup.permission, "mcp_select_tool") and types.isMcpToolName(lookup.target);
 }
 
 fn liveAuthorityRejectsExecution(
@@ -8386,9 +8395,28 @@ fn appendPermissionFeedbackAfterToolResult(
         const event = worker_runtime.WorkerEvent{
             .append_user_feedback = try std.heap.c_allocator.dupe(u8, text),
         };
-        errdefer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        // push_event takes the event, so it frees the text when it fails.
         try deps.push_event(deps.ctx, event);
     }
+}
+
+test "a feedback event that push_event refuses is freed once" {
+    // From #5275's deep review: push_event frees the event when it fails,
+    // and an errdefer here freed it again.
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    fake.push_event_error = error.OutOfMemory;
+    const deps = fake.deps();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var batch: runtime_tool_batch.StepBatchState = .{};
+    // Text past the malloc caches, so the C allocator stops at a second free.
+    const feedback: [4096]u8 = @splat('x');
+    try std.testing.expectError(
+        error.OutOfMemory,
+        appendPermissionFeedbackAfterToolResult(&deps, arena_state.allocator(), &batch, "call_1", &.{&feedback}),
+    );
 }
 
 /// A model that takes effort changes as messages needs its listed efforts at
@@ -12352,10 +12380,11 @@ fn processQueuedPromptLoop(
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
-                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
-                // The retry status names the wait in the same words.
+                const named_failure = named_wait orelse if (gateway_attempt_evidence.unreachable_text) |text| types.ModelFailureDiagnostic.init(text) else null;
+                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                // The retry status names the wait, or the connection fx could not make, in the same words.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else null;
+                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else gateway_attempt_evidence.unreachable_text;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -12546,7 +12575,7 @@ fn processQueuedPromptLoop(
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,
@@ -14410,6 +14439,11 @@ fn processQueuedPromptLoop(
             }
         }
 
+        // The step works on its tool calls from here, also ones the model
+        // sent whole, with no streamed arguments to publish this phase, so a
+        // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
+
         // A direct call of an MCP tool fx didn't send fails and points the
         // model at toolbox run: listing the tool now would change the tools
         // every earlier request sent (`Toolbox.tla` ToolsFixed).
@@ -15917,15 +15951,24 @@ fn processQueuedPromptLoop(
             else
                 null;
             var live_target_failure: ?LiveTargetFailure = null;
+            // A cancel while the live check reads the tool's names ends the
+            // call as cancelled, in the same place as a cancelled permission
+            // check below, and never runs it.
+            var live_cancelled = false;
             var live_authority = if (deps.live_tool_authority != null) live: {
-                const resolved = switch (try resolveLiveToolAuthority(
+                const resolution = resolveLiveToolAuthority(
                     deps,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target orelse if (tool_call.toolbox_lookup) |lookup| lookup.target else null,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    live_cancelled = true;
+                    break :live null;
+                };
+                const resolved = switch (resolution) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         live_target_failure = failure;
@@ -16065,7 +16108,9 @@ fn processQueuedPromptLoop(
             if (live_target_failure == null and preserved_denial == null) {
                 if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
             }
-            const maybe_permission: ?command_admission.PermissionOutcome = if (live_target_failure) |failure|
+            const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
+                null
+            else if (live_target_failure) |failure|
                 .{ .tool_failure = failure.model, .display_output = failure.display }
             else if (effective_preserved_denial) |outcome|
                 outcome
@@ -16149,14 +16194,44 @@ fn processQueuedPromptLoop(
                 !permission_result.decision.isDenied() and
                 deps.live_tool_authority != null)
             {
-                const refreshed = switch (try resolveLiveToolAuthority(
+                const refreshed = switch (resolveLiveToolAuthority(
                     deps,
                     arena,
                     tool_call,
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    // Cancelled while the check read the tool's names again:
+                    // the same end as a cancelled check of the call below.
+                    runtime_telemetry.traceCancelObserved(step_ctx, true);
+                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
+                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
+                            deps,
+                            call_allocator,
+                            turn_id,
+                            null,
+                            execution_call,
+                            tool_display_target,
+                            advertised_dynamic_tool_names,
+                        );
+                    }
+                    try runtime_tool_presentation.finishDeniedToolStatus(
+                        deps,
+                        call_allocator,
+                        turn_id,
+                        execution_call,
+                        status_started,
+                        tool_display_target,
+                        "Cancelled",
+                        advertised_dynamic_tool_names,
+                    );
+                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                    finish_trace.finish("interrupted");
+                    return;
+                }) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };

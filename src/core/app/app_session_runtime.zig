@@ -1351,17 +1351,23 @@ pub fn Runtime(comptime App: type) type {
             try resetSessionWithBackgroundPolicy(app, agent, .stop_forget);
         }
 
+        /// Resuming or replacing a session is a choice of conversation: a key
+        /// save started before it only stores its key, so it never moves the
+        /// new conversation to another provider, even one on the same
+        /// provider and credential (`vercel-labs/fx/100`).
+        fn noteConversationChoice(app: *App) void {
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
+        }
+
         fn resetSessionWithBackgroundPolicy(
             app: *App,
             agent: *AppAgent,
             background_policy: BackgroundSessionPolicy,
         ) !void {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "holdSessionTransition")) {
-                agent.worker.holdSessionTransition();
-            }
+            noteConversationChoice(app);
             // A busy agent's switch waits for its turn, blocked in `prepareLiveSessionTransition` or deferred, and
             // its subagents wait with it.
-            holdSubagentsForSwitch(app, agent);
+            _ = takeSwitchHolds(app, agent);
             errdefer {
                 agent.session_persistence.pending_live_session_wait = null;
                 releaseLiveSessionTransitionHold(app, agent);
@@ -1823,9 +1829,22 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) {
-                agent.worker.releaseSessionTransitionHold();
-            }
+            releaseSwitchHolds(app, agent);
+        }
+
+        /// Takes `agent`'s session switch hold and holds the subagents of its tree with it. Returns whether this
+        /// call took `agent`'s hold, which was not held before. Every hold a switch takes goes through here and
+        /// every release through `releaseSwitchHolds`, so no path lets go of `agent` and keeps its subagents
+        /// held (R3.8).
+        fn takeSwitchHolds(app: *App, agent: *AppAgent) bool {
+            const took = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
+            holdSubagentsForSwitch(app, agent);
+            return took;
+        }
+
+        /// Lets go of `agent`'s session switch hold and of its subagents' (`takeSwitchHolds`).
+        fn releaseSwitchHolds(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) agent.worker.releaseSessionTransitionHold();
             releaseSubagentsForSwitch(app, agent);
         }
 
@@ -1853,14 +1872,10 @@ pub fn Runtime(comptime App: type) type {
             // No queued prompt starts from the cancel below until the worker is idle, so the count, the ids, and
             // the cleared queue in `beginLiveSessionCancellation` are all of the same prompts. `/new` holds it
             // already; `/resume` and `/fork` take it here.
-            const took_hold = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
-            defer if (took_hold) {
-                agent.worker.releaseSessionTransitionHold();
-                releaseSubagentsForSwitch(app, agent);
-            };
             // Nor does a subagent's while the wait below holds for this agent's turn; `stopSubagentsForSwitch`
             // stops them after it.
-            holdSubagentsForSwitch(app, agent);
+            const took_hold = takeSwitchHolds(app, agent);
+            defer if (took_hold) releaseSwitchHolds(app, agent);
             if (preserve_scrollback) {
                 agent.worker.requestCancel();
             } else {
@@ -3630,6 +3645,7 @@ pub fn Runtime(comptime App: type) type {
         /// `resume_model` is the model a session that saved none runs with
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
+            noteConversationChoice(app);
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }

@@ -15,7 +15,9 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
+/// Whether the tool alias `name` names is one `Access` may use. A list it
+/// reads stops when the cancel flag is set, and the tool counts as missing.
+pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
@@ -47,7 +49,9 @@ pub const unavailable_search_output = "{\"tools\":[],\"count\":0,\"state\":\"una
 /// Why a subagent's lookup of an MCP tool, server or search finds nothing after
 /// the session's servers changed under it, in the words every such answer ends with.
 pub const servers_changed_reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
-pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access) anyerror!ValidationResult;
+/// Checks a call's arguments for the tool alias `name` names; a list it
+/// reads stops when the cancel flag is set, with `error.Cancelled`.
+pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access, ?*std.atomic.Value(bool)) anyerror!ValidationResult;
 pub const CallToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, usize, CallOptions) anyerror!?CallResult;
 pub const SearchRequest = capability_retrieval.Request;
 pub const SearchToolsFn = *const fn (*anyopaque, Allocator, SearchRequest, types.PermissionRuleSet, context_limits.Values, Access, ?*std.atomic.Value(bool)) anyerror!SearchResult;
@@ -438,7 +442,7 @@ pub fn validateAdvertisedDynamicTool(
     if (input.is_registered_tool) return .not_available;
     const context = input.runtime.context orelse return .not_available;
     const validate_tool = input.runtime.validate_tool orelse return .not_available;
-    return try validate_tool(context, arena, name, arguments_json, input.runtime.access);
+    return try validate_tool(context, arena, name, arguments_json, input.runtime.access, input.runtime.cancel);
 }
 
 const AvailabilityInput = struct {
@@ -462,7 +466,7 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
     if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return false;
     const context = input.runtime.context orelse return false;
     const has_tool = input.runtime.has_tool orelse return false;
-    return has_tool(context, name, input.runtime.access);
+    return has_tool(context, name, input.runtime.access, input.runtime.cancel);
 }
 
 /// The result of a direct call of an MCP tool the request didn't send, even

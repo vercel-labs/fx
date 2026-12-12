@@ -161,6 +161,8 @@ type Frame = {
   signature: Signature | null;
   /** The brace depth just outside the body, once the body is open. */
   depth: number;
+  /** The `;` of a prototype came on this line: the frame names the line, then leaves. */
+  ended: boolean;
   provenance: StdioProvenance;
 };
 
@@ -169,12 +171,17 @@ function assignment(line: string): { target: string; expression: string } | null
   return match ? { target: match[1]!, expression: match[2]!.trim() } : null;
 }
 
-function hasVisibleName(
-  local: Set<string>,
-  topLevel: Set<string>,
-  name: string,
-): boolean {
-  return local.has(name) || topLevel.has(name);
+/** The stdio names a line can see: its function's, every function's around it, and the top level's. */
+type VisibleStdio = {
+  isAcquirer: (name: string) => boolean;
+  isHandle: (name: string) => boolean;
+};
+
+function visibleStdio(scopes: StdioProvenance[]): VisibleStdio {
+  return {
+    isAcquirer: (name) => scopes.some((scope) => scope.acquirers.has(name)),
+    isHandle: (name) => scopes.some((scope) => scope.handles.has(name)),
+  };
 }
 
 function callsVisibleName(
@@ -187,10 +194,11 @@ function callsVisibleName(
   return false;
 }
 
+/** Records a stdio name that `line` makes in `scope`, from the names in `visible`. */
 function recordStdioProvenance(
   line: string,
   scope: StdioProvenance,
-  topLevel: StdioProvenance,
+  visible: VisibleStdio,
 ): boolean {
   const value = assignment(line);
   if (!value) return false;
@@ -205,18 +213,18 @@ function recordStdioProvenance(
   }
 
   const called = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)$/.exec(value.expression)?.[1];
-  if (called && hasVisibleName(scope.acquirers, topLevel.acquirers, called)) {
+  if (called && visible.isAcquirer(called)) {
     scope.handles.add(value.target);
     return true;
   }
 
   const source = /^([A-Za-z_][A-Za-z0-9_]*)$/.exec(value.expression)?.[1];
   if (!source) return false;
-  if (hasVisibleName(scope.acquirers, topLevel.acquirers, source)) {
+  if (visible.isAcquirer(source)) {
     scope.acquirers.add(value.target);
     return true;
   }
-  if (hasVisibleName(scope.handles, topLevel.handles, source)) {
+  if (visible.isHandle(source)) {
     scope.handles.add(value.target);
   }
   return false;
@@ -325,6 +333,7 @@ function scanFile(root: string, path: string): Site[] {
         name: functionMatch[1]!,
         signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
         depth: 0,
+        ended: false,
         provenance: { acquirers: new Set(), handles: new Set() },
       };
       frames.push(started);
@@ -332,25 +341,23 @@ function scanFile(root: string, path: string): Site[] {
     frames = frames.flatMap((frame) => {
       if (frame.signature === null) return [frame];
       const body = readSignature(frame.signature, code, frame === started ? functionMatch![0].length : 0);
-      if (body === "prototype") return [];
+      if (body === "prototype") return [{ ...frame, ended: true }];
       if (body === null) return [frame];
       return [{ ...frame, signature: null, depth: depth + braceDelta(code.slice(0, body)) }];
     });
     // A line of a signature belongs to its function, never to the top level.
     const functionName = frames.at(-1)?.name ?? "<top-level>";
     const provenance = frames.at(-1)?.provenance ?? topLevel;
-    const aliasedAcquisition = recordStdioProvenance(line, provenance, topLevel);
-    const isStdioAcquirer = (name: string) =>
-      hasVisibleName(provenance.acquirers, topLevel.acquirers, name);
-    const isStdioHandle = (name: string) =>
-      hasVisibleName(provenance.handles, topLevel.handles, name);
+    // A local struct's method can use a comptime name of any function around it.
+    const visible = visibleStdio([topLevel, ...frames.map((frame) => frame.provenance)]);
+    const aliasedAcquisition = recordStdioProvenance(line, provenance, visible);
 
     const primitive = detectPrimitive(
       path,
       line,
       functionName,
-      isStdioAcquirer,
-      isStdioHandle,
+      visible.isAcquirer,
+      visible.isHandle,
       aliasedAcquisition,
     );
     if (primitive) {
@@ -365,7 +372,7 @@ function scanFile(root: string, path: string): Site[] {
     }
 
     depth += braceDelta(code);
-    frames = frames.filter((frame) => frame.signature !== null || depth > frame.depth);
+    frames = frames.filter((frame) => !frame.ended && (frame.signature !== null || depth > frame.depth));
   }
   return sites;
 }

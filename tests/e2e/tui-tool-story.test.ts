@@ -3455,8 +3455,8 @@ test.skipIf(!tmuxAvailable())(
       "Denied https://example.com/p?a&token=[redacted]&b=1#x&y",
       "Denied https://example.com/cb#access_token=[redacted]&state=x",
       "Denied https://example.com/v1/[redacted]",
-      "Failed https://[redacted]@docs.example.org/p",
-      "Failed [redacted URL]",
+      "Couldn't fetch https://[redacted]@docs.example.org/p",
+      "Couldn't fetch [redacted URL]",
       "Denied https://example.com/n?next=https://[redacted]@other.com/x",
       "Denied https://example.com/s?a=[redacted]",
       "Denied https://example.com/q?next=https://[redacted]@other.com/x",
@@ -3527,7 +3527,7 @@ test.skipIf(!tmuxAvailable())(
     // A toolbox run of web_fetch reads as a direct call of it (`toolbox.shownBuiltinRun`).
     const expectFull = (screen: string) => {
       expectHidden(screen);
-      expect(screen).toContain(`Failed ${url}`);
+      expect(screen).toContain(`Couldn't fetch ${url}`);
       expect(screen.split(`extra: {"url":"[redacted URL]"}`).length - 1).toBe(5);
     };
     expectHidden(await session.captureFullScrollback());
