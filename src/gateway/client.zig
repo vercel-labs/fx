@@ -1839,7 +1839,7 @@ const own_client_gpa = own_client_wiping.allocator();
 
 /// Tests only: swaps the child that own clients free through, and returns the
 /// one it had, so a test restores it with `defer`.
-fn swapOwnClientChildForTest(child: std.mem.Allocator) std.mem.Allocator {
+pub fn swapOwnClientChildForTest(child: std.mem.Allocator) std.mem.Allocator {
     const previous = own_client_wiping.child;
     own_client_wiping.child = child;
     return previous;
@@ -11263,7 +11263,8 @@ test "shared pool requests keep-alive and never pools server-closed connections"
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     var probe = RequestOpenProbe{};
@@ -11360,7 +11361,8 @@ test "shared pool reuses one keep-alive connection across sequential requests" {
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     var first = try pooledLoopbackCall(&pool, harness.url);
@@ -11387,7 +11389,8 @@ test "shared pool requests open with a current certificate clock" {
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     // As though the CA bundle loaded long before this request.
     pool.client.now = std.Io.Timestamp.fromNanoseconds(1);
@@ -11409,7 +11412,8 @@ test "a pooled connection the server closed while idle is resent once on a fresh
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     var first = try pooledLoopbackCall(&pool, harness.url);
@@ -11438,7 +11442,8 @@ test "a deadline on a reused connection ends the request without a resend" {
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     var first = try pooledLoopbackCall(&pool, harness.url);
@@ -11486,7 +11491,8 @@ test "a pooled connection reset after the response starts is reported, not resen
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     var first = try pooledLoopbackCall(&pool, harness.url);
@@ -11533,7 +11539,8 @@ test "a pooled connection that dies after the response starts is reported, not r
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     var first = try pooledLoopbackCall(&pool, harness.url);
@@ -11558,7 +11565,8 @@ test "mid-request reset never returns the connection to the pool" {
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     const result = pooledLoopbackCall(&pool, harness.url);
@@ -11575,7 +11583,8 @@ test "drain waits for a delayed terminal chunk without failing the request" {
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     const started = io_mod.milliTimestamp();
@@ -11598,7 +11607,8 @@ test "never-terminating body completes within the drain budget instead of hangin
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     const started = io_mod.milliTimestamp();
@@ -11618,7 +11628,8 @@ test "mid-send failure never returns the connection to the pool" {
     defer harness.deinit();
     try harness.start();
 
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     const payload = try std.testing.allocator.alloc(u8, 16 * 1024 * 1024);
@@ -13893,7 +13904,7 @@ const PooledOpenFixture = struct {
         self.server = try address.listen(zio, .{ .reuse_address = true });
         errdefer self.server.deinit(zio);
         self.url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{self.server.socket.address.getPort()});
-        self.pool = http_pool.HttpPool.init(std.testing.allocator);
+        self.pool.init(std.testing.allocator);
     }
 
     fn deinit(self: *PooledOpenFixture) void {
@@ -14019,7 +14030,8 @@ test "shutting the pool down waits for a connect job that finishes in time" {
     defer server.deinit(zio);
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     defer std.testing.allocator.free(url);
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     var stuck: StuckLookupOpen = .{};
     try leaveStuckOpenJob(&pool, url, &stuck);
 
@@ -14044,7 +14056,8 @@ test "shutting the pool down leaves a connect job that is still stuck rather tha
     defer server.deinit(zio);
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     defer std.testing.allocator.free(url);
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     var stuck: StuckLookupOpen = .{};
     try leaveStuckOpenJob(&pool, url, &stuck);
 
@@ -14199,7 +14212,8 @@ test "two hundred Esc presses during stuck lookups leave no job or connection be
     defer server.deinit(zio);
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     defer std.testing.allocator.free(url);
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     const Esc = struct {
@@ -14632,7 +14646,8 @@ test "a job the request walked away from stops a stalled TLS setup on its own cl
 }
 
 test "a job the request walked away from stops a stalled TLS setup on the pool's client" {
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     try expectWalkAwayStopsStalledTlsSetup(&pool);
 }
