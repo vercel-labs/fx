@@ -144,6 +144,8 @@ const subagent_tool_host = @import("core/subagent/tool_host.zig");
 const types = @import("core/shared/types.zig");
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
+const experiments = @import("core/config/experiments.zig");
+const tool_image_display = @import("core/images/tool_image_display.zig");
 const clipboard_read_mod = @import("core/images/clipboard_read.zig");
 const permissions = @import("core/permissions/permissions.zig");
 const shell_snapshot = @import("core/terminal/shell_snapshot.zig");
@@ -201,6 +203,7 @@ const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
 const ui_terminal = @import("ui/terminal/terminal.zig");
+const ui_inline_images = @import("ui/terminal/inline_images.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
@@ -733,6 +736,9 @@ const App = struct {
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
     terminal_progress: ui_terminal_progress.Reporter = .{},
+    /// Where tool images go for the terminal to draw them, when
+    /// `experimental.inline_tool_images` is on and the terminal draws images.
+    tool_image_display: ?tool_image_display.Store = null,
     program_resume: ui_program_resume.Reporter = .{},
     rex_rule: rex_rule.Installer = .{},
 
@@ -961,6 +967,11 @@ const App = struct {
         );
         app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
+        if (experiments.on(.inline_tool_images) and ui_inline_images.supported()) {
+            // Turns on other threads write through it.
+            app.tool_image_display = try .init(std.heap.c_allocator);
+        }
+        errdefer if (app.tool_image_display) |*display| display.deinit();
         try BootstrapAppRuntime.bootstrap(
             &app,
             &app.main_agent,
@@ -1575,6 +1586,8 @@ const App = struct {
         // is left (`closer.stopEveryChild`).
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
+        // The terminal is given back, so nothing reads the images again.
+        if (self.tool_image_display) |*display| display.removeFolder();
         // The `/mods` jobs' commands and every other child stop here by how
         // each stops (`process_group.stopEvery`).
         shutdown_trace.begin("save_and_stop");
@@ -1670,6 +1683,9 @@ const App = struct {
         shutdown_trace.begin("transcript_loads_stop");
         self.shell.deinit(self.alloc);
         AgentsAppRuntime.deinitChildren(self);
+        // After main's worker and the children, the turns that write to it.
+        if (self.tool_image_display) |*display| display.deinit();
+        self.tool_image_display = null;
         // Every agent and worker that could place a command has ended, so the policy can go.
         if (self.sandbox_policy) |loaded| loaded.destroy();
         self.sandbox_policy = null;
@@ -7840,6 +7856,7 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/still_image.zig");
+    _ = @import("core/images/tool_image_display.zig");
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
     _ = @import("core/shared/leased_lock.zig");

@@ -144,6 +144,8 @@ pub const UserSettingsPatch = struct {
     experimental_monitor: ?bool = null,
     /// `experimental.mods`, the secret switch in `experiments.zig`.
     experimental_mods: ?bool = null,
+    /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
+    experimental_inline_tool_images: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -194,6 +196,7 @@ pub const UserSettingsPatch = struct {
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
             self.experimental_mods == null and
+            self.experimental_inline_tool_images == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1495,6 +1498,7 @@ fn applyUserPatchToRoot(
 
     for ([_]struct { name: []const u8, enabled: ?bool }{
         .{ .name = "mods", .enabled = patch.experimental_mods },
+        .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
     }) |secret| {
         const enabled = secret.enabled orelse continue;
         var experimental = if (root.object.getPtr("experimental")) |value| blk: {

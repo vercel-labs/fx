@@ -4,6 +4,7 @@ const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const types = @import("../../shared/types.zig");
 const image_data = @import("../../images/image_data.zig");
+const tool_image_display = @import("../../images/tool_image_display.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
 const result_store = @import("../../session/result_store.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
@@ -1169,6 +1170,9 @@ pub fn prepareCapturedToolModelOutput(
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
+    // A host whose terminal draws images shows them whether or not the
+    // session saves them.
+    if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
     const capability = config.session_child_capability orelse return;
     const handle = result_store.storeToolImages(arena, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1321,6 +1325,37 @@ test "retaining tool results leaves original images in history" {
     try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_images.len);
     try std.testing.expectEqualStrings(images[0].data, prepared.memory.tool_images[0].data);
     try std.testing.expectEqualStrings("source <path>frame.png</path>", prepared.model_output);
+}
+
+test "a host that draws images gets a view of each tool image, saved session or not; another host gets none" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel = std.atomic.Value(bool).init(false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    var display: tool_image_display.Store = .{ .alloc = alloc, .dir_path = try alloc.print("{s}/images", .{root}) };
+    defer display.deinit();
+
+    const images = [_]types.ToolImage{try testPngHeaderToolImage(arena, 1200, 675)};
+    const call = toolCall("call_preview", "mcp_design_preview", "{}");
+
+    var plain = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, testImageConfig(&cancel), tool_result_limits.min_configured_tool_result_bytes, call, &plain);
+    try std.testing.expectEqual(@as(usize, 0), plain.memory.tool_image_views.len);
+
+    var config = testImageConfig(&cancel);
+    config.tool_image_display = &display;
+    var shown = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, config, tool_result_limits.min_configured_tool_result_bytes, call, &shown);
+    try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_image_views.len);
+    try std.testing.expectEqual(@as(u32, 1200), shown.memory.tool_image_views[0].width_px);
+    try std.testing.expectEqual(@as(u32, 675), shown.memory.tool_image_views[0].height_px);
+    // What the model reads does not change with the host.
+    try std.testing.expectEqualStrings(plain.model_output, shown.model_output);
+    try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_images.len);
 }
 
 test "request image notices remain bounded without mutating retained text" {
