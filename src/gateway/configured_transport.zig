@@ -105,13 +105,14 @@ pub const Headers = struct {
     }
 
     /// `detail` with the bearer token and every header value replaced by
-    /// asterisks, in the forms a server may quote them. Takes `detail` and
-    /// returns owned text.
+    /// asterisks, in the forms a server may quote them, all in one pass, so
+    /// a value inside another is masked with it. Takes `detail`, which goes
+    /// back wiped, and returns owned text.
     fn mask(self: *const Headers, alloc: Allocator, detail: []u8, token: ?[]const u8) Allocator.Error![]u8 {
-        var masked = detail;
-        if (token) |value| masked = try maskOne(alloc, masked, value);
-        for (self.list[0..self.owned]) |header| masked = try maskOne(alloc, masked, header.value);
-        return masked;
+        defer secret.zeroAndFree(alloc, detail);
+        const secret_list = try alloc.alloc([]const u8, self.owned + 1);
+        defer alloc.free(secret_list);
+        return chat_codec.redact_error_detail(alloc, detail, self.secretsInto(secret_list, token));
     }
 
     /// The values `mask` replaces, borrowed: the bearer token and every
@@ -137,24 +138,41 @@ fn headerNamed(headers: []const std.http.Header, name: []const u8) bool {
     return false;
 }
 
-fn maskOne(alloc: Allocator, detail: []u8, value: []const u8) Allocator.Error![]u8 {
-    defer secret.zeroAndFree(alloc, detail);
-    return chat_codec.redact_error_detail(alloc, detail, value);
-}
-
-test "maskOne wipes the detail it replaces, echoed credential included" {
+test "a custom connection's error mask wipes the detail it replaces, echoed credential included" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     const alloc = scan.allocator();
+    var list = [_]std.http.Header{.{ .name = "x-tenant", .value = "tenant-value" }};
+    const headers: Headers = .{ .list = &list, .owned = 1, .settings_owned = 1 };
     const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"bad SECRET_MARK\"}}");
-    alloc.free(try maskOne(alloc, echoed, "SECRET_MARK"));
+    alloc.free(try headers.mask(alloc, echoed, "SECRET_MARK"));
     const escaped = try alloc.dupe(u8, "{\"error\":{\"message\":\"bad \\u0053ECRET_MARK\"}}");
-    alloc.free(try maskOne(alloc, escaped, "SECRET_MARK"));
+    alloc.free(try headers.mask(alloc, escaped, "SECRET_MARK"));
     const filler: [3000]u8 = @splat('x');
     const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"bad SECRET_MARK {s}\"}}}}", .{filler[0..]});
     defer std.testing.allocator.free(long_text);
-    alloc.free(try maskOne(alloc, try alloc.dupe(u8, long_text), "SECRET_MARK"));
+    alloc.free(try headers.mask(alloc, try alloc.dupe(u8, long_text), "SECRET_MARK"));
     try scan.expectWiped();
+}
+
+test "a custom connection's error masks a secret whole when another sits inside it or overlaps it, whichever comes first" {
+    const alloc = std.testing.allocator;
+    const quoted = "tenantA-inner-key-suffix";
+    const stars: [quoted.len]u8 = @splat('*');
+    const cases = [_]struct { token: []const u8, header: []const u8 }{
+        .{ .token = "inner-key", .header = quoted },
+        .{ .token = quoted, .header = "inner-key" },
+        .{ .token = "tenantA-inner", .header = "inner-key-suffix" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: token {s}, header {s}\n", .{ case.token, case.header });
+        var list = [_]std.http.Header{.{ .name = "x-tenant", .value = case.header }};
+        const headers: Headers = .{ .list = &list, .owned = 1, .settings_owned = 1 };
+        const detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused " ++ quoted ++ "\"}}");
+        const masked = try headers.mask(alloc, detail, case.token);
+        defer alloc.free(masked);
+        try std.testing.expectEqualStrings("{\"error\":{\"message\":\"refused " ++ &stars ++ "\"}}", masked);
+    }
 }
 
 fn expired(deadline: std.Io.Clock.Timestamp) bool {

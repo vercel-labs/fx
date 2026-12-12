@@ -6,6 +6,7 @@ const ipv6_loopback = @import("ipv6_loopback.zig");
 const local_address = @import("local_address.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_proxy = @import("net_proxy.zig");
+const secret = @import("../auth/secret.zig");
 
 /// Long-lived HTTP client wrapper that keeps std's ConnectionPool alive
 /// across requests to one product origin. std already implements acquire,
@@ -19,6 +20,13 @@ const net_proxy = @import("net_proxy.zig");
 const default_ttl_ms: i64 = 30_000;
 
 pub const HttpPool = struct {
+    /// What `client` allocates through. A connection block holds the last
+    /// request's head, with its `Authorization` key, while it waits idle, so
+    /// every block is wiped before it goes back to the allocator `init` was
+    /// given (RULES.md R4.8, `tests/tla/secret/SecretWipe.tla`
+    /// NoSecretReleased). It only reads its child after `init`, so the
+    /// threads that share the pool share it safely.
+    wiping: secret.Wiping,
     client: std.http.Client,
     /// std checks server certificates against `client.now` and reads it
     /// without a lock during TLS setup. Every connection setup on `client`
@@ -54,8 +62,12 @@ pub const HttpPool = struct {
         abandoned_open_job,
     };
 
-    pub fn init(alloc: std.mem.Allocator) HttpPool {
-        return .{ .client = net_proxy.newClient(alloc) };
+    /// Sets the pool up in place. Its client allocates through `wiping`, a
+    /// field of the pool, so the pool must not move after this, as its
+    /// client must not either.
+    pub fn init(self: *HttpPool, alloc: std.mem.Allocator) void {
+        self.* = .{ .wiping = .init(alloc), .client = undefined };
+        self.client = net_proxy.newClient(self.wiping.allocator());
     }
 
     /// Tears the pool down. When a warm flight is still inside connect, or a
@@ -297,7 +309,8 @@ const PooledRequest = struct {
 };
 
 test "warm and drain tolerate malformed urls without touching the pool" {
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     pool.warm("not a url");
     pool.warm("ftp://unsupported.example");
@@ -306,7 +319,8 @@ test "warm and drain tolerate malformed urls without touching the pool" {
 }
 
 test "drainIfStale skips within-ttl and never-active pools" {
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     pool.noteActivity();
     _ = pool.clientFor("https://ai-gateway.vercel.sh/v4/ai/language-model");
@@ -318,21 +332,24 @@ test "drainIfStale skips within-ttl and never-active pools" {
 }
 
 test "warmAsync is a no-op in test builds" {
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     pool.warmAsync("https://127.0.0.1:1/unreachable");
     try std.testing.expect(!pool.warm_started.load(.acquire));
 }
 
 test "TLS clock refresh leaves an unloaded clock for std to load" {
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     pool.refreshTlsClock();
     try std.testing.expect(pool.client.now == null);
 }
 
 test "TLS clock refresh skips while a connection setup reads the clock" {
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     const io = pool.client.io;
     // As though the bundle loaded when the process started, long ago.
@@ -357,7 +374,8 @@ test "openRequest advances a stale clock before connection setup" {
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     defer std.testing.allocator.free(url);
 
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     pool.client.now = std.Io.Timestamp.fromNanoseconds(1);
     const before = std.Io.Clock.real.now(zio);
@@ -369,6 +387,77 @@ test "openRequest advances a stale clock before connection setup" {
     try std.testing.expect(!opened.reused);
 }
 
+test "a pooled connection that held a request's key goes back wiped when the pool closes it" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const testing_listener = @import("testing_listener.zig");
+    const needle = "SECRET_MARK_bearer";
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            var head: [8192]u8 = undefined;
+            var len: usize = 0;
+            while (len < head.len) {
+                head[len] = try reader.interface.takeByte();
+                len += 1;
+                if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break;
+            }
+            var write_buf: [256]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            try writer.interface.flush();
+            // Keeps the connection open, as a keep-alive server does, until
+            // the pool closes it.
+            _ = reader.interface.discardRemaining() catch {};
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    }
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/v1/chat/completions", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    var pool: HttpPool = undefined;
+    pool.init(scan.allocator());
+    // Runs before the join above, so the server sees the close.
+    defer _ = pool.deinit();
+    var opened = try pool.openRequest(.POST, try std.Uri.parse(url), .{
+        .headers = .{ .authorization = .{ .override = "Bearer " ++ needle } },
+    });
+    try opened.request.sendBodiless();
+    var response = try opened.request.receiveHead(&.{});
+    _ = try response.reader(&.{}).discardRemaining();
+    opened.request.deinit();
+    // The connection waits in the pool with the request's head in its block.
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    try std.testing.expectEqual(HttpPool.DestroyDisposition.destroyed, pool.deinit());
+    try scan.expectWiped();
+    if (server.failure) |err| return err;
+}
+
 test "openRequest reports a reused idle connection and returns it to the pool" {
     const zio = io_mod.getIo();
     var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -378,7 +467,8 @@ test "openRequest reports a reused idle connection and returns it to the pool" {
     defer std.testing.allocator.free(url);
     const uri = try std.Uri.parse(url);
 
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     // The listen backlog completes the connect without any server accept.
@@ -404,7 +494,8 @@ test "plain http to [::1] opens on the IPv6 loopback, and its idle connection is
     defer std.testing.allocator.free(url);
     const uri = try std.Uri.parse(url);
 
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     // The listen backlog completes the connect without any server accept.
@@ -431,7 +522,8 @@ test "drain evicts a real parked connection past the TTL" {
     const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     defer std.testing.allocator.free(url);
 
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
 
     // The listen backlog completes the connect without any server accept.
@@ -454,7 +546,8 @@ test "openRequest closes an idle connection whose local address left the machine
     defer std.testing.allocator.free(url);
     const uri = try std.Uri.parse(url);
 
-    var pool = HttpPool.init(std.testing.allocator);
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     // The listen backlog completes the connect without any server accept.
     pool.warm(url);

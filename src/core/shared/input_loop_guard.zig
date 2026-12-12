@@ -58,8 +58,6 @@ const WaitKinds = std.EnumSet(WaitKind);
 /// `beginKnownWait`. The list only shrinks: a new wait gets its fix, never an
 /// entry.
 pub const KnownWait = enum {
-    /// N902: a terminal reset inside tmux runs `tmux` and waits for it.
-    tmux_reset_clear,
     /// N903: every sign-in that opens the browser, from all 11 callers of
     /// `openSignInBrowser`, runs the browser opener and waits for it.
     sign_in_browser,
@@ -338,7 +336,7 @@ test "input loop guard passes a wait of its kind at its listed site, and reports
     const reports = reports_for_test;
     const stale = stale_reports_for_test;
 
-    const waited = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+    const waited = beginKnownWait(.sign_in_browser, &.{.process_run_child});
     noteBlockingWork(.process_run_child);
     waited.end();
     try std.testing.expectEqual(reports, reports_for_test);
@@ -346,13 +344,13 @@ test "input loop guard passes a wait of its kind at its listed site, and reports
 
     // A wait of a kind the site does not name is reported, and is not the
     // site's own wait.
-    const other_kind = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+    const other_kind = beginKnownWait(.sign_in_browser, &.{.process_run_child});
     noteBlockingWork(.request_open);
     other_kind.end();
     try std.testing.expectEqual(reports + 1, reports_for_test);
     try std.testing.expectEqual(stale + 1, stale_reports_for_test);
 
-    const dry = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+    const dry = beginKnownWait(.sign_in_browser, &.{.process_run_child});
     dry.end();
     try std.testing.expectEqual(stale + 2, stale_reports_for_test);
 
@@ -362,7 +360,7 @@ test "input loop guard passes a wait of its kind at its listed site, and reports
 
 test "input loop guard lists nothing off the input loop" {
     const stale = stale_reports_for_test;
-    const dry = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+    const dry = beginKnownWait(.sign_in_browser, &.{.process_run_child});
     dry.end();
     try std.testing.expectEqual(stale, stale_reports_for_test);
 }

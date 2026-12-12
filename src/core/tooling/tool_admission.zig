@@ -260,8 +260,9 @@ pub fn permissionTargetKindForCallWithRegistry(
 
 /// The tool-name domain for session "always" grants (`permissions.sessionGrantMatch`
 /// and `suggestedSessionGrants`). Plain shell runs use `"run_command"` (which
-/// normalizes to `"bash"`), stream monitors use `"monitor:stream"`, and scheduled
-/// monitors use `"monitor:scheduled:<every>"`, keeping grant domains strictly
+/// normalizes to `"bash"`), stream monitors use `"monitor:stream"`, scheduled
+/// monitors use `"monitor:scheduled:<every>"`, and reminders name their cadence
+/// and prompt (`reminderGrantToolName`), keeping grant domains strictly
 /// disjoint without encoding prefixes into command text (`vercel-labs/fx/96`).
 pub fn sessionGrantToolNameForCall(
     tool_registry: tool_dispatch.Registry,
@@ -270,7 +271,9 @@ pub fn sessionGrantToolNameForCall(
 ) ![]const u8 {
     const base = try permissionNameForCallWithRegistry(tool_registry, arena, call);
     if (!builtin_tools_built or !std.mem.eql(u8, call.name, "monitor")) return base;
-    if (!try callUsesCommandAuthority(tool_registry, arena, call)) return base;
+    if (!try callUsesCommandAuthority(tool_registry, arena, call)) {
+        return if (try isMonitorReminderStart(arena, call)) reminderGrantToolName(arena, call) else base;
+    }
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
     const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
@@ -278,6 +281,25 @@ pub fn sessionGrantToolNameForCall(
         return arena.print("monitor:scheduled:{s}", .{trimmed_every});
     }
     return "monitor:stream";
+}
+
+/// A reminder's grant domain: its cadence and prompt as the approval shows
+/// them, so "don't ask again for this reminder" covers that reminder alone,
+/// never another prompt or cadence, a command monitor, or a monitor action
+/// (`vercel-labs/fx/116`). The label is not part of it. Caller owns the
+/// returned slice through `arena`.
+fn reminderGrantToolName(arena: Allocator, call: ToolCall) ![]const u8 {
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const every_raw = tool_args.nullablePlaceholderStringArg(args, "every") orelse "";
+    const prompt = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
+    var canonical: std.Io.Writer.Allocating = .init(arena);
+    defer canonical.deinit();
+    try writeIdentityField(&canonical.writer, "fx-reminder-grant-v1");
+    try writeIdentityField(&canonical.writer, std.mem.trim(u8, every_raw, " \t\r\n"));
+    try writeIdentityField(&canonical.writer, prompt);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canonical.written(), &digest, .{});
+    return arena.print("{s}{s}", .{ permissions.reminder_grant_prefix, &std.fmt.bytesToHex(digest, .lower) });
 }
 
 pub fn suggestedSessionGrantsForCall(
@@ -13962,6 +13984,53 @@ test "monitor reminder start uses monitor permission with no command target, whi
     const admission_key = try permissionStateKeyForCall(input, arena, reminder);
     const helper_key = try monitorReminderStateKey(arena, "/tmp/ws", reminder.arguments_json);
     try std.testing.expect(session_permission_state.RuleKey.eql(admission_key, helper_key));
+}
+
+test "an always approval for a reminder covers that reminder's prompt and cadence and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const approved: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check the CI run.\"}" };
+    const relabeled: ToolCall = .{ .id = "r2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\" 1h \",\"prompt\":\"Check the CI run.\",\"label\":\"ci\"}" };
+    const faster: ToolCall = .{ .id = "r3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"30s\",\"prompt\":\"Check the CI run.\"}" };
+    const other_prompt: ToolCall = .{ .id = "r4", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Push the branch.\"}" };
+    const list: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"list\"}" };
+    const stop: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"monitor-1\"}" };
+
+    const approved_target = try permissionTargetForCall(input, arena, approved);
+    const grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, approved, approved_target, 0);
+    const Case = struct { call: ToolCall, covered: bool };
+    for ([_]Case{
+        .{ .call = approved, .covered = true },
+        // The label and spaces around the cadence change no reminder.
+        .{ .call = relabeled, .covered = true },
+        .{ .call = faster, .covered = false },
+        .{ .call = other_prompt, .covered = false },
+        .{ .call = list, .covered = false },
+        .{ .call = stop, .covered = false },
+    }) |case| {
+        const tool_name = try sessionGrantToolNameForCall(registry, arena, case.call);
+        const target = try permissionTargetForCall(input, arena, case.call);
+        try std.testing.expectEqual(case.covered, permissions.sessionGrantMatch(grants, tool_name, target) != null);
+    }
+
+    // An always approval for a monitor action covers no reminder either.
+    const list_target = try permissionTargetForCall(input, arena, list);
+    const list_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, list, list_target, 0);
+    const approved_tool = try sessionGrantToolNameForCall(registry, arena, approved);
+    try std.testing.expect(permissions.sessionGrantMatch(list_grants, approved_tool, approved_target) == null);
 }
 
 test "scheduled monitor permission key, session grant, ask label, and deny rules isolate recurrence from single runs" {
