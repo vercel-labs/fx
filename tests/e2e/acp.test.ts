@@ -8343,6 +8343,73 @@ describe("acp: model-independent", () => {
     TIMEOUT * 3,
   );
 
+  test.skipIf(!tmuxAvailable())(
+    "ACP continueRecovery of a turn stopped at a terminal question asks it again, as ACP asks it live, before the model reads it",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-question-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+      const prompt = "ACP_QUESTION_PROMPT: ask which side";
+      const question = "ACP_STOPPED_QUESTION_4410: which side?";
+      const stoppedNote = "fx stopped while this tool was running";
+      const liveAcpAnswer = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
+      const resultsFor = (body: string) =>
+        ((JSON.parse(body).prompt ?? []) as Array<{ content: unknown }>)
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+          .filter((part: any) => part.type === "tool-result" && part.toolCallId === "acp_stopped_question")
+          .map((part: any) => part.output?.value);
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Stopped question");
+        if (resultsFor(body).length > 0) return finalText("ACP_ASKED_FREEFORM_4410");
+        if (body.includes(prompt)) {
+          return fakeGatewayToolCall("acp_stopped_question", "ask_user_question", {
+            questions: [{ question, options: [{ label: "Left" }, { label: "Right" }] }],
+          });
+        }
+        return finalText("UNRELATED");
+      });
+      let tmux: TmuxSession | null = null;
+      let client: AcpClient | null = null;
+      try {
+        tmux = await TmuxSession.create({
+          cmd: FX_BIN,
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" },
+          isolated: true,
+        });
+        await tmux.waitForComposer(TIMEOUT);
+        await tmux.sendText(prompt);
+        await tmux.waitForText(question, TIMEOUT);
+        process.kill(tmux.processPid(), "SIGKILL");
+        await tmux.kill();
+        tmux = null;
+        const sessionId = savedSessionIds(root.home)[0]!;
+        const asked = gateway.requests.length;
+
+        client = await loadAcpSession(root, gateway, sessionId);
+        const resumed = await continueRecovery(client, 12);
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        const sent = gateway.requests.slice(asked).filter((request) => !request.body.includes(TITLE_GENERATION_MARKER));
+        expect(sent).toHaveLength(1);
+        // ACP shows no question, so the call gets the answer a live call in
+        // ACP gets, never the note that it may have partly run.
+        // The runtime context's change since the terminal joins after it.
+        const results = resultsFor(sent[0]!.body);
+        expect(results).toHaveLength(1);
+        expect(results[0]!.startsWith(liveAcpAnswer)).toBe(true);
+        expect(sent[0]!.body).not.toContain(stoppedNote);
+        expect(occurrenceCount(sent[0]!.body, prompt)).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await tmux?.kill();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
   test(
     "ACP continueRecovery with nothing to resume answers that there is no interrupted turn",
     async () => {

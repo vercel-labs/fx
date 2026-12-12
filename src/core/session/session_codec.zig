@@ -14,6 +14,7 @@ const credential_authority = @import("../auth/credential_authority.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const continuation = @import("../continuation/continuation.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -767,6 +768,76 @@ pub fn answeredResult(call_id: []const u8, call_name: []const u8, recorded: ?Rec
         .output_bytes = value.output.len,
         .stored_output_bytes = value.output.len,
     };
+}
+
+/// Whether `result` answers `call`, an `ask_user_question` call direct or
+/// through `toolbox`, as one a stop left open: `answeredResult` gave it the
+/// answer that it may have partly run. A turn that goes on asks it again
+/// (D116). Allocates in `scratch`.
+pub fn isStoppedQuestion(scratch: Allocator, call: types.ToolCall, result: types.PersistedToolResult) Allocator.Error!bool {
+    if (!std.mem.eql(u8, call.id, result.tool_call_id)) return false;
+    if (result.status != .failure or !std.mem.eql(u8, result.output, continuation.unfinished_call_output)) return false;
+    const carried = try toolbox.carriedCall(scratch, call.name, call.arguments_json);
+    const ran = if (carried) |run| run.name else call.name;
+    return std.mem.eql(u8, ran, types.user_question_tool_name);
+}
+
+/// Whether the newest step of `execution` holds a question a stop left open.
+pub fn holdsStoppedQuestion(alloc: Allocator, execution: types.ExecutionMemory) Allocator.Error!bool {
+    if (execution.tool_steps.len == 0) return false;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const step = execution.tool_steps[execution.tool_steps.len - 1];
+    for (step.tool_calls) |call| {
+        for (step.tool_results) |result| {
+            if (try isStoppedQuestion(scratch.allocator(), call, result)) return true;
+        }
+    }
+    return false;
+}
+
+const copy_format_base: types.ExecutionMemory = .{};
+
+/// The base a continuation of `stopped`, a turn as the session log holds
+/// it, extends (`session_adapter.Session.setContinuesYielded`): the turn
+/// itself, or the empty base of the copy format, which writes the whole turn
+/// again, when a question it left open is asked again and its answer takes
+/// the place of the one the log holds (D116).
+pub fn continuationBase(alloc: Allocator, stopped: *const types.ExecutionMemory) Allocator.Error!*const types.ExecutionMemory {
+    return if (try holdsStoppedQuestion(alloc, stopped.*)) &copy_format_base else stopped;
+}
+
+test "a question a stop left open is found by the call that ran, and only in the newest step" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const direct: types.ToolCall = .{ .id = "q1", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" };
+    const carried: types.ToolCall = .{ .id = "q2", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" };
+    const shell: types.ToolCall = .{ .id = "s1", .name = "shell", .arguments_json = "{}" };
+    try std.testing.expect(try isStoppedQuestion(arena, direct, answeredResult("q1", "ask_user_question", null)));
+    try std.testing.expect(try isStoppedQuestion(arena, carried, answeredResult("q2", "toolbox", null)));
+    try std.testing.expect(!try isStoppedQuestion(arena, shell, answeredResult("s1", "shell", null)));
+    // A recorded answer, or another call's result, is no open question.
+    try std.testing.expect(!try isStoppedQuestion(arena, direct, answeredResult("q1", "ask_user_question", .{ .failed = false, .output = "[]" })));
+    try std.testing.expect(!try isStoppedQuestion(arena, direct, answeredResult("q2", "ask_user_question", null)));
+
+    var open_calls = [_]types.ToolCall{direct};
+    var open_results = [_]types.PersistedToolResult{answeredResult("q1", "ask_user_question", null)};
+    var shell_calls = [_]types.ToolCall{shell};
+    var shell_results = [_]types.PersistedToolResult{answeredResult("s1", "shell", null)};
+    var newest = [_]types.ToolExecutionStep{
+        .{ .tool_calls = &shell_calls, .tool_results = &shell_results },
+        .{ .tool_calls = &open_calls, .tool_results = &open_results },
+    };
+    var older = [_]types.ToolExecutionStep{ newest[1], newest[0] };
+    const asks: types.ExecutionMemory = .{ .tool_steps = &newest };
+    const answered_before: types.ExecutionMemory = .{ .tool_steps = &older };
+    try std.testing.expect(try holdsStoppedQuestion(alloc, asks));
+    try std.testing.expect(!try holdsStoppedQuestion(alloc, answered_before));
+    try std.testing.expect(try continuationBase(alloc, &asks) != &asks);
+    try std.testing.expectEqual(@as(usize, 0), (try continuationBase(alloc, &asks)).tool_steps.len);
+    try std.testing.expect(try continuationBase(alloc, &answered_before) == &answered_before);
 }
 
 /// The checkpoint that goes on from an interrupted history turn: its user

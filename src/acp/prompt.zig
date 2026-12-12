@@ -2513,8 +2513,9 @@ pub fn handlePromptWithInputId(
             session.model,
             if (found.yielded) .yielded else .interrupted,
         );
-        // The log holds the turn's own pieces; the continuation writes only the notice.
-        try session.sink.store(try session.sink.continueTurn(&entry.execution, found.crashes));
+        // The log holds the turn's own pieces; the continuation writes only the
+        // notice, or the whole turn when it asks an open question again (D116).
+        try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
     } else if (prompt_input.continue_recovery) {
