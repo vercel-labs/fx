@@ -227,6 +227,7 @@ fn tokenize(
     var i: usize = 0;
     var literal_start: usize = 0;
     var link_gate = LinkGate{};
+    var escapes: tu.EscapeReader = .{};
     var limit = text.len;
     var rule_fired = false;
     var first_unfinished: ?usize = null;
@@ -295,7 +296,7 @@ fn tokenize(
             continue;
         }
 
-        if (c == '\\' and i + 1 < text.len and tu.isEscapedPunctuationAt(text, i + 1)) {
+        if (c == '\\' and i + 1 < text.len and escapes.escapedAt(text, i + 1)) {
             // An escaped `[` is no link, but a `](` after it still turns off
             // the links up to the next `)`, so it waits for its `]` and the byte after it.
             if (first_unfinished == null and !mode.isOpenEnd() and text[i + 1] == '[' and escapedBracketStillOpen(text, i + 1, next_close_bracket)) {
@@ -1479,6 +1480,18 @@ test "the decided length of an open line reads the line once, however many spans
     tokenized_bytes_for_test = 0;
     try std.testing.expectEqual(@as(usize, 0), try decidedOpenLength(alloc, text.items));
     try std.testing.expect(tokenized_bytes_for_test <= 2 * text.items.len);
+}
+
+test "a long run of backslashes renders reading each backslash about once" {
+    const alloc = std.testing.allocator;
+    const run = try alloc.alloc(u8, 16 * 1024);
+    defer alloc.free(run);
+    @memset(run, '\\');
+    tu.backslash_reads_for_test = 0;
+    const out = try renderMode(alloc, run, false);
+    defer alloc.free(out);
+    try std.testing.expectEqual(run.len / 2, std.mem.count(u8, out, "\\"));
+    try std.testing.expect(tu.backslash_reads_for_test <= 2 * run.len);
 }
 
 test "open end closes an open span at the end of the text" {
