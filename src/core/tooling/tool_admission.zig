@@ -1741,7 +1741,7 @@ fn resolveFileMutationPreflightAdmission(
 /// does not know keeps only its alias (`tool_mcp_runtime.fallbackPermission`).
 /// A call that has them already, and a call of no MCP tool, stays as it is.
 /// Lives in `arena`.
-pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
+pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!ToolCall {
     if (call.mcp_permission != null) return call;
     const alias = (try mcpAliasOfCall(input, arena, call)) orelse return call;
     var resolved = call;
@@ -1755,7 +1755,7 @@ pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) Allocat
 /// The names of the MCP tool `call` runs, directly or through a toolbox run
 /// (`withMcpPermission`), for the hooks that match it. Null for any other
 /// call, and for a toolbox open, which the hooks match as `toolbox`.
-pub fn mcpPermissionForCall(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpPermission {
+pub fn mcpPermissionForCall(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!?types.McpPermission {
     if (call.toolbox_lookup != null) return null;
     return (try withMcpPermission(input, arena, call)).mcp_permission;
 }
@@ -3655,9 +3655,10 @@ fn mcpStateKey(arena: Allocator, name: []const u8, arguments_json: []const u8, t
 const McpSavedDecision = enum { allow, deny, ask, unresolved };
 
 /// What the saved session rules decide for an MCP call, by the matcher of
-/// its rules. Each of its two names has its own key, checked on its own: a
-/// saved deny under either denies, and a saved allow stands only under the
-/// alias, which names one tool; under the permission name alone it asks. A key fx can't build, such as one over
+/// its rules. Each of its two names has its own key, checked on its own, and
+/// they decide in one order: a saved deny under either denies; else a saved
+/// allow under the alias, which names one tool, allows; else a saved allow
+/// under the permission name alone asks. A key fx can't build, such as one over
 /// `session_permission_state.max_identity_bytes`, can hold no saved rule, so
 /// it neither allows nor hides the other key's rule. When neither key can be
 /// built and the session has saved rules, the error stands and admission
@@ -3695,8 +3696,8 @@ fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_
         }
     }
     if (built == 0 and state.rules.items.len > 0) return last_error;
-    if (asked) return .ask;
-    return if (allowed) .allow else .unresolved;
+    if (allowed) return .allow;
+    return if (asked) .ask else .unresolved;
 }
 
 fn commandPermissionIdentityForContext(
@@ -5236,7 +5237,7 @@ test "an MCP call is denied by either of its names, allowed only by its alias, a
             return true;
         }
 
-        fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+        fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
             return .{ .found = .{
                 .name = try arena.dupe(u8, "mcp_files_delete"),
                 .alias = try arena.dupe(u8, alias),
@@ -5305,7 +5306,7 @@ const OneMcpTool = struct {
         return true;
     }
 
-    fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+    fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
         return .{ .found = .{
             .name = try arena.dupe(u8, self.permission_name),
@@ -5339,6 +5340,56 @@ fn testSavedMcpRule(alloc: Allocator, arena: Allocator, name: []const u8, argume
         .expected_generation = null,
     } });
     return applied.takeApplied() orelse error.TestExpectedAppliedState;
+}
+
+/// `testSavedMcpRule` with a second saved rule, for `second` under its own key.
+fn testSavedMcpRules(alloc: Allocator, arena: Allocator, first: []const u8, first_decision: session_permission_state.Decision, second: []const u8, second_decision: session_permission_state.Decision, arguments_json: []const u8) !session_permission_state.State {
+    var one = try testSavedMcpRule(alloc, arena, first, arguments_json, first_decision);
+    defer one.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, one, .{ .set = .{
+        .key = try mcpStateKey(arena, second, arguments_json, second),
+        .display_identity = second,
+        .decision = second_decision,
+        .expected_generation = null,
+    } });
+    return applied.takeApplied() orelse error.TestExpectedAppliedState;
+}
+
+test "saved MCP rules under both names decide in one order: a deny under either, else an allow under the alias, else an ask" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const alias = "mcp_files_read_page_1ab767d02ee36b6a";
+    const permission_name = "mcp_files_read_page";
+    const advertised = [_][]const u8{alias};
+    var catalog = OneMcpTool{ .permission_name = permission_name };
+    var input = catalog.input(&worker, &advertised);
+    const call: ToolCall = .{ .id = "read", .name = alias, .arguments_json = "{}" };
+    const Case = struct { by_permission: session_permission_state.Decision, by_alias: session_permission_state.Decision, expected: types.ToolPermissionDecision };
+    for ([_]Case{
+        // An older allow under the permission name never hides a newer allow under the alias.
+        .{ .by_permission = .allow, .by_alias = .allow, .expected = .once },
+        .{ .by_permission = .deny, .by_alias = .allow, .expected = .policy_denied },
+        .{ .by_permission = .allow, .by_alias = .deny, .expected = .policy_denied },
+    }) |case| {
+        for ([_]bool{ false, true }) |alias_first| {
+            var state = if (alias_first)
+                try testSavedMcpRules(alloc, arena, alias, case.by_alias, permission_name, case.by_permission, call.arguments_json)
+            else
+                try testSavedMcpRules(alloc, arena, permission_name, case.by_permission, alias, case.by_alias, call.arguments_json);
+            defer state.deinit(alloc);
+            input.session_permission_state = &state;
+            try std.testing.expectEqual(case.expected, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+        }
+    }
+    // A saved allow under the permission name alone still asks.
+    var alone = try testSavedMcpRule(alloc, arena, permission_name, call.arguments_json, .allow);
+    defer alone.deinit(alloc);
+    input.session_permission_state = &alone;
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
 }
 
 test "a saved MCP allow stands under the alias and asks under the permission name alone" {

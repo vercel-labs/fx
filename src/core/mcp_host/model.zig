@@ -531,7 +531,9 @@ pub const Catalog = struct {
                 errdefer alloc.free(owner_server);
                 const permission_name = try tool_names.permissionNameOf(alloc, s.name, tool.original_name);
                 errdefer alloc.free(permission_name);
-                try tools.append(alloc, .{ .name = name, .server_name = owner_server, .permission_name = permission_name });
+                const identity = try fmt_rt.allocPrint(alloc, "{d}:{s}{s}", .{ s.name.len, s.name, tool.original_name });
+                errdefer alloc.free(identity);
+                try tools.append(alloc, .{ .name = name, .server_name = owner_server, .permission_name = permission_name, .identity = identity });
             }
         }
         const owner = try alloc.dupe(u8, owner_id);
@@ -731,8 +733,13 @@ pub const Catalog = struct {
     /// list that could hold `name` and does not is read again first, unless its server failed or needs a login, so
     /// no lookup waits on a server that is down. A missing tool carries the words a toolbox open of it gives: why
     /// its server is unavailable, or none when `access` may not hear it. Everything is owned by `alloc`.
-    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
-        c.ensureResolvable(name) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+        // A list that failed to come only leaves the tool missing; a cancel ends the lookup, so the turn stops now.
+        c.ensureResolvable(name, cancel) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return error.Cancelled,
+            else => {},
+        };
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         const found = c.findLocked(name) orelse {
@@ -776,15 +783,16 @@ pub const Catalog = struct {
     }
 
     /// Reads again each list that could hold `name` and does not, unless its server failed or needs a login.
-    fn ensureResolvable(c: *Catalog, name: []const u8) !void {
+    fn ensureResolvable(c: *Catalog, name: []const u8, cancel: Cancel) !void {
         if (c.known(name)) return;
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         const servers = c.currentServers();
         switch (c.ownerOf(servers, name)) {
-            .server => |i| if (servers[i].held == null and c.listAnswers(servers[i].name)) try c.refresh(servers[i].name, null),
+            .server => |i| if (servers[i].held == null and c.listAnswers(servers[i].name)) try c.refresh(servers[i].name, cancel),
             .gone => {},
             .unknown => for (servers) |s| {
                 if (s.held != null or !tool_names.couldOwn(name, s.name) or !c.listAnswers(s.name)) continue;
-                try c.refresh(s.name, null);
+                try c.refresh(s.name, cancel);
                 if (c.known(name)) return;
             },
         }
@@ -1251,11 +1259,11 @@ fn Operations(comptime Source: type) type {
             return .{ .server = identity.server, .tool = identity.tool };
         }
 
-        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
             const source = sourceOf(raw);
             const c = source.acquireCatalog() orelse return .no_catalog;
             defer source.releaseCatalog(c);
-            return c.permissionOf(alloc, name, rules, access);
+            return c.permissionOf(alloc, name, rules, access, cancel);
         }
 
         fn accessChanged(raw: *anyopaque, access: Access) bool {
@@ -2363,6 +2371,29 @@ test "an exact allow name that is a listed tool's permission name and not its al
     const only = try c.permissionOnlyNames(arena.allocator(), &.{ hashed, permission_name, "mcp_other_tool" });
     try testing.expectEqual(@as(usize, 1), only.len);
     try testing.expectEqualStrings(permission_name, only[0]);
+}
+
+test "a permission lookup that must read a list stops at the turn's cancel, and finds the tool without one" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const long = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
+    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-_d16c149611474174";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = long, .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cancel = std.atomic.Value(bool).init(true);
+    try testing.expectError(error.Cancelled, c.permissionOf(arena.allocator(), hashed, .{}, .unrestricted, &cancel));
+    try testing.expect(c.lists[0].state != .loaded);
+    cancel.store(false, .release);
+    const found = try c.permissionOf(arena.allocator(), hashed, .{}, .unrestricted, &cancel);
+    try testing.expectEqualStrings("mcp_" ++ long ++ "_echo", found.found.name);
 }
 
 test "a server added later that overlaps one already loaded leaves the old plain alias to no tool" {

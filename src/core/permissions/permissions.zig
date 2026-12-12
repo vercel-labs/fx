@@ -17,6 +17,7 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const types = @import("../shared/types.zig");
+const tool_names = @import("../mcp/tool_names.zig");
 
 pub const PermissionMode = types.PermissionMode;
 pub const ToolPermissionDecision = types.ToolPermissionDecision;
@@ -1331,7 +1332,7 @@ pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, name
     for (rules.rules) |rule| {
         const on_alias = mcpRuleMatches(rule, select, names.alias);
         const on_permission = mcpRuleMatches(rule, select, names.permission);
-        if (!on_alias and !on_permission) continue;
+        if (!on_alias and !on_permission and !mcpRuleNamesOlderAlias(rule, select, names)) continue;
         // A call names the tool in the rule's name; an open, in its pattern.
         const exact = !hasWildcard(if (select != null) rule.pattern else rule.permission);
         decided = switch (rule.action) {
@@ -1362,6 +1363,20 @@ fn mcpRuleMatches(rule: types.PermissionRule, select: ?[]const u8, name: []const
     return wildcard.match(rule.permission, keyed) and permissionPatternMatchesTarget(rule.pattern, name);
 }
 
+/// Whether a deny or ask names the tool by an alias an fx before hashed
+/// aliases gave it, cut short or numbered (`tool_names.olderFxAliasOf`), as
+/// one exact name: in the rule's name for a call, in its pattern for an open.
+/// Such a rule keeps holding the tool after an upgrade; an allow never counts.
+fn mcpRuleNamesOlderAlias(rule: types.PermissionRule, select: ?[]const u8, names: McpNames) bool {
+    if (rule.action == .allow) return false;
+    if (select) |permission| {
+        return wildcard.match(rule.permission, permission) and !hasWildcard(rule.pattern) and
+            tool_names.olderFxAliasOf(rule.pattern, names.permission);
+    }
+    return !hasWildcard(rule.permission) and tool_names.olderFxAliasOf(rule.permission, names.permission) and
+        permissionPatternMatchesTarget(rule.pattern, rule.permission);
+}
+
 /// Whether the rules take an MCP tool away: the last rule that names it by
 /// either name for every target denies, and no later rule that names it
 /// allows or asks, in the order `mcpRuleDecision` reads them.
@@ -1379,7 +1394,8 @@ pub fn mcpRulesHide(rules: types.PermissionRuleSet, names: McpNames) bool {
 }
 
 fn mcpRuleNamesTool(rule: types.PermissionRule, names: McpNames) bool {
-    return wildcard.match(rule.permission, names.alias) or wildcard.match(rule.permission, names.permission);
+    return wildcard.match(rule.permission, names.alias) or wildcard.match(rule.permission, names.permission) or
+        mcpRuleNamesOlderAlias(rule, null, names);
 }
 
 /// The target an MCP tool's session grant keeps: its exact identity, so the
@@ -2890,6 +2906,36 @@ test "out of memory while naming an outside path's folder for a grant is returne
     // A file's grant covers its folder, and a folder's grant covers the folder itself.
     try testing_allocator.expectEachAllocationFailureReturned(checkExternalGrantAllocationFailures, .{ external_file, expected_pattern });
     try testing_allocator.expectEachAllocationFailureReturned(checkExternalGrantAllocationFailures, .{ base, expected_pattern });
+}
+
+test "a deny or ask written with an alias an older fx cut short or numbered still holds its tool, and never allows it" {
+    const long = "mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool-names_send_message";
+    const names: McpNames = .{ .alias = "mcp_a-server-name-long-enough-that-an-older-fx-cut_0123456789abcdef", .permission = long };
+    const Case = struct { rules: []const types.PermissionRule, decision: RuleDecision, hidden: bool };
+    const cases = [_]Case{
+        // #106: a broad allow, then an exact deny of the cut alias.
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .deny } }, .decision = .deny, .hidden = true },
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .ask } }, .decision = .ask, .hidden = false },
+        // A numbered alias fits the tool whose name it began with.
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..62] ++ "_2"), .pattern = @constCast("*"), .action = .deny } }, .decision = .deny, .hidden = true },
+        // An older alias never allows: such an allow counts for nothing, and a broad allow still decides.
+        .{ .rules = &.{.{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .allow }}, .decision = .none, .hidden = false },
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .allow } }, .decision = .allow, .hidden = false },
+        // A wildcard is no older alias: it matches the names it matches.
+        .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast("mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool_?"), .pattern = @constCast("*"), .action = .deny } }, .decision = .allow, .hidden = false },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const rules: types.PermissionRuleSet = .{ .rules = @constCast(case.rules) };
+        try std.testing.expectEqual(case.decision, mcpRuleDecision(rules, null, names));
+        try std.testing.expectEqual(case.hidden, mcpRulesHide(rules, names));
+    }
+    // An open is decided as mcp_select_tool, with the tool in the pattern.
+    var open_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast(long[0..64]), .action = .deny },
+    };
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", names));
 }
 
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {

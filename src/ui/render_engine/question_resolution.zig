@@ -244,36 +244,15 @@ pub const WrappedTextLine = struct {
 pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize) WrappedTextLine {
     var content_start = start;
     var row = cutTextRow(text, content_start, content_width);
-    while (row.next_start < row.line_end and onlyZeroWidthCharacters(text[content_start..row.content_end])) {
+    while (row.next_start < row.line_end and display_width.onlyZeroWidthCharacters(text[content_start..row.content_end])) {
         content_start = row.next_start;
         row = cutTextRow(text, content_start, content_width);
     }
     var next_start = row.next_start;
-    if (next_start < row.line_end and onlyZeroWidthCharacters(text[next_start..row.line_end])) {
+    if (next_start < row.line_end and display_width.onlyZeroWidthCharacters(text[next_start..row.line_end])) {
         next_start = if (row.line_end < text.len) row.line_end + 1 else row.line_end;
     }
     return .{ .content_start = content_start, .content_end = row.content_end, .next_start = next_start };
-}
-
-/// Whether `text` holds a zero-width character, such as a joiner or a
-/// combining mark, and nothing else but break spaces and tabs, so a row of
-/// it draws no cell of its own. Text with an escape sequence is not.
-fn onlyZeroWidthCharacters(text: []const u8) bool {
-    var zero_width = false;
-    var index: usize = 0;
-    while (index < text.len) {
-        const byte = text[index];
-        if (byte == ' ' or byte == '\t') {
-            index += 1;
-            continue;
-        }
-        if (byte == 0x1b) return false;
-        const unit = display_width.displayUnitAt(text, index);
-        if (unit.byte_len == 0 or unit.cell_width > 0) return false;
-        zero_width = true;
-        index += unit.byte_len;
-    }
-    return zero_width;
 }
 
 const TextRow = struct {
