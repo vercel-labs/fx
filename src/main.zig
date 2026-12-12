@@ -4693,7 +4693,8 @@ const App = struct {
 
     /// Closes the menus that hold `agent`'s composer and set its draft aside
     /// in the input runtime, its session picker and the open its row runs
-    /// too (`app_commands.closeComposerMenusOf`).
+    /// too, and the panels a typed command opens
+    /// (`app_commands.closeComposerMenusOf`).
     pub fn closeComposerMenusOf(self: *App, agent: *agents.Agent, reason: []const u8) void {
         app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
     }
@@ -18077,6 +18078,70 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
             try std.testing.expect(app.input_runtime.model_picker_draft == null);
         }
     }
+}
+
+/// Opens `panel` by its command over a draft, then the sign-in picker the
+/// way each background step opens it: onboarding when a request finds no
+/// credential, the picker an inventory refresh opens for `/login`, and a
+/// provider switch's key field. The panel closes as any other footer menu
+/// does, the draft stays, and Esc goes to the picker, not the panel.
+fn expectSignInPickerClosesFooterPanel(panel: FooterPanel) !void {
+    const alloc = std.testing.allocator;
+    const Opener = enum { onboarding, inventory, provider_key };
+    for (std.enums.values(Opener)) |opener| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        defer app.auth.deinit(alloc);
+        errdefer std.debug.print("panel={t} opener={t} auth={} info_panel={} statusline={} workspace={} draft=\"{s}\"\n", .{
+            panel,
+            opener,
+            app.auth.pickerView().active,
+            app.input_runtime.info_panel.active,
+            app.input_runtime.statusline_menu.active,
+            app.input_runtime.workspace_menu.active,
+            app.input_runtime.edit_state.input.items,
+        });
+        app.rebindAfterInit(&app.main_agent);
+        try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+        try app.handleCommand(footerPanelCommand(panel));
+        try std.testing.expect(anyFooterPanelOpen(&app));
+
+        switch (opener) {
+            .onboarding => app.auth.openOnboardingPicker(alloc),
+            .inventory => app.auth.openPickerForProvider(alloc, .gateway),
+            .provider_key => app.auth.openGoogleApiKeyPicker(alloc),
+        }
+
+        try std.testing.expect(app.auth.pickerView().active);
+        try std.testing.expect(!app.input_runtime.info_panel.active);
+        try std.testing.expect(!app.input_runtime.statusline_menu.active);
+        try std.testing.expect(!app.input_runtime.workspace_menu.active);
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+
+        try std.testing.expect(!app.auth.pickerView().active);
+        try std.testing.expect(!anyFooterPanelOpen(&app));
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "the sign-in picker opening closes /status, and Esc goes to the picker" {
+    try expectSignInPickerClosesFooterPanel(.status);
+}
+
+test "the sign-in picker opening closes /permissions, and Esc goes to the picker" {
+    try expectSignInPickerClosesFooterPanel(.permissions);
+}
+
+test "the sign-in picker opening closes /statusline, and Esc goes to the picker" {
+    try expectSignInPickerClosesFooterPanel(.statusline);
+}
+
+test "the sign-in picker opening closes /workspace, and Esc goes to the picker" {
+    try expectSignInPickerClosesFooterPanel(.workspace);
 }
 
 test "the sign-in picker over the agent list takes Enter, Esc, the arrows, and Shift+Enter, and the list stays under it" {
