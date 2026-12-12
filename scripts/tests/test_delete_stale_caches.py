@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import delete_stale_caches as stale
 from scripts.tests.workflow_text import WORKFLOWS, has_line, top_level_block, workflow_job, workflow_jobs
@@ -91,6 +92,33 @@ class RuleTests(unittest.TestCase):
             datetime.datetime(2026, 12, 12, 8, 8, 21, tzinfo=datetime.timezone.utc),
             stale.parse_time("2026-12-12T08:08:21Z"),
         )
+
+    def test_a_time_with_an_offset_is_converted_to_utc_at_the_boundary(self) -> None:
+        # NOW is 08:00 UTC, so 20:01 UTC the day before is 11h59 old and
+        # stays, and 19:59 UTC is 12h01 old and goes, in every zone.
+        times = {
+            "Z": ("2026-12-11T20:01:00Z", "2026-12-11T19:59:00Z"),
+            "+00:00": ("2026-12-11T20:01:00+00:00", "2026-12-11T19:59:00+00:00"),
+            "-05:00": ("2026-12-11T15:01:00-05:00", "2026-12-11T14:59:00-05:00"),
+            "+05:30": ("2026-12-12T01:31:00+05:30", "2026-12-12T01:29:00+05:30"),
+            "-05:00 with a fraction": ("2026-12-11T15:01:00.123456789-05:00", "2026-12-11T14:59:00.5-05:00"),
+        }
+        for zone, (stays, goes) in times.items():
+            with self.subTest(zone=zone):
+                kept = stale.Entry(1, key("x86_64-linux", "1" * 40), stale.MAIN, stale.parse_time(stays))
+                gone = stale.Entry(2, key("x86_64-linux", "2" * 40), stale.MAIN, stale.parse_time(goes))
+                self.assertEqual([gone], stale.stale_entries([kept, gone], PREFIX, KEEP, NOW))
+                self.assertEqual(datetime.timezone.utc, kept.last_accessed.tzinfo)
+
+    def test_text_that_is_not_an_api_time_is_refused(self) -> None:
+        for text in ("", "yesterday", "2026-12-12T08:00:00.Z", "2026-12-12T08:00:00+0500", "2026-12-12 08:00:00Z", "2026-12-12T08:00:00Zjunk"):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    stale.parse_time(text)
+
+    def test_a_line_nested_too_deeply_is_skipped_alone(self) -> None:
+        with mock.patch.object(stale.json, "loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+            self.assertEqual("it is nested too deeply to read", stale.parse_entry("[[[]]]"))
 
     def test_a_listed_item_that_is_not_a_cache_entry_is_skipped_with_its_reason(self) -> None:
         good = {"id": 7, "key": key("x86_64-linux", "7" * 40), "ref": "refs/heads/main", "last_accessed_at": "2026-12-12T08:00:00Z"}
@@ -224,6 +252,21 @@ class ScriptTests(unittest.TestCase):
                 self.assertIn(f"::warning::skipped a listed item under {PREFIX}, because ", result.stdout)
                 self.assertIn(f", so it stays: {line[:200]}\n", result.stdout)
         self.assertIn(f"{PREFIX}: 1 entries, 1 deleted, 0 not deleted, 0 kept, 7 items skipped", result.stdout)
+
+    def test_a_deeply_nested_line_skips_only_that_line(self) -> None:
+        # Some Python versions raise RecursionError for this line, others read
+        # it as a list; either way only this line is skipped.
+        deep = "[" * 100_000 + "]" * 100_000
+        lines = [
+            api_line(1, key("x86_64-linux", "1" * 40), hours(20)),
+            deep + "\n",
+            api_line(2, key("x86_64-linux", "2" * 40), hours(20)),
+        ]
+        result = self.run_script(lines)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("stopped", result.stdout)
+        self.assertEqual(["1", "2"], self.deleted())
+        self.assertIn(f"{PREFIX}: 2 entries, 2 deleted, 0 not deleted, 0 kept, 1 items skipped", result.stdout)
 
     def test_any_other_error_only_warns_and_passes(self) -> None:
         env_less = {key: value for key, value in os.environ.items() if key != "GITHUB_REPOSITORY"}

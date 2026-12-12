@@ -27,6 +27,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -50,14 +51,21 @@ class Entry:
     last_accessed: datetime.datetime
 
 
+# An API time: a date and time, a fraction of any length, and a zone of "Z", a
+# "+HH:MM" or "-HH:MM" offset, or none, which reads as UTC.
+API_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?")
+
+
 def parse_time(text: str) -> datetime.datetime:
-    """An API time such as 2026-12-12T08:08:21.936795Z, in UTC. Its fraction
-    can have more than the six digits that fromisoformat reads."""
-    stamp = text.removesuffix("Z")
-    if "." in stamp:
-        whole, fraction = stamp.split(".", 1)
-        stamp = f"{whole}.{fraction[:6]}"
-    return datetime.datetime.fromisoformat(stamp).replace(tzinfo=datetime.timezone.utc)
+    """An API time such as 2026-12-12T08:08:21.936795Z, converted to UTC. Its
+    fraction can have more than the six digits that fromisoformat reads, so it
+    is cut to six. Raises ValueError for any other text."""
+    match = API_TIME.fullmatch(text)
+    if match is None:
+        raise ValueError(f"not a time: {text!r}")
+    whole, fraction, zone = match.groups()
+    stamp = whole + (f".{fraction[:6]}" if fraction else "") + ("+00:00" if zone in (None, "Z") else zone)
+    return datetime.datetime.fromisoformat(stamp).astimezone(datetime.timezone.utc)
 
 
 def parse_entry(line: str) -> Entry | str:
@@ -68,6 +76,8 @@ def parse_entry(line: str) -> Entry | str:
         item = json.loads(line)
     except ValueError:
         return "it is not JSON"
+    except RecursionError:
+        return "it is nested too deeply to read"
     if not isinstance(item, dict):
         return "it is not an object"
     id = item.get("id")
