@@ -19,7 +19,7 @@ import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
-import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, waitForStatusPanel } from "./info-panel";
+import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
 import { readWholeTape } from "./render-lab/tape";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
@@ -4450,6 +4450,67 @@ tmuxTest(
 
     expect(gateway.requests).toHaveLength(1);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "the sign-in fx opens during a request closes the /status panel over it, and Esc goes to the sign-in",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-recovery-sign-in-status-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    // The 401 waits until /status is open, so the sign-in opens under it.
+    const requested = Promise.withResolvers<void>();
+    const refuse = Promise.withResolvers<void>();
+    gateway = startFakeGateway([
+      async () => {
+        requested.resolve();
+        await refuse.promise;
+        return new Response(JSON.stringify({ error: { message: "token expired" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      fakeGatewayFinalText("MUST_NOT_RUN"),
+    ]);
+    // The device code stays unapproved, so the sign-in screen stays up.
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      tokenDelayMs: 20_000,
+      teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    try {
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+        AI_GATEWAY_API_KEY: undefined,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Ask me to sign in while /status is open.");
+      await requested.promise;
+      await session.sendText("/status");
+      await waitForStatusPanel(session, TIMEOUT);
+      refuse.resolve();
+
+      await session.waitForPane(
+        (pane) => pane.includes("Sign in with Vercel") && pane.includes("TEST-CODE") &&
+          pane.includes("Sign-in expired · waiting") && !showsStatusPanel(pane.split("\n")),
+        TIMEOUT,
+      );
+      await session.sendKeys("Escape");
+      await session.waitForPane(
+        (pane) => !pane.includes("Sign in with Vercel") && !pane.includes("Sign-in expired"),
+        TIMEOUT,
+      );
+      await session.waitForComposer(TIMEOUT);
+      expect(showsStatusPanel((await session.capturePane()).split("\n"))).toBe(false);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      refuse.resolve();
+    }
   },
   60_000,
 );
