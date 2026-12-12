@@ -5558,12 +5558,14 @@ test "a token from the environment that a server's header carries is wiped from 
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    try f.inherited.put("FX_TEST_MCP_TOKEN", "SECRET_MARK-env-token");
+    // The token reaches the runtime only through the map the test hands in,
+    // never through fx's own environment.
+    try f.inherited.put("WIPE_CHECK_MCP_TOKEN", "SECRET_MARK-env-token");
     const configs = [_]mcp_contract.McpServerConfig{.{
         .name = "web",
         .transport = .http,
         .url = "https://web.example.invalid/mcp",
-        .bearer_token_env = @constCast("FX_TEST_MCP_TOKEN"),
+        .bearer_token_env = @constCast("WIPE_CHECK_MCP_TOKEN"),
     }};
     var options = f.options();
     // With sharing on, the runtime keeps a copy of the engine configs too.
