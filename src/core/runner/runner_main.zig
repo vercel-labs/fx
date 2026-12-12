@@ -905,7 +905,9 @@ fn environmentPairs(arena: Allocator, names: []const []const u8) Allocator.Error
 
 /// N22: the runner state folder could not be opened.
 fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, state: []const u8, opened: []const u8, err: anyerror) u8 {
-    const line = arena.print("fx: did not run: the runner state folder could not be opened: {f}\n", .{no_follow.words(state, opened, err)}) catch return exit_did_not_run;
+    // The words can name a part of the path, which is outside text (R4.6).
+    const words = arena.print("{f}", .{no_follow.words(state, opened, err)}) catch return exit_did_not_run;
+    const line = arena.print("fx: did not run: the runner state folder could not be opened: {f}\n", .{text_utils.terminalSafe(words)}) catch return exit_did_not_run;
     writeNote(stderr, line);
     return exit_did_not_run;
 }
@@ -1372,6 +1374,32 @@ test "N22: a link in the state folder's path is named, not read as a part that i
     var out: std.Io.Writer.Allocating = .init(arena);
     try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, state, parent, err));
     const expected = try arena.print("fx: did not run: the runner state folder could not be opened: {s} is a link, which fx does not follow\n", .{link});
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
+test "N22: a link whose name holds control bytes is named terminal-safe" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name = "sand\x1b[31m\x07box";
+    try tmp.dir.createDirPath(std.testing.io, "sandbox-real/state");
+    try tmp.dir.symLink(std.testing.io, "sandbox-real", name, .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const link = try std.Io.Dir.path.join(arena, &.{ root, name });
+    const parent = try std.Io.Dir.path.join(arena, &.{ link, "state" });
+    const state = try std.Io.Dir.path.join(arena, &.{ parent, "key" });
+    const err = if (io_mod.openDirAbsoluteNoFollow(parent, .{ .iterate = true })) |opened| {
+        var dir = opened;
+        dir.close(std.testing.io);
+        return error.TestUnexpectedResult;
+    } else |err| err;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, state, parent, err));
+    try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x07) == null);
+    const expected = try arena.print("fx: did not run: the runner state folder could not be opened: {f} is a link, which fx does not follow\n", .{text_utils.terminalSafe(link)});
     try std.testing.expectEqualStrings(expected, out.written());
 }
 
