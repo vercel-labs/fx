@@ -1706,6 +1706,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .launch_effort_settled => |settled| applySettledLaunchEffort(app, agent, settled.*),
                     .model_call => |record| {
+                        if (comptime agents.hasAgentField(App, "routed_model")) agent.routed_model.note(record.*);
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
                                 if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
