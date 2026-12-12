@@ -64,20 +64,18 @@ pub const Candidate = struct {
 };
 
 /// Whether a rule denies every target of `tool` of `server_name`, by its
-/// alias or by its permission name (`permissions.mcpRulesHide`). `owned` holds
-/// the names listed tools own (`tool_names.isOlderAliasOf`), which never read
-/// as an older alias of `tool`.
-pub fn rulesHide(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool, owned: []const []const u8) Allocator.Error!bool {
+/// alias or by its permission name (`permissions.mcpRulesHide`).
+pub fn rulesHide(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) Allocator.Error!bool {
     if (permission_rules.rules.len == 0) return false;
     const permission_name = try tool_names.permissionNameOf(scratch, server_name, tool.original_name);
     defer scratch.free(permission_name);
-    return permissions.mcpRulesHide(permission_rules, .{ .alias = tool.prefixed_name, .permission = permission_name, .owned = owned });
+    return permissions.mcpRulesHide(permission_rules, .{ .alias = tool.prefixed_name, .permission = permission_name });
 }
 
 /// Whether a tool may appear in a search at all: no rule denies it, and the
 /// model's text projection keeps its names intact.
-pub fn searchable(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool, owned: []const []const u8) !bool {
-    if (try rulesHide(scratch, permission_rules, server_name, tool, owned)) return false;
+pub fn searchable(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) !bool {
+    if (try rulesHide(scratch, permission_rules, server_name, tool)) return false;
     return try tool_result_limits.modelProjectionPreservesText(scratch, server_name) and
         try tool_result_limits.modelProjectionPreservesText(scratch, tool.prefixed_name);
 }

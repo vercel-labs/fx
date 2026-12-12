@@ -399,10 +399,10 @@ pub fn Commands(comptime App: type) type {
             var arena = std.heap.ArenaAllocator.init(app.alloc);
             errdefer arena.deinit();
             const alloc = arena.allocator();
-            var mcp_owned_names: []const []const u8 = &.{};
+            var mcp_permission_names: []const []const u8 = &.{};
             var mcp_permission_only_names: []const []const u8 = &.{};
-            if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "ownedNames")) {
-                mcp_owned_names = try app.mcp.ownedNames(alloc);
+            if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "permissionNames")) {
+                mcp_permission_names = try app.mcp.permissionNames(alloc);
                 const exact_allows = try @import("../mcp/tool_names.zig").exactAllowNames(alloc, app.permission_engine.rules);
                 mcp_permission_only_names = try app.mcp.permissionOnlyNames(alloc, exact_allows);
             }
@@ -412,7 +412,7 @@ pub fn Commands(comptime App: type) type {
                 .grants = try app_permission_runtime.Runtime(App).liveGrants(app, agent, alloc),
                 .rules = app.permission_engine.rules,
                 .saved_rules = try savedPermissionRules(app, agent, alloc),
-                .mcp_owned_names = mcp_owned_names,
+                .mcp_permission_names = mcp_permission_names,
                 .mcp_permission_only_names = mcp_permission_only_names,
             };
             const rows = try snapshot.panelRows(alloc);

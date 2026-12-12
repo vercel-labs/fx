@@ -193,7 +193,7 @@ pub const Catalog = struct {
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
         const ops = Operations(Catalog);
-        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .permission = ops.permission, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
+        return .{ .context = c, .has_tool = ops.hasTool, .alias_listed = ops.aliasListed, .tool_name = ops.toolName, .permission = ops.permission, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
     /// Points a tool context's MCP operations at this catalog. Every surface
@@ -212,6 +212,7 @@ pub const Catalog = struct {
         const ops = Operations(Source);
         tc.mcp_ctx = source;
         tc.mcp_has_tool = ops.hasTool;
+        tc.mcp_alias_listed = ops.aliasListed;
         tc.mcp_tool_name = ops.toolName;
         tc.mcp_permission = ops.permission;
         tc.mcp_access_changed = ops.accessChanged;
@@ -341,12 +342,11 @@ pub const Catalog = struct {
         var candidates: collections.List(tool_search.Candidate) = .empty;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        const owned = try c.ownedNamesLocked(scratch.allocator());
         for (c.servers, c.lists, 0..) |s, l, i| {
             if (!searched(request, s) or l.state != .loaded) continue;
             for (l.tools) |*tool| {
                 if (!c.allowsLocked(access, i, tool.prefixed_name)) continue;
-                if (!try tool_search.searchable(scratch.allocator(), permission_rules, s.name, tool, owned)) continue;
+                if (!try tool_search.searchable(scratch.allocator(), permission_rules, s.name, tool)) continue;
                 try candidates.append(scratch.allocator(), .{ .server_name = s.name, .instructions = try c.runtime.instructions(scratch.allocator(), s.name), .tool = tool, .binding = c.bindingLocked(i, tool.*) });
             }
         }
@@ -400,7 +400,7 @@ pub const Catalog = struct {
             return c.whyUnavailableLocked(alloc, name, access);
         };
         if (!c.allowsLocked(access, found.server, name)) return null;
-        if (try c.rulesHideLocked(permission_rules, found.server, found.tool)) return null;
+        if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return null;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
         defer if (instructions) |text| alloc.free(text);
         var projection = try selected_schema.project(alloc, found.tool.*, instructions, limits);
@@ -426,15 +426,12 @@ pub const Catalog = struct {
         errdefer loaded.deinit(alloc);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
-        defer scratch.deinit();
-        const owned = try c.ownedNamesLocked(scratch.allocator());
         for (c.servers, c.lists, 0..) |s, l, i| {
             if (!s.always_loaded or l.state != .loaded) continue;
             const instructions = try c.runtime.instructions(alloc, s.name);
             defer if (instructions) |text| alloc.free(text);
             for (l.tools) |*tool| {
-                if (try tool_search.rulesHide(scratch.allocator(), permission_rules, s.name, tool, owned)) continue;
+                if (try tool_search.rulesHide(alloc, permission_rules, s.name, tool)) continue;
                 if (!c.allowsLocked(access, i, tool.prefixed_name)) continue;
                 try loaded.add(alloc, tool.*, instructions, c.bindingLocked(i, tool.*), limits);
             }
@@ -457,7 +454,7 @@ pub const Catalog = struct {
         defer c.mutex.unlock(c.io);
         const found = c.findLocked(name) orelse return .unavailable;
         if (!c.allowsLocked(access, found.server, name)) return .unavailable;
-        if (try c.rulesHideLocked(permission_rules, found.server, found.tool)) return .unavailable;
+        if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return .unavailable;
         const current = c.bindingLocked(found.server, found.tool.*);
         if (std.meta.eql(known_binding, current)) return .current;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
@@ -658,6 +655,15 @@ pub const Catalog = struct {
         return only;
     }
 
+    /// Whether `name` is an alias the session's name registry gave a listed tool: one hash lookup under the registry's
+    /// own lock, never the catalog's, and no list is read or scanned (`tool_names.Registry.hasAlias`). The hooks of a
+    /// turn ask it for a name an older fx's alias reads like, so a hook written for a listed tool's own name never
+    /// changes another tool's call. Only the server that has an alias owns it, so a server can only narrow what hooks
+    /// do to its own tools this way.
+    pub fn aliasListed(c: *Catalog, name: []const u8) bool {
+        return c.names.hasAlias(name);
+    }
+
     fn known(c: *Catalog, name: []const u8) bool {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
@@ -708,46 +714,17 @@ pub const Catalog = struct {
         };
     }
 
-    /// The names listed tools own (`ownedNamesLocked`), so `/permissions` never warns that a rule naming one of them
-    /// names a tool the way only an older fx did. All in `alloc`, which should be an arena.
-    pub fn ownedNames(c: *Catalog, alloc: Allocator) Allocator.Error![]const []const u8 {
+    /// The permission names (`tool_names.permissionNameOf`) of the tools of the loaded lists, so a rule that names
+    /// one of them is never taken for an older fx's name of a tool. All in `alloc`.
+    pub fn permissionNames(c: *Catalog, alloc: Allocator) Allocator.Error![]const []const u8 {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        return c.ownedNamesLocked(alloc);
-    }
-
-    /// The names of the tools of the loaded lists that could read like an older fx's alias of another tool, each its
-    /// own tool's alias or permission name (`tool_names.appendOwnedName`), which `tool_names.isOlderAliasOf` reads as
-    /// that tool's. A list that is not loaded, failed, needs a login, or is held adds none, so a name only its server
-    /// could own still reads as an older alias, which can only deny or ask: fx fails closed when it cannot know. A
-    /// plain alias is its permission name, so only a hashed tool's permission name is built. All in `alloc`, which
-    /// should be an arena.
-    fn ownedNamesLocked(c: *Catalog, alloc: Allocator) Allocator.Error![]const []const u8 {
-        var owned: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (owned.items) |name| alloc.free(name);
-            owned.deinit(alloc);
-        }
+        var out: collections.List([]const u8) = .empty;
         for (c.servers, c.lists) |s, l| {
             if (l.state != .loaded) continue;
-            for (l.tools) |tool| {
-                try tool_names.appendOwnedName(alloc, &owned, tool.prefixed_name);
-                if (!tool_names.isHashedAlias(tool.prefixed_name)) continue;
-                const permission_name = try tool_names.permissionNameOf(alloc, s.name, tool.original_name);
-                defer alloc.free(permission_name);
-                try tool_names.appendOwnedName(alloc, &owned, permission_name);
-            }
+            for (l.tools) |tool| try out.append(alloc, try tool_names.permissionNameOf(alloc, s.name, tool.original_name));
         }
-        return owned.toOwnedSlice(alloc);
-    }
-
-    /// `tool_search.rulesHide` for one tool of the catalog, with the names listed tools own.
-    fn rulesHideLocked(c: *Catalog, permission_rules: types.PermissionRuleSet, server: usize, tool: *const McpTool) Allocator.Error!bool {
-        if (permission_rules.rules.len == 0) return false;
-        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
-        defer scratch.deinit();
-        const owned = try c.ownedNamesLocked(scratch.allocator());
-        return tool_search.rulesHide(scratch.allocator(), permission_rules, c.servers[server].name, tool, owned);
+        return out.toOwnedSlice(alloc);
     }
 
     /// Who serves `name`, for an editor's tool-call display; null when no
@@ -789,9 +766,7 @@ pub const Catalog = struct {
         const alias = try alloc.dupe(u8, name);
         errdefer alloc.free(alias);
         const identity = try fmt_rt.allocPrint(alloc, "{d}:{s}{s}", .{ server.len, server, found.tool.original_name });
-        errdefer alloc.free(identity);
-        const owned = try c.ownedNamesLocked(alloc);
-        return .{ .found = .{ .name = permission_name, .alias = alias, .identity = identity, .owned_names = owned } };
+        return .{ .found = .{ .name = permission_name, .alias = alias, .identity = identity } };
     }
 
     /// Of `names`, the ones that are an MCP tool's permission name and not its alias, so an allow that names one
@@ -1286,6 +1261,13 @@ fn Operations(comptime Source: type) type {
             const c = source.acquireCatalog() orelse return false;
             defer source.releaseCatalog(c);
             return c.hasTool(name, access, cancel);
+        }
+
+        fn aliasListed(raw: *anyopaque, name: []const u8) bool {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return false;
+            defer source.releaseCatalog(c);
+            return c.aliasListed(name);
         }
 
         fn toolName(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
@@ -2238,44 +2220,6 @@ test "a tool the rules or view of a caller with a limited view hide says nothing
         c.lists[0].state = state;
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", in_view)) != null);
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", outside)) == null);
-    }
-}
-
-test "a listed tool owns its name only while its list is loaded, so a failed, held, or unread list leaves the name an older alias" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    // `mcp_<55 bytes>_echo` is 64 bytes, the shape of a name an older fx cut short, so its tool's name is one a rule
-    // could read as an older alias of a longer tool.
-    const server_bytes: [55]u8 = @splat('s');
-    const server: []const u8 = &server_bytes;
-    const echo = "mcp_" ++ server_bytes ++ "_echo";
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = server, .command = f.server }};
-    var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
-    defer r.deinit();
-    var c: Catalog = undefined;
-    try c.init(testing.allocator, testing.io, &r, .{});
-    defer c.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    // Before fx reads the list, it cannot know the name is owned: it stays an older alias of a longer tool.
-    try testing.expectEqual(@as(usize, 0), (try c.ownedNames(a)).len);
-    try testing.expect(tool_names.isOlderAliasOf(echo, echo ++ "_more", try c.ownedNames(a)));
-
-    const found = (try c.permissionOf(a, echo, .{}, .unrestricted, null)).found;
-    try testing.expectEqual(@as(usize, 1), found.owned_names.len);
-    try testing.expectEqualStrings(echo, found.owned_names[0]);
-    try testing.expect(!tool_names.isOlderAliasOf(echo, echo ++ "_more", found.owned_names));
-
-    // A list that failed or needs a login adds no name, so the name reads as an older alias again (fail closed).
-    c.mutex.lockUncancelable(c.io);
-    defer c.mutex.unlock(c.io);
-    inline for (.{ .failed, .needs_login }) |state| {
-        c.lists[0].state = state;
-        try testing.expectEqual(@as(usize, 0), (try c.ownedNamesLocked(a)).len);
     }
 }
 

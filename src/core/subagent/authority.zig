@@ -4,7 +4,6 @@ const collections = @import("../shared/collections.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
-const tool_names = @import("../mcp/tool_names.zig");
 const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const types = @import("../shared/types.zig");
@@ -678,11 +677,7 @@ pub fn decideToolAuthority(
     }
     if (live.permission_mode == .yolo) return .allow;
     if (mcpCheckOf(live, tool_name, target)) |mcp| {
-        const owned = try ownedNamesOfView(alloc, live.mcp_view);
-        defer freeOwnedNames(alloc, owned);
-        var names = mcp.names;
-        names.owned = owned;
-        return switch (permissions.mcpRuleDecision(live.rules, mcp.select, names)) {
+        return switch (permissions.mcpRuleDecision(live.rules, mcp.select, mcp.names)) {
             // A tool the child's view does not list has no known permission
             // name, so an allow can't be checked against it and asks.
             .allow => if (mcp.listed) .allow else .ask,
@@ -934,41 +929,14 @@ fn cloneWithoutDeniedMcp(
     rules: types.PermissionRuleSet,
 ) ![][]u8 {
     const used = permissions.mcpRules(mode, rules);
-    const owned = try ownedNamesOfView(alloc, view);
-    defer freeOwnedNames(alloc, owned);
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
         const permission_name = if (view) |known| if (known.tool(name)) |tool| tool.permissionName() else name else name;
-        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name, .owned = owned })) continue;
+        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name })) continue;
         try kept.append(alloc, name);
     }
     return cloneStrings(alloc, kept.items);
-}
-
-/// The names the tools of `view` own, each a tool's alias or permission name
-/// that could read like an older fx's alias (`tool_names.appendOwnedName`), so
-/// a rule never reads one as another tool's older alias. A view lists only the
-/// tools of loaded lists, so a server it does not list adds none, and a name
-/// only it could own still reads as an older alias: fail closed. Free with
-/// `freeOwnedNames`.
-fn ownedNamesOfView(alloc: Allocator, view: ?*const mcp_access.View) Allocator.Error![]const []const u8 {
-    const known = view orelse return &.{};
-    var owned: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (owned.items) |name| alloc.free(name);
-        owned.deinit(alloc);
-    }
-    for (known.tools) |tool| {
-        try tool_names.appendOwnedName(alloc, &owned, tool.name);
-        try tool_names.appendOwnedName(alloc, &owned, tool.permissionName());
-    }
-    return owned.toOwnedSlice(alloc);
-}
-
-fn freeOwnedNames(alloc: Allocator, owned: []const []const u8) void {
-    for (owned) |name| alloc.free(name);
-    alloc.free(owned);
 }
 
 fn freeStrings(alloc: Allocator, values: [][]u8) void {

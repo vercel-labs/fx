@@ -69,6 +69,19 @@ pub const Registry = struct {
         self.told.deinit(self.alloc);
     }
 
+    /// Whether `alias` is an alias the registry gave a listed tool: one hash
+    /// lookup, whatever the number of tools. A plain alias is given to one
+    /// tool only, and the tools of servers whose names overlap get hashed
+    /// aliases, so only the server that really has that alias can own it
+    /// (`hooks` ask this to know a name an older fx's alias reads like is a
+    /// listed tool's own name).
+    pub fn hasAlias(self: *Registry, alias: []const u8) bool {
+        const io = @import("../shared/io.zig").getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.aliases.contains(alias);
+    }
+
     /// Borrows the server identity until the registry is destroyed.
     pub fn serverName(self: *Registry, alias: []const u8) ?[]const u8 {
         const io = @import("../shared/io.zig").getIo();
@@ -281,44 +294,13 @@ pub const plainAliasOf = permissionNameOf;
 /// fx did (`hasOlderFxAliasShape`). An allow of it may cover no tool now: an
 /// allow matches a tool's alias, never a name cut short or numbered. A deny
 /// or ask of it still holds each tool an older fx could have given it
-/// (`isOlderAliasOf`). False when a listed tool owns the name (`owned`, as
-/// `isOlderAliasOf` reads it). A tool fx has not listed yet may own it too,
-/// so a caller says "if".
-pub fn ruleNamesOlderAlias(name: []const u8, owned: []const []const u8) bool {
-    return hasOlderFxAliasShape(name) and !ownedByListedTool(name, owned);
-}
-
-/// Whether `name` is an alias an older fx could have given the tool whose
-/// permission name is `permission_name` (`olderFxAliasOf`), and no listed
-/// tool owns it now. `owned` holds the names of the listed tools that could
-/// read like an older alias (`appendOwnedName`): a name a listed tool owns
-/// exactly, as its alias or its permission name, is that tool's name, never
-/// an older alias of another. Every check that reads a name as an older
-/// alias asks this: a rule's decision, the filter that hides a tool, the
-/// warnings, and hooks.
-///
-/// A server whose list fx has not loaded, or whose list failed or is held,
-/// adds no names, so a name only it could own still reads as an older alias.
-/// That can only deny or ask, never allow, so fx fails closed when it cannot
-/// know. Neither allocates.
-pub fn isOlderAliasOf(name: []const u8, permission_name: []const u8, owned: []const []const u8) bool {
-    return olderFxAliasOf(name, permission_name) and !ownedByListedTool(name, owned);
-}
-
-fn ownedByListedTool(name: []const u8, owned: []const []const u8) bool {
-    for (owned) |listed| if (std.mem.eql(u8, listed, name)) return true;
-    return false;
-}
-
-/// Appends a copy of `name`, a listed tool's alias or permission name, in
-/// `alloc`, to the names listed tools own (`isOlderAliasOf`), when it could
-/// read like an older fx's alias of another tool (`hasOlderFxAliasShape`).
-/// Any other name can never be read so, which keeps the list short.
-pub fn appendOwnedName(alloc: Allocator, owned: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
-    if (!hasOlderFxAliasShape(name) or ownedByListedTool(name, owned.items)) return;
-    const copy = try alloc.dupe(u8, name);
-    errdefer alloc.free(copy);
-    try owned.append(alloc, copy);
+/// (`olderFxAliasOf`). False when a tool in `known`, the permission names of
+/// the tools fx has listed, has that name. A tool fx has not listed yet may
+/// have it too, so a caller says "if".
+pub fn ruleNamesOlderAlias(name: []const u8, known: []const []const u8) bool {
+    if (!hasOlderFxAliasShape(name)) return false;
+    for (known) |permission_name| if (std.mem.eql(u8, permission_name, name)) return false;
+    return true;
 }
 
 /// Whether `name` can be no tool's alias, judged from `servers`, the trusted
@@ -431,14 +413,40 @@ fn olderNumberedStart(name: []const u8) ?usize {
 /// number hung on the order fx listed them, so a numbered name fits every tool
 /// with that start. A deny or ask written with such a name keeps holding its
 /// tool, so an upgrade never makes a rule more permissive; it never allows.
-/// Callers ask `isOlderAliasOf`, which also leaves out a name a listed tool
-/// owns. Neither allocates.
-fn olderFxAliasOf(name: []const u8, permission_name: []const u8) bool {
+/// Neither allocates.
+pub fn olderFxAliasOf(name: []const u8, permission_name: []const u8) bool {
     if (name.len > max_alias_bytes or !core_types.isMcpToolName(name)) return false;
     if (permission_name.len > max_alias_bytes and std.mem.eql(u8, name, permission_name[0..max_alias_bytes])) return true;
     const kept = olderNumberedStart(name) orelse return false;
     const room = max_alias_bytes - (name.len - kept);
     return std.mem.eql(u8, name[0..kept], permission_name[0..@min(permission_name.len, room)]);
+}
+
+test "a registry knows each alias it gave, and no name of an overlapping server's tool, among 20,000 numbered tools" {
+    const alloc = std.testing.allocator;
+    var registry = Registry.init(alloc);
+    defer registry.deinit();
+    try registry.setServers(&.{"fixture"});
+    const count = 20_000;
+    var buf: [32]u8 = undefined;
+    for (0..count) |index| {
+        const tool = try std.mem.print(&buf, "t{d}_2", .{index});
+        alloc.free(try registry.name(alloc, .{}, "fixture", tool));
+    }
+    try std.testing.expect(registry.hasAlias("mcp_fixture_t0_2"));
+    try std.testing.expect(registry.hasAlias("mcp_fixture_t19999_2"));
+    try std.testing.expect(!registry.hasAlias("mcp_fixture_t20000_2"));
+    try std.testing.expect(!registry.hasAlias("mcp_fixture_t0"));
+
+    // docs and docs_prod overlap, so docs' `prod_delete_2` gets a hashed alias: the legacy name
+    // `mcp_docs_prod_delete_2` of docs_prod's `delete` is no listed tool's alias.
+    var overlap = Registry.init(alloc);
+    defer overlap.deinit();
+    try overlap.setServers(&.{ "docs", "docs_prod" });
+    const docs_alias = try overlap.name(alloc, .{}, "docs", "prod_delete_2");
+    defer alloc.free(docs_alias);
+    try std.testing.expect(isHashedAlias(docs_alias));
+    try std.testing.expect(!overlap.hasAlias("mcp_docs_prod_delete_2"));
 }
 
 test "a name an older fx cut or numbered fits only the tools it could have named" {
@@ -456,33 +464,6 @@ test "a name an older fx cut or numbered fits only the tools it could have named
         errdefer std.debug.print("name: {s}\n", .{name});
         try std.testing.expect(!olderFxAliasOf(name, "mcp_fixture_get_item"));
     }
-}
-
-test "a name a listed tool owns is that tool's, never an older alias of another, and an unlisted name still is one" {
-    const alloc = std.testing.allocator;
-    var owned: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (owned.items) |name| alloc.free(name);
-        owned.deinit(alloc);
-    }
-    // The server lists x and x_2: mcp_fixture_x_2 is x_2's own name.
-    try appendOwnedName(alloc, &owned, "mcp_fixture_x");
-    try appendOwnedName(alloc, &owned, "mcp_fixture_x_2");
-    try appendOwnedName(alloc, &owned, "mcp_fixture_x_2");
-    try std.testing.expectEqual(@as(usize, 1), owned.items.len);
-    try std.testing.expect(!isOlderAliasOf("mcp_fixture_x_2", "mcp_fixture_x", owned.items));
-    try std.testing.expect(!ruleNamesOlderAlias("mcp_fixture_x_2", owned.items));
-    // An `_3` no listed tool owns still reads as x's older name, and so does
-    // `_2` when fx has not loaded the list that could own it.
-    try std.testing.expect(isOlderAliasOf("mcp_fixture_x_3", "mcp_fixture_x", owned.items));
-    try std.testing.expect(ruleNamesOlderAlias("mcp_fixture_x_3", owned.items));
-    try std.testing.expect(isOlderAliasOf("mcp_fixture_x_2", "mcp_fixture_x", &.{}));
-    try std.testing.expect(ruleNamesOlderAlias("mcp_fixture_x_2", &.{}));
-    // A 64-byte name a listed tool owns is that tool's, never a cut name of a longer one.
-    const long = "mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool-names_send_message";
-    try appendOwnedName(alloc, &owned, long[0..64]);
-    try std.testing.expect(!isOlderAliasOf(long[0..64], long, owned.items));
-    try std.testing.expect(isOlderAliasOf(long[0..64], long, &.{}));
 }
 
 test "a hashed alias whose hex is all digits is no older numbered name, so it fits only its own tool" {

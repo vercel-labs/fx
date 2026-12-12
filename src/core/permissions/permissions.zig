@@ -1312,16 +1312,11 @@ pub fn mcpRules(mode: types.PermissionMode, rules: types.PermissionRuleSet) type
 pub const McpNames = struct {
     alias: []const u8,
     permission: []const u8,
-    /// The names listed tools own (`types.McpPermission.owned_names`), which
-    /// a rule never reads as an older alias of this tool. Empty when the
-    /// caller read no list: such names then still deny or ask.
-    owned: []const []const u8 = &.{},
 
     pub fn of(permission: types.McpPermission, alias: []const u8) McpNames {
         return .{
             .alias = if (permission.alias.len > 0) permission.alias else alias,
             .permission = permission.name,
-            .owned = permission.owned_names,
         };
     }
 };
@@ -1369,17 +1364,16 @@ fn mcpRuleMatches(rule: types.PermissionRule, select: ?[]const u8, name: []const
 }
 
 /// Whether a deny or ask names the tool by an alias an fx before hashed
-/// aliases gave it, cut short or numbered, that no listed tool owns
-/// (`tool_names.isOlderAliasOf`), as one exact name: in the rule's name for a
-/// call, in its pattern for an open. Such a rule keeps holding the tool after
-/// an upgrade; an allow never counts.
+/// aliases gave it, cut short or numbered (`tool_names.olderFxAliasOf`), as
+/// one exact name: in the rule's name for a call, in its pattern for an open.
+/// Such a rule keeps holding the tool after an upgrade; an allow never counts.
 fn mcpRuleNamesOlderAlias(rule: types.PermissionRule, select: ?[]const u8, names: McpNames) bool {
     if (rule.action == .allow) return false;
     if (select) |permission| {
         return wildcard.match(rule.permission, permission) and !hasWildcard(rule.pattern) and
-            tool_names.isOlderAliasOf(rule.pattern, names.permission, names.owned);
+            tool_names.olderFxAliasOf(rule.pattern, names.permission);
     }
-    return !hasWildcard(rule.permission) and tool_names.isOlderAliasOf(rule.permission, names.permission, names.owned) and
+    return !hasWildcard(rule.permission) and tool_names.olderFxAliasOf(rule.permission, names.permission) and
         permissionPatternMatchesTarget(rule.pattern, rule.permission);
 }
 
@@ -2961,33 +2955,16 @@ test "a deny or ask written with an alias an older fx cut short or numbered stil
     try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", names));
 }
 
-test "a deny of a name a listed tool owns holds only that tool, and holds the tool it reads like when fx read no list" {
-    // The server lists x and x_2, so mcp_fixture_x_2 is x_2's own name.
-    const x_listed: McpNames = .{ .alias = "mcp_fixture_x", .permission = "mcp_fixture_x", .owned = &.{"mcp_fixture_x_2"} };
-    const x_2: McpNames = .{ .alias = "mcp_fixture_x_2", .permission = "mcp_fixture_x_2", .owned = &.{"mcp_fixture_x_2"} };
-    // With no list read, fx cannot know x_2 exists, so the name still holds x: fail closed.
-    const x_unknown: McpNames = .{ .alias = "mcp_fixture_x", .permission = "mcp_fixture_x" };
+test "a deny of an older name holds its tool whatever other servers list, beside a broader allow (#120)" {
+    // docs and docs_prod overlap, so docs_prod's `delete` has a hashed alias. Whatever docs lists, such as a
+    // `prod_delete_2` whose permission name is `mcp_docs_prod_delete_2`, the rule decides from this tool's own names.
+    const delete: McpNames = .{ .alias = "mcp_docs_prod_delete_0123456789abcdef", .permission = "mcp_docs_prod_delete" };
     var rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_fixture_x_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_docs_prod_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_docs_prod_delete_2"), .pattern = @constCast("*"), .action = .deny },
     };
-    const set: types.PermissionRuleSet = .{ .rules = &rules };
-    try std.testing.expectEqual(RuleDecision.allow, mcpRuleDecision(set, null, x_listed));
-    try std.testing.expect(!mcpRulesHide(set, x_listed));
-    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(set, null, x_2));
-    try std.testing.expect(mcpRulesHide(set, x_2));
-    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(set, null, x_unknown));
-    try std.testing.expect(mcpRulesHide(set, x_unknown));
-    // An open reads the same names.
-    var open_rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast("*"), .action = .allow },
-        .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast("mcp_fixture_x_2"), .action = .deny },
-    };
-    try std.testing.expectEqual(RuleDecision.allow, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", x_listed));
-    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", x_unknown));
-    // McpNames.of carries the names the host's lookup found.
-    const of = McpNames.of(.{ .name = "mcp_fixture_x", .owned_names = &.{"mcp_fixture_x_2"} }, "mcp_fixture_x");
-    try std.testing.expectEqual(@as(usize, 1), of.owned.len);
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &rules }, null, delete));
+    try std.testing.expect(mcpRulesHide(.{ .rules = &rules }, delete));
 }
 
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {

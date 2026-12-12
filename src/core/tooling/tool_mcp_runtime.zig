@@ -18,6 +18,9 @@ const Allocator = std.mem.Allocator;
 /// Whether the tool alias `name` names is one `Access` may use. A list it
 /// reads stops when the cancel flag is set, and the tool counts as missing.
 pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
+/// Whether a name is an alias the catalog's registry gave a listed tool
+/// (`tool_names.Registry.hasAlias`). Reads no list and starts no server.
+pub const AliasListedFn = *const fn (*anyopaque, []const u8) bool;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
@@ -384,6 +387,7 @@ pub const ToolSchemaResult = union(enum) {
 pub const RuntimeCapabilities = struct {
     context: ?*anyopaque = null,
     has_tool: ?HasToolFn = null,
+    alias_listed: ?AliasListedFn = null,
     tool_name: ?ToolNameFn = null,
     permission: ?PermissionFn = null,
     validate_tool: ?ValidateToolFn = null,
@@ -404,6 +408,14 @@ pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.
     const context = runtime.context orelse return null;
     const tool_name = runtime.tool_name orelse return null;
     return tool_name(context, arena, alias);
+}
+
+/// Whether `name` is an alias `runtime`'s catalog gave a listed tool
+/// (`AliasListedFn`); false with no catalog.
+pub fn aliasListed(runtime: RuntimeCapabilities, name: []const u8) bool {
+    const context = runtime.context orelse return false;
+    const alias_listed = runtime.alias_listed orelse return false;
+    return alias_listed(context, name);
 }
 
 /// What `runtime`'s catalog knows of MCP tool `alias` (`PermissionLookup`).

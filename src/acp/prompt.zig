@@ -3579,6 +3579,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .mcp_permission_for_call = mcpPermissionForCall,
+        .mcp_alias_listed = mcpAliasListed,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -4447,6 +4448,17 @@ fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, a
         advertised_dynamic_tool_names,
     );
     return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
+}
+
+fn mcpAliasListed(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = ctx.toolContext(arena) catch |err| {
+        // With no tool context fx cannot ask the catalog, so the name counts as no listed tool's, as before
+        // fx asked: the hooks still deny or ask for every tool it could name.
+        debug_trace.logf("hooks", "could not ask the MCP catalog about a hook's tool name: {s}", .{@errorName(err)});
+        return false;
+    };
+    return tool_runtime.mcpAliasListed(tool_ctx, name);
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {

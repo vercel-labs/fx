@@ -312,12 +312,6 @@ pub const McpPermission = struct {
     /// `{server byte length}:{server}{tool}`; empty when the host does not
     /// know the server and tool.
     identity: []const u8 = "",
-    /// The names of the tools of the loaded lists that could read like an
-    /// older fx's alias (`src/core/mcp/tool_names.zig` `isOlderAliasOf`):
-    /// each is its own tool's name, never an older alias of this one. Empty
-    /// when the host read no list, and then every such name reads as an older
-    /// alias, which can only deny or ask.
-    owned_names: []const []const u8 = &.{},
 };
 
 /// Where an admitted shell command runs: on this machine (`local`), in the
