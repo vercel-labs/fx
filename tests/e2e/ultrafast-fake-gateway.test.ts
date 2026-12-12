@@ -2281,6 +2281,101 @@ describe("ACP speed options", () => {
     },
     TIMEOUT * 3,
   );
+  // A speed change saves one fact, the pair the session runs: its own saved
+  // pair made exclusive, as a load runs it, then the change. So turning
+  // ultrafast off on a session saved with both on saves both off, and a
+  // reload runs standard speed, not fast. FX_ULTRAFAST's effect is never saved.
+  test(
+    "a speed change saves the pair the session runs, so a reload never brings fast back",
+    async () => {
+      const speedOf = (body: string) => {
+        const options = JSON.parse(body).providerOptions;
+        return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+      };
+      const savedPair = (home: string, id: string) => {
+        const value = (endedLogLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "prefs").at(-1)?.value;
+        return { fast: value?.fast_mode === true, ultrafast: value?.ultrafast_mode === true };
+      };
+      type Case = {
+        name: string;
+        settings: Record<string, unknown>;
+        create: "ask" | "acp --fast";
+        loadEnv: Record<string, string>;
+        change: { configId: string; value: string };
+        saved: { fast: boolean; ultrafast: boolean };
+        reloaded: { fast: string; ultrafast: string };
+        sent: string;
+      };
+      const cases: Case[] = [
+        { name: "fx ask saved both on, ultrafast off", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", loadEnv: {}, change: { configId: "ultrafast", value: "false" }, saved: { fast: false, ultrafast: false }, reloaded: { fast: "false", ultrafast: "false" }, sent: "standard" },
+        { name: "fx acp --fast saved both on, ultrafast off", settings: { ultrafast_mode: true }, create: "acp --fast", loadEnv: {}, change: { configId: "ultrafast", value: "false" }, saved: { fast: false, ultrafast: false }, reloaded: { fast: "false", ultrafast: "false" }, sent: "standard" },
+        { name: "fx ask saved both on, a model without ultrafast", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", loadEnv: {}, change: { configId: "model", value: FAST_ONLY_MODEL }, saved: { fast: false, ultrafast: false }, reloaded: { fast: "false", ultrafast: "absent" }, sent: "standard" },
+        // FX_ULTRAFAST's effect is not the person's choice: the saved fast stays.
+        { name: "saved fast, FX_ULTRAFAST=1, ultrafast off", settings: { fast_mode: true }, create: "ask", loadEnv: { FX_ULTRAFAST: "1" }, change: { configId: "ultrafast", value: "false" }, saved: { fast: true, ultrafast: false }, reloaded: { fast: "true", ultrafast: "false" }, sent: "fast" },
+      ];
+      const results: Record<string, unknown> = {};
+      const expected: Record<string, unknown> = {};
+      for (const testCase of cases) {
+        const root = createIsolatedRoot({ ...testCase.settings, models: { gateway: ULTRA_MODEL } });
+        const gateway = startFakeGateway(
+          [fakeGatewayFinalText("made"), fakeGatewayFinalText("reloaded"), fakeGatewayFinalText("spare")],
+          { models: speedCatalog() },
+        );
+        try {
+          let sessionId: string;
+          if (testCase.create === "ask") {
+            const made = await runFx(["ask", "--auto", "--json", "Make the session."], {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }),
+              timeoutMs: TIMEOUT,
+            });
+            expect(made.code, made.stderr).toBe(0);
+            sessionId = JSON.parse(made.stdout).session_id as string;
+          } else {
+            const maker = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }), ["--fast"]);
+            try {
+              await maker.request("initialize", { protocolVersion: 1 }, 1);
+              const created = await maker.request("session/new", { mcpServers: [] }, 2);
+              expect(created.error, JSON.stringify(created)).toBeUndefined();
+              sessionId = created.result.sessionId as string;
+              await maker.prompt(sessionId, "Make the session.", 3);
+            } finally {
+              await maker.close();
+            }
+          }
+          const loader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.loadEnv }));
+          let loaded: any;
+          try {
+            await loader.request("initialize", { protocolVersion: 1 }, 1);
+            loaded = await loader.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2);
+            expect(loaded.error, JSON.stringify(loaded)).toBeUndefined();
+            const changed = await loader.request("session/set_config_option", { sessionId, ...testCase.change }, 3);
+            expect(changed.error, JSON.stringify(changed)).toBeUndefined();
+          } finally {
+            await loader.close();
+          }
+          const saved = savedPair(root.home, sessionId);
+          const reloader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }));
+          try {
+            await reloader.request("initialize", { protocolVersion: 1 }, 1);
+            const reloaded = await reloader.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2);
+            expect(reloaded.error, JSON.stringify(reloaded)).toBeUndefined();
+            const since = gateway.requests.length;
+            await reloader.prompt(sessionId, "After the reload.", 3);
+            results[testCase.name] = { loaded: speedOptions(loaded.result), saved, reloaded: speedOptions(reloaded.result), sent: gateway.requests.slice(since).map((request) => speedOf(request.body)) };
+            expected[testCase.name] = { loaded: { fast: "false", ultrafast: "true" }, saved: testCase.saved, reloaded: testCase.reloaded, sent: [testCase.sent] };
+          } finally {
+            await reloader.close();
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+      expect(results).toEqual(expected);
+    },
+    TIMEOUT * 4,
+  );
 });
 
 describe.skipIf(TMUX_SKIP)("terminal resume speeds", () => {
