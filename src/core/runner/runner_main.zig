@@ -16,6 +16,7 @@ const cli_flags = @import("../cli/cli_flags.zig");
 const flags = @import("flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const error_words = @import("../shared/error_words.zig");
+const no_follow = @import("no_follow.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 
@@ -596,9 +597,9 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
     };
     const repo_key = std.Io.Dir.path.basename(command.state);
     const parent_path = std.Io.Dir.path.dirname(command.state) orelse return exit_did_not_run;
-    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, err);
+    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, command.state, parent_path, err);
     defer parent.close(io);
-    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, err);
+    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, command.state, command.state, err);
     defer state_dir.close();
     if (stop_requested.load(.seq_cst)) return stoppedBeforeSend(stderr);
 
@@ -764,9 +765,9 @@ fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io
     const io = io_mod.getIo();
     const repo_key = std.Io.Dir.path.basename(command.state);
     const parent_path = std.Io.Dir.path.dirname(command.state) orelse return exit_did_not_run;
-    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, err);
+    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, command.state, parent_path, err);
     defer parent.close(io);
-    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, err);
+    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, command.state, command.state, err);
     defer state_dir.close();
     if (stop_requested.load(.seq_cst)) return stoppedBeforeSend(stderr);
 
@@ -903,8 +904,8 @@ fn environmentPairs(arena: Allocator, names: []const []const u8) Allocator.Error
 }
 
 /// N22: the runner state folder could not be opened.
-fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, err: anyerror) u8 {
-    const line = arena.print("fx: did not run: the runner state folder could not be opened: {f}\n", .{error_words.of(err)}) catch return exit_did_not_run;
+fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, state: []const u8, opened: []const u8, err: anyerror) u8 {
+    const line = arena.print("fx: did not run: the runner state folder could not be opened: {f}\n", .{no_follow.words(state, opened, err)}) catch return exit_did_not_run;
     writeNote(stderr, line);
     return exit_did_not_run;
 }
@@ -1347,8 +1348,31 @@ test "N22: an unopened state folder names its error (L1)" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, error.AccessDenied));
+    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, "/Users/example/.fx/sandbox/state/key", "/Users/example/.fx/sandbox/state", error.AccessDenied));
     try std.testing.expectEqualStrings("fx: did not run: the runner state folder could not be opened: access was denied\n", out.written());
+}
+
+test "N22: a link in the state folder's path is named, not read as a part that is not a folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(std.testing.io, "sandbox-real/state");
+    try tmp.dir.symLink(std.testing.io, "sandbox-real", "sandbox", .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const link = try std.Io.Dir.path.join(arena, &.{ root, "sandbox" });
+    const parent = try std.Io.Dir.path.join(arena, &.{ link, "state" });
+    const state = try std.Io.Dir.path.join(arena, &.{ parent, "key" });
+    const err = if (io_mod.openDirAbsoluteNoFollow(parent, .{ .iterate = true })) |opened| {
+        var dir = opened;
+        dir.close(std.testing.io);
+        return error.TestUnexpectedResult;
+    } else |err| err;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, state, parent, err));
+    const expected = try arena.print("fx: did not run: the runner state folder could not be opened: {s} is a link, which fx does not follow\n", .{link});
+    try std.testing.expectEqualStrings(expected, out.written());
 }
 
 test "the runner's own failure notes say each error in words, not by its name" {

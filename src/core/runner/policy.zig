@@ -16,6 +16,7 @@ const io_mod = @import("../shared/io.zig");
 const launch = @import("launch.zig");
 const remote_slot = @import("remote_slot.zig");
 const runner_main = @import("runner_main.zig");
+const no_follow = @import("no_follow.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const sha256 = @import("sha256.zig");
 const setup_host = @import("setup_host.zig");
@@ -300,7 +301,7 @@ pub const Policy = struct {
         defer self.provider.mutex.unlock(io);
         if (self.provider.state != .not_prepared) return;
         var home_dir = io_mod.openDirAbsoluteNoFollow(self.fx_home, .{ .iterate = true }) catch |err| {
-            return notReady(self.provider, "could not open {s}: {f}", .{ self.fx_home, noFollowWords(self.fx_home, err) });
+            return notReady(self.provider, "could not open {s}: {f}", .{ self.fx_home, no_follow.words(self.fx_home, self.fx_home, err) });
         };
         defer home_dir.close(io);
         var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
@@ -413,7 +414,7 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, noFollowWords(fx_home, err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, no_follow.words(fx_home, fx_home, err) });
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
@@ -506,12 +507,13 @@ fn providerArgv(arena: Allocator, configured: ?[]const []const u8) ![]const []co
 /// run unavailable.
 fn ensureStateDir(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal) PlaceError!void {
     const io = io_mod.getIo();
+    const path = try std.Io.Dir.path.join(arena, &.{ state_root, key });
     var parent = io_mod.openDirAbsoluteNoFollow(state_root, .{ .iterate = true }) catch |err| {
-        return stateRefusal(arena, state_root, key, refusal, err);
+        return stateRefusal(arena, refusal, path, state_root, err);
     };
     defer parent.close(io);
     var keyed = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, key) catch |err| {
-        return stateRefusal(arena, state_root, key, refusal, err);
+        return stateRefusal(arena, refusal, path, path, err);
     };
     keyed.close();
 }
@@ -523,34 +525,12 @@ fn workspaceRefusal(arena: Allocator, refusal: ?*Refusal, workspace_root: []cons
     return error.SandboxWorkspaceUnresolved;
 }
 
-/// Records E17 for a keyed state folder that cannot be opened or created, and returns its error.
-fn stateRefusal(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal, err: anyerror) PlaceError {
+/// Records E17 for the keyed state folder `path`, whose open of `opened`
+/// failed, and returns its error.
+fn stateRefusal(arena: Allocator, refusal: ?*Refusal, path: []const u8, opened: []const u8, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const path = try std.Io.Dir.path.join(arena, &.{ state_root, key });
-    setRefusal(refusal, .{ .path = path, .detail = try arena.print("{f}", .{noFollowWords(state_root, err)}) });
+    setRefusal(refusal, .{ .path = path, .detail = try arena.print("{f}", .{no_follow.words(path, opened, err)}) });
     return error.SandboxStateUnavailable;
-}
-
-/// A failed open of `path`, which fx opens without following links, in
-/// words. Such an open of a link fails as `NotDir` on Linux and as
-/// `SymLinkLoop` on macOS, so for a link the words say it is one.
-fn noFollowWords(path: []const u8, err: anyerror) NoFollowWords {
-    return .{ .err = err, .link = (err == error.NotDir or err == error.SymLinkLoop) and isLink(path) };
-}
-
-const NoFollowWords = struct {
-    err: anyerror,
-    link: bool,
-
-    pub fn format(self: NoFollowWords, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (self.link) return writer.writeAll("it is a link, which fx does not follow");
-        return writer.print("{f}", .{error_words.of(self.err)});
-    }
-};
-
-fn isLink(path: []const u8) bool {
-    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch return false;
-    return stat.kind == .sym_link;
 }
 
 fn setRefusal(refusal: ?*Refusal, value: Refusal) void {
@@ -1423,6 +1403,49 @@ test "an fx home that turns into a link after the policy loads says so in words"
     const expected = try alloc.print("could not open {s}: it is a link, which fx does not follow", .{fx_home});
     defer alloc.free(expected);
     try testing.expectEqualStrings(expected, policy.message());
+}
+
+test "a link that appears in the state path during a session is named in E17, at the fx home, sandbox, or state folder" {
+    try self_exe.requireInstalledForTest();
+    // Each part is moved aside and a link to it put in its place, after the
+    // provider is ready, so the run stops at placement (E17).
+    for ([_][]const u8{ "fxhome", "fxhome/sandbox", "fxhome/sandbox/state" }) |part| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const alloc = testing.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const fx_home = try makeFxHome(arena, tmp.dir);
+        const repo = try makeRepo(arena, tmp.dir);
+        try writeConfigFile(tmp.dir, remote_config_text);
+        try tmp.dir.createDirPath(testing.io, "fxhome/sandbox/state");
+        const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+        defer policy.destroy();
+        try policy.provisionBuiltin();
+        try policy.remote.setDestination(.{
+            .team_id = "team_1",
+            .team_slug = "acme",
+            .project_id = "prj_1",
+            .project_name = "repo",
+            .user_id = "usr_1",
+        });
+
+        const aside = try arena.print("{s}-real", .{part});
+        try tmp.dir.rename(part, tmp.dir, aside, testing.io);
+        try tmp.dir.symLink(testing.io, std.Io.Dir.path.basename(aside), part, .{ .is_directory = true });
+
+        var refusal: Refusal = .{};
+        try testing.expectError(
+            error.SandboxStateUnavailable,
+            policy.place(arena, repo, "zig build test", .remote, &refusal),
+        );
+        const root = try io_mod.realpathAlloc(arena, repo);
+        const key = try repoKey(arena, "usr_1", root);
+        try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "state", key }), refusal.path);
+        const link = try std.Io.Dir.path.join(arena, &.{ std.Io.Dir.path.dirname(fx_home).?, part });
+        try testing.expectEqualStrings(try arena.print("{s} is a link, which fx does not follow", .{link}), refusal.detail);
+    }
 }
 
 test "a sandbox state folder fx can't create says why in words" {
