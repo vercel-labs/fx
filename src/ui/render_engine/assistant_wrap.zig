@@ -1205,6 +1205,7 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
     var zero_width = false;
     var row_ends = false;
     var blank_seen = false;
+    var space_seen = false;
     var leading_marks_end: ?usize = null;
     var i = start;
     while (i < text.len) {
@@ -1218,6 +1219,7 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
             next_col += 1;
             i += 1;
             blank_seen = true;
+            space_seen = true;
         } else if (text[i] == '\t') {
             // A tab moves to its stop and never wraps, so it draws no cell of
             // the line's own and goes with the marks, as a space does.
@@ -1229,7 +1231,7 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
             i = step.end;
             if (step.marks) {
                 zero_width = true;
-                if (!blank_seen) leading_marks_end = i;
+                if (!space_seen) leading_marks_end = i;
             }
         }
     }
@@ -1241,8 +1243,11 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
         if (unit.byte_len == 0) return null;
         row_ends = next_col > cols or display_width.shouldWrapAt(@intCast(next_col), too_wide.width(content_cols, unit.cell_width), cols);
     }
-    // When the row does not end, the characters after a blank join that
-    // blank, which is the line's own, so only the ones before it go.
+    // When the row does not end, the characters after a space join that
+    // space, which is the line's own, so only the ones before it go. A tab
+    // draws no cell of the line's own, so the ones that only tabs come
+    // before go too, with the tabs, as Markdown drops a paragraph's leading
+    // blanks (FXC-4024).
     if (row_ends and blank_seen) return i;
     return leading_marks_end;
 }
@@ -3401,5 +3406,66 @@ test "the zero-width characters after a line's last break go with it past a tab"
         const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text, 5, null);
         defer alloc.free(wrapped);
         try std.testing.expect(std.mem.findScalar(u8, wrapped, '\n') != null);
+    }
+}
+
+// From #5687's gate (FXC-4024): a mark right after a tab at a line's text
+// start had no cell of the line's own before it, but the tab counted as the
+// line's own blank, so the mark stayed and drew on the tab's blank cells,
+// also after a quote's rail (markdown_document.zig tests that case). It goes
+// now with the tab, as Markdown drops a paragraph's leading blanks.
+test "a mark that only tabs come before at a line's text start goes with them" {
+    for ([_]MarksCase{
+        .{ .text = "\t\u{301}abc", .cols = 4, .want = "  ab\n  c" },
+        .{ .text = "\t\u{301}abc", .cols = 12, .want = "  abc" },
+        .{ .text = "\t\t\u{301}abc", .cols = 12, .want = "  abc" },
+        // From #5687's deep review (F-2): at the row's last column the tab
+        // moves no column, so the mark after it joined the gutter. No style
+        // is open, so the row writes no close either.
+        .{ .text = "\u{200b}\t\u{301}\x1b[22mx", .cols = 3, .want = "  x" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const alloc = std.testing.allocator;
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
+        defer alloc.free(wrapped);
+        try std.testing.expectEqualStrings(case.want, wrapped);
+        try expectNoMarkOnRowBlanks(wrapped, case.cols);
+    }
+    // A mark after a space of the line's own marks that space and stays, and
+    // a tab with no mark after it keeps its columns.
+    const alloc = std.testing.allocator;
+    const kept = try wrapTranscriptAssistantTextInterruptible(alloc, "\t \u{301}abc", 12, null);
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("         \u{301}abc", kept);
+    const tab = try wrapTranscriptAssistantTextInterruptible(alloc, "\tabc", 12, null);
+    defer alloc.free(tab);
+    try std.testing.expectEqualStrings("        abc", tab);
+}
+
+// From #5687's gate (FXC-4024): no test removed the escape step of the scan
+// that drops the marks after an orphan wrap's space, so the marks after an
+// escape there could stay and start the next row on its gutter.
+test "an orphan wrap drops the marks after its space past an escape among them" {
+    try expectMarksCase(.{ .text = "a  \u{301}\x1b[1m\u{302}c\x1b[22m", .cols = 4, .want = "  a\n  \x1b[1mc\x1b[22m" });
+}
+
+// From #5687's gate (FXC-4024): no test removed the source map's update when
+// the plain wrap cuts the run that ends its row, so the points in the cut
+// run could point past the row's end, into the next row's bytes.
+test "the retention map's points stay in order when a row's last run with marks is cut" {
+    const alloc = std.testing.allocator;
+    // The word after the space is not the line's last, so no orphan rule
+    // moves a word, and the plain wrap cuts the run. The run, a space and
+    // three marks, is longer than the line break and the gutter that start
+    // the next row, so a point left in it would come after that row's first
+    // points.
+    var map = try retentionSourceMap(alloc, "ab \u{301}\u{302}\u{303} cd ef", 5);
+    defer map.deinit(alloc);
+    var previous: RetentionSourceMap.Point = .{ .source = 0, .rendered = 0 };
+    for (map.points.items) |point| {
+        errdefer std.debug.print("point {any} after {any}\n", .{ point, previous });
+        try std.testing.expect(point.source >= previous.source);
+        try std.testing.expect(point.rendered >= previous.rendered);
+        previous = point;
     }
 }
