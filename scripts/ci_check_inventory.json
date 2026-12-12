@@ -38,6 +38,16 @@
       "run": "started_at=$SECONDS\ntrap 'printf \"Unit tests elapsed: %ss\\n\" \"$((SECONDS - started_at))\"' EXIT\n# The list of every test file, so each shard compiles all of its\n# tests; see scripts/unit_test_shards.py.\npython3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nfilters_file=\"$RUNNER_TEMP/unit-test-filters\"\npython3 -m scripts.unit_test_shards filters \"$UNIT_SHARD\" \"$UNIT_SHARD_COUNT\" > \"$filters_file\"\nmapfile -t filters < \"$filters_file\"\ntest \"${#filters[@]}\" -gt 0\nstep=\"test-fx\"\nif [ \"$UNIT_SHARD\" = 0 ]; then\n  step=\"test\"\nfi\nprintf 'Unit test shard %s/%s: zig build %s with %s filters\\n' \"$((UNIT_SHARD + 1))\" \"$UNIT_SHARD_COUNT\" \"$step\" \"${#filters[@]}\"\ntimeout \"${TEST_TIMEOUT_SECONDS}s\" zig build \"$step\" -Doptimize=ReleaseSafe \"${filters[@]}\" --summary all"
     },
     {
+      "job": "macos-compile",
+      "step": "Compile fx and its unit tests",
+      "job_if": "${{ !inputs.dev_gate }}",
+      "if": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "# The list of every test file, as the unit test shards write it.\npython3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nzig build test-compile -Dtarget=\"$TARGET\" -Doptimize=ReleaseSafe --summary all"
+    },
+    {
       "job": "checks",
       "step": "Validate PGSO corpus classification",
       "job_if": "",
@@ -395,7 +405,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_green_main scripts.tests.test_pgso_concurrency scripts.tests.test_release_dry_run scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_check_test_sleeps scripts.tests.test_ci_job_limits scripts.tests.test_ci_check_inventory scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_process_state scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes scripts.tests.test_version_file"
+      "run": "mapfile -t modules < scripts/tests/ci_modules.txt\ntest \"${#modules[@]}\" -gt 0\npython3 -m unittest \"${modules[@]}\""
     },
     {
       "job": "checks",
@@ -455,7 +465,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nTLA2TOOLS_JAR=\"$jar\" tests/tla/recovery/check.sh"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/recovery/check.sh"
     },
     {
       "job": "checks-recovery-driver",
@@ -465,7 +475,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\""
     },
     {
       "job": "checks-recovery-driver",
@@ -485,7 +495,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\""
     },
     {
       "job": "checks-models",
@@ -635,7 +645,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\""
     },
     {
       "job": "drivers",
@@ -729,6 +739,16 @@
     },
     {
       "job": "drivers",
+      "step": "Walk the TUI's paced reveal along its trace model",
+      "job_if": "",
+      "if": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts"
+    },
+    {
+      "job": "drivers",
       "step": "Walk fx along the CLI hang-up model",
       "job_if": "",
       "if": "",
@@ -745,7 +765,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "printf '%s\\n' \"$RESULTS\"\njq -e 'length == 19 and all(.[]; . == \"success\")' <<<\"$RESULTS\""
+      "run": "printf '%s\\n' \"$RESULTS\"\njq -e 'length == 22 and all(.[]; . == \"success\")' <<<\"$RESULTS\""
     },
     {
       "job": "build",
@@ -1157,7 +1177,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nTLA2TOOLS_JAR=\"$jar\" scripts/sdk-model-check.sh \"$PART\""
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" scripts/sdk-model-check.sh \"$PART\""
     },
     {
       "job": "sdk-package-guards",
@@ -1291,19 +1311,9 @@
     },
     {
       "job": "tla-mcp",
-      "step": "Restore executable mode",
-      "job_if": "${{ !inputs.dev_gate }}",
-      "if": "",
-      "required_by": [
-        "Build & Test"
-      ],
-      "run": "chmod +x zig-out/bin/fx"
-    },
-    {
-      "job": "tla-mcp",
       "step": "Install tmux",
       "job_if": "${{ !inputs.dev_gate }}",
-      "if": "",
+      "if": "needs.ci-need.outputs.mcp == 'true'",
       "required_by": [
         "Build & Test"
       ],
@@ -1317,13 +1327,23 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nexport TLA2TOOLS_JAR=\"$jar\"\npython3 tests/tla/mcp/run.py check\nbun tests/tla/drivers/mcp/driver.ts"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\npython3 tests/tla/mcp/run.py check\nbun tests/tla/drivers/mcp/driver.ts"
+    },
+    {
+      "job": "tla-mcp-host-models",
+      "step": "Model-check the MCP host",
+      "job_if": "${{ !inputs.dev_gate }}",
+      "if": "needs.ci-need.outputs.mcp == 'true'",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\nfile=./tests/tla/drivers/mcp_host/models.test.ts\nargs=()\ncase \"$PART\" in\n  signin)\n    export FX_MCP_HOST_MODELS=SignIn\n    args=(-t 'TLC: ')\n    ;;\n  models)\n    export FX_MCP_HOST_MODELS=-SignIn\n    ;;\n  *) echo \"unknown part: $PART\" >&2; exit 1 ;;\nesac\nprintf 'MCP host %s part runs:\\n  %s\\n' \"$PART\" \"$file\"\nbun test \"$file\" \"${args[@]}\""
     },
     {
       "job": "tla-mcp-host",
       "step": "Restore executable mode",
       "job_if": "${{ !inputs.dev_gate }}",
-      "if": "",
+      "if": "needs.ci-need.outputs.mcp == 'true'",
       "required_by": [
         "Build & Test"
       ],
@@ -1333,7 +1353,7 @@
       "job": "tla-mcp-host",
       "step": "Install tmux",
       "job_if": "${{ !inputs.dev_gate }}",
-      "if": "",
+      "if": "needs.ci-need.outputs.mcp == 'true'",
       "required_by": [
         "Build & Test"
       ],
@@ -1341,13 +1361,13 @@
     },
     {
       "job": "tla-mcp-host",
-      "step": "Model-check the MCP host, or drive fx along the models",
+      "step": "Drive fx along the MCP host models",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.mcp == 'true'",
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nexport TLA2TOOLS_JAR=\"$jar\"\ndir=./tests/tla/drivers/mcp_host\nargs=()\ncase \"$PART\" in\n  signin)\n    export FX_MCP_HOST_MODELS=SignIn\n    files=(\"$dir/models.test.ts\")\n    args=(-t 'TLC: ')\n    ;;\n  models)\n    export FX_MCP_HOST_MODELS=-SignIn\n    files=(\"$dir/models.test.ts\")\n    ;;\n  drivers)\n    mapfile -t files < <(find \"$dir\" -maxdepth 1 -type f \\( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \\) ! -name models.test.ts | sort)\n    ;;\n  *) echo \"unknown part: $PART\" >&2; exit 1 ;;\nesac\nif [ \"${#files[@]}\" -eq 0 ]; then\n  echo \"no test files found in $dir\" >&2\n  exit 1\nfi\nprintf 'MCP host %s part runs:\\n' \"$PART\"\nprintf '  %s\\n' \"${files[@]}\"\nbun test \"${files[@]}\" \"${args[@]}\""
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ndir=./tests/tla/drivers/mcp_host\nmapfile -t files < <(find \"$dir\" -maxdepth 1 -type f \\( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \\) ! -name models.test.ts | sort)\nif [ \"${#files[@]}\" -eq 0 ]; then\n  echo \"no test files found in $dir\" >&2\n  exit 1\nfi\nprintf 'MCP host drivers part runs:\\n'\nprintf '  %s\\n' \"${files[@]}\"\nbun test \"${files[@]}\""
     },
     {
       "job": "tla-transcript-window",
@@ -1357,10 +1377,20 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nTLA2TOOLS_JAR=\"$jar\" tests/tla/transcript_window/check.sh --ci"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/transcript_window/check.sh --ci"
     },
     {
       "job": "tla-subagent",
+      "step": "Model-check subagent messages, session writes, live sessions, and accepted input",
+      "job_if": "${{ !inputs.dev_gate }}",
+      "if": "needs.ci-need.outputs.subagent == 'true'",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep\ntests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b"
+    },
+    {
+      "job": "tla-subagent-drivers",
       "step": "Restore executable mode",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
@@ -1370,7 +1400,7 @@
       "run": "chmod +x zig-out/bin/fx"
     },
     {
-      "job": "tla-subagent",
+      "job": "tla-subagent-drivers",
       "step": "Install tmux",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
@@ -1380,14 +1410,14 @@
       "run": "command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }\nprintf 'set-option -g history-limit 100000\\n' > \"$HOME/.tmux.conf\"\ntmux -V"
     },
     {
-      "job": "tla-subagent",
-      "step": "Model-check subagent messages, session writes, live sessions, and accepted input, and drive fx along the models",
+      "job": "tla-subagent-drivers",
+      "step": "Drive fx along the subagent and session models",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep\ntests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b\nbun tests/tla/drivers/subagent/driver.ts\nbun test ./tests/tla/drivers/subagent/stop-message.test.ts\nbun test ./tests/tla/drivers/subagent/main-mail.test.ts\nbun test ./tests/tla/drivers/subagent/quiet-relay.test.ts\nbun test ./tests/tla/drivers/subagent/view-waits.test.ts\nbun test ./tests/tla/drivers/subagent/question-route.test.ts\nbun test ./tests/tla/drivers/session/write.test.ts\nbun test ./tests/tla/drivers/session/live.test.ts\nbun test ./tests/tla/drivers/session/accepted-input.test.ts"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\nbun tests/tla/drivers/subagent/driver.ts\nbun test ./tests/tla/drivers/subagent/stop-message.test.ts\nbun test ./tests/tla/drivers/subagent/main-mail.test.ts\nbun test ./tests/tla/drivers/subagent/quiet-relay.test.ts\nbun test ./tests/tla/drivers/subagent/view-waits.test.ts\nbun test ./tests/tla/drivers/subagent/question-route.test.ts\nbun test ./tests/tla/drivers/session/write.test.ts\nbun test ./tests/tla/drivers/session/live.test.ts\nbun test ./tests/tla/drivers/session/accepted-input.test.ts"
     },
     {
       "job": "tla-managed-execution",
@@ -1407,7 +1437,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/managed_execution/check.sh quiet-wait quiet-wait-deep\nbun tests/tla/drivers/managed_execution/walk.ts\nbun tests/tla/drivers/managed_execution/binary.ts"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/managed_execution/check.sh quiet-wait quiet-wait-deep\nbun tests/tla/drivers/managed_execution/walk.ts\nbun tests/tla/drivers/managed_execution/binary.ts"
     },
     {
       "job": "tla-acp",
@@ -1427,7 +1457,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\ncurl -fsSL -o \"$jar\" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar\necho \"936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar\" | sha256sum -c -\nTLA2TOOLS_JAR=\"$jar\" tests/tla/acp/check.sh --ci"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/acp/check.sh --ci"
     },
     {
       "job": "e2e_mode",
@@ -1537,7 +1567,7 @@
       "required_by": [
         "Shellcheck"
       ],
-      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-mods-store-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/mods/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
+      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-mods-store-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/mods/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
     },
     {
       "job": "e2e_acp_live",
