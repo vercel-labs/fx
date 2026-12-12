@@ -2,6 +2,7 @@ const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const selected_schema = @import("selected_schema.zig");
 const tool_names = @import("tool_names.zig");
+const tool_words = @import("tool_words.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
@@ -395,7 +396,7 @@ const SchemaLoads = struct {
         for (loads.entries[0..shown], 0..) |entry, index| {
             if (entry.notice) |message| try appendSearchNotice(alloc, notice, message);
             if (loads.exhausted_at == index) {
-                try appendSearchNotice(alloc, notice, "[context] Additional MCP schemas exceed the search loading budget; narrow the search or select a tool explicitly.");
+                try appendSearchNotice(alloc, notice, "More MCP tools matched than fx could load in one search; the model sees the rest by name only");
             }
         }
     }
@@ -466,6 +467,9 @@ fn renderSearchNotice(
 ) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
     for (matches[0..selected_count], 0..) |match, index| {
         // A loaded tool's schema carries its whole description.
         if (loads.loaded(index)) continue;
@@ -473,25 +477,28 @@ fn renderSearchNotice(
         const encoded_description = try encodeScalarAlloc(alloc, tool.description);
         defer alloc.free(encoded_description);
         if (encoded_description.len <= limits.mcp_description_bytes.effectiveBytes()) continue;
-        try out.writer.writeAll("[context] MCP description for \"");
-        try model_context_encoding.writeScalar(&out.writer, tool.prefixed_name);
-        try out.writer.print(
-            "\" truncated: observed={d} bytes effective={d} bytes source={s}; override with --context-limit mcp_description_bytes=BYTES|off\n",
-            .{ encoded_description.len, limits.mcp_description_bytes.effectiveBytes(), limits.mcp_description_bytes.source.label() },
-        );
+        try out.writer.print("The description of {s} was cut: it is {d} bytes, over ", .{ try toolWords(scratch, match), encoded_description.len });
+        try context_limits.writeLimit(&out.writer, .mcp_description_bytes, limits.mcp_description_bytes.effectiveBytes(), "bytes", limits.mcp_description_bytes.source);
+        try context_limits.writeChangeHint(&out.writer, .mcp_description_bytes);
+        try out.writer.writeByte('\n');
     }
     if (result_limit_triggered) {
-        try out.writer.print("[context] MCP search omitted {d} tool(s) (", .{matches.len - selected_count});
+        const omitted_count = matches.len - selected_count;
+        try out.writer.print("MCP search left out {d} tool{s} (", .{ omitted_count, if (omitted_count == 1) "" else "s" });
         for (matches[selected_count..], 0..) |match, index| {
             if (index > 0) try out.writer.writeAll(", ");
-            try model_context_encoding.writeScalar(&out.writer, match.tool.prefixed_name);
+            try out.writer.writeAll(try toolWords(scratch, match));
         }
-        try out.writer.print(
-            "): observed={d} bytes effective={d} bytes source={s}; override with --context-limit mcp_search_result_bytes=BYTES|off",
-            .{ observed_bytes, limits.mcp_search_result_bytes.effectiveBytes(), limits.mcp_search_result_bytes.source.label() },
-        );
+        try out.writer.print("): the results are {d} bytes, over ", .{observed_bytes});
+        try context_limits.writeLimit(&out.writer, .mcp_search_result_bytes, limits.mcp_search_result_bytes.effectiveBytes(), "bytes", limits.mcp_search_result_bytes.source);
+        try context_limits.writeChangeHint(&out.writer, .mcp_search_result_bytes);
     }
     return if (out.written().len > 0) try out.toOwnedSlice() else null;
+}
+
+/// A match's tool as rows name it, such as "Fixture to echo"; lives in `scratch`.
+fn toolWords(scratch: Allocator, match: Candidate) Allocator.Error![]const u8 {
+    return tool_words.words(scratch, match.tool.prefixed_name, .{ .server = match.server_name, .tool = match.tool.original_name }, match.server_name);
 }
 
 fn writeToolMetadataJson(
@@ -758,16 +765,19 @@ test "MCP search still reports a description truncated when the schema budget le
 
     const notice = result.notice.?;
     var buffer: [64]u8 = undefined;
-    try std.testing.expect(std.mem.find(u8, notice, try std.mem.print(&buffer, "MCP description for \"{s}\"", .{loaded_name})) == null);
+    try std.testing.expect(std.mem.find(u8, notice, try std.mem.print(&buffer, "The description of Srv to {s} was cut", .{loaded_name[8..]})) == null);
     for (tools[1..]) |tool| {
         try std.testing.expect(tool.object.get("schema_loaded") == null);
         const limit = tool.object.get("context_limit").?.object;
         try std.testing.expectEqualStrings("mcp_description_bytes", limit.get("name").?.string);
         try std.testing.expectEqualStrings("truncated", limit.get("action").?.string);
-        const named = try std.mem.print(&buffer, "MCP description for \"{s}\"", .{tool.object.get("name").?.string});
+        const named = try std.mem.print(&buffer, "The description of Srv to {s} was cut", .{tool.object.get("name").?.string[8..]});
         try std.testing.expect(std.mem.find(u8, notice, named) != null);
     }
-    try std.testing.expect(std.mem.find(u8, notice, "Additional MCP schemas exceed the search loading budget") != null);
+    try std.testing.expect(std.mem.find(u8, notice, "More MCP tools matched than fx could load in one search; the model sees the rest by name only") != null);
+    try std.testing.expect(std.mem.find(u8, notice, " was cut: it is ") != null);
+    try std.testing.expect(std.mem.find(u8, notice, " bytes, the mcp_description_bytes limit set by default; change it with --context-limit mcp_description_bytes=BYTES|off") != null);
+    for ([_][]const u8{ "[context]", "observed=", "effective=", "source=" }) |code| try std.testing.expect(std.mem.find(u8, notice, code) == null);
 }
 
 test "MCP search loads only the schemas of the tools its page has room for" {
@@ -793,7 +803,9 @@ test "MCP search loads only the schemas of the tools its page has room for" {
         try std.testing.expectEqualStrings(tool.object.get("name").?.string, selected.name);
         try std.testing.expect(tool.object.get("schema_loaded").?.bool);
     }
-    try std.testing.expect(std.mem.find(u8, result.notice.?, "MCP search omitted") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, "MCP search left out ") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, " bytes, the mcp_search_result_bytes limit set on the command line; change it with --context-limit mcp_search_result_bytes=BYTES|off") != null);
+    for ([_][]const u8{ "[context]", "observed=", "effective=", "source=" }) |code| try std.testing.expect(std.mem.find(u8, result.notice.?, code) == null);
 }
 
 fn searchUnderPressure(alloc: Allocator) !void {
@@ -924,8 +936,10 @@ fn expectConsistentSearchPage(
             if (std.mem.eql(u8, candidate.prefixed_name, name)) break candidate;
         } else return error.TestUnexpectedResult;
         try std.testing.expect(object.get("purpose") == null);
-        var line_buffer: [64]u8 = undefined;
-        const line = try std.mem.print(&line_buffer, "MCP description for \"{s}\"", .{name});
+        var words_state = std.heap.ArenaAllocator.init(alloc);
+        defer words_state.deinit();
+        const words = try tool_words.words(words_state.allocator(), name, .{ .server = "srv", .tool = tool.original_name }, "srv");
+        const line = try std.mem.concat(words_state.allocator(), u8, &.{ "The description of ", words, " was cut" });
         const in_notice = if (result.notice) |notice| std.mem.find(u8, notice, line) != null else false;
         if (object.get("schema_loaded")) |flag| {
             try std.testing.expect(flag.bool);
