@@ -249,13 +249,14 @@ pub const PostResult = HttpResult;
 pub const GetResult = HttpResult;
 
 pub const GatewayJsonResult = union(enum) {
-    /// Owned response body; the caller frees it with the request allocator.
+    /// Owned response body, which can quote the key the request sent; the
+    /// caller frees it with `secret.zeroAndFree` and the request allocator.
     success: []u8,
     http_status: std.http.Status,
 
     fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         switch (self.*) {
-            .success => |body| alloc.free(body),
+            .success => |body| secret.zeroAndFree(alloc, body),
             .http_status => {},
         }
         self.* = undefined;
@@ -732,14 +733,9 @@ fn fetchGatewayJsonAtUrlCore(
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         return if (err == error.ReadFailed) bodyReadError(&response) else err;
     };
-    if (cancel_flag.load(.seq_cst)) {
-        alloc.free(body);
-        return error.Cancelled;
-    }
-    if (plainBodyCutOff(&response, body.len)) {
-        alloc.free(body);
-        return error.HttpBodyCutOff;
-    }
+    errdefer secret.zeroAndFree(alloc, body);
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (plainBodyCutOff(&response, body.len)) return error.HttpBodyCutOff;
     return .{ .success = body };
 }
 
@@ -767,7 +763,8 @@ fn decodeGatewayJsonBody(
         .deflate, .gzip => try alloc.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };
-    defer alloc.free(decompress_buffer);
+    // The window holds the body as it decodes.
+    defer secret.zeroAndFree(alloc, decompress_buffer);
 
     var decompress: http_decompress.Decompress = undefined;
     const reader = http_decompress.Decompress.init(&decompress, raw_reader, decompress_buffer, encoding);
@@ -781,9 +778,10 @@ fn decodeGatewayJsonBody(
 }
 
 /// Returns the caller-owned body, or `error.GatewayJsonResponseTooLarge` when
-/// it exceeds `max_bytes`.
+/// it exceeds `max_bytes`. The request carried the key, and the body can
+/// quote it, so the caller frees it with `secret.zeroAndFree`.
 fn readGatewayJsonBody(alloc: std.mem.Allocator, reader: *std.Io.Reader, max_bytes: usize) ![]u8 {
-    return reader.allocRemaining(alloc, .limited(max_bytes)) catch |err| switch (err) {
+    return secret.allocRemaining(alloc, reader, .limited(max_bytes)) catch |err| switch (err) {
         error.StreamTooLong => error.GatewayJsonResponseTooLarge,
         else => |e| e,
     };
@@ -864,6 +862,73 @@ test "gateway JSON reader returns the gzip decoder's error for a body marked gzi
     try std.testing.expectError(error.BadGzipHeader, readGatewayJsonFromLoopbackAnswer(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
     ));
+}
+
+// --- Wiped catalog bodies (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
+// A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
+// does not overwrite the block.
+
+/// A catalog answer that quotes the key first, then pads past the reader's
+/// buffer, so the body grows after it holds the key. The caller frees it.
+fn catalogQuotingKey(alloc: std.mem.Allocator) ![]u8 {
+    const padding: [20_000]u8 = @splat('x');
+    return alloc.print("{{\"note\":\"refused SECRET_MARK\",\"pad\":\"{s}\",\"data\":[]}}", .{&padding});
+}
+
+test "the gateway JSON reader gives back no block of a catalog answer that quotes the key as the body grows" {
+    const body_text = try catalogQuotingKey(std.testing.allocator);
+    defer std.testing.allocator.free(body_text);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    // A small buffer hands the body over in pieces, so the read grows it.
+    var fixed = std.Io.Reader.fixed(body_text);
+    var buffer: [64]u8 = undefined;
+    var source = fixed.limited(.unlimited, &buffer);
+    const body = try decodeGatewayJsonBody(scan.allocator(), .identity, &source.interface, max_gateway_json_bytes);
+    const read_back = std.mem.eql(u8, body_text, body);
+    secret.zeroAndFree(scan.allocator(), body);
+    try std.testing.expect(read_back);
+    try scan.expectWiped();
+}
+
+test "the gateway JSON reader gives back no block of a gzip catalog answer that quotes the key, its window included" {
+    const alloc = std.testing.allocator;
+    const body_text = try catalogQuotingKey(alloc);
+    defer alloc.free(body_text);
+    var compressed = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
+    defer compressed.deinit();
+    var flate_scratch: [std.compress.flate.max_window_len]u8 = undefined;
+    var compressor = try std.compress.flate.Compress.init(&compressed.writer, &flate_scratch, .gzip, .fastest);
+    try compressor.writer.writeAll(body_text);
+    try compressor.finish();
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var reader = std.Io.Reader.fixed(compressed.written());
+    const body = try decodeGatewayJsonBody(scan.allocator(), .gzip, &reader, max_gateway_json_bytes);
+    const read_back = std.mem.eql(u8, body_text, body);
+    secret.zeroAndFree(scan.allocator(), body);
+    try std.testing.expect(read_back);
+    try scan.expectWiped();
+}
+
+test "the gateway JSON reader gives back no block of a cut-off catalog answer that quotes the key" {
+    const alloc = std.testing.allocator;
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"note\":\"refused SECRET_MARK\",\"data\":[";
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/v1/models");
+    defer alloc.free(url);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = fetchGatewayJsonAtUrlCancellable(scan.allocator(), null, null, url, &cancel, gateway_json_fetch_timeout_ms, null);
+    try server.finish();
+    try std.testing.expectError(error.HttpBodyCutOff, result);
+    try scan.expectWiped();
+}
+
+test "a gateway JSON result gives back its body wiped" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result: GatewayJsonResult = .{ .success = try scan.allocator().dupe(u8, "{\"note\":\"refused SECRET_MARK\"}") };
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
 }
 
 /// The most bytes of an input that `fuzzGatewayJsonDecode` reads. A saved input past it
