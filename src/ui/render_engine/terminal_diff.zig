@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -616,8 +617,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
                     if (sink_accepted == 0) {
                         debug_trace.logf(
                             "frame_commit",
-                            "wire_frame bytes={d} accepted_bytes=0 applied_scroll_rows=0 cleanup={s} err=WouldBlock",
-                            .{ wire_frame_bytes.len, @tagName(CleanupState.none) },
+                            "wire_frame bytes={d} accepted_bytes=0 applied_scroll_rows=0 cleanup={s} err=WouldBlock reset={s}",
+                            .{ wire_frame_bytes.len, @tagName(CleanupState.none), @tagName(movement.reset) },
                         );
                         return retry_result(
                             .terminal_partial_write,
@@ -637,13 +638,14 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
                     if (owe_frame(input.sink.ctx, alloc, wire_frame_bytes[sink_accepted..])) {
                         debug_trace.logf(
                             "frame_commit",
-                            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err=WouldBlock owed_bytes={d}",
+                            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err=WouldBlock owed_bytes={d} reset={s}",
                             .{
                                 wire_frame_bytes.len,
                                 sink_accepted,
                                 complete_scroll_attribution.totalScrollRows(),
                                 @tagName(CleanupState.none),
                                 wire_frame_bytes.len - sink_accepted,
+                                @tagName(movement.reset),
                             },
                         );
                         break :owed_tail true;
@@ -696,8 +698,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         .partial => |partial| {
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={s}",
-                .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none), @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={s} reset={s}",
+                .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none), @errorName(partial.err), @tagName(movement.reset) },
             );
             return recoverPartialFrame(
                 input,
@@ -3777,6 +3779,97 @@ test "flushFrame uses RIS before a terminal history reset" {
     try std.testing.expect(interactive_modes < sync_begin);
     try std.testing.expect(sync_begin < cursor_hide);
     try std.testing.expect(cursor_hide < clear_scrollback);
+}
+
+/// A busy terminal for one write: it takes `take` bytes of the first, then
+/// would block, and with `owes` keeps the rest as owed (`owe_frame_bytes`).
+const OwingSink = struct {
+    take: usize,
+    owes: bool,
+    writes: usize = 0,
+
+    fn frameSink(self: *OwingSink) FrameSink {
+        return .{ .ctx = self, .write_frame = writeFrame, .owe_frame_bytes = if (self.owes) oweFrameBytes else null };
+    }
+
+    fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) FrameSinkWriteResult {
+        const self: *OwingSink = @ptrCast(@alignCast(ctx));
+        self.writes += 1;
+        const take = if (self.writes == 1) @min(self.take, bytes.len) else bytes.len;
+        if (take < bytes.len) return .{ .partial = .{ .accepted_bytes = take, .err = error.WouldBlock } };
+        return .complete;
+    }
+
+    fn oweFrameBytes(_: *anyopaque, _: Allocator, _: []const u8) bool {
+        return true;
+    }
+};
+
+test "a reset frame that a busy terminal owes or cuts says in its trace that it carried the clear" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(tmp_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    const reset_field = "reset=" ++ comptime @tagName(FrameReset.fromPlan(true, false));
+    // Owed after part of it, owed before any of it, and cut with no way to
+    // owe it.
+    const cases = [_]struct { take: usize, owes: bool, line: []const u8 }{
+        .{ .take = 5, .owes = true, .line = "err=WouldBlock owed_bytes=" },
+        .{ .take = 0, .owes = true, .line = "accepted_bytes=0 applied_scroll_rows=0 cleanup=none err=WouldBlock" },
+        .{ .take = 5, .owes = false, .line = "err=WouldBlock" },
+    };
+    for (cases, 0..) |case, index| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "trace-{d}.log", .{index});
+        const trace_file = try std.Io.Dir.path.join(std.testing.allocator, &.{ tmp_path, name });
+        defer std.testing.allocator.free(trace_file);
+        try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_file, "frame_commit");
+
+        var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
+        defer previous.deinit();
+        try previous.feed("\x1b[1;1Hshell");
+        var plan = testPlan();
+        plan.reset_terminal = true;
+        var surface = try makeSurface(std.testing.allocator, previous, plan);
+        defer surface.deinit();
+        var sink: OwingSink = .{ .take = case.take, .owes = case.owes };
+        var metrics: Metrics = .{};
+        // A cut reset with nothing owed ends fx; only its trace matters here.
+        _ = flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = testScrollPlan(0),
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+        }) catch {};
+        debug_trace.shutdown();
+
+        const trace = try tmp.dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .limited(1 << 20));
+        defer std.testing.allocator.free(trace);
+        // The frame's own line names the reset; a cut that nothing owes then
+        // ends the redraw, on a line that says so (`reset_cut=true`).
+        var wire_lines: usize = 0;
+        var lines = std.mem.splitScalar(u8, trace, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "wire_frame bytes=") == null) continue;
+            wire_lines += 1;
+            const named = if (wire_lines == 1)
+                std.mem.find(u8, line, case.line) != null and std.mem.find(u8, line, reset_field) != null
+            else
+                std.mem.find(u8, line, "reset_cut=true") != null;
+            if (!named) {
+                std.debug.print("case {d}: wire_frame line {d} of a reset frame does not name the reset: {s}\n", .{ index, wire_lines, line });
+                return error.TestExpectedResetField;
+            }
+        }
+        if (wire_lines == 0) std.debug.print("case {d}: no wire_frame line in:\n{s}\n", .{ index, trace });
+        try std.testing.expect(wire_lines > 0);
+    }
 }
 
 test "flushFrame RIS omits paste events when disabled" {

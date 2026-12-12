@@ -196,9 +196,8 @@ class FieldSwitchScan:
 
 
 TMUX_DOOR_MESSAGE = (
-    "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
-    "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
-    "so a test never touches the developer's tmux. Run tmux there:"
+    "fx runs no tmux command, in code or in tests: a unit test that ran tmux itself cleared a live pane's "
+    "history on the developer's server (FXC-3256). Remove the tmux call:"
 )
 
 # A literal HTTP method, as std.http.Client.request's first argument.
@@ -853,7 +852,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             outside_tests=False,
             # The command's name is a string; a comment runs nothing.
             view="code_and_strings",
-            allowed=("src/ui/tmux_command.zig",),
         ),
         Scan(
             "src",
@@ -873,7 +871,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # Only a string holds a shell command's text, so text after a
             # string, such as a comment, is not one (#4482 deep review F4).
             view="strings",
-            allowed=("src/ui/tmux_command.zig",),
         ),
     ),
     "tool-bridge": (

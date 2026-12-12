@@ -61,8 +61,6 @@ NAMED_FILES = (
     "src/core/session/session_adapter.zig",
     # The session log's owner, a folder the session-log-writer rule allows.
     "src/core/session_manager/api.zig",
-    # The tmux door.
-    "src/ui/tmux_command.zig",
     # GatewayRouting's own file, which the gateway-routing rule allows.
     "src/core/config/model_capabilities.zig",
     # The turn settings' owner, a file the turn-settings rule allows.
@@ -2030,10 +2028,10 @@ class StartDoorTests(unittest.TestCase):
 
 
 class TmuxDoorTests(unittest.TestCase):
-    """Only src/ui/tmux_command.zig runs tmux (FXC-3256): a unit test that ran
-    tmux itself cleared a live pane's history on the developer's server."""
+    """No file under src/ runs tmux (FXC-3256): a unit test that ran tmux
+    itself cleared a live pane's history on the developer's server."""
 
-    def test_a_tmux_call_past_the_door_is_found_in_code_and_tests(self) -> None:
+    def test_a_tmux_call_is_found_in_code_and_tests_in_every_file(self) -> None:
         repo = Repo(self)
         repo.write(
             {
@@ -2068,7 +2066,7 @@ class TmuxDoorTests(unittest.TestCase):
                     '    try std.testing.expect(inTmux("tmux"));\n'
                     "}\n"
                 ),
-                # The door itself.
+                # The file that once held fx's tmux door has no exception.
                 "src/ui/tmux_command.zig": 'const argv = .{ "tmux", "-S", "s" };\n',
             }
         )
@@ -2083,9 +2081,10 @@ class TmuxDoorTests(unittest.TestCase):
             # In a test too.
             b'src/ui/pane.zig:15:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });',
             b'src/ui/pane.zig:16:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });',
+            b'src/ui/tmux_command.zig:1: const argv = .{ "tmux", "-S", "s" };',
         ):
             self.assertIn(line, result.stderr)
-        for line in (b"src/ui/term.zig:", b"src/ui/tmux_command.zig:", b"pane.zig:6:"):
+        for line in (b"src/ui/term.zig:", b"pane.zig:6:"):
             self.assertNotIn(line, result.stderr)
 
 
