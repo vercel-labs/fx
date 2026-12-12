@@ -3151,6 +3151,30 @@ test "ACP load of the active session keeps its subagent host and the session it 
     try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
 }
 
+test "the ACP server's end awaits a cancel marker that a session's end only asked to stop (RULES R3.9)" {
+    // The end of the last session that watches a cancel only asks the marker to stop, so a libfx host that
+    // destroys its engine relies on this end to keep no marker task.
+    const cancel_marker = @import("../core/session/cancel_marker.zig");
+    const alloc = std.testing.allocator;
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "end.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena_state.allocator(), workspace, capture);
+
+    // A stopped marker whose scan still waits.
+    cancel_marker.leaveStoppedMarkerForTest(1_000);
+    try std.testing.expectEqual(@as(u32, 1), cancel_marker.markersRunningForTest());
+    state.deinit();
+    try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
+}
+
 test "ACP history excludes typed summaries without filtering original user text" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
