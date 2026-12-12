@@ -1,0 +1,206 @@
+// Tests for the `/trace` helpers in `trace-report.ts`: `traceEndNoticeCount`, `runTrace`, and `runFailingTrace`.
+// A fake session stands in for tmux and fx, so each case runs in milliseconds. The test itself shows each notice
+// at the moment it chooses, so a helper that returns too early is seen before the notice it should wait for.
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runFailingTrace, runTrace, type TraceSession, traceEndNoticeCount } from "./trace-report";
+
+// What `src/core/app/app_commands.zig` writes when a `/trace` job ends, one shape for each way it ends.
+const REDACT = "Review and redact it before sharing.";
+const COPIED = `Trace copied to clipboard. ${REDACT}`;
+const COPY_FAILED = (path: string) => `Clipboard copy failed. Trace saved at ${path}. ${REDACT}`;
+const SAVED = (path: string) => `Trace saved at ${path}. ${REDACT}`;
+const UNAVAILABLE = "Could not create trace.";
+const BUILD_FAILED = "Failed to build trace.";
+// fx's answer to a `/trace` sent while another runs. It ends no job.
+const STILL_RUNNING = "/trace is still running. Wait for it to finish.";
+
+// A notice as a narrow pane shows it: the words wrap, and each line after the first starts with spaces
+// (`src/ui/render_engine/transcript_blocks.zig`).
+function wrapped(notice: string, width = 16): string {
+  const lines: string[] = [];
+  let line = "";
+  for (const word of notice.split(" ")) {
+    if (line && line.length + 1 + word.length > width) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = line ? `${line} ${word}` : word;
+    }
+  }
+  lines.push(line);
+  return lines.map((text, index) => (index === 0 ? `• ${text}` : `  ${text}`)).join("\n");
+}
+
+// How many reads in a row must show the same scrollback, for which the predicate holds, before the fake's wait
+// returns. The fake counts reads where `TmuxSession.waitForStableScrollback` measures time, so no case depends
+// on a clock.
+const STABLE_READS = 3;
+// Reads the wait makes, once the helper waits for the notice, before a case shows it. A helper that took a
+// notice it should not has returned by then: its wait is stable after STABLE_READS reads.
+const READS_BEFORE_NOTICE = 20;
+
+/** A `TraceSession` whose scrollback the test writes. Its wait follows `TmuxSession.waitForStableScrollback`. */
+class FakeTraceSession implements TraceSession {
+  readonly sent: string[] = [];
+  reads = 0;
+  private readWaiters: Array<{ reads: number; done: () => void }> = [];
+
+  constructor(
+    public scrollback = "",
+    private readonly onSend: (text: string) => void = () => {},
+  ) {}
+
+  async sendText(text: string): Promise<void> {
+    this.sent.push(text);
+    this.onSend(text);
+  }
+
+  async captureFullScrollback(): Promise<string> {
+    this.reads += 1;
+    for (const waiter of this.readWaiters.filter((entry) => this.reads >= entry.reads)) waiter.done();
+    this.readWaiters = this.readWaiters.filter((entry) => this.reads < entry.reads);
+    return this.scrollback;
+  }
+
+  /** Resolves once the scrollback was read `count` more times. */
+  readsMore(count: number): Promise<void> {
+    return new Promise((done) => this.readWaiters.push({ reads: this.reads + count, done }));
+  }
+
+  show(line: string): void {
+    this.scrollback += `\n${line}`;
+  }
+
+  async waitForStableScrollback(predicate: (scrollback: string) => boolean, timeoutMs = 15_000): Promise<string> {
+    const deadline = Date.now() + timeoutMs;
+    let stableReads = 0;
+    let previous = "";
+    while (Date.now() < deadline) {
+      const scrollback = await this.captureFullScrollback();
+      if (predicate(scrollback)) {
+        stableReads = scrollback === previous ? stableReads + 1 : 1;
+        previous = scrollback;
+        if (stableReads >= STABLE_READS) return scrollback;
+      } else {
+        previous = "";
+        stableReads = 0;
+      }
+      // Lets the case and the helper's other waits run between reads.
+      await new Promise((resume) => setImmediate(resume));
+    }
+    throw new Error(`Timed out waiting for stable scrollback.\nLast scrollback:\n${this.scrollback}`);
+  }
+}
+
+/** Whether `helper` is still waiting once the session was read `reads` more times. */
+async function stillWaitingAfter(session: FakeTraceSession, helper: Promise<unknown>, reads: number): Promise<boolean> {
+  let returned = false;
+  const watched = helper.then(
+    () => (returned = true),
+    () => (returned = true),
+  );
+  await Promise.race([watched, session.readsMore(reads)]);
+  return !returned;
+}
+
+const folders: string[] = [];
+
+afterEach(() => {
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+});
+
+function traceFolder(): string {
+  const folder = mkdtempSync(join(tmpdir(), "fx-trace-helpers-"));
+  folders.push(folder);
+  return folder;
+}
+
+/** Writes a whole trace file, its `fx_trace` header and its `end` record, and returns its path. */
+function writeTrace(dir: string, name: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, `${JSON.stringify({ type: "fx_trace", format_version: 1 })}\n${JSON.stringify({ type: "end", records: 1 })}\n`);
+  return path;
+}
+
+describe("traceEndNoticeCount", () => {
+  const shapes: Array<[string, string]> = [
+    ["copied", COPIED],
+    ["copy failed", COPY_FAILED("/tmp/fx-trace-a.jsonl")],
+    ["saved", SAVED("/tmp/fx-trace-a.jsonl")],
+    ["unavailable", UNAVAILABLE],
+    ["build failed", BUILD_FAILED],
+  ];
+
+  for (const [name, notice] of shapes) {
+    test(`counts the ${name} notice once`, () => {
+      expect(traceEndNoticeCount(`> /trace\n${notice}\n`)).toBe(1);
+    });
+
+    test(`counts the ${name} notice once when it wraps in a narrow pane`, () => {
+      const scrollback = `> /trace\n${wrapped(notice, 8)}\n`;
+      expect(scrollback.split("\n").length).toBeGreaterThan(3);
+      expect(traceEndNoticeCount(scrollback)).toBe(1);
+    });
+  }
+
+  test("counts every ended job in a scrollback, and nothing in an empty one", () => {
+    expect(traceEndNoticeCount("")).toBe(0);
+    expect(traceEndNoticeCount(shapes.map(([, notice]) => notice).join("\n"))).toBe(5);
+    expect(traceEndNoticeCount(shapes.map(([, notice]) => wrapped(notice, 8)).join("\n"))).toBe(5);
+  });
+
+  test("does not count the notice that a /trace is still running", () => {
+    expect(traceEndNoticeCount(STILL_RUNNING)).toBe(0);
+    expect(traceEndNoticeCount(wrapped(STILL_RUNNING, 8))).toBe(0);
+    expect(traceEndNoticeCount(`${SAVED("/tmp/fx-trace-a.jsonl")}\n${STILL_RUNNING}`)).toBe(1);
+  });
+});
+
+describe("runTrace", () => {
+  test("with an earlier notice in the scrollback, returns only after the new notice that follows the file", async () => {
+    const dir = traceFolder();
+    const earlier = writeTrace(dir, "fx-trace-2026-01-01-000000-aaaaaaaaaaaa.jsonl");
+    let written = "";
+    const session = new FakeTraceSession(`> /trace\n${SAVED(earlier)}`, (text) => {
+      if (text === "/trace") written = writeTrace(dir, "fx-trace-2026-01-01-000001-bbbbbbbbbbbb.jsonl");
+    });
+
+    const run = runTrace(session, dir, 5_000);
+    // The file is whole and the wait for the notice has begun; the earlier notice is not this one.
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    expect(written).not.toBe("");
+
+    // The job's clipboard copy ends after it wrote the file, in a narrow pane.
+    session.show(wrapped(COPY_FAILED(written), 8));
+    const report = await run;
+    expect(report.path).toBe(written);
+    expect(session.sent).toEqual(["/trace"]);
+    expect(traceEndNoticeCount(session.scrollback)).toBe(2);
+  });
+});
+
+describe("runFailingTrace", () => {
+  test("does not take the notice that a /trace is still running, and returns on Failed to build trace.", async () => {
+    const session = new FakeTraceSession(`> /trace\n${SAVED("/tmp/fx-trace-a.jsonl")}`);
+
+    const run = runFailingTrace(session, 5_000);
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    session.show(STILL_RUNNING);
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+
+    session.show(BUILD_FAILED);
+    await run;
+    expect(session.sent).toEqual(["/trace"]);
+  });
+
+  test("returns on a wrapped Could not create trace.", async () => {
+    const session = new FakeTraceSession("");
+    const run = runFailingTrace(session, 5_000);
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    session.show(wrapped(UNAVAILABLE, 8));
+    await run;
+  });
+});

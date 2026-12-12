@@ -115,6 +115,8 @@ pub const SpeedInputs = struct {
 /// then each flag, and turning one speed on turns the other off. A session
 /// on the Token Pass default (`token_pass_start`) runs at standard speed,
 /// which is all Token Pass credit pays for, unless a flag set the speed.
+/// Fast and ultrafast never run together: when both are on, ultrafast wins,
+/// as a fresh launch has it (`StartupState.applyLaunchTurnOverrides`).
 pub fn runSpeeds(in: SpeedInputs, token_pass_start: bool) Speeds {
     var speeds: Speeds = if (token_pass_start) .{ .fast_mode = false, .ultrafast_mode = false } else in.settings;
     if (in.fast_flag) |on| {
@@ -125,6 +127,8 @@ pub fn runSpeeds(in: SpeedInputs, token_pass_start: bool) Speeds {
         speeds.ultrafast_mode = on;
         if (on) speeds.fast_mode = false;
     }
+    // The settings can name both, such as `fast_mode` with FX_ULTRAFAST.
+    if (speeds.ultrafast_mode) speeds.fast_mode = false;
     return speeds;
 }
 

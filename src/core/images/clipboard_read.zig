@@ -19,6 +19,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 
 const Allocator = std.mem.Allocator;
 const CaptureBudget = image_attachments.CaptureBudget;
@@ -193,11 +194,17 @@ pub const Runtime = struct {
         }
         const outcome = self.outcome.?;
         self.outcome = null;
+        self.mutex.unlock(io);
+        // The task set `.done` last, under the mutex, so it is returning.
+        if (self.task) |*task| {
+            const finished_wait = input_loop_guard.beginFinishedWait(self.readDone());
+            task.await(io);
+            finished_wait.end();
+        }
+        self.task = null;
+        self.mutex.lockUncancelable(io);
         self.phase = .idle;
         self.mutex.unlock(io);
-        // The task stored its outcome last, so it is returning.
-        if (self.task) |*task| task.await(io);
-        self.task = null;
         const requester = self.requester;
         self.requester = null;
         const on_no_image = self.on_no_image;
@@ -208,6 +215,14 @@ pub const Runtime = struct {
             @tagName(on_no_image),
         });
         return .{ .requester = requester, .on_no_image = on_no_image, .outcome = outcome };
+    }
+
+    /// Whether the read's task has set `.done`, its last step.
+    fn readDone(self: *Runtime) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.phase == .done;
     }
 
     /// `agent` is closing: a read it started finishes without it, so a new
@@ -352,6 +367,25 @@ test "a clipboard read returns at once while the export blocks, refuses a second
     var third = try waitTake(&runtime);
     defer third.outcome.deinit(std.testing.allocator);
     try std.testing.expectEqual(NoImage.paste_text, third.on_no_image);
+}
+
+test "taking a finished read on the input loop awaits its task as a finished wait, which the guard does not report" {
+    var scripted: ScriptedLoader = .{};
+    var runtime: Runtime = .{ .loader = scripted.loader() };
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
+    scripted.finish(.no_image);
+    // Off the input loop: this wait is the test's own.
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const taken = runtime.take();
+    input_loop_guard.leave();
+    var finished = taken orelse return error.ReadNeverStarted;
+    defer finished.outcome.deinit(std.testing.allocator);
+    try std.testing.expect(finished.outcome == .no_image);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
 test "shutdown cancels a blocked clipboard read and joins its worker" {

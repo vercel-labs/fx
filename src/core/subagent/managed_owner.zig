@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const approval_registry = @import("approval_registry.zig");
@@ -1159,7 +1160,10 @@ pub const Owner = struct {
 /// Joins the slot's thread, once.
 fn joinSlot(owner: *Owner, slot: *Slot) void {
     const thread = slot.thread orelse return;
+    const known = input_loop_guard.beginKnownWait(.subagent_slots_join, &.{.thread_join});
+    input_loop_guard.noteBlockingWork(.thread_join);
     thread.join();
+    known.end();
     owner.mutex.lockUncancelable(io_mod.getIo());
     slot.thread = null;
     owner.mutex.unlock(io_mod.getIo());

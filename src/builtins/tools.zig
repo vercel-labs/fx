@@ -575,11 +575,13 @@ pub fn shellProcessOnlySpec() ToolSpec {
 }
 
 const monitor_description =
-    "Watch CI, PRs, logs, or deploys: run a command, get new output as messages, or stop on a match. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. Pass until to stop on the first matching line; every monitor ends after at most 100 events. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
+    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Monitors end when fx closes; start them again on resume.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
-    .{ .name = "command", .json_type = .string, .description = "For start: a shell command that prints a line for each event, such as gh pr checks 123 --watch." },
+    .{ .name = "command", .json_type = .string, .description = "For start: shell command to stream, or run on every. Omit for a reminder." },
+    .{ .name = "every", .json_type = .string, .description = "For start: schedule interval from 30s to 30d (whole number + s, m, h, or d, such as 5m or 1d)." },
+    .{ .name = "prompt", .json_type = .string, .description = "For start (with every, no command): reminder text sent each interval, up to 4096 bytes." },
     .{ .name = "until", .json_type = .string, .description = "For start: a case-sensitive regex for one whole line; the first matching line ends the monitor. Literals, . [...] ^ $ ( ) | * + ? \\d \\w \\s; no (?i), \\b, {n} or lookaround." },
     .{ .name = "label", .json_type = .string, .description = "For start: a short name for its messages." },
     .{ .name = "id", .json_type = .string, .description = "For stop: the id start returned." },
@@ -988,9 +990,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3ee2faf2f6635673d89f80caa5c7aead4a709f515cd1457ad82d20cfa51daae0"
+            "f1bc270758a5643e532a74f9f9564e4f368a9711660c1611c2ba8a96c7d4ccbe"
         else
-            "fd2291e3bd854bd957df22cd18fa68a494acafe2833cfebb5f1d5a654c1fb21b",
+            "976c2862ccd234c5d72be7f8fa39ce31d7ff34f2b1a4be5d6fc5b09fd51abd57",
         &actual_hex,
     );
 }
@@ -1893,7 +1895,8 @@ test "monitor toolbox menu line fits without truncation and names what it watche
     try std.testing.expect(std.mem.find(u8, line.text, "CI") != null);
     try std.testing.expect(std.mem.find(u8, line.text, "PRs") != null);
     try std.testing.expect(std.mem.find(u8, line.text, "logs") != null);
-    try std.testing.expect(std.mem.find(u8, line.text, "messages") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "schedule") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "reminder") != null);
 }
 
 /// Runs intake's validate-then-repair on one call of a real built-in tool.

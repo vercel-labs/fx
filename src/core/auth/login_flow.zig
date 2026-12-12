@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const builtin = @import("builtin");
@@ -1016,7 +1017,12 @@ pub const SignInRuntime = struct {
         self.mutex.unlock(io_mod.getIo());
 
         if (comptime !host_target.is_wasm) {
-            if (thread) |handle| handle.join();
+            if (thread) |handle| {
+                const known = input_loop_guard.beginKnownWait(.sign_in_cancel_join, &.{.thread_join});
+                defer known.end();
+                input_loop_guard.noteBlockingWork(.thread_join);
+                handle.join();
+            }
         }
         self.clearFlow(alloc);
         return cancelled;
