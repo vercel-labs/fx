@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
+const sort_utils = @import("../../core/shared/sort_utils.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
 const types = @import("../../core/shared/types.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -2161,23 +2162,26 @@ test "a boundary waits only for a step that arrived within the reveal window" {
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
     const now_ns: i128 = 10 * std.time.ns_per_s;
+    // The spec's 100 ms window, not the constant, so a change to the window
+    // fails here (FXC-4020).
+    const window_ns: i128 = 100 * std.time.ns_per_ms;
 
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "text with no step ");
     try std.testing.expect(pacer.boundaryWaits(now_ns));
 
-    try pacer.setTailAt(alloc, 1, now_ns - reveal_drain_window_ns, .{ .words = 1 });
+    try pacer.setTailAt(alloc, 1, now_ns - window_ns, .{ .words = 1 });
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "\x1b[0m\n\n");
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     try pacer.enqueue(alloc, "text after the step ");
     try std.testing.expect(pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns, .{ .words = 1 });
+    try pacer.setTailAt(alloc, 2, now_ns - window_ns, .{ .words = 1 });
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
     // A step that adds no word keeps the age of the step it joins.
     try pacer.setTailAt(alloc, 3, now_ns, .{ .words = 1 });
     try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 4, now_ns - reveal_drain_window_ns + 1, .{ .words = 2 });
+    try pacer.setTailAt(alloc, 4, now_ns - window_ns + 1, .{ .words = 2 });
     try std.testing.expect(pacer.boundaryWaits(now_ns));
 }
 
@@ -5082,7 +5086,10 @@ const RevealAges = struct {
     /// least ceil(backlog / W), at least the steps that waited W - 1
     /// reveals, and at most the backlog. Then the rest wait one reveal more.
     fn reveal(self: *RevealAges, k: usize) !void {
-        const w: usize = @intCast(reveal_window_frames);
+        // The spec's W, as the paced-trace driver's `StreamTailTrace.cfg`
+        // sets it, not the constant, so the check does not move with the
+        // pacer (FXC-4020).
+        const w: usize = 7;
         var expired: usize = 0;
         for (self.ages[0..self.len]) |age| {
             if (age < w - 1) break;
@@ -5218,7 +5225,7 @@ fn expectRevealsInTerms(alloc: Allocator, reply: []const u8, words: usize, parts
         @as(i128, random.intRangeAtMost(u8, 0, 150)) * ms
     else
         @as(i128, @intCast(index)) * 25 * ms;
-    std.mem.sort(i128, part_at[0..parts], {}, std.sort.asc(i128));
+    sort_utils.sort(i128, part_at[0..parts], {}, std.sort.asc(i128));
 
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
@@ -5537,7 +5544,7 @@ test "1s ticks with a 65-step backlog drain within 2 ticks" {
     try std.testing.expectEqual(@as(u64, 65), cap.last_tail_id);
 }
 
-test "a 24-step burst with 16ms frame gate reveals every slot within reveal_drain_window_ns plus one frame" {
+test "a 24-step burst with 16ms frame gate reveals every slot within the 100 ms window plus one frame" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
@@ -5553,8 +5560,10 @@ test "a 24-step burst with 16ms frame gate reveals every slot within reveal_drai
         try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
     }
     try std.testing.expectEqual(@as(u64, 24), cap.last_tail_id);
-    // Final reveal time `t_ms - 10` must be within reveal_drain_window_ns + 16ms.
-    try std.testing.expect((t_ms - 10) * std.time.ns_per_ms <= reveal_drain_window_ns + reveal_frame_ns);
+    // The final reveal, at `t_ms - 10`, comes within the spec's 100 ms window
+    // and one 16 ms frame, not the constants, so a longer window fails here
+    // (FXC-4020).
+    try std.testing.expect(t_ms - 10 <= 116);
 }
 
 test "multi-byte UTF-8 sequence straddling a tail slot released_target drains cleanly without splitting" {
