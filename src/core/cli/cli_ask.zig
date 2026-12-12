@@ -2251,7 +2251,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // the run starts there.
     if (io_mod.getenv("FX_BENCH") == null) {
         if (alloc.create(http_pool.HttpPool)) |pool| {
-            pool.* = http_pool.HttpPool.init(alloc);
+            pool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
             if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
