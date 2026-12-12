@@ -92,6 +92,7 @@
   { "file": "tui-startup.test.ts", "weight": 110 },
   { "file": "tui-status-session.test.ts", "weight": 87 },
   { "file": "tui-terminal-tool.test.ts", "weight": 68 },
+  { "file": "tui-theme-hold.test.ts", "weight": 10 },
   { "file": "tui-tool-story.test.ts", "weight": 96 },
   { "file": "tui-transcript-window.test.ts", "weight": 91 },
   { "file": "tui-usage.test.ts", "weight": 53 },

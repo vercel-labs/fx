@@ -4297,12 +4297,7 @@ const App = struct {
             });
             try RenderAppRuntime.applyThemeUpdate(self, update.light, update.rgb);
         }
-        if (InputAppRuntime.terminalPasteActive(self) or
-            self.terminal_input_runtime.native_clear_probe.active() or
-            self.terminal_input_runtime.native_clear_probe.awaitingLateResponse())
-        {
-            return;
-        }
+        if (RenderAppRuntime.themeWritesHeld(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
             // read it left here, so the read's guess waits for the report.
@@ -6016,6 +6011,168 @@ test "a switch held by a paste or the probe reads the terminal's background befo
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, ui_terminal.theme_background_query_with_fence));
         try std.testing.expect(std.mem.find(u8, written, "\x1b]11;#").? > query_at);
     }
+}
+
+test "a frame during a paste or the probe keeps the terminal's background, and the frame after it gives the theme's" {
+    // From #5441's gate (F1): a read that ended at its deadline inside the
+    // native clear probe let the next frame give the terminal holly's
+    // background there. tmux derives its color-scheme report from that
+    // background, so the report could reach the held input. The frames and
+    // the loop's passes here are the app's own.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+    const holly_background = "\x1b]11;#0b3d0b";
+
+    for ([_]enum { paste, probe }{ .paste, .probe }) |hold| {
+        errdefer std.debug.print("hold {t}\n", .{hold});
+        const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        defer for (idle_stdin) |fd| {
+            _ = std.c.close(fd);
+        };
+        var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+        defer written_file.close(io);
+        var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+            .cols = 80,
+            .rows = 12,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        } } };
+        defer app.deinit();
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        ui_render.resetTerminalModeForTest();
+        ui_render.applyTheme(shared_theme.off(false), null);
+        shared_theme.setSource(null, .off);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        app.shell.render_requests.request(.first_frame);
+        try flushFrameForTest(&app);
+
+        // A switch held by a paste, whose read the loop starts once the
+        // paste ends: its fence goes out.
+        app.input_runtime.paste.begin(.composer, 1024);
+        try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        app.input_runtime.paste.resetWithTrace(.session_reset);
+        try app.collectThemeFacts();
+
+        // A new hold starts, and the read ends at its deadline in it, as for
+        // a terminal that answers the fence too late.
+        const probe = &app.terminal_input_runtime.native_clear_probe;
+        switch (hold) {
+            .paste => app.input_runtime.paste.begin(.composer, 1024),
+            .probe => try probe.begin(alloc, 1, 'x'),
+        }
+        monitor.poll(io_mod.milliTimestamp() + 60_000);
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        var buffer: [64 * 1024]u8 = undefined;
+        var written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, holly_background));
+        try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+        // Once the hold ends, one frame gives the terminal the theme's
+        // background, with no other change to draw.
+        switch (hold) {
+            .paste => app.input_runtime.paste.resetWithTrace(.session_reset),
+            .probe => _ = probe.settle(),
+        }
+        try app.collectThemeFacts();
+        try app.flushRequestedFrame();
+        written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, holly_background));
+        try std.testing.expectEqual(@as(?u24, 0x0b3d0b), app.shell.shadow_vt.?.default_background);
+    }
+}
+
+test "a switch out of a pin sends the notifications and the scheme request once, after a paste held one for a pin that came back" {
+    // From #5367's deep review (follow-up 1): `off -> geist -> off` during a
+    // paste left the held request, as the loop asks nothing while a pin
+    // holds. The next `off -> geist` sent it at once and the loop sent the
+    // held one again.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    app.input_runtime.paste.begin(.composer, 1024);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"geist\"}" });
+    app.theme_sync.next_check_ms = 0;
+    try app.collectThemeFacts();
+    try std.testing.expect(!ui_render.themeInputLocked());
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"off\"}" });
+    app.theme_sync.next_check_ms = 0;
+    try app.collectThemeFacts();
+    try std.testing.expect(ui_render.themeInputLocked());
+    app.input_runtime.paste.resetWithTrace(.session_reset);
+    try app.collectThemeFacts();
+
+    var buffer: [64 * 1024]u8 = undefined;
+    const before = try written_file.readPositionalAll(io, &buffer, 0);
+    try std.testing.expect(std.mem.find(u8, buffer[0..before], ui_terminal.theme_color_scheme_query) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{ \"theme\": \"geist\" }" });
+    app.theme_sync.next_check_ms = 0;
+    try app.collectThemeFacts();
+    try app.collectThemeFacts();
+    const sent = buffer[before..try written_file.readPositionalAll(io, &buffer, 0)];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent, ui_terminal.theme_notification_enable_sequence));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent, ui_terminal.theme_color_scheme_query));
 }
 
 test "the /new scrollback handoff keeps the terminal's background while a switch's read waits to ask" {
