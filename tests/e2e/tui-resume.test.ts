@@ -51,6 +51,7 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
@@ -1401,7 +1402,9 @@ test.skipIf(!tmuxAvailable())(
 );
 
 function expectAltExitToPreserveNormalViewport(tapePath: string): void {
-  const tape = readFileSync(tapePath);
+  // fx's writes, joined, without the tape's frame headers between them, so a
+  // marker that two writes split reads whole (FXC-4005).
+  const tape = Buffer.from(joinStdout(readTapeFrames(tapePath)).text, "binary");
   const leaveAlternate = Buffer.from("\x1b[?1049l");
   const leaveOffset = tape.lastIndexOf(leaveAlternate);
   expect(leaveOffset).toBeGreaterThanOrEqual(0);
@@ -1414,6 +1417,27 @@ function expectAltExitToPreserveNormalViewport(tapePath: string): void {
     : bytesAfterExit;
   expect(firstNormalFrame.includes(Buffer.from("\x1b[1;1H\x1b[2K"))).toBe(false);
 }
+
+// FXC-4005: the check searched the tape file itself, so a marker that two
+// writes split had a frame header in its middle and was not found.
+test("the normal viewport check after the alternate screen reads markers that two writes split", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-joined-"));
+  try {
+    const exit = "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
+    // A later paint may clear its first row; only the first one may not.
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[1;1H\x1b[2Kmore\x1b[?2026l" };
+    for (let cut = 1; cut < exit.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: exit.slice(0, cut) }, { kind: 1, payload: exit.slice(cut) }, later]));
+      expectAltExitToPreserveNormalViewport(tapePath);
+    }
+    const clearsFirstRow = join(dir, "clears-first-row.fxtape");
+    writeFileSync(clearsFirstRow, tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" }]));
+    expect(() => expectAltExitToPreserveNormalViewport(clearsFirstRow)).toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())(
   "approved-shell command output normalizes controls in Ctrl-O and resume views",
