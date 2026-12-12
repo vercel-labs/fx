@@ -31,14 +31,11 @@ pub fn readFile(alloc: std.mem.Allocator, workspace_root: []const u8) !?[]u8 {
     if (stat.size > max_config_bytes) return error.ConfigTooLarge;
     // `readFileToEnd` refuses a file of `max_bytes` or more, so one byte more
     // lets a file of exactly 1 MiB through.
-    var reader_err: ?anyerror = null;
-    return io_mod.readFileToEndWithReaderErr(alloc, &file, max_config_bytes + 1, &reader_err) catch |err| switch (err) {
+    return io_mod.readFileToEndPassingCancel(alloc, &file, max_config_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return error.ConfigTooLarge,
-        else => {
-            if (reader_err) |read_err| if (read_err == error.Canceled) return error.Canceled;
-            return error.UnreadableConfig;
-        },
+        error.Canceled => return error.Canceled,
+        else => return error.UnreadableConfig,
     };
 }
 

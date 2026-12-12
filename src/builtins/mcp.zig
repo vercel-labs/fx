@@ -2351,6 +2351,11 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         stamp: bool = false,
         /// The load ends with the cancel in place of going on.
         passes_up: bool = false,
+        /// With a plain error in place of the cancel, the load fails too.
+        denied_fails: bool = false,
+        /// The case writes the profile's `mcp.json`, or `settings.json`, first, so the load reads it.
+        profile: bool = false,
+        settings: bool = false,
     };
     const cases = [_]Case{
         // `loadModServersForProfile`: `ModPins.load` passes the cancel up from its first call.
@@ -2359,19 +2364,31 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         .{ .name = "choices", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true } },
         // A regular file's open (`io_mod.openExistingRegularFile`) checks the file first, with a stat.
         .{ .name = "project file open", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .passes_up = true },
+        // The profile's `mcp.json` is the load's first read; it passes the cancel up.
+        .{ .name = "profile read", .plan = .{ .cancel = .file_read }, .passes_up = true, .denied_fails = true, .profile = true },
+        // `settings.json`, the first read of the choices, passes the cancel up to the choices catch.
+        .{ .name = "settings read", .plan = .{ .cancel = .file_read }, .settings = true },
         .{ .name = "project file read", .plan = .{ .cancel = .file_read }, .passes_up = true },
         // The stamps of the files as they are now: the project's, the profile's, and the choices.
         .{ .name = "project stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .stamp = true },
         .{ .name = "profile stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".fx/mcp.json" }, .stamp = true },
         .{ .name = "choices stamp", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true }, .stamp = true },
     };
+    // Where a stat skips the Io's own `dirStatFile`, as on macOS, the same plan answers it.
+    io_mod.stat_check_for_test = &testing_cancel.statCheck;
+    defer io_mod.stat_check_for_test = null;
     for (cases) |case| for ([_]@TypeOf(case.plan.answer){ .canceled, .denied }) |answer| {
         errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
+        // A file a failed case leaves goes with the tmp folder, so its delete may fail.
+        if (case.profile) try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{}}" });
+        defer if (case.profile) tmp.dir.deleteFile(io, "home/.fx/mcp.json") catch {};
+        if (case.settings) try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}" });
+        defer if (case.settings) tmp.dir.deleteFile(io, "home/.fx/settings.json") catch {};
         var plan = case.plan;
         plan.answer = answer;
         const previous = io_mod.replaceIoForTest(testing_cancel.io(&plan));
         defer io_mod.restoreIoForTest(previous);
-        const ends = case.passes_up and answer == .canceled;
+        const ends = (case.passes_up and answer == .canceled) or (case.denied_fails and answer == .denied);
         if (case.stamp) {
             _ = configStamp(alloc, home, workspace);
         } else if (loadNativeConfigsStamped(alloc, workspace, null)) |loaded| {
@@ -2380,7 +2397,7 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
             try std.testing.expect(!ends);
         } else |err| {
             try std.testing.expect(ends);
-            try std.testing.expectEqual(error.Canceled, err);
+            if (answer == .canceled) try std.testing.expectEqual(error.Canceled, err) else try std.testing.expect(err != error.Canceled);
         }
         try std.testing.expect(plan.canceled);
         // A catch that goes on asks for the cancel again; one that passes it up leaves that to its caller.

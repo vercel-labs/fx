@@ -1515,6 +1515,16 @@ pub const testing_cancel = if (builtin.is_test) struct {
 
     const base = std.testing.io;
 
+    /// The plan's answer for a stat of `path` where the stat skips the Io's own `dirStatFile`
+    /// (`io_mod.stat_check_for_test`, as on macOS), as `dirStatFile` gives it.
+    pub fn statCheck(path: []const u8) std.Io.Dir.StatFileError!void {
+        return switch (answer(.stat_file, path)) {
+            .pass => {},
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+
     fn recancel(_: ?*anyopaque) void {
         plan.recancels += 1;
     }
