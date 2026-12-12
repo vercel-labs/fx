@@ -363,6 +363,7 @@ test "configured responses asks for encrypted reasoning only for a model that re
     const alloc = std.testing.allocator;
     const provider = test_provider();
     for ([_]bool{ false, true }) |reasons| {
+        errdefer std.debug.print("failed case: reasons {}\n", .{reasons});
         const body = try build_request(alloc, test_request(), .{ .provider = &provider, .include_reasoning = reasons });
         defer alloc.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -587,6 +588,7 @@ test "configured responses wipes the parse of a failure that quotes the key, rea
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const secret = @import("../core/auth/secret.zig");
     for (responses_protocol.test_quoting_failures) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
         const wire = try std.testing.allocator.print("data: {s}\n\n", .{event});
         defer std.testing.allocator.free(wire);
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };

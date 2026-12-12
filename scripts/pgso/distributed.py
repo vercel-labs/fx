@@ -10,11 +10,12 @@ import os
 import pathlib
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import (
     Corpus,
+    CorpusResult,
     CorpusRunError,
     Scenario,
     load_corpus,
@@ -28,6 +29,7 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_executable,
     copy_file,
+    copy_notes,
     hash_and_size,
     is_scenario_name,
     make_folder,
@@ -66,7 +68,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
+from scripts.pgso.runner import PipelineCancelled, cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -74,50 +76,196 @@ from scripts.zig_imports import display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CORPUS = REPO_ROOT / "scripts" / "pgso" / "corpus.json"
+DEFAULT_WEIGHTS = REPO_ROOT / "scripts" / "pgso" / "shard-weights.json"
 REQUIRED_BUN_VERSION = "1.3.14"
 REQUIRED_HYPERFINE_VERSION = "1.20.0"
+
+SHARD_PHASES = ("training", "behavior", "measure")
+
+# Jobs for each planned phase on each build target. Every job pays a runner's
+# setup and, on macOS, a long wait for one of the few runners, so macOS uses as
+# few jobs as keep its longest one near its longest single item:
+# verify-tui-resume alone takes about 34 minutes of behavior there. Linux
+# runners have no wait, so Linux uses as many jobs as bring its longest one
+# down to its longest single item: e2e-mcp-stdio, about 10 minutes of
+# training, and verify-tui-resume, about 19 minutes of behavior.
+SHARD_COUNTS = {
+    "aarch64-macos": {"training": 5, "behavior": 7, "measure": 2},
+    "aarch64-linux": {"training": 7, "behavior": 9, "measure": 2},
+    "x86_64-linux": {"training": 7, "behavior": 9, "measure": 2},
+}
+
+# A scenario in a training or behavior shard fails as hung once it runs this
+# many times its measured weight, so a shard as a whole gets about three times
+# its normal time. The floor covers short scenarios, whose time varies more
+# than their weight on a busy runner: verify-tui-control-dir took 17 s on one
+# macOS run and 82 s on another. The scenario's corpus timeout stays the
+# ceiling, so no scenario gets longer than it had.
+SCENARIO_TIME_LIMIT_FACTOR = 3
+SCENARIO_TIME_LIMIT_FLOOR_SECONDS = 120
 
 
 @dataclasses.dataclass(frozen=True)
 class ShardPlan:
     shard_id: str
-    scenario_names: tuple[str, ...]
+    names: tuple[str, ...]
     weight: float
 
 
+@dataclasses.dataclass(frozen=True)
+class ShardWeights:
+    """Measured seconds of each corpus scenario and each measurement, from
+    `shard-weights.json`."""
+
+    scenarios: Mapping[str, int]
+    measurements: Mapping[str, int]
+
+
+def _weight_table(value: object, label: str) -> dict[str, int]:
+    if not isinstance(value, dict) or not value:
+        raise PgsoError(f"shard weights {label} must be a nonempty object")
+    table: dict[str, int] = {}
+    for name, seconds in value.items():
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
+            raise PgsoError(f"shard weight of {name} must be a positive integer of seconds")
+        table[name] = seconds
+    return table
+
+
+def load_shard_weights(path: pathlib.Path) -> ShardWeights:
+    document = _read_json(path, "shard weights")
+    if set(document) != {"scenarios", "measurements"}:
+        raise PgsoError("shard weights must hold exactly scenarios and measurements")
+    return ShardWeights(
+        scenarios=_weight_table(document["scenarios"], "scenarios"),
+        measurements=_weight_table(document["measurements"], "measurements"),
+    )
+
+
+def measurement_names() -> tuple[str, ...]:
+    return (
+        *(f"startup-{name}" for name, _argv in STARTUP_COMMANDS),
+        *(workload.name for plan in BENCHMARK_PLANS for workload in plan.workloads),
+    )
+
+
+def require_exact_weights(
+    weights: Mapping[str, int],
+    names: Sequence[str],
+    label: str,
+    source: pathlib.Path,
+) -> None:
+    """Fail unless `weights`, read from `source`, names exactly `names`: a
+    missing weight would leave an item out of the balance, and a stale one
+    hides a removal."""
+    missing = sorted(set(names) - set(weights))
+    if missing:
+        raise PgsoError(
+            f"{label} without a weight in {display(str(source))}: "
+            + ", ".join(missing)
+        )
+    stale = sorted(set(weights) - set(names))
+    if stale:
+        raise PgsoError(
+            f"stale {label} weight in {display(str(source))}: "
+            + ", ".join(stale)
+        )
+
+
+def scenario_time_limit(scenario: Scenario, weight_seconds: int) -> float:
+    """Seconds one run of `scenario` may take in a shard before it fails."""
+    return min(
+        scenario.timeout_seconds,
+        max(SCENARIO_TIME_LIMIT_FLOOR_SECONDS, SCENARIO_TIME_LIMIT_FACTOR * weight_seconds),
+    )
+
+
+def run_shard_scenarios(
+    shard_id: str,
+    selected: Corpus,
+    weights: Mapping[str, int],
+    run: Callable[[Corpus], CorpusResult],
+) -> CorpusResult:
+    """Run a shard's scenarios with `run`, each limited by
+    `scenario_time_limit`. A scenario that fails, such as one that ran past
+    its limit, fails the shard with an error that names the shard and the
+    scenario; a timeout is never a skip or a pass."""
+    scenarios = selected.candidate_scenarios
+    missing = sorted(scenario.name for scenario in scenarios if scenario.name not in weights)
+    if missing:
+        raise PgsoError(
+            f"{shard_id}: scenario without a weight in scripts/pgso/shard-weights.json: "
+            + ", ".join(missing)
+        )
+    limits = {
+        scenario.name: scenario_time_limit(scenario, weights[scenario.name])
+        for scenario in scenarios
+    }
+    limited = dataclasses.replace(
+        selected,
+        scenarios=tuple(
+            dataclasses.replace(scenario, timeout_seconds=limits[scenario.name])
+            for scenario in selected.scenarios
+        ),
+        verification_scenarios=tuple(
+            dataclasses.replace(scenario, timeout_seconds=limits[scenario.name])
+            for scenario in selected.verification_scenarios
+        ),
+    )
+    try:
+        return run(limited)
+    except CorpusRunError as error:
+        shard_error = copy_notes(error, CorpusRunError(f"{shard_id}: {error}", error.result))
+        # What a run on the control found goes with the error, so the shard's
+        # manifest and job summary still record it.
+        shard_error.control_check = error.control_check
+        failed = next(
+            (item.name for item in error.result.results if item.status == "failed"),
+            None,
+        )
+        if failed in limits:
+            shard_error.add_note(
+                f"{failed} has a time limit of {limits[failed]:g} s in {shard_id}: "
+                f"{SCENARIO_TIME_LIMIT_FACTOR} times its {weights[failed]} s in "
+                f"scripts/pgso/shard-weights.json, at least "
+                f"{SCENARIO_TIME_LIMIT_FLOOR_SECONDS} s, and at most its corpus timeout"
+            )
+        raise shard_error from error
+
+
 def plan_shards(
-    scenarios: Sequence[Scenario],
+    items: Sequence[tuple[str, float]],
     *,
     maximum_shards: int,
     prefix: str,
 ) -> tuple[ShardPlan, ...]:
+    """Pack named items into at most `maximum_shards` shards, heaviest first,
+    each into the lightest shard so far."""
     if maximum_shards <= 0:
         raise PgsoError("maximum shard count must be positive")
     if re.fullmatch(r"[a-z][a-z0-9-]*", prefix) is None:
         raise PgsoError(f"invalid shard prefix: {prefix!r}")
-    if not scenarios:
-        raise PgsoError("cannot shard an empty scenario collection")
-    names = [scenario.name for scenario in scenarios]
+    if not items:
+        raise PgsoError("cannot shard an empty collection")
+    names = [name for name, _weight in items]
     if len(names) != len(set(names)):
-        raise PgsoError("cannot shard duplicate scenario names")
+        raise PgsoError("cannot shard duplicate names")
+    if any(weight <= 0 for _name, weight in items):
+        raise PgsoError("shard weights must be positive")
 
-    shard_count = min(maximum_shards, len(scenarios))
-    assignments: list[list[Scenario]] = [[] for _ in range(shard_count)]
+    shard_count = min(maximum_shards, len(items))
+    assignments: list[list[str]] = [[] for _ in range(shard_count)]
     weights = [0.0] * shard_count
-    ordered = sorted(
-        scenarios,
-        key=lambda scenario: (-scenario.timeout_seconds, scenario.name),
-    )
-    for scenario in ordered:
+    for name, weight in sorted(items, key=lambda item: (-item[1], item[0])):
         shard_index = min(range(shard_count), key=lambda index: (weights[index], index))
-        assignments[shard_index].append(scenario)
-        weights[shard_index] += scenario.timeout_seconds
+        assignments[shard_index].append(name)
+        weights[shard_index] += weight
 
     width = max(2, len(str(shard_count)))
     return tuple(
         ShardPlan(
             shard_id=f"{prefix}-{index + 1:0{width}d}",
-            scenario_names=tuple(scenario.name for scenario in assignment),
+            names=tuple(assignment),
             weight=weights[index],
         )
         for index, assignment in enumerate(assignments)
@@ -125,13 +273,31 @@ def plan_shards(
 
 
 def matrix_payload(shards: Sequence[ShardPlan]) -> dict[str, object]:
-    if not shards or any(not shard.scenario_names for shard in shards):
+    if not shards or any(not shard.names for shard in shards):
         raise PgsoError("shard matrix cannot contain empty jobs")
     return {
         "include": [
             {
                 "id": shard.shard_id,
-                "scenarios": ",".join(shard.scenario_names),
+                "scenarios": ",".join(shard.names),
+            }
+            for shard in shards
+        ]
+    }
+
+
+def measure_matrix_payload(shards: Sequence[ShardPlan]) -> dict[str, object]:
+    """A measure job's startup commands and heavy workloads, kept apart
+    because the aggregate reads each kind's evidence on its own."""
+    if not shards or any(not shard.names for shard in shards):
+        raise PgsoError("shard matrix cannot contain empty jobs")
+    startup = {f"startup-{name}": name for name, _argv in STARTUP_COMMANDS}
+    return {
+        "include": [
+            {
+                "id": shard.shard_id,
+                "startup": ",".join(startup[name] for name in shard.names if name in startup),
+                "heavy": ",".join(name for name in shard.names if name not in startup),
             }
             for shard in shards
         ]
@@ -885,26 +1051,42 @@ def _load_documents(
     )
 
 
-def run_plan(phase: str, corpus_path: pathlib.Path, maximum_shards: int) -> dict[str, object]:
-    if phase == "startup":
-        return {"include": [{"name": name} for name, _argv in STARTUP_COMMANDS]}
-    if phase == "heavy":
-        return {
-            "include": [
-                {"name": workload.name}
-                for plan in BENCHMARK_PLANS
-                for workload in plan.workloads
-            ]
-        }
-    corpus = load_corpus(corpus_path, repo_root=REPO_ROOT)
-    if phase == "training":
-        scenarios = corpus.scenarios
-    elif phase == "behavior":
-        scenarios = corpus.candidate_scenarios
-    else:
+def run_plan(
+    phase: str,
+    target: str,
+    corpus_path: pathlib.Path,
+    weights_path: pathlib.Path,
+) -> dict[str, object]:
+    if phase not in SHARD_PHASES:
         raise PgsoError(f"unsupported shard plan phase: {phase}")
+    if target not in SHARD_COUNTS:
+        raise PgsoError(f"unsupported shard plan target: {target}")
+    shard_count = SHARD_COUNTS[target][phase]
+    weights = load_shard_weights(weights_path)
+    if phase == "measure":
+        names = measurement_names()
+        require_exact_weights(weights.measurements, names, "measurement", weights_path)
+        return measure_matrix_payload(
+            plan_shards(
+                [(name, weights.measurements[name]) for name in names],
+                maximum_shards=shard_count,
+                prefix=phase,
+            )
+        )
+    corpus = load_corpus(corpus_path, repo_root=REPO_ROOT)
+    require_exact_weights(
+        weights.scenarios,
+        [scenario.name for scenario in corpus.candidate_scenarios],
+        "scenario",
+        weights_path,
+    )
+    scenarios = corpus.scenarios if phase == "training" else corpus.candidate_scenarios
     return matrix_payload(
-        plan_shards(scenarios, maximum_shards=maximum_shards, prefix=phase)
+        plan_shards(
+            [(scenario.name, weights.scenarios[scenario.name]) for scenario in scenarios],
+            maximum_shards=shard_count,
+            prefix=phase,
+        )
     )
 
 
@@ -939,16 +1121,22 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     )
     instrumented_hash = str(instrumented.get("sha256"))
     manifest_path = output / "manifest.json"
+    weights = load_shard_weights(arguments.weights).scenarios
     try:
-        result = run_corpus(
+        result = run_shard_scenarios(
+            arguments.shard_id,
             selected,
-            seed_paths.instrumented_binary,
-            output / "profiles" / "raw",
-            output / "profile.profdata",
-            toolchain=toolchain,
-            bun=bun,
-            startup_scenarios=startup_scenarios,
-            startup_profile_dir=startup_profile_dir,
+            weights,
+            lambda limited: run_corpus(
+                limited,
+                seed_paths.instrumented_binary,
+                output / "profiles" / "raw",
+                output / "profile.profdata",
+                toolchain=toolchain,
+                bun=bun,
+                startup_scenarios=startup_scenarios,
+                startup_profile_dir=startup_profile_dir,
+            ),
         )
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -1165,12 +1353,19 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "behavior", names)
     manifest_path = output / "manifest.json"
+    weights = load_shard_weights(arguments.weights).scenarios
     try:
-        result = run_behavior_corpus(
+        result = run_shard_scenarios(
+            arguments.shard_id,
             selected,
-            candidate_paths.candidate_binary,
-            output / "behavior",
-            bun=bun,
+            weights,
+            lambda limited: run_behavior_corpus(
+                limited,
+                candidate_paths.candidate_binary,
+                output / "behavior",
+                bun=bun,
+                control_binary=candidate_paths.control_binary,
+            ),
         )
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -1194,14 +1389,42 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "result": dataclasses.asdict(error.result),
             "error": error_with_notes(error),
         }
+        if error.control_check is not None:
+            payload["control_check"] = dataclasses.asdict(error.control_check)
+            _write_step_summary(
+                f"### {arguments.shard_id}: {error.control_check.scenario} failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {error.control_check.verdict}.\n"
+            )
         _write_json(manifest_path, payload)
         raise
     _write_json(manifest_path, payload)
     return manifest_path
 
 
-def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
-    output = _fresh_directory(arguments.output_dir)
+def _write_step_summary(text: str) -> None:
+    """Appends `text` to the GitHub Actions job summary, when there is one.
+    The summary only explains; a summary that cannot be written is said on
+    stderr and changes nothing else."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    try:
+        with open(summary, "a", encoding="utf-8") as stream:
+            stream.write(text)
+    except OSError as error:
+        show(sys.stderr, f"Distributed PGSO could not write the job summary: {entry_text(str(error))}\n")
+
+
+def _measure_one(
+    arguments: argparse.Namespace,
+    kind: str,
+    name: str,
+    output_dir: pathlib.Path,
+) -> pathlib.Path:
+    """One same-runner comparison of control and candidate, with its own
+    folders, binary copies, runner probe, and evidence document, as when a
+    job measured nothing else."""
+    output = _fresh_directory(output_dir)
     log_dir = output / "driver-logs"
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
     candidate_paths, _evidence, identity, candidate_hash = _load_candidate(
@@ -1210,14 +1433,14 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
         log_dir,
     )
     hyperfine: pathlib.Path | None = None
-    if arguments.kind in ("startup", "heavy"):
+    if kind in ("startup", "heavy"):
         hyperfine = _require_version(
             arguments.hyperfine,
             f"hyperfine {REQUIRED_HYPERFINE_VERSION}",
             "Hyperfine",
             log_dir / "hyperfine-version.json",
         )
-    if arguments.kind == "startup":
+    if kind == "startup":
         results = measure_startup(
             repo_root=REPO_ROOT,
             control_binary=candidate_paths.control_binary,
@@ -1226,7 +1449,7 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
             output_dir=output / "measurements",
             samples=arguments.samples,
             timeout_s=arguments.timeout_seconds,
-            command_names=(arguments.name,),
+            command_names=(name,),
         )
         phase = "startup"
     else:
@@ -1240,7 +1463,7 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
             output_dir=output / "measurements",
             samples=arguments.samples,
             timeout_s=arguments.timeout_seconds,
-            workload_names=(arguments.name,),
+            workload_names=(name,),
             prebuilt_pairs=benchmark_pairs,
             hyperfine_binary=hyperfine,
         )
@@ -1268,7 +1491,7 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
         plan = next(
             plan
             for plan in BENCHMARK_PLANS
-            if any(workload.name == arguments.name for workload in plan.workloads)
+            if any(workload.name == name for workload in plan.workloads)
         )
         supplement = _mapping(
             supplements.get(plan.selector),
@@ -1294,6 +1517,46 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
     _write_json(manifest_path, payload)
     require_measurements_passed(phase, results)
     return manifest_path
+
+
+def _optional_names(value: str) -> tuple[str, ...]:
+    return _parse_names(value) if value else ()
+
+
+def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
+    """Measure every assigned startup command and heavy workload, each in its
+    own folder under `<output>/<kind>/<name>`, and fail after the last one if
+    any failed, so one failure does not leave the others unmeasured."""
+    assigned = [
+        *(("startup", name) for name in _optional_names(arguments.startup)),
+        *(("heavy", name) for name in _optional_names(arguments.heavy)),
+    ]
+    if not assigned:
+        raise PgsoError("measure shard has no assigned measurements")
+    output = _fresh_directory(arguments.output_dir)
+    failures: list[str] = []
+    for kind, name in assigned:
+        target = output / kind / name
+        try:
+            _measure_one(arguments, kind, name, target)
+        except PipelineCancelled:
+            raise
+        except (PgsoError, OSError) as error:
+            failures.append(f"{kind} {name}: {error_with_notes(error)}")
+            make_folder(target, "measurement output directory")
+            _write_json(
+                target / "failure.json",
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "eligible": False,
+                    "command": "measure",
+                    "error": error_with_notes(error),
+                },
+            )
+    if failures:
+        raise PgsoError("measurement failed: " + "; ".join(failures))
+    return output
 
 
 def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
@@ -1402,6 +1665,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
+    parser.add_argument("--weights", type=pathlib.Path, default=DEFAULT_WEIGHTS)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1410,12 +1674,8 @@ def _parser() -> argparse.ArgumentParser:
 
     plan = subparsers.add_parser("plan")
     _add_common(plan)
-    plan.add_argument(
-        "--phase",
-        choices=("training", "behavior", "startup", "heavy"),
-        required=True,
-    )
-    plan.add_argument("--maximum-shards", type=int, default=20)
+    plan.add_argument("--phase", choices=SHARD_PHASES, required=True)
+    plan.add_argument("--target", choices=tuple(SHARD_COUNTS), required=True)
 
     training = subparsers.add_parser("train-shard")
     _add_common(training)
@@ -1447,8 +1707,8 @@ def _parser() -> argparse.ArgumentParser:
     _add_common(measurement)
     measurement.add_argument("--candidate-dir", required=True, type=pathlib.Path)
     measurement.add_argument("--output-dir", required=True, type=pathlib.Path)
-    measurement.add_argument("--kind", choices=("startup", "heavy"), required=True)
-    measurement.add_argument("--name", required=True)
+    measurement.add_argument("--startup", default="")
+    measurement.add_argument("--heavy", default="")
     measurement.add_argument("--hyperfine", default="hyperfine")
     measurement.add_argument("--samples", type=int, default=50)
     measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
@@ -1470,8 +1730,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if arguments.command == "plan":
                 payload = run_plan(
                     arguments.phase,
+                    arguments.target,
                     arguments.corpus,
-                    arguments.maximum_shards,
+                    arguments.weights,
                 )
                 show_result(json_result(payload, separators=(",", ":"), sort_keys=True))
                 return 0

@@ -312,12 +312,6 @@ fn recordNoun(kind: OpenedRecordId.Kind) []const u8 {
     };
 }
 
-/// A saved record by its kind and ID, such as "tool call T5". The caller
-/// owns the result.
-fn recordName(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
-    return fmt_rt.allocPrint(alloc, "{s} {c}{s}", .{ recordNoun(recordKind(handle[0])), std.ascii.toUpper(handle[0]), handle[1..] });
-}
-
 /// `query` as a row repeats it: terminal-safe, cut short past
 /// `max_query_label_bytes`, and in double quotes. The caller owns the result.
 fn quotedQuery(alloc: Allocator, query: []const u8) Allocator.Error![]u8 {
@@ -446,11 +440,8 @@ pub fn displayTarget(
             defer alloc.free(query);
             return try fmt_rt.allocPrint(alloc, "{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
         },
-        .record => {
-            const name = try recordName(alloc, view.handle);
-            defer alloc.free(name);
-            return try fmt_rt.allocPrint(alloc, "earlier {s}", .{name});
-        },
+        // The record's ID is the model's handle, which a person can't use.
+        .record => return try fmt_rt.allocPrint(alloc, "earlier {s}", .{recordNoun(recordKind(view.handle[0]))}),
         .images, .history_search => return null,
     }
 }
@@ -624,9 +615,9 @@ test "read_tool_result display targets name the source, query, and record" {
     );
     try expectDisplayTarget("{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", null, "command output for \"error:\"");
     try expectDisplayTarget("{\"handle\":\"result-x\",\"query\":\"needle\"}", null, "saved output for \"needle\"");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool call T5");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn M12");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier compaction L2");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool call");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier compaction");
     try expectDisplayTarget("{\"request\":{\"handle\":\"image-result-abc\"}}", "vision", null);
     try expectDisplayTarget("{\"request\":{\"search\":\"retry\"}}", null, null);
     try expectDisplayTarget("not json", "zig build test", null);
@@ -672,7 +663,7 @@ test "read_tool_result rows read a request sent as JSON text as they read an obj
     try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\" t5 \\\"}\"}", "Opening", "Opened", "earlier conversation");
     try expectPresentation("{\"request\":\"{\\\"search\\\":[\\\"retry budget\\\"]}\"}", "Searching", "Searched", "earlier conversation");
     try expectDisplayTarget(query_text, "zig build test", "zig build test output for \"error:\"");
-    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool call T5");
+    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool call");
     const restored = (try requestedHandle(alloc, "{\"request\":\"{\\\"handle\\\":\\\" result-shell-abc \\\"}\"}")).?;
     defer alloc.free(restored);
     try std.testing.expectEqualStrings("result-shell-abc.txt", restored);

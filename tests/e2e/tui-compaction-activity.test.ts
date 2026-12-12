@@ -1717,7 +1717,9 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
 
 // After a compaction the model reopens saved calls by their IDs. Each row
 // says what the saved call did, from the record's head, and never its ID,
-// which only Ctrl+O shows.
+// not even in Ctrl+O, since a person can't use it.
+/// A saved record's ID in parentheses, such as "(T1)" or "(M1)", which no row shows.
+const RECORD_ID = /\([TML]\d+\)/;
 const REOPEN_HANDOFF = "Facts:\nF1: REOPEN_ROWS_HANDOFF_3f0b: the user seeded three saved calls.";
 /// A call the fake gateway sends. One with `providerResult` ran at the
 /// provider, as AI Gateway's own web search does, which sends its result too.
@@ -1739,20 +1741,20 @@ const REOPEN_SEED: ReopenTurn = {
 const REOPEN_NOTE: ReopenTurn = { prompt: "Note the seed.", done: "NOTE_ROWS_DONE_5f6", rows: [], full: [], calls: [] };
 const REOPEN_TURNS: ReopenTurn[] = [
   {
-    // Two reads next to each other share one row; Ctrl+O names each.
+    // Two reads next to each other share one row; Ctrl+O names each one.
     prompt: "Reopen two.", done: "FOLD_ROWS_DONE_1b2",
     calls: [
       { id: "fold-read", name: "read_tool_result", input: { handle: "T1" } },
       { id: "fold-grep", name: "read_tool_result", input: { handle: "T2" } },
     ],
     rows: ["● Re-read 2 earlier results from before compaction"],
-    full: ["● Reopened earlier read of client.rs (T1)", "● Reopened earlier search for \"ws.ping\" (T2)"],
+    full: ["● Reopened earlier read of client.rs", "● Reopened earlier search for \"ws.ping\""],
   },
   {
     prompt: "Reopen by query.", done: "QUERY_ROWS_DONE_2c3",
     calls: [{ id: "query-grep", name: "read_tool_result", input: { handle: "T2", query: "ws.ping" } }],
     rows: ["● Reopened earlier search for \"ws.ping\""],
-    full: ["● Reopened earlier search for \"ws.ping\" (T2)"],
+    full: ["● Reopened earlier search for \"ws.ping\""],
   },
   {
     // A later page does not hold the record's first line.
@@ -1760,13 +1762,13 @@ const REOPEN_TURNS: ReopenTurn[] = [
     calls: [{ id: "page-log", name: "read_tool_result", input: { handle: "T3", start_byte: 30 } }],
     // The command's short form, as its own row showed it: "Ran git log --oneline".
     rows: ["● Reopened earlier run of git log --oneline"],
-    full: ["● Reopened earlier run of git log --oneline (T3)"],
+    full: ["● Reopened earlier run of git log --oneline"],
   },
   {
     prompt: "Reopen the turn.", done: "TURN_ROWS_DONE_4e5",
     calls: [{ id: "turn-open", name: "read_tool_result", input: { handle: "M1" } }],
     rows: ["● Reopened an earlier turn"],
-    full: ["● Reopened an earlier turn (M1)"],
+    full: ["● Reopened an earlier turn"],
   },
 ];
 
@@ -1807,13 +1809,13 @@ const LARGE_TURNS: ReopenTurn[] = [
       { id: "large-fold-2", name: "read_tool_result", input: { handle: "T2" } },
     ],
     rows: ["● Re-read 2 earlier results from before compaction"],
-    full: ["● Reopened earlier read of large-1.txt (T1)", "● Reopened earlier read of large-2.txt (T2)"],
+    full: ["● Reopened earlier read of large-1.txt", "● Reopened earlier read of large-2.txt"],
   },
   {
     prompt: "Reopen one large.", done: "LARGE_ONE_DONE_8c9",
     calls: [{ id: "large-one", name: "read_tool_result", input: { handle: "T3" } }],
     rows: ["● Reopened earlier read of large-3.txt"],
-    full: ["● Reopened earlier read of large-3.txt (T3)"],
+    full: ["● Reopened earlier read of large-3.txt"],
   },
 ];
 const REOPEN_LARGE_ROWS: ReopenScenario = {
@@ -1846,19 +1848,19 @@ const HOSTILE_TURNS: ReopenTurn[] = [
     prompt: "Reopen the colored tool.", done: "HOSTILE_COLORED_DONE_0e1",
     calls: [{ id: "reopen-colored", name: "read_tool_result", input: { handle: "T1" } }],
     rows: ["● Reopened earlier use of S to \\x1b[31mboom"],
-    full: ["● Reopened earlier use of S to \\x1b[31mboom (T1)"],
+    full: ["● Reopened earlier use of S to \\x1b[31mboom"],
   },
   {
     prompt: "Reopen the linked tool.", done: "HOSTILE_LINKED_DONE_1f2",
     calls: [{ id: "reopen-linked", name: "read_tool_result", input: { handle: "T2" } }],
     rows: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
-    full: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07 (T2)"],
+    full: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
   },
   {
     prompt: "Reopen the provider search.", done: "HOSTILE_SEARCH_DONE_2a3",
     calls: [{ id: "reopen-search", name: "read_tool_result", input: { handle: "T3" } }],
     rows: ["● Reopened earlier search for \"zig 0.17\""],
-    full: ["● Reopened earlier search for \"zig 0.17\" (T3)"],
+    full: ["● Reopened earlier search for \"zig 0.17\""],
   },
 ];
 const REOPEN_HOSTILE_ROWS: ReopenScenario = {
@@ -2031,7 +2033,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
 
 describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction", () => {
   for (const cols of [120, 40]) {
-    test(`at ${cols} columns each row says what the saved call did, live and after resume, and Ctrl+O adds its ID`, async () => {
+    test(`at ${cols} columns each row says what the saved call did, live and after resume, and Ctrl+O names each call with no record ID`, async () => {
       const { rows, full } = await reopenSavedCalls(cols);
       for (const { turn, live, resumed } of rows) {
         console.log(`${cols} cols, ${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
@@ -2044,10 +2046,11 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
         for (const line of turn.full) expect(full).toContain(line);
       }
       expect(full).not.toContain("tool call T");
+      expect(full).not.toMatch(RECORD_ID);
     }, 120_000);
   }
 
-  test("a resize draws reopened rows again after the transcript dropped their results, and Ctrl+O still names each", async () => {
+  test("a resize draws reopened rows again after the transcript dropped their results, and Ctrl+O names each call with no record ID", async () => {
     const scenario = REOPEN_LARGE_ROWS;
     const { rows, full, resized, stored } = await reopenSavedCalls(120, scenario);
     for (const { cols, rows: shown } of resized) console.log(`resized to ${cols} cols: ${JSON.stringify(shown)}`);
@@ -2069,6 +2072,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     expect(resized[0]!.rows[0]![0]).toEndWith("…");
     expect(resized[1]!.rows).toEqual(scenario.turns.map((turn) => turn.rows));
     expect(full).not.toContain("tool call T");
+    expect(full).not.toMatch(RECORD_ID);
   }, 180_000);
 
   test("a reopened MCP tool whose name holds escapes shows them as text, live, in Ctrl+O and after resume, and a provider's search names its query", async () => {
@@ -2090,5 +2094,6 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
       .filter((raw) => tape.includes(Buffer.from(raw)))
       .map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
     expect(written).toEqual([]);
+    expect(full).not.toMatch(RECORD_ID);
   }, 180_000);
 });

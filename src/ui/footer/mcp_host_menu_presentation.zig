@@ -797,13 +797,16 @@ fn drawnText(alloc: Allocator, raw: []const u8) ![]const u8 {
 /// never inside a character, keeping a word that ends right before a space,
 /// with no space at its end. A unit wider than `cols` takes a line alone. A
 /// cut inside a word moves back to the start of a visible escape it would
-/// split, so `\x01` never shows as `\x0` and `1`.
+/// split, so `\x01` never shows as `\x0` and `1`. Rows of only zero-width
+/// characters go with the break next to them (`display_width.zeroWidthRowsLen`).
 fn nextWrapped(rest: *[]const u8, cols: usize) []const u8 {
-    const text = rest.*;
+    // After a break the rest has none left, so this skips only at the start.
+    const text = rest.*[display_width.zeroWidthRowsLen(rest.*, cols, true)..];
     var line = display_width.wrapCutIgnoringAnsi(text, cols);
     if (line.len == 0) line = text[0..display_width.displayUnitAt(text, 0).byte_len];
     if (line.len < text.len and text[line.len] != ' ') line = text[0..escapeStartBefore(text, line.len)];
-    rest.* = std.mem.trimStart(u8, text[line.len..], " ");
+    const after = std.mem.trimStart(u8, text[line.len..], " ");
+    rest.* = after[display_width.zeroWidthRowsLen(after, cols, false)..];
     return line;
 }
 
@@ -1466,6 +1469,26 @@ test "an approval target line never ends in the spaces of its wrap point" {
         try testing.expectEqual(@as(usize, 4), lines.len);
         try testing.expectEqualStrings(case.first, lines[2].text);
         try testing.expectEqualStrings(case.second, lines[3].text);
+    }
+}
+
+// From #5544's deep review (FXC-3890): a mark that a break left alone, such
+// as one between two spaces, took a row of its own in a wrapped target or
+// address, which drew blank.
+test "a wrapped approval target leaves no blank row for a mark that a break leaves alone" {
+    const Case = struct { text: []const u8, rows: []const []const u8 };
+    const cases = [_]Case{
+        .{ .text = "abc \u{301} def", .rows = &.{ "abc", "def" } },
+        .{ .text = "abc \u{301}", .rows = &.{"abc"} },
+        .{ .text = "\u{301} def", .rows = &.{"def"} },
+        // A target of only a mark keeps its row.
+        .{ .text = "\u{301}", .rows = &.{"\u{301}"} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        var rest = case.text;
+        for (case.rows) |row| try testing.expectEqualStrings(row, nextWrapped(&rest, 3));
+        try testing.expectEqual(@as(usize, 0), rest.len);
     }
 }
 

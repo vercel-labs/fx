@@ -13,8 +13,8 @@
   },
   {
     "description": "A sign-in isn't remembered as had, so its own refusal would leave it saved",
-    "old": "    /\\ tried' = [tried EXCEPT ![p] = next]\n    /\\ needs' = [needs EXCEPT ![p] = FALSE]",
-    "new": "    /\\ tried' = tried\n    /\\ needs' = [needs EXCEPT ![p] = FALSE]",
+    "old": "          /\\ tried' = [tried EXCEPT ![p] = next]\n          /\\ seen' = [seen EXCEPT ![p] = 0]\n          /\\ unsaved' = [unsaved EXCEPT ![p] = FALSE]",
+    "new": "          /\\ tried' = tried\n          /\\ seen' = [seen EXCEPT ![p] = 0]\n          /\\ unsaved' = [unsaved EXCEPT ![p] = FALSE]",
     "invariant": "HeldIsTried"
   },
   {
@@ -31,8 +31,8 @@
   },
   {
     "description": "A refresh whose save failed still takes the new version as its own",
-    "old": "               /\\ UNCHANGED <<store, tried, resurrected, dropped>>",
-    "new": "               /\\ tried' = [tried EXCEPT ![p] = next]\n               /\\ UNCHANGED <<store, resurrected, dropped>>",
+    "old": "               /\\ UNCHANGED <<store, tried, out, outFor, resurrected, dropped, known>>",
+    "new": "               /\\ tried' = [tried EXCEPT ![p] = next]\n               /\\ UNCHANGED <<store, out, outFor, resurrected, dropped, known>>",
     "invariant": "NoStaleLoginLeft"
   },
   {
@@ -43,7 +43,7 @@
   },
   {
     "description": "A logout revokes only what this process holds, not a login another process saved since (the code before)",
-    "old": "    /\\ dead' = IF Revocation THEN dead \\cup ({held[p], store} \\ {0}) ELSE dead",
+    "old": "    /\\ dead' = IF Revocation THEN dead \\cup ({held[p]} \\ {0}) \\cup (IF store # 0 /\\ store # tried[p] THEN {store} ELSE {}) ELSE dead",
     "new": "    /\\ dead' = IF Revocation THEN dead \\cup ({held[p]} \\ {0}) ELSE dead",
     "invariant": "LogoutRevokesSaved"
   },
@@ -56,8 +56,8 @@
   },
   {
     "description": "A new login leaves the record of the dropped one in place",
-    "old": "    /\\ dropped' = FALSE   \\* put clears the record of the login before",
-    "new": "    /\\ UNCHANGED dropped",
+    "old": "          /\\ dropped' = FALSE   \\* put clears the record of the login before",
+    "new": "          /\\ UNCHANGED dropped",
     "invariant": "DroppedOnlyWhileNoLogin"
   },
   {
@@ -71,5 +71,23 @@
     "old": "    /\\ dropped' = (dropped \\/ (store # 0 /\\ store = tried[p]))",
     "new": "    /\\ dropped' = (dropped \\/ store' = 0)",
     "invariant": "LogoutLeavesNoRecord"
+  },
+  {
+    "description": "A sign-in whose save failed keeps the saved login's digest, so a logout takes the saved login for the one it holds and leaves it valid (#5400's first commit)",
+    "old": "          /\\ tried' = [tried EXCEPT ![p] = 0]",
+    "new": "          /\\ tried' = tried",
+    "invariant": "LogoutRevokesSaved"
+  },
+  {
+    "description": "A refresh after a sign-in whose save failed misses the saved login that sign-in replaced, so after another process logs out of it, it refreshes and saves a login back (the code before)",
+    "old": "EndedElsewhere(p) == store = 0 /\\ (tried[p] # 0 \\/ seen[p] # 0)",
+    "new": "EndedElsewhere(p) == store = 0 /\\ tried[p] # 0",
+    "invariant": "LogoutStays"
+  },
+  {
+    "description": "A second sign-in whose save failed forgets the saved login the first replaced, so its refresh takes that login back (#5600)",
+    "old": "          /\\ seen' = [seen EXCEPT ![p] = IF tried[p] # 0 THEN tried[p] ELSE seen[p]]",
+    "new": "          /\\ seen' = [seen EXCEPT ![p] = tried[p]]",
+    "invariant": "NoLoginRetaken"
   }
 ]

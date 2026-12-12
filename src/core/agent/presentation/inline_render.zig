@@ -4,6 +4,7 @@ const display_width = @import("../../shared/display_width.zig");
 const Allocator = std.mem.Allocator;
 const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const unicode_classes = @import("../../shared/unicode_classes.zig");
 const payload = @import("payload.zig");
 const shared_theme = @import("../../shared/theme.zig");
@@ -1416,15 +1417,17 @@ fn malformedInlineLinkCandidateEnd(text: []const u8, start: usize) ?usize {
     return candidate_end;
 }
 
+/// A link's address must be text that hides none of itself from the reader
+/// (`text_utils.isLinkAddressText`), so one that holds a control or a
+/// character that draws nothing or turns text around makes no link.
 fn isValidLinkUrl(url: []const u8) bool {
     if (url.len == 0 or url.len > ansi.max_link_url_bytes) return false;
-    for (url) |b| if (b < 0x20 or b == 0x7f) return false;
-    return true;
+    return text_utils.isLinkAddressText(url);
 }
 
 fn isValidLinkUrlWithPrefix(prefix: []const u8, url: []const u8) bool {
     if (prefix.len + url.len > ansi.max_link_url_bytes) return false;
-    for (prefix) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    if (!text_utils.isLinkAddressText(prefix)) return false;
     return isValidLinkUrl(url);
 }
 

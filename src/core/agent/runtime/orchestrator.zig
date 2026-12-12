@@ -28,6 +28,7 @@ const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const json_depth = @import("../../shared/json_depth.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
 const hold_marker = @import("../../shared/hold_marker.zig");
@@ -1321,11 +1322,13 @@ fn normalize_terminal_model_input(
 
 /// Returns the top-level arguments of an exact {"request":{...}}
 /// read_tool_result call, its wrapper an object or JSON text of one, or null
-/// to replay the call as it was sent.
+/// to replay the call as it was sent. Null too for arguments nested past
+/// `json_depth.stringify_max_depth`, which std.json.Stringify cannot write back.
 fn projected_read_tool_result_arguments(
     alloc: Allocator,
     arguments_json: []const u8,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
@@ -1345,6 +1348,22 @@ fn projected_read_tool_result_arguments(
     text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+
+test "read_tool_result history replays a call nested past the stringify depth as it was sent" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object and the request wrapper are two of the levels.
+    const request = "{\"handle\":" ++ text_utils.repeat("[", limit - 2) ++ text_utils.repeat("]", limit - 2) ++ "}";
+    const rewritten = (try projected_read_tool_result_arguments(alloc, "{\"request\":" ++ request ++ "}")) orelse
+        return error.TestExpectedRewrite;
+    defer alloc.free(rewritten);
+    try std.testing.expectEqualStrings(request, rewritten);
+
+    const past_limit = "{\"request\":{\"handle\":" ++ text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1) ++ "}}";
+    const refused = try projected_read_tool_result_arguments(alloc, past_limit);
+    defer if (refused) |json| alloc.free(json);
+    try std.testing.expect(refused == null);
 }
 
 fn free_projected_tool_replay(alloc: Allocator, source: ChatMessage, projected: ChatMessage) void {
@@ -1412,10 +1431,14 @@ fn legacyTerminalAction(arguments_json: []const u8) ?[]const u8 {
     return "unknown";
 }
 
+/// Returns a legacy terminal exec call's arguments as a shell run, or null
+/// when it is not one. Null too for arguments nested past
+/// `json_depth.stringify_max_depth`, which std.json.Stringify cannot write back.
 fn projectLegacyTerminalExecArguments(
     alloc: Allocator,
     arguments_json: []const u8,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
@@ -1445,6 +1468,22 @@ fn projectLegacyTerminalExecArguments(
     text_utils.writeJsonCompact(run, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+
+test "a legacy exec call nested past the stringify depth is not mapped onto shell" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object is one of the levels; the shell call keeps `cwd` as deep.
+    const cwd = text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1);
+    const mapped = (try projectLegacyTerminalExecArguments(alloc, "{\"action\":\"exec\",\"command\":\":\",\"cwd\":" ++ cwd ++ "}")) orelse
+        return error.TestExpectedRewrite;
+    defer alloc.free(mapped);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\":\",\"cwd\":" ++ cwd ++ "}", mapped);
+
+    const past_limit = "{\"action\":\"exec\",\"command\":\":\",\"cwd\":" ++ text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit) ++ "}";
+    const refused = try projectLegacyTerminalExecArguments(alloc, past_limit);
+    defer if (refused) |json| alloc.free(json);
+    try std.testing.expect(refused == null);
 }
 
 test "boundary messages are framed by who wrote them, whatever the turn" {
@@ -1477,6 +1516,56 @@ test "response language context conflicts reads a CJK context message whole past
     for (0..1366) |index| @memcpy(han_message[index * 3 ..][0..3], "中");
     const messages = [_]ChatMessage{.{ .role = .assistant, .content = han_message }};
     try std.testing.expect(response_language_context_conflicts(.latin, &messages));
+}
+
+test "the response language hold reads no more than the request carries, however long the turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const latin: [response_language.probe_limit_bytes]u8 = @splat('a');
+    // A turn of 2,000 tool steps, after history of 100 messages; a compaction
+    // cut all but its last 10 out of the request.
+    const history = try arena.alloc(ChatMessage, 100);
+    for (history) |*message| message.* = .{ .role = .assistant, .content = &latin };
+    const suffix = try arena.alloc(ChatMessage, 2_000);
+    for (suffix) |*message| message.* = .{ .role = .tool, .content = &latin };
+    const handoff: ChatMessage = .{ .role = .user, .content = "summary" };
+    const window = requestWindow(history, suffix, handoff, &.{}, 1_990);
+    var prompt = try buildProviderPromptForCompactionWindow(arena, &.{}, &.{}, history, .{ .role = .user, .content = "go" }, suffix, handoff, &.{}, 1_990);
+    var carried: usize = 0;
+    for (prompt.messages.items) |message| carried += if (message.content) |content| content.len else 0;
+    test_language_probe_bytes = 0;
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, window));
+    try std.testing.expect(test_language_probe_bytes > 0);
+    try std.testing.expect(test_language_probe_bytes <= carried);
+    prompt.deinit(arena);
+}
+
+test "the response language hold reads text the request still carries, and not text a compaction cut out" {
+    const han = "中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文";
+    const latin = "plain words in the expected script, and enough of them to count as prose here";
+    const handoff: ChatMessage = .{ .role = .user, .content = "summary" };
+    var suffix = [_]ChatMessage{
+        .{ .role = .tool, .content = han },
+        .{ .role = .assistant, .content = latin },
+        .{ .role = .tool, .content = latin },
+    };
+    // No compaction: the whole turn is in the request.
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, null, &.{}, 0)));
+    // A compaction cut the other script's message out of the request.
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &.{}, 1)));
+    // It stays when the cut kept it, or when the history the compaction kept holds it.
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &.{}, 0)));
+    const kept = [_]ChatMessage{.{ .role = .assistant, .content = han }};
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &kept, 1)));
+    // The durable history a compaction replaced is not in the request.
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&kept, &suffix, handoff, &.{}, 1)));
+    // A provider's summary block reaches the request in the assistant role,
+    // so one in another script holds the reply, as later turns already do.
+    // fx's own summary is a user message, which the hold skips.
+    const assistant_summary: ChatMessage = .{ .role = .assistant, .content = han };
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, assistant_summary, &.{}, 1)));
 }
 
 test "legacy exec argument projection releases temporary allocations" {
@@ -1856,7 +1945,8 @@ fn project_subagent_request_messages(
     for (source, 0..) |message, message_index| {
         if (message.role != .assistant) continue;
         for (message.tool_calls) |call| {
-            if (!std.mem.eql(u8, call.name, "subagent")) continue;
+            if (call.argument_integrity != .valid or
+                !std.mem.eql(u8, call.name, "subagent")) continue;
             if (legacy_subagent_action(call.arguments_json)) |action| {
                 try calls.append(alloc, .{
                     .assistant_index = message_index,
@@ -1949,7 +2039,8 @@ fn project_subagent_request_messages(
                 projected_calls.deinit(alloc);
             }
             for (message.tool_calls) |call| {
-                const history_call = if (std.mem.eql(u8, call.name, "subagent"))
+                const history_call = if (call.argument_integrity == .valid and
+                    std.mem.eql(u8, call.name, "subagent"))
                     find_subagent_history_call(calls.items, message_index, call.id)
                 else
                     null;
@@ -2032,6 +2123,73 @@ test "rejected subagent arguments keep their call and result during projection" 
         try std.testing.expectEqualStrings("rejected", projected[1].tool_call_id.?);
         try std.testing.expectEqualStrings("not executed", projected[1].content.?);
         try std.testing.expectEqual(types.PersistedToolStatus.failure, projected[1].tool_result_status.?);
+    }
+}
+
+test "subagent history replays a call fx rejected as it was sent, neither made inert nor unwrapped" {
+    // As in the shell and read_tool_result projections, whatever the rejected
+    // call's text holds: a removed manager action, a wrapped run, or a wrapped
+    // run that shares its id with a valid call.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const tool = tool_dispatch.Tool{
+        .name = "subagent",
+        .description = "subagent",
+        .model_schema = .{ .name = "subagent", .description = "subagent" },
+        .executor_kind = .subagent,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    const registry = tool_dispatch.Registry{ .tools = &.{tool} };
+    const legacy = "{\"command\":{\"create\":{\"name\":\"worker\",\"mode\":\"persistent\",\"prompt\":\"do it\"}}}";
+    const wrapped = "{\"request\":{\"action\":\"run\",\"task\":\"rejected\"}}";
+    for ([_]types.ToolArgumentIntegrity{ .malformed_json, .non_object_json }) |integrity| {
+        const rejected = [_]ToolCall{
+            .{ .id = "legacy", .name = "subagent", .arguments_json = legacy, .argument_integrity = integrity },
+            .{ .id = "wrapped", .name = "subagent", .arguments_json = wrapped, .argument_integrity = integrity },
+        };
+        const rejected_messages = [_]ChatMessage{
+            .{ .role = .assistant, .tool_calls = &rejected },
+            .{ .role = .tool, .tool_call_id = "legacy", .tool_name = "subagent", .content = "not executed", .tool_result_status = .failure },
+            .{ .role = .tool, .tool_call_id = "wrapped", .tool_name = "subagent", .content = "not executed", .tool_result_status = .failure },
+        };
+        const kept = try project_subagent_request_messages(
+            alloc,
+            registry,
+            true,
+            &rejected_messages,
+            agent_stream_provider.unavailable_provider,
+            .{ .provider = .gateway, .model = "test" },
+        );
+        try std.testing.expectEqual(@as(usize, 2), kept[0].tool_calls.len);
+        try std.testing.expectEqualStrings(legacy, kept[0].tool_calls[0].arguments_json);
+        try std.testing.expectEqualStrings(wrapped, kept[0].tool_calls[1].arguments_json);
+        try std.testing.expectEqual(types.ChatRole.tool, kept[1].role);
+        try std.testing.expectEqualStrings("not executed", kept[1].content.?);
+
+        const shared = [_]ToolCall{
+            .{ .id = "shared", .name = "subagent", .arguments_json = "{\"request\":{\"action\":\"run\",\"task\":\"valid\"}}" },
+            .{ .id = "shared", .name = "subagent", .arguments_json = wrapped, .argument_integrity = integrity },
+        };
+        const shared_messages = [_]ChatMessage{
+            .{ .role = .assistant, .tool_calls = &shared },
+            .{ .role = .tool, .tool_call_id = "shared", .tool_name = "subagent", .content = "ran", .tool_result_status = .success },
+            .{ .role = .tool, .tool_call_id = "shared", .tool_name = "subagent", .content = "not executed", .tool_result_status = .failure },
+        };
+        const projected = try project_subagent_request_messages(
+            alloc,
+            registry,
+            true,
+            &shared_messages,
+            agent_stream_provider.unavailable_provider,
+            .{ .provider = .gateway, .model = "test" },
+        );
+        try std.testing.expectEqual(@as(usize, 2), projected[0].tool_calls.len);
+        try std.testing.expectEqualStrings("{\"action\":\"run\",\"task\":\"valid\"}", projected[0].tool_calls[0].arguments_json);
+        try std.testing.expectEqualStrings(wrapped, projected[0].tool_calls[1].arguments_json);
     }
 }
 
@@ -2208,12 +2366,15 @@ fn project_read_tool_result_request_messages(
 /// Returns the arguments a shell call is stored and admitted with: an exact
 /// {"request":{...}} unwrapped, its wrapper an object or JSON text of one,
 /// and a missing action filled in when
-/// `infer_action` names exactly one. Null keeps the call as it was sent.
+/// `infer_action` names exactly one. Null keeps the call as it was sent, as it
+/// does for arguments nested past `json_depth.stringify_max_depth`, which
+/// std.json.Stringify cannot write back.
 fn normalized_terminal_request_arguments(
     alloc: Allocator,
     arguments_json: []const u8,
     infer_action: ?tool_dispatch.InferActionFn,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2248,6 +2409,26 @@ fn normalized_terminal_request_arguments(
     return try out.toOwnedSlice();
 }
 
+fn inferRunForTest(_: std.json.ObjectMap) ?[]const u8 {
+    return "run";
+}
+
+test "shell intake keeps a call nested past the stringify depth as it was sent" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object is one of the levels; the call with its action filled in keeps `cwd` as deep.
+    const cwd = text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1);
+    const inferred = (try normalized_terminal_request_arguments(alloc, "{\"command\":\":\",\"cwd\":" ++ cwd ++ "}", inferRunForTest)) orelse
+        return error.TestExpectedRewrite;
+    defer alloc.free(inferred);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\":\",\"cwd\":" ++ cwd ++ "}", inferred);
+
+    const past_limit = "{\"command\":\":\",\"cwd\":" ++ text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit) ++ "}";
+    const refused = try normalized_terminal_request_arguments(alloc, past_limit, inferRunForTest);
+    defer if (refused) |json| alloc.free(json);
+    try std.testing.expect(refused == null);
+}
+
 fn managed_subagent_action(action: []const u8) ?[]const u8 {
     for ([_][]const u8{ "run", "message" }) |known| {
         if (std.mem.eql(u8, action, known)) return known;
@@ -2261,11 +2442,14 @@ fn managed_subagent_action(action: []const u8) ?[]const u8 {
 /// JSON text of one within the depth limit. Decode reads an object wrapper
 /// of any action but never a text one, so with `any_text_action` a text
 /// wrapper is unwrapped whatever it asks for, and decode judges the fields.
+/// Null too for arguments nested past `json_depth.stringify_max_depth`,
+/// which std.json.Stringify cannot write back.
 fn normalized_subagent_request_arguments(
     alloc: Allocator,
     arguments_json: []const u8,
     any_text_action: bool,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2283,6 +2467,24 @@ fn normalized_subagent_request_arguments(
     defer out.deinit();
     text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+
+test "subagent replay and intake keep a call nested past the stringify depth as it was sent" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object and the request wrapper are two of the levels.
+    const request = "{\"action\":\"run\",\"task\":" ++ text_utils.repeat("[", limit - 2) ++ text_utils.repeat("]", limit - 2) ++ "}";
+    const past_limit = "{\"request\":{\"action\":\"run\",\"task\":" ++ text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1) ++ "}}";
+    for ([_]bool{ false, true }) |any_text_action| {
+        const unwrapped = (try normalized_subagent_request_arguments(alloc, "{\"request\":" ++ request ++ "}", any_text_action)) orelse
+            return error.TestExpectedRewrite;
+        defer alloc.free(unwrapped);
+        try std.testing.expectEqualStrings(request, unwrapped);
+
+        const refused = try normalized_subagent_request_arguments(alloc, past_limit, any_text_action);
+        defer if (refused) |json| alloc.free(json);
+        try std.testing.expect(refused == null);
+    }
 }
 
 fn agentShellWriteLeaseSessionId(
@@ -3175,6 +3377,8 @@ test "request wrappers sent as JSON text unwrap as tool_args reads them" {
             "[1]",
             "\"{\\\"action\\\":\\\"run\\\"}\"",
             "{",
+            // Deeper than tool input and than std.json.Stringify may go.
+            text_utils.repeat("{\"a\":", 300) ++ "1" ++ text_utils.repeat("}", 300),
         }) ++ @import("fuzz_corpus").request_wrapper_text.*),
     });
 }
@@ -3548,17 +3752,21 @@ fn resolveLiveToolAuthority(
     target_override: ?[]const u8,
 ) !LiveToolAuthorityResolution {
     const provider = deps.live_tool_authority orelse unreachable;
-    const target = target_override orelse
-        deps.permission_target_for_call(
-            deps.ctx,
-            arena,
-            call,
-            advertised_dynamic_tool_names,
-        ) catch |err| {
+    // An open of an MCP tool reads the tool's names first, as the main
+    // agent's admission does, so the live check finds the tool even when its
+    // server's list was not loaded yet; the open's target stays its alias.
+    const reads_names = target_override == null or opensMcpTool(call);
+    const resolved_target: ?[]const u8 = if (reads_names) deps.permission_target_for_call(
+        deps.ctx,
+        arena,
+        call,
+        advertised_dynamic_tool_names,
+    ) catch |err| {
         const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
-    };
+    } else null;
+    const target = target_override orelse resolved_target.?;
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
@@ -3571,6 +3779,11 @@ fn resolveLiveToolAuthority(
         target,
         target_kind,
     ) };
+}
+
+fn opensMcpTool(call: ToolCall) bool {
+    const lookup = call.toolbox_lookup orelse return false;
+    return std.mem.eql(u8, lookup.permission, "mcp_select_tool") and types.isMcpToolName(lookup.target);
 }
 
 fn liveAuthorityRejectsExecution(
@@ -3748,6 +3961,30 @@ fn toolboxSubject(
     marked.toolbox_lookup = lookup;
     debug_trace.logf("toolbox", "lookup admitted as call={s} permission={s}", .{ call.id, lookup.permission });
     return marked;
+}
+
+/// Puts the names of the MCP tool a ready call runs, directly or through a
+/// toolbox run, on that call (`deps.mcp_permission_for_call`), so its tool
+/// hooks match either name and its admission reads the same names. Any other
+/// call, and a toolbox open, stays as it is. A lookup that fails for another
+/// reason keeps the names fx knows without the catalog
+/// (`tool_mcp_runtime.fallbackPermission`), so the call's hooks still treat
+/// it as an MCP tool. Returns `.cancelled` when the turn was cancelled while
+/// the lookup read a server's list, and the caller runs no more hooks.
+fn setHookMcpNames(deps: *const AgentRuntimeDeps, arena: Allocator, prepared: *runtime_lifecycle.PreparedToolCall, subject: *?ToolCall, advertised_names: []const []const u8) Allocator.Error!enum { named, cancelled } {
+    const resolve = deps.mcp_permission_for_call orelse return .named;
+    const target: *ToolCall = if (subject.*) |*carried| carried else switch (prepared.*) {
+        .ready => |*ready| ready,
+        else => return .named,
+    };
+    if (target.mcp_permission != null or !types.isMcpToolName(target.name)) return .named;
+    if (!tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_names, target.name)) return .named;
+    target.mcp_permission = resolve(deps.ctx, arena, target.*, advertised_names) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Cancelled => return .cancelled,
+        else => try tool_mcp_runtime.fallbackPermission(arena, target.name, target.mcp_tool),
+    };
+    return .named;
 }
 
 /// The call a subagent's live authority decides: a toolbox open or search as
@@ -5082,6 +5319,14 @@ test "compacted request keeps the pending user prompt after the handoff" {
     try agent_stream_provider.validate_prompt_lanes(projected.instructions.items, projected.messages.items);
 }
 
+/// The bytes `response_language_context_conflicts` gave `evidence`, counted
+/// in test builds only, so a test can bound the scan.
+var test_language_probe_bytes: usize = 0;
+
+/// The hold the turn loop last decided for a request it built; test builds
+/// only, so a test can drive the real call site.
+pub var test_last_language_hold: ?bool = null;
+
 fn response_language_context_conflicts(
     expected: ?response_language.Script,
     messages: []const ChatMessage,
@@ -5091,26 +5336,55 @@ fn response_language_context_conflicts(
         if (message.role == .user) continue;
         const content = message.content orelse continue;
         const probe = text_utils.utf8PrefixByBytes(content, response_language.probe_limit_bytes);
+        if (builtin.is_test) test_language_probe_bytes += probe.len;
         const actual = response_language.evidence(probe).script orelse continue;
         if (actual != expected_script) return true;
     }
     return false;
 }
 
+/// What a request carries after the turn's fixed prefix and overlay: the
+/// durable history, or once a compaction ran inside the turn its summary
+/// and the history it kept, and then the turn's messages after the cut.
+/// The request and the response language hold both read it here.
+const RequestWindow = struct {
+    handoff: ?ChatMessage,
+    history: []const ChatMessage,
+    suffix: []const ChatMessage,
+};
+
+fn requestWindow(
+    durable_history: []const ChatMessage,
+    within_turn_suffix: []const ChatMessage,
+    handoff: ?ChatMessage,
+    retained_history_tail: []const ChatMessage,
+    compacted_suffix_len: usize,
+) RequestWindow {
+    if (handoff == null) return .{ .handoff = null, .history = durable_history, .suffix = within_turn_suffix };
+    return .{
+        .handoff = handoff,
+        .history = retained_history_tail,
+        .suffix = within_turn_suffix[@min(compacted_suffix_len, within_turn_suffix.len)..],
+    };
+}
+
 /// Whether the reply waits for its completion in the response language: some
 /// context the request carries conflicts with the expected script. A request
 /// rebuilt after a steer joins it recomputes this, since the steer is new context.
+/// Text a compaction cut out of the request is not read, so the scan stays
+/// within the request's size however long the turn runs.
 fn responseLanguageHoldUntilCompletion(
     expected: ?response_language.Script,
     stable_prefix: []const ChatMessage,
     overlay: []const ChatMessage,
-    history: []const ChatMessage,
-    suffix: []const ChatMessage,
+    window: RequestWindow,
 ) bool {
+    const handoff: []const ChatMessage = if (window.handoff) |*message| message[0..1] else &.{};
     return response_language_context_conflicts(expected, stable_prefix) or
         response_language_context_conflicts(expected, overlay) or
-        response_language_context_conflicts(expected, history) or
-        response_language_context_conflicts(expected, suffix);
+        response_language_context_conflicts(expected, handoff) or
+        response_language_context_conflicts(expected, window.history) or
+        response_language_context_conflicts(expected, window.suffix);
 }
 
 fn recoveryToolEvidence(
@@ -8121,9 +8395,28 @@ fn appendPermissionFeedbackAfterToolResult(
         const event = worker_runtime.WorkerEvent{
             .append_user_feedback = try std.heap.c_allocator.dupe(u8, text),
         };
-        errdefer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        // push_event takes the event, so it frees the text when it fails.
         try deps.push_event(deps.ctx, event);
     }
+}
+
+test "a feedback event that push_event refuses is freed once" {
+    // From #5275's deep review: push_event frees the event when it fails,
+    // and an errdefer here freed it again.
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    fake.push_event_error = error.OutOfMemory;
+    const deps = fake.deps();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var batch: runtime_tool_batch.StepBatchState = .{};
+    // Text past the malloc caches, so the C allocator stops at a second free.
+    const feedback: [4096]u8 = @splat('x');
+    try std.testing.expectError(
+        error.OutOfMemory,
+        appendPermissionFeedbackAfterToolResult(&deps, arena_state.allocator(), &batch, "call_1", &.{&feedback}),
+    );
 }
 
 /// A model that takes effort changes as messages needs its listed efforts at
@@ -9612,25 +9905,26 @@ fn buildProviderPromptForCompactionWindow(
     retained_history_tail: []const ChatMessage,
     compacted_suffix_len: usize,
 ) !runtime_prompt_context.ProviderPrompt {
-    if (handoff == null) return runtime_prompt_context.buildProviderPrompt(
+    const window = requestWindow(durable_history, within_turn_suffix, handoff, retained_history_tail, compacted_suffix_len);
+    const summary = window.handoff orelse return runtime_prompt_context.buildProviderPrompt(
         alloc,
         stable_prefix,
         ephemeral_overlay,
-        durable_history,
+        window.history,
         current_user_message,
-        within_turn_suffix,
+        window.suffix,
     );
     var compacted_history: std.ArrayList(ChatMessage) = .empty;
     defer compacted_history.deinit(alloc);
-    try compacted_history.append(alloc, handoff.?);
-    try compacted_history.appendSlice(alloc, retained_history_tail);
+    try compacted_history.append(alloc, summary);
+    try compacted_history.appendSlice(alloc, window.history);
     return runtime_prompt_context.buildProviderPrompt(
         alloc,
         stable_prefix,
         ephemeral_overlay,
         compacted_history.items,
         current_user_message,
-        within_turn_suffix[@min(compacted_suffix_len, within_turn_suffix.len)..],
+        window.suffix,
     );
 }
 
@@ -11026,13 +11320,6 @@ fn processQueuedPromptLoop(
         last_gateway_message_count = gateway_instructions.items.len + gateway_messages.items.len +
             @intFromBool(initial_decision_pending);
         var current_user_message_index = provider_prompt.current_user_index;
-        const response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-            response_language_expectation,
-            stable_prefix,
-            ephemeral_overlay.items,
-            history_messages.items,
-            within_turn_suffix.items,
-        );
 
         debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
@@ -11045,7 +11332,8 @@ fn processQueuedPromptLoop(
             .turn_id = turn_id,
             .step_id = step_ctx.step_id,
             .response_language_expected = response_language_expectation,
-            .response_language_hold_until_completion = response_language_hold_until_completion,
+            // Each attempt decides it from the request it builds.
+            .response_language_hold_until_completion = false,
             .provisional_statuses = .{
                 .presentation_group_id = presentation_group_id,
             },
@@ -11260,6 +11548,15 @@ fn processQueuedPromptLoop(
             gateway_instructions = provider_prompt.instructions;
             gateway_messages = provider_prompt.messages;
             current_user_message_index = provider_prompt.current_user_index;
+            // The hold follows the request just built, also after a
+            // compaction inside this step cut text out of it.
+            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
+                response_language_expectation,
+                stable_prefix,
+                ephemeral_overlay.items,
+                requestWindow(history_messages.items, within_turn_suffix.items, active_compaction_handoff, active_compaction_history_tail, compacted_suffix_len),
+            );
+            if (builtin.is_test) test_last_language_hold = stream_ctx.response_language_hold_until_completion;
             debug_trace.eventf("agent", "before_provider_preflight", step_ctx, "model={s} messages={d}", .{ gateway_model, gateway_instructions.items.len + gateway_messages.items.len });
             try appendRecoveryConversationContext(
                 overlay_arena,
@@ -11974,14 +12271,8 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (try step_cancel.steerInStep(&stream_ctx)) {
-                            // The steering is new context for the response language.
-                            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-                                response_language_expectation,
-                                stable_prefix,
-                                ephemeral_overlay.items,
-                                history_messages.items,
-                                within_turn_suffix.items,
-                            );
+                            // The steering is new context for the response
+                            // language: the rebuilt request decides the hold.
                             // The rebuilt request's checkpoint saves the
                             // send's record (`reopenForRebuild`).
                             try request_recovery.reopenForRebuild();
@@ -12089,10 +12380,11 @@ fn processQueuedPromptLoop(
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
-                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
-                // The retry status names the wait in the same words.
+                const named_failure = named_wait orelse if (gateway_attempt_evidence.unreachable_text) |text| types.ModelFailureDiagnostic.init(text) else null;
+                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                // The retry status names the wait, or the connection fx could not make, in the same words.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else null;
+                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else gateway_attempt_evidence.unreachable_text;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -12283,7 +12575,7 @@ fn processQueuedPromptLoop(
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,
@@ -14262,6 +14554,7 @@ fn processQueuedPromptLoop(
         @memset(hook_permissions, .none);
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
+                if (try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names) == .cancelled) break;
                 const applied = try user_hooks.preToolUse(arena, prepared, subject);
                 hook_permissions[call_index] = applied.permission;
                 if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;
@@ -14796,7 +15089,7 @@ fn processQueuedPromptLoop(
                             decision.denialReason() orelse .user_denied;
                         // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                         const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
-                            user_hooks.permissionDenied(arena, parallel_call, @tagName(reason));
+                            user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
                         if (!hook_retry) try turn_review_cache.remember(
                             arena,
                             parallel_call,
@@ -14836,7 +15129,7 @@ fn processQueuedPromptLoop(
 
                     if (decision == .always) {
                         const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path, permission_outcome.human_approval.shell_epoch);
+                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -15653,15 +15946,24 @@ fn processQueuedPromptLoop(
             else
                 null;
             var live_target_failure: ?LiveTargetFailure = null;
+            // A cancel while the live check reads the tool's names ends the
+            // call as cancelled, in the same place as a cancelled permission
+            // check below, and never runs it.
+            var live_cancelled = false;
             var live_authority = if (deps.live_tool_authority != null) live: {
-                const resolved = switch (try resolveLiveToolAuthority(
+                const resolution = resolveLiveToolAuthority(
                     deps,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target orelse if (tool_call.toolbox_lookup) |lookup| lookup.target else null,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    live_cancelled = true;
+                    break :live null;
+                };
+                const resolved = switch (resolution) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         live_target_failure = failure;
@@ -15801,7 +16103,9 @@ fn processQueuedPromptLoop(
             if (live_target_failure == null and preserved_denial == null) {
                 if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
             }
-            const maybe_permission: ?command_admission.PermissionOutcome = if (live_target_failure) |failure|
+            const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
+                null
+            else if (live_target_failure) |failure|
                 .{ .tool_failure = failure.model, .display_output = failure.display }
             else if (effective_preserved_denial) |outcome|
                 outcome
@@ -15885,14 +16189,44 @@ fn processQueuedPromptLoop(
                 !permission_result.decision.isDenied() and
                 deps.live_tool_authority != null)
             {
-                const refreshed = switch (try resolveLiveToolAuthority(
+                const refreshed = switch (resolveLiveToolAuthority(
                     deps,
                     arena,
                     tool_call,
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    // Cancelled while the check read the tool's names again:
+                    // the same end as a cancelled check of the call below.
+                    runtime_telemetry.traceCancelObserved(step_ctx, true);
+                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
+                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
+                            deps,
+                            call_allocator,
+                            turn_id,
+                            null,
+                            execution_call,
+                            tool_display_target,
+                            advertised_dynamic_tool_names,
+                        );
+                    }
+                    try runtime_tool_presentation.finishDeniedToolStatus(
+                        deps,
+                        call_allocator,
+                        turn_id,
+                        execution_call,
+                        status_started,
+                        tool_display_target,
+                        "Cancelled",
+                        advertised_dynamic_tool_names,
+                    );
+                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                    finish_trace.finish("interrupted");
+                    return;
+                }) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };
@@ -16063,7 +16397,7 @@ fn processQueuedPromptLoop(
                     decision.denialReason() orelse .user_denied;
                 // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                 const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
-                    user_hooks.permissionDenied(arena, execution_call, @tagName(reason));
+                    user_hooks.permissionDenied(arena, execution_call, permission_outcome.mcp_permission, @tagName(reason));
                 if (!hook_retry) try turn_review_cache.remember(
                     arena,
                     tool_call,
@@ -16228,13 +16562,14 @@ fn processQueuedPromptLoop(
                             &local_grants,
                             config.workspace_root,
                             tool_call,
+                            permission_outcome.mcp_permission,
                             target.canonical_path,
                             permission_outcome.human_approval.shell_epoch,
                         );
                     }
                 } else {
                     const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path, permission_outcome.human_approval.shell_epoch);
+                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                 }
             }
 

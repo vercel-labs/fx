@@ -7,7 +7,7 @@
 // and its writer lock is taken, and its finalize with
 // FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
@@ -1963,26 +1963,44 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+/// Bytes in one `ulimit -f` block of `/bin/sh`: bash, which is `/bin/sh` on
+/// macOS, counts 1024; dash on Linux counts 512. Measured as
+/// `sessions.test.ts` measures it.
+function shLimitBlockBytes(): number {
+  const probe = join(tmpdir(), `fx-resume-ulimit-${process.pid}`);
+  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > ${shellQuote(probe)}`]);
+  const bytes = statSync(probe).size;
+  rmSync(probe, { force: true });
+  return bytes;
+}
+
 test.skipIf(!tmuxAvailable())(
   "a folder restart that a failed save stops says so, and how to resume the session from its folder, and harms no saved session (R3.8, D112)",
   async () => {
-    // Longer than the file-size limit below, so the turn's save cannot fit.
-    const bigReply = `BIG_REPLY_DONE ${"x".repeat(4000)}`;
+    // The file-size limit, in bytes on every shell: many times what fx writes
+    // before the reply, where each line repeats the workspace path, so a long
+    // temp folder still fits. The reply alone is longer, so its save cannot fit.
+    const limitBytes = 64 * 1024;
+    const bigReply = `BIG_REPLY_DONE ${"x".repeat(limitBytes)}`;
     const fixture = await setupTwoFolders((body) =>
       body.includes("BIG_REPLY_PLEASE") && !body.includes("AFTER_THE_SKIP") ? fakeGatewayFinalText(bigReply) : undefined,
     );
     let active: TmuxSession | null = null;
     let passed = false;
     try {
-      // A 4-block file-size limit, with SIGXFSZ ignored, makes the save fail
-      // with `error.FileTooBig` instead of ending fx.
+      // The limit, with SIGXFSZ ignored, makes the save fail with
+      // `error.FileTooBig` instead of ending fx.
+      const limitBlocks = Math.floor(limitBytes / shLimitBlockBytes());
       active = await TmuxSession.create({
-        cmd: `sh -c ${shellQuote(`trap "" XFSZ; ulimit -f 4; exec ${shellQuote(FX_BIN)}`)}`,
+        cmd: `/bin/sh -c ${shellQuote(`trap "" XFSZ; ulimit -f ${limitBlocks}; exec ${shellQuote(FX_BIN)}`)}`,
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        width: 200,
+        // The picker cuts its folder question to one row, so the row holds
+        // the whole question however long the temp folder is.
+        width: Math.max(200, folderQuestion(fixture.first).length + 8),
         height: 30,
+        remainOnExit: true,
       });
       await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
       await active.sendText("BIG_REPLY_PLEASE");
@@ -1994,7 +2012,11 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
       await active.sendKeys("Enter");
-      expect(await active.waitForSessionEnd()).toBe(true);
+      // The pane's wrapper records fx's exit status as fx exits; tmux can
+      // mark the pane dead many seconds later.
+      const ended = active;
+      await ended.waitForPane(() => ended.recordedExitStatus() !== null, TIMEOUT);
+      expect(ended.recordedExitStatus()).toBe(1);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe(
         "fx: couldn't save the session: a file-size limit was reached\n" +
           `fx: couldn't start again in ${fixture.first}: session not saved\nResume the session from that folder with:\nfx --resume ${fixture.id}\n`,

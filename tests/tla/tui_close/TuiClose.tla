@@ -110,6 +110,23 @@
 (*   launch resumes it (tests/tla/recovery/HeadlessClose.tla CloseResumes).*)
 (* - ChildrenStopped: once fx ended after a KeyExit, no child it started  *)
 (*   still runs (tests/tla/recovery/HeadlessClose.tla ChildrenStopped).   *)
+(* - LineClean: the line "Stopping fx" that a slow exit shows where the    *)
+(*   footer was is never written after the last words, and no end leaves  *)
+(*   it on the screen: every end erases it before its last words.         *)
+(* - LastWords: once fx ended after its exit began, it said the exit's     *)
+(*   last words in full, the resume line of the instance the person quit  *)
+(*   from included, on every end: main's own, a cut, a close signal after *)
+(*   the claim, and a close fx starts on its own thread.                  *)
+(*                                                                         *)
+(* The last words are a fact of the exit's start. Main lifts the resume   *)
+(* request from the screen that holds it (main, a subagent's, or another  *)
+(* instance's) to its instance, counts the prompts it drops, and keeps    *)
+(* both lines (MainKeep) before it begins the exit (MainBegin), so no cut *)
+(* can come before them (`app_lifecycle.beginExit`). A host that never    *)
+(* begins its exit (MainSkipBegin) still ends through `closer.finishExit`, *)
+(* which takes `exit_finishing` from `open` too. A close that fx starts on *)
+(* its own thread (`closer.claimClose`, ClaimClose) takes the end as      *)
+(* `close_taken`, and from then on main holds and the closer steps aside. *)
 (*                                                                         *)
 (* Bug plants one defect in a design. Each config names the one rule that  *)
 (* must catch it. Ideal runs the closer as one step and never blocks the   *)
@@ -118,7 +135,7 @@
 (* across processes; this model stops at the process's own tty, screen,   *)
 (* handlers, and phases, which neither of them models.                     *)
 (***************************************************************************)
-EXTENDS Naturals
+EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Design,   \* "current", "a", "b", or "c"
@@ -133,8 +150,20 @@ Designs == {"current", "a", "b", "c"}
 \* the turn open), late_signal_ends (a close signal during main's save
 \* ends fx at once, as closer.handler did before `exit_finishing`), and
 \* no_closer (the closer thread did not start, a known limit).
+\* The last words' defects: begin_before_words (the exit begins before main
+\* keeps its last words, as before this model had them), main_only_intent
+\* (the resume line is read from main alone, before the lift),
+\* close_during_exit (the closer cuts an exit that a close on its own thread
+\* took, as when `close_taken` was a signal's number), and
+\* finish_claims_first (finishExit from `open` claims the end before its save).
+\* The stopping line's defects: line_after_words (the closer's timer writes
+\* the line without the check that the last words were taken, so it can land
+\* after the resume line) and end_keeps_line (an end writes its last words
+\* without erasing the line).
 Bugs == {"none", "no_tty", "int_uninstall", "no_once", "cancel", "no_guard", "early_uninstall", "minimal_handler",
-         "no_deadline", "cut_skips_save", "two_enders", "main_gives_up", "late_signal_ends", "no_closer"}
+         "no_deadline", "cut_skips_save", "two_enders", "main_gives_up", "late_signal_ends", "no_closer",
+         "begin_before_words", "main_only_intent", "close_during_exit", "finish_claims_first",
+         "line_after_words", "end_keeps_line"}
 
 ASSUME Design \in Designs /\ Bug \in Bugs /\ Ideal \in BOOLEAN
 
@@ -166,8 +195,9 @@ VARIABLES
     exitOn,      \* a timed KeyExit began
     claim,       \* design c's end of fx: "free", "running" (exit_running),
                  \* "finishing" (exit_finishing), "claimed" (exit_claimed),
-                 \* "cut" (deadline_cut, or the signal that cut the exit)
-    enders,      \* which of "main" and "closer" took the end of the exit
+                 \* "cut" (deadline_cut, or the signal that cut the exit),
+                 \* "close" (close_taken: a close on its own thread)
+    enders,      \* which of "main", "closer", and "close" took the end
     worker,      \* the turn's worker at the exit: "none", "running", "ended"
     turn,        \* the turn in the log: "none", "open", "committed",
                  \* "marked" (closed by saveAndStop), "cancelled"
@@ -176,10 +206,25 @@ VARIABLES
     blocked,     \* main is in a call that ignores the deadline: the fsync
     saved,       \* saveAndStop ran
     sessOpen,    \* the turn's session is still open
-    cstage       \* the cut's steps: "none", "save", "end"
+    cstage,      \* the cut's steps: "none", "save", "end"
+    \* The last words (design "c").
+    inExit,      \* main's exit started (KeyExit), begun or not
+    holder,      \* the screen the person quit from: "none", "main", or
+                 \* "other" (a subagent's, or another instance's)
+    words,       \* the last words main kept: "none", "full", or
+                 \* "no_resume" (without the resume line)
+    said,        \* what fx said as it ended: "none", "full", "no_resume",
+                 \* or "nothing"
+    hstage,      \* the steps of a close on its own thread: "none", "save", "end"
+    line,        \* the line "Stopping fx" where the footer was: "none",
+                 \* "firing" (the timer decided to write it), "shown",
+                 \* "erased", or "late" (written after the last words)
+    taken        \* an end took the last words (`app_lifecycle.takeExitLines`)
+
+lastVars == <<inExit, holder, words, said, hstage, line, taken>>
 
 exitVars == <<clock, exitOn, claim, enders, worker, turn, kids, blocked,
-              saved, sessOpen, cstage>>
+              saved, sessOpen, cstage, lastVars>>
 
 \* What no step of design c's exit changes.
 fixed == <<setup, closerUp, handled, intDisp, closing, closeRuns, minimal,
@@ -209,6 +254,9 @@ TimedOn == TRUE
 Deadline == 5
 Handover == 3
 CutTime == 4
+\* The grace after which a still-running exit shows its line
+\* (`wait.wait_grace_ms`, 300 ms): the first tick at or after it.
+LineTime == 2
 MaxClock == Deadline + 1
 
 \* Main waits on another thread, a hook, or a revocation: each wait ends
@@ -239,6 +287,26 @@ ClosesOn(s) ==
     \/ (s \in {"TERM", "HUP"} /\ handled)
     \/ (s = "INT" /\ IntDo = "closer")
 
+\* Design c's exit took the end of fx: a close signal from here on cuts it or
+\* changes nothing, and never closes fx as from the event loop. Before
+\* `closer.beginExit` (stage "c_words" and "c_begin"), and in an exit that
+\* never began, a close signal closes fx as it does from the event loop.
+ExitVisible == phase = "exit" /\ claim # "free"
+
+\* What an end says of the last words main kept (`writeExitLines`).
+Say(w) == IF w = "none" THEN "nothing" ELSE w
+
+\* What a close signal's end says: during main's exit, the words it kept;
+\* outside it, nothing of an exit.
+CloseSays == IF inExit /\ ~taken THEN Say(words) ELSE said
+
+\* An end takes the last words, under the exit screen's lock: from then on
+\* the timer writes no line, and the end erases a line that is shown before
+\* its words (end_keeps_line skips the erase).
+TakeWords ==
+    /\ taken' = TRUE
+    /\ line' = IF line = "shown" /\ Bug # "end_keeps_line" THEN "erased" ELSE line
+
 -----------------------------------------------------------------------------
 (* Initial state and types.                                                *)
 
@@ -255,6 +323,8 @@ Init ==
     /\ clock = 0 /\ exitOn = FALSE /\ claim = "free" /\ enders = {}
     /\ worker = "none" /\ turn = "none" /\ kids = "none" /\ blocked = FALSE
     /\ saved = FALSE /\ sessOpen = TRUE /\ cstage = "none"
+    /\ inExit = FALSE /\ holder = "none" /\ words = "none" /\ said = "none"
+    /\ hstage = "none" /\ line = "none" /\ taken = FALSE
 
 TypeOK ==
     /\ phase \in {"setup", "run", "shut", "errshut", "exit", "ended"}
@@ -266,21 +336,26 @@ TypeOK ==
     /\ closing \in BOOLEAN /\ closeRuns \in 0..2
     /\ closeSig \in {"none", "INT", "TERM", "HUP"}
     /\ stage \in {"none", "release", "release_modes", "release_tty", "persist", "release_uninst", "done",
-                  "c_release", "c_wait", "c_commit", "c_close", "c_auth", "c_hooks",
-                  "c_finish", "c_save", "c_claimed", "c_end"}
+                  "c_words", "c_begin", "c_release", "c_wait", "c_commit", "c_close", "c_auth", "c_hooks",
+                  "c_finish", "c_save", "c_claimed", "c_end", "c_said"}
     /\ minimal \in BOOLEAN
     /\ exitWanted \in BOOLEAN /\ loopBlocked \in BOOLEAN
     /\ endCause \in {"none", "signal", "graceful_sig", "user", "error", "cut"}
     /\ sigWithReq \in BOOLEAN /\ cut \in BOOLEAN
     /\ clock \in 0..MaxClock /\ exitOn \in BOOLEAN
-    /\ claim \in {"free", "running", "finishing", "claimed", "cut"}
-    /\ enders \in SUBSET {"main", "closer"}
+    /\ claim \in {"free", "running", "finishing", "claimed", "cut", "close"}
+    /\ enders \in SUBSET {"main", "closer", "close"}
     /\ worker \in {"none", "running", "ended"}
     /\ turn \in {"none", "open", "committed", "marked", "cancelled"}
     /\ kids \in {"none", "running", "stopped", "ended"}
     /\ blocked \in BOOLEAN
     /\ saved \in BOOLEAN /\ sessOpen \in BOOLEAN
     /\ cstage \in {"none", "save", "end"}
+    /\ inExit \in BOOLEAN /\ holder \in {"none", "main", "other"}
+    /\ words \in {"none", "full", "no_resume"}
+    /\ said \in {"none", "full", "no_resume", "nothing"}
+    /\ hstage \in {"none", "save", "end"}
+    /\ line \in {"none", "firing", "shown", "erased", "late"} /\ taken \in BOOLEAN
 
 -----------------------------------------------------------------------------
 (* Startup. The current design runs raw mode before its handlers exist (the *)
@@ -408,7 +483,7 @@ CloseNow(s) ==
     /\ ClosesOn(s)
     /\ (Ideal \/ ~closerUp)
     \* In design c's exit the closer thread cuts instead (SignalCut).
-    /\ (phase # "exit" \/ ~closerUp)
+    /\ (~ExitVisible \/ ~closerUp)
     /\ closeRuns' = closeRuns + 1
     /\ rec' = IF req = "running" THEN "clean" ELSE rec
     /\ sigWithReq' = (req = "running")
@@ -418,16 +493,22 @@ CloseNow(s) ==
     /\ endCause' = "signal"
     /\ closeSig' = s
     /\ cut' = (cut \/ (s = "INT" /\ phase = "shut"))
+    \* The close stops every child (`closer.saveAndStop`; without the closer
+    \* thread, the handler's `process_group.killLive`).
+    /\ kids' = IF kids = "running" THEN "stopped" ELSE kids
+    /\ said' = CloseSays
+    /\ TakeWords
     /\ UNCHANGED <<setup, closerUp, handled, intDisp, req, closing, stage,
                    minimal, exitWanted, loopBlocked>>
-    /\ UNCHANGED exitVars
+    /\ UNCHANGED <<clock, exitOn, claim, enders, worker, turn, blocked, saved,
+                   sessOpen, cstage, inExit, holder, words, hstage>>
 
 \* The closer's first step, with the thread running: the main thread may act
 \* until CloseFinish. A second close signal is absorbed while it runs, except
 \* in the planted defect no_once.
 CloseStart(s) ==
     /\ Alive /\ ClosesOn(s) /\ ~Ideal /\ closerUp /\ closeRuns < 2
-    /\ phase # "exit"
+    /\ ~ExitVisible
     /\ (~closing \/ Bug = "no_once")
     /\ closing' = TRUE
     /\ closeRuns' = closeRuns + 1
@@ -447,9 +528,13 @@ CloseFinish ==
     /\ phase' = "ended"
     /\ endCause' = "signal"
     /\ cut' = (cut \/ (closeSig = "INT" /\ phase = "shut"))
+    /\ kids' = IF kids = "running" THEN "stopped" ELSE kids
+    /\ said' = CloseSays
+    /\ TakeWords
     /\ UNCHANGED <<setup, closerUp, handled, intDisp, req, closeRuns, closeSig,
                    stage, minimal, exitWanted, loopBlocked>>
-    /\ UNCHANGED exitVars
+    /\ UNCHANGED <<clock, exitOn, claim, enders, worker, turn, blocked, saved,
+                   sessOpen, cstage, inExit, holder, words, hstage>>
 
 \* Design b: a graceful SIGINT while the loop runs asks it to exit. A second
 \* SIGINT before the loop acts takes the closer route (IntDo).
@@ -494,7 +579,7 @@ ExitUser ==
     /\ UNCHANGED <<setup, closerUp, handled, tty, screen, req, rec, closing,
                    closeRuns, closeSig, minimal, exitWanted, loopBlocked, sigWithReq,
                    cut>>
-    /\ UNCHANGED <<clock, claim, enders, kids, blocked, saved, sessOpen, cstage>>
+    /\ UNCHANGED <<clock, claim, enders, kids, blocked, saved, sessOpen, cstage, lastVars>>
 
 \* The run fails. The shutdown after it has no SIGINT guard.
 RunError ==
@@ -559,7 +644,7 @@ Persist ==
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen, rec,
                    closing, closeRuns, closeSig, minimal, exitWanted, loopBlocked,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED <<clock, exitOn, claim, enders, worker, kids, blocked, saved, sessOpen, cstage>>
+    /\ UNCHANGED <<clock, exitOn, claim, enders, worker, kids, blocked, saved, sessOpen, cstage, lastVars>>
 
 \* Design a & b: uninstall close handlers AFTER tty is cooked and persistence finished.
 UninstallAfterPersist ==
@@ -584,23 +669,71 @@ Finish ==
 (* Design c: the one bounded exit.                                         *)
 
 \* A key exit, /quit, an upgrade relaunch ("user"), a run error, or an idle
-\* hang-up ("error") claims the end of fx as `exit_running` and starts the
-\* deadline. A close signal that came first holds it (~closing): the closer
-\* ends fx. A child may run: a hook, a command, a server, a subagent's tool.
+\* hang-up ("error") starts main's exit. A close signal that came first holds
+\* it (~closing): the closer ends fx. A child may run: a hook, a command, a
+\* server, a subagent's tool. The person quit from main's screen or from
+\* another one: a subagent's, or another instance's. Main first keeps the last
+\* words (MainKeep), then begins the exit (MainBegin). begin_before_words
+\* plants the old order: the exit begins here, before the words are kept.
 KeyExit(cause) ==
     /\ Design = "c" /\ phase = "run" /\ ~closing /\ claim = "free"
-    /\ phase' = "exit" /\ stage' = "c_release"
+    /\ phase' = "exit" /\ stage' = "c_words"
     /\ endCause' = cause
-    /\ claim' = "running" /\ exitOn' = TRUE /\ clock' = 0
+    /\ IF Bug = "begin_before_words"
+       THEN claim' = "running" /\ exitOn' = TRUE /\ clock' = 0
+       ELSE UNCHANGED <<claim, exitOn, clock>>
     /\ worker' = IF req = "running" THEN "running" ELSE "none"
     /\ turn' = IF req = "running" THEN "open" ELSE "none"
     /\ kids' \in {"none", "running"}
+    /\ inExit' = TRUE
+    /\ holder' \in {"main", "other"}
     /\ UNCHANGED <<fixed, tty, screen, req, rec, closeSig, enders, blocked,
-                   saved, sessOpen, cstage>>
+                   saved, sessOpen, cstage, words, said, hstage, line, taken>>
+
+\* Main lifts the resume request to the instance that holds it, counts the
+\* prompts it drops, and keeps both lines for every end of the exit
+\* (`AgentsAppRuntime.liftResumeIntent`, `app_lifecycle.beginExit`).
+\* main_only_intent plants a main that reads main's own request alone. Under
+\* begin_before_words the exit already runs, and a cut may come first.
+MainKeep ==
+    /\ Design = "c" /\ phase = "exit" /\ stage = "c_words" /\ ~blocked
+    /\ \/ claim = "free" /\ ~closing
+       \/ claim = "running"
+    /\ words' = IF Bug = "main_only_intent" /\ holder = "other" THEN "no_resume" ELSE "full"
+    /\ stage' = IF Bug = "begin_before_words" THEN "c_release" ELSE "c_begin"
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
+                   clock, exitOn, claim, enders, worker, turn, kids, blocked,
+                   saved, sessOpen, cstage, inExit, holder, said, hstage, line,
+                   taken>>
+
+\* `closer.beginExit` claims the end of fx as `exit_running` and starts the
+\* deadline. When a close came first, main holds and that close ends fx.
+MainBegin ==
+    /\ Design = "c" /\ phase = "exit" /\ stage = "c_begin" /\ ~blocked
+    /\ claim = "free" /\ ~closing
+    /\ claim' = "running" /\ exitOn' = TRUE /\ clock' = 0
+    /\ stage' = "c_release"
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
+                   enders, worker, turn, kids, blocked, saved, sessOpen, cstage,
+                   lastVars>>
+
+\* A host that never begins its exit, such as one with no closer thread, ends
+\* it through `closer.finishExit` alone, from `open`, with no deadline.
+MainSkipBegin ==
+    /\ Design = "c" /\ phase = "exit" /\ stage = "c_begin" /\ ~blocked
+    /\ claim = "free" /\ ~closing
+    /\ stage' = "c_release"
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
+                   exitVars>>
 
 \* Main takes its next graceful step only while the exit is its own: from
 \* the cut on it holds (tests/tla/recovery/HeadlessClose.tla NoStepAfterClose).
-MainFree == Design = "c" /\ phase = "exit" /\ claim = "running" /\ ~blocked
+\* An exit that never began is main's own until a close signal comes.
+MainFree ==
+    /\ Design = "c" /\ phase = "exit" /\ ~blocked
+    /\ stage \notin {"c_words", "c_begin"}
+    /\ \/ claim = "running"
+       \/ claim = "free" /\ ~exitOn /\ ~closing
 
 MainRelease ==
     /\ MainFree /\ stage = "c_release"
@@ -622,13 +755,13 @@ MainWait ==
 \* closer saves, stops, and ends fx; without a closer thread main does both
 \* itself.
 MainCutExit ==
-    /\ MainFree /\ stage = "c_wait" /\ Bug # "main_gives_up"
+    /\ MainFree /\ claim = "running" /\ stage = "c_wait" /\ Bug # "main_gives_up"
     /\ worker = "running" /\ clock >= Handover
     /\ claim' = "cut" /\ cstage' = "save"
     /\ enders' = enders \cup {IF closerUp THEN "closer" ELSE "main"}
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage,
                    endCause, clock, exitOn, worker, turn, kids, blocked,
-                   saved, sessOpen>>
+                   saved, sessOpen, lastVars>>
 
 \* Main commits the turn its worker ended.
 MainCommit ==
@@ -637,7 +770,7 @@ MainCommit ==
     /\ stage' = "c_close"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
                    clock, exitOn, claim, enders, worker, kids, blocked, saved,
-                   sessOpen, cstage>>
+                   sessOpen, cstage, lastVars>>
 
 \* Main closes the sessions, with fsync.
 MainClose ==
@@ -645,7 +778,7 @@ MainClose ==
     /\ sessOpen' = FALSE /\ stage' = "c_auth"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
                    clock, exitOn, claim, enders, worker, turn, kids, blocked,
-                   saved, cstage>>
+                   saved, cstage, lastVars>>
 
 \* The fsync is the one call the deadline cannot cut short.
 MainBlock ==
@@ -653,14 +786,14 @@ MainBlock ==
     /\ blocked' = TRUE
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage,
                    endCause, clock, exitOn, claim, enders, worker, turn, kids,
-                   saved, sessOpen, cstage>>
+                   saved, sessOpen, cstage, lastVars>>
 
 MainUnblock ==
     /\ Design = "c" /\ phase = "exit" /\ blocked
     /\ blocked' = FALSE
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage,
                    endCause, clock, exitOn, claim, enders, worker, turn, kids,
-                   saved, sessOpen, cstage>>
+                   saved, sessOpen, cstage, lastVars>>
 
 \* The revocations and a key save, then the SessionEnd hooks: each wait
 \* ends at the handover.
@@ -676,18 +809,24 @@ MainHooks ==
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
                    exitVars>>
 
-\* `closer.finishExit` takes the end: exit_running to exit_finishing. After
-\* a cut it holds forever, except in the planted defect two_enders.
+\* `closer.finishExit` takes the end: exit_running, or open for an exit that
+\* never began, to exit_finishing, so no close signal ends fx during its
+\* save. After a cut it holds forever, except in the planted defect
+\* two_enders. finish_claims_first plants the claim from open taken before
+\* the save, as `claimExit` then `saveAndStop` did.
 FinishStart ==
     /\ Design = "c" /\ phase = "exit" /\ ~blocked /\ stage = "c_finish"
     /\ \/ claim = "running"
+       \/ claim = "free" /\ ~exitOn /\ ~closing
        \/ Bug = "two_enders" /\ claim = "cut"
-    /\ claim' = IF claim = "running" THEN "finishing" ELSE claim
+    /\ claim' = CASE claim = "running" -> "finishing"
+                  [] claim = "free" -> IF Bug = "finish_claims_first" THEN "claimed" ELSE "finishing"
+                  [] OTHER -> claim
     /\ enders' = enders \cup {"main"}
     /\ stage' = "c_save"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
                    clock, exitOn, worker, turn, kids, blocked, saved, sessOpen,
-                   cstage>>
+                   cstage, lastVars>>
 
 \* saveAndStop on main: closeActive, the marks (no-ops for closed sessions),
 \* and process_group.stopEvery, each child stopped by its kind.
@@ -698,7 +837,8 @@ MainSave ==
     /\ kids' = IF kids = "running" THEN "stopped" ELSE kids
     /\ saved' = TRUE /\ stage' = "c_claimed"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, closeSig, endCause, clock,
-                   exitOn, claim, enders, worker, blocked, sessOpen, cstage>>
+                   exitOn, claim, enders, worker, blocked, sessOpen, cstage,
+                   lastVars>>
 
 \* After the save: exit_claimed.
 Claimed ==
@@ -707,22 +847,68 @@ Claimed ==
     /\ stage' = "c_end"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
                    clock, exitOn, enders, worker, turn, kids, blocked, saved,
-                   sessOpen, cstage>>
+                   sessOpen, cstage, lastVars>>
+
+\* Main takes the last words and says its own: its close names the session
+\* of the instance that holds the resume request. Then it still runs until
+\* MainEnd, so a late timer can come between the two.
+MainWords ==
+    /\ Design = "c" /\ phase = "exit" /\ stage = "c_end"
+    /\ stage' = "c_said"
+    /\ said' = IF taken THEN said ELSE "full"
+    /\ TakeWords
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, endCause,
+                   clock, exitOn, claim, enders, worker, turn, kids, blocked,
+                   saved, sessOpen, cstage, inExit, holder, words, hstage>>
 
 \* Main ends fx with status 0.
 MainEnd ==
-    /\ Design = "c" /\ phase = "exit" /\ stage = "c_end"
+    /\ Design = "c" /\ phase = "exit" /\ stage = "c_said"
     /\ phase' = "ended"
     /\ UNCHANGED <<fixed, tty, screen, req, rec, closeSig, stage, endCause,
-                   exitVars>>
+                   clock, exitOn, claim, enders, worker, turn, kids, blocked,
+                   saved, sessOpen, cstage, lastVars>>
+
+\* The closer's timer, past the grace of a still-running exit whose terminal
+\* is back. It runs only while the exit runs on main (`closer.exitStillRuns`):
+\* a cut runs on the closer thread itself, and a close or a claimed exit
+\* writes its words next. Its check and its write are two steps, so an end
+\* can take the last words between them.
+LineFire ==
+    /\ Design = "c" /\ phase = "exit" /\ exitOn /\ closerUp /\ clock >= LineTime
+    /\ tty = "cooked" /\ screen = "normal"
+    /\ stage \notin {"c_words", "c_begin", "c_release"}
+    /\ claim \in {"running", "finishing"} /\ cstage = "none" /\ line = "none"
+    /\ line' = "firing"
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage, endCause,
+                   clock, exitOn, claim, enders, worker, turn, kids, blocked,
+                   saved, sessOpen, cstage, inExit, holder, words, said, hstage,
+                   taken>>
+
+\* The write, under the exit screen's lock: the line only while no end took
+\* the last words (`app_lifecycle.showStoppingLine`); line_after_words skips
+\* that check and writes it after them.
+LineWrite ==
+    /\ Design = "c" /\ phase = "exit" /\ line = "firing"
+    /\ line' = CASE ~taken -> "shown"
+                  [] Bug = "line_after_words" -> "late"
+                  [] OTHER -> "none"
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage, endCause,
+                   clock, exitOn, claim, enders, worker, turn, kids, blocked,
+                   saved, sessOpen, cstage, inExit, holder, words, said, hstage,
+                   taken>>
 
 \* After exit_claimed a close signal ends fx at once by the host's Finish:
 \* process_group.killLive, the restore (skipped, the terminal is given
-\* back), and the signal again.
+\* back), the kept last words, and the signal again.
 SignalAfterClaim(s) ==
     /\ Design = "c" /\ phase = "exit" /\ claim = "claimed" /\ ClosesOn(s)
     /\ phase' = "ended" /\ endCause' = "signal" /\ closeSig' = s
-    /\ UNCHANGED <<fixed, tty, screen, req, rec, stage, exitVars>>
+    /\ said' = IF taken THEN said ELSE Say(words)
+    /\ TakeWords
+    /\ UNCHANGED <<fixed, tty, screen, req, rec, stage, clock, exitOn, claim,
+                   enders, worker, turn, kids, blocked, saved, sessOpen, cstage,
+                   inExit, holder, words, hstage>>
 
 \* late_signal_ends: a close signal during main's save ends fx at once, as
 \* closer.handler did before exit_finishing. Its killLive kills a terminal's
@@ -733,20 +919,65 @@ LateSignalEnds(s) ==
     /\ Bug = "late_signal_ends" /\ Design = "c" /\ phase = "exit"
     /\ claim = "finishing" /\ ClosesOn(s)
     /\ phase' = "ended" /\ endCause' = "signal" /\ closeSig' = s
-    /\ UNCHANGED <<fixed, tty, screen, req, rec, stage, exitVars>>
+    /\ said' = IF taken THEN said ELSE Say(words)
+    /\ TakeWords
+    /\ UNCHANGED <<fixed, tty, screen, req, rec, stage, clock, exitOn, claim,
+                   enders, worker, turn, kids, blocked, saved, sessOpen, cstage,
+                   inExit, holder, words, hstage>>
+
+\* A close that fx starts on its own thread takes the end of fx
+\* (`closer.claimClose`): a terminal that hangs up with a turn running, or the
+\* end of `fx acp`'s input. During main's exit it takes `close_taken` from
+\* open or exit_running; during exit_finishing it holds. From then on main
+\* holds, and the closer steps aside.
+ClaimClose ==
+    /\ Design = "c" /\ phase = "exit" /\ hstage = "none"
+    /\ \/ claim = "running"
+       \/ claim = "free" /\ ~closing
+    /\ claim' = "close" /\ enders' = enders \cup {"close"} /\ hstage' = "save"
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage,
+                   endCause, clock, exitOn, worker, turn, kids, blocked, saved,
+                   sessOpen, cstage, inExit, holder, words, said, line, taken>>
+
+\* That close's saveAndStop, on its own thread.
+ClaimCloseSave ==
+    /\ Design = "c" /\ phase = "exit" /\ hstage = "save"
+    /\ rec' = IF req = "running" THEN "clean" ELSE rec
+    /\ turn' = IF turn = "open" /\ sessOpen THEN "marked" ELSE turn
+    /\ kids' = IF kids = "running" THEN "stopped" ELSE kids
+    /\ saved' = TRUE /\ hstage' = "end"
+    /\ UNCHANGED <<fixed, phase, tty, screen, req, closeSig, stage, endCause,
+                   clock, exitOn, claim, enders, worker, blocked, sessOpen,
+                   cstage, inExit, holder, words, said, line, taken>>
+
+\* It ends fx by SIGHUP: the restore, if main had not given the terminal
+\* back, and the kept last words (`abnormalExitHandlerWithRestore`).
+ClaimCloseEnd ==
+    /\ Design = "c" /\ phase = "exit" /\ hstage = "end"
+    /\ tty' = IF RestoresTty THEN "cooked" ELSE tty
+    /\ screen' = "normal"
+    /\ phase' = "ended" /\ endCause' = "signal" /\ closeSig' = "HUP"
+    /\ said' = IF taken THEN said ELSE Say(words)
+    /\ TakeWords
+    /\ UNCHANGED <<fixed, req, rec, stage, clock, exitOn, claim, enders, worker,
+                   turn, kids, blocked, saved, sessOpen, cstage, inExit, holder,
+                   words, hstage>>
 
 \* The closer thread cuts the exit. two_enders plants a closer that cuts
-\* exit_finishing too.
+\* exit_finishing too, and close_during_exit one that cuts an exit a close on
+\* its own thread took, as when its claim was a signal's number.
 CutAt(sig) ==
     /\ Design = "c" /\ phase = "exit" /\ closerUp /\ cstage = "none"
     /\ \/ claim = "running"
        \/ Bug = "two_enders" /\ claim = "finishing"
+       \/ Bug = "close_during_exit" /\ claim = "close"
     /\ claim' = IF claim = "running" THEN "cut" ELSE claim
     /\ enders' = enders \cup {"closer"}
     /\ cstage' = "save"
     /\ closeSig' = sig
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, stage, endCause, clock,
-                   exitOn, worker, turn, kids, blocked, saved, sessOpen>>
+                   exitOn, worker, turn, kids, blocked, saved, sessOpen,
+                   lastVars>>
 
 \* The watchdog, at CutTime (deadline - save_and_stop_reserve_ms).
 Watchdog ==
@@ -766,10 +997,12 @@ CutSave ==
     /\ kids' = IF kids = "running" THEN "stopped" ELSE kids
     /\ saved' = TRUE /\ cstage' = "end"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, closeSig, stage, endCause,
-                   clock, exitOn, claim, enders, worker, blocked, sessOpen>>
+                   clock, exitOn, claim, enders, worker, blocked, sessOpen,
+                   lastVars>>
 
-\* The cut gives the tty back if main had not, and ends fx: with status 0
-\* for a deadline (closeSig "none"), by the signal for a signal's cut.
+\* The cut gives the tty back if main had not, says the last words main
+\* kept, and ends fx: with status 0 for a deadline (closeSig "none"), by the
+\* signal for a signal's cut (`app_lifecycle.exitCutFinish`).
 CutEnd ==
     /\ Design = "c" /\ phase = "exit"
     /\ \/ cstage = "end"
@@ -777,24 +1010,28 @@ CutEnd ==
     /\ tty' = IF RestoresTty THEN "cooked" ELSE tty
     /\ screen' = "normal"
     /\ phase' = "ended" /\ endCause' = "cut"
-    /\ UNCHANGED <<fixed, req, rec, closeSig, stage, exitVars>>
+    /\ said' = IF taken THEN said ELSE Say(words)
+    /\ TakeWords
+    /\ UNCHANGED <<fixed, req, rec, closeSig, stage, clock, exitOn, claim,
+                   enders, worker, turn, kids, blocked, saved, sessOpen, cstage,
+                   inExit, holder, words, hstage>>
 
 \* The turn's worker ends, or never does. Its request ends with it.
 WorkerEnd ==
     /\ Timed /\ worker = "running"
     /\ \/ phase \in {"shut", "errshut"}
-       \/ phase = "exit" /\ claim = "running"
+       \/ phase = "exit" /\ claim \in {"running", "free"}
     /\ worker' = "ended" /\ req' = "none"
     /\ UNCHANGED <<fixed, phase, tty, screen, rec, closeSig, stage, endCause,
                    clock, exitOn, claim, enders, turn, kids, blocked, saved,
-                   sessOpen, cstage>>
+                   sessOpen, cstage, lastVars>>
 
 KidEnd ==
     /\ Timed /\ Alive /\ kids = "running"
     /\ kids' = "ended"
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage,
                    endCause, clock, exitOn, claim, enders, worker, turn, blocked,
-                   saved, sessOpen, cstage>>
+                   saved, sessOpen, cstage, lastVars>>
 
 \* Time passes. In design c, at any point of the exit until a timer is due.
 \* In design a, while Persist joins the worker, the one wait it has.
@@ -807,7 +1044,7 @@ Tick ==
     /\ clock' = clock + 1
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage,
                    endCause, exitOn, claim, enders, worker, turn, kids, blocked,
-                   saved, sessOpen, cstage>>
+                   saved, sessOpen, cstage, lastVars>>
 
 Done == phase = "ended" /\ UNCHANGED vars
 
@@ -824,7 +1061,9 @@ Next ==
     \/ \E cause \in {"user", "error"} : KeyExit(cause)
     \/ MainRelease \/ MainWait \/ MainCutExit \/ MainCommit \/ MainClose
     \/ MainBlock \/ MainUnblock \/ MainAuth \/ MainHooks
-    \/ FinishStart \/ MainSave \/ Claimed \/ MainEnd
+    \/ MainKeep \/ MainBegin \/ MainSkipBegin
+    \/ FinishStart \/ MainSave \/ Claimed \/ MainWords \/ MainEnd \/ LineFire \/ LineWrite
+    \/ ClaimClose \/ ClaimCloseSave \/ ClaimCloseEnd
     \/ Watchdog \/ CutSave \/ CutEnd
     \/ \E s \in Sigs : SignalCut(s) \/ SignalAfterClaim(s) \/ LateSignalEnds(s)
     \/ WorkerEnd \/ KidEnd \/ Tick
@@ -850,7 +1089,7 @@ ShutdownNotCut == Design \in {"current", "a", "b"} => ~cut
 
 CutSaves == (phase = "ended" /\ endCause = "cut") => saved
 
-OneCloser == closeRuns <= 1 /\ enders # {"main", "closer"}
+OneCloser == closeRuns <= 1 /\ Cardinality(enders) <= 1
 
 ExitWithinBudget == (exitOn /\ Alive) => clock <= Deadline
 
@@ -864,5 +1103,15 @@ SessionResumable ==
 
 \* tests/tla/recovery/HeadlessClose.tla ChildrenStopped and StopsByKind:
 \* every child stopped by its kind, or its stop's wait ended.
-ChildrenStopped == (phase = "ended" /\ exitOn) => kids # "running"
+ChildrenStopped == (phase = "ended" /\ (exitOn \/ inExit)) => kids # "running"
+
+\* The exit's last words, in full, on every end once the exit began.
+LastWords == (phase = "ended" /\ exitOn /\ inExit) => said = "full"
+
+\* The stopping line is never written after the last words, and no end
+\* leaves it on the screen. The line needs no width here: fx writes only a
+\* form narrower than the terminal, or none, so it never wraps, and one
+\* erase of its row always clears it (`ui_render.stoppingLineForm`).
+LineClean == /\ line # "late"
+             /\ (phase = "ended" => line # "shown")
 =============================================================================

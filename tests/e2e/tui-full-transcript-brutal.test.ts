@@ -1236,10 +1236,14 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           "depth_transition from=inline to=full route=root trigger=ctrl_o",
         ],
       );
-      // fx reads keys between frames, so at most one fill frame commits
-      // before Ctrl+O is handled.
+      // fx traces its read of Ctrl+O as the open request. Fill frames that
+      // commit before that line ran before fx read the key, which tmux can
+      // deliver late. After the read, at most one fill frame commits before
+      // Ctrl+O is handled: the one whose damage a pending open waits for.
+      const keyRead = resumeInputTrace.search(/open_request state=(?:ready|pending)/);
+      expect(keyRead).toBeGreaterThanOrEqual(0);
       expect(
-        resumeInputTrace.split("transcript_transition_commit state=stable").length - 1,
+        resumeInputTrace.slice(keyRead).split("transcript_transition_commit state=stable").length - 1,
       ).toBeLessThanOrEqual(1);
       await waitForMode(session, "full", RESUME_DRAFT);
       expect(performance.now() - resumeInputStarted).toBeLessThan(

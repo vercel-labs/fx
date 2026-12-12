@@ -441,9 +441,10 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     if (user.author != .child) return null;
     const is_report = std.mem.startsWith(u8, user.text, header);
     // A monitor's event draws as a message from the monitor.
-    const is_monitor = std.mem.startsWith(u8, user.text, agent_frame.monitor_header);
+    const monitor_header_len = agent_frame.monitorHeaderLen(user.text);
+    const is_monitor = monitor_header_len != null;
     if (!is_report and !is_monitor and !std.mem.startsWith(u8, user.text, message_header)) return null;
-    const header_len: usize = if (is_report) header.len else if (is_monitor) agent_frame.monitor_header.len else message_header.len;
+    const header_len: usize = if (is_report) header.len else monitor_header_len orelse message_header.len;
     const json_line = std.mem.trimEnd(u8, user.text[header_len..], "\n");
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
