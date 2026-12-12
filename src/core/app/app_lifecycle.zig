@@ -75,8 +75,11 @@ var cut_restore: []const u8 = abnormal_exit_restore;
 var terminal_given_back: std.atomic.Value(bool) = .init(false);
 
 /// The exit's last words, kept as the exit learns them so a cut can write
-/// them from the closer thread or a signal handler: the line that counts the
-/// prompts the exit dropped before they started, then the resume line.
+/// them from the closer thread or a signal handler: the notices no frame
+/// showed (`OwedNotices`), the line that counts the prompts the exit dropped
+/// before they started, then the resume line.
+var cut_owed_notices: [owed_notices_max_bytes]u8 = undefined;
+var cut_owed_notices_len: std.atomic.Value(usize) = .init(0);
 var cut_unsent_line: [96]u8 = undefined;
 var cut_unsent_line_len: std.atomic.Value(usize) = .init(0);
 var cut_resume_line: [512]u8 = undefined;
@@ -262,6 +265,8 @@ fn installAbnormalExitHandlersWithProgress(
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
 pub const ExitLastWords = struct {
+    /// The notices no frame showed yet, one a line (`OwedNotices.take`).
+    owed_notices: []const u8 = "",
     /// How many prompts the exit dropped before they started (R3.8).
     unsent_prompts: usize,
     /// The resume line the exit's close prints, in fx's own theme, or null
@@ -276,6 +281,7 @@ pub const ExitLastWords = struct {
 /// closer can see the exit: a cut at once after it still writes them
 /// (`tests/tla/tui_close/TuiClose.tla` LastWords).
 pub fn beginExit(words: ExitLastWords) void {
+    keepExitOwedNotices(words.owed_notices);
     noteExitUnsentPrompts(words.unsent_prompts);
     if (words.resume_line) |line| keepExitResumeLine(line);
     keepStoppingLines();
@@ -283,6 +289,66 @@ pub fn beginExit(words: ExitLastWords) void {
     // A slow exit says that fx is stopping, not stuck, once it has run as
     // long as the activity row lets any wait run unnamed.
     closer.beginExit(exitCutFinish, .{ .after_ms = @intCast(wait.wait_grace_ms), .show = showStoppingLine });
+}
+
+/// Room for the notices an exit can still owe, with the line that counts the ones left out.
+pub const owed_notices_max_bytes = 2048;
+const owed_left_out_room = 64;
+
+/// The notices written to the screen's transcript since the last frame that
+/// painted it, which the person has not seen. A frame that paints the
+/// transcript clears them (`painted`), and the exit writes the ones left first
+/// among its last words, so an input pass that writes a notice and then ends
+/// fx, such as a second `/close` right after the first, does not lose it
+/// (R3.8).
+pub const OwedNotices = struct {
+    bytes: [owed_notices_max_bytes]u8 = undefined,
+    len: usize = 0,
+    /// Notices that did not fit, which the exit counts instead.
+    left_out: usize = 0,
+
+    pub fn note(self: *OwedNotices, body: []const u8) void {
+        if (body.len == 0) return;
+        if (self.left_out > 0 or body.len + 1 > owed_notices_max_bytes - owed_left_out_room - self.len) {
+            self.left_out += 1;
+            return;
+        }
+        @memcpy(self.bytes[self.len..][0..body.len], body);
+        self.bytes[self.len + body.len] = '\n';
+        self.len += body.len + 1;
+    }
+
+    /// A frame painted the transcript, and the notices with it.
+    pub fn painted(self: *OwedNotices) void {
+        self.len = 0;
+        self.left_out = 0;
+    }
+
+    /// The owed notices, one a line, and a line that counts the ones that did not fit.
+    pub fn take(self: *OwedNotices) []const u8 {
+        if (self.left_out > 0) {
+            var w = std.Io.Writer.fixed(self.bytes[self.len..]);
+            if (self.left_out == 1) {
+                w.writeAll("1 more notice was not shown.\n") catch {};
+            } else {
+                w.print("{d} more notices were not shown.\n", .{self.left_out}) catch {};
+            }
+            self.len += w.buffered().len;
+            self.left_out = 0;
+        }
+        return self.bytes[0..self.len];
+    }
+};
+
+fn keepExitOwedNotices(text: []const u8) void {
+    const len = @min(text.len, cut_owed_notices.len);
+    @memcpy(cut_owed_notices[0..len], text[0..len]);
+    cut_owed_notices_len.store(len, .release);
+}
+
+/// The notices the exit kept (`OwedNotices`), for its own end to write first.
+pub fn keptOwedNotices() []const u8 {
+    return cut_owed_notices[0..cut_owed_notices_len.load(.acquire)];
 }
 
 /// Keeps each form of the stopping line in fx's own theme, while the theme
@@ -404,6 +470,7 @@ fn resetExitLinesForTest() void {
     exit_lines_taken = false;
     stopping_line_shown = false;
     stopping_line_lens = @splat(0);
+    cut_owed_notices_len.store(0, .seq_cst);
     cut_unsent_line_len.store(0, .seq_cst);
     cut_resume_line_len.store(0, .seq_cst);
 }
@@ -415,6 +482,8 @@ fn writeExitLines() void {
     defer hold.release();
     if (!takeExitLinesLocked()) return;
     // Nothing is left to tell when these writes fail.
+    const owed = keptOwedNotices();
+    if (owed.len > 0) _ = writeExitScreen(owed);
     const unsent_len = cut_unsent_line_len.load(.acquire);
     if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
     const resume_len = cut_resume_line_len.load(.acquire);
@@ -2904,7 +2973,7 @@ const CutFinishForTest = struct {
     }
 };
 
-test "a close signal at once after the exit began still writes both of the exit's last words" {
+test "a close signal at once after the exit began still writes the exit's last words, the notices no frame showed first" {
     resetExitLinesForTest();
     closer.resetForTest();
     CutFinishForTest.signal.store(0, .seq_cst);
@@ -2929,7 +2998,11 @@ test "a close signal at once after the exit began still writes both of the exit'
     defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
 
     try std.testing.expect(closer.start(CutFinishForTest.finish));
-    beginExit(.{ .unsent_prompts = 2, .resume_line = "Resume this session with:\nfx --resume session-123\n" });
+    beginExit(.{
+        .owed_notices = "1 queued prompt was not sent.\n",
+        .unsent_prompts = 2,
+        .resume_line = "Resume this session with:\nfx --resume session-123\n",
+    });
     // A third Ctrl+C, before the exit took any other step.
     closer.handler(.INT);
     while (CutFinishForTest.signal.load(.seq_cst) == 0) {
@@ -2946,9 +3019,30 @@ test "a close signal at once after the exit began still writes both of the exit'
         len += @intCast(read);
     }
     try std.testing.expectEqualStrings(
-        "2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
+        "1 queued prompt was not sent.\n2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
         buffer[0..len],
     );
+}
+
+test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {
+    var owed: OwedNotices = .{};
+    owed.note("first");
+    owed.painted();
+    owed.note("second");
+    owed.note("");
+    owed.note("third");
+    try std.testing.expectEqualStrings("second\nthird\n", owed.take());
+
+    owed.painted();
+    try std.testing.expectEqualStrings("", owed.take());
+
+    // A notice too long for the room left is counted, and so is every one after it, so no later notice is
+    // written ahead of one left out.
+    owed.note("kept");
+    const too_long: [owed_notices_max_bytes]u8 = @splat('x');
+    owed.note(&too_long);
+    owed.note("after");
+    try std.testing.expectEqualStrings("kept\n2 more notices were not shown.\n", owed.take());
 }
 
 /// Test-only: points stdout at `fd` until `restoreStdoutForTest` with the
