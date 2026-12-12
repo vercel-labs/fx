@@ -1456,6 +1456,10 @@ test "the folder restart starts fx with the launch's flags and the mode the pers
 
 pub const TitleGenerationLoad = struct {
     task: ?*session_title_generation.Task = null,
+    /// The request a bare `/rename` started, which names the session again
+    /// from its newest messages. Kept apart from `task`, so neither request
+    /// drops the other.
+    rename_task: ?*session_title_generation.Task = null,
     last: LastResult = .{},
     /// The session whose title request started. The gate checks it, because
     /// a first turn the next prompt interrupts reaches the history only after
@@ -1505,11 +1509,36 @@ pub const TitleGenerationLoad = struct {
             debug_trace.logf("session", "event=title_generation_dropped reason=deinit", .{});
             task.destroy();
         }
+        self.dropRename("deinit");
         self.* = .{};
     }
 
     pub fn requestStop(self: *TitleGenerationLoad) void {
         if (self.task) |task| task.cancel();
+        if (self.rename_task) |task| task.cancel();
+    }
+
+    /// Holds the task a bare `/rename` spawned; the caller checks first that
+    /// none runs (`rename_task == null`).
+    pub fn startRename(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {
+        std.debug.assert(self.rename_task == null);
+        self.rename_task = task;
+    }
+
+    /// Cancels and frees a `/rename` request that has not been applied, such
+    /// as when the person types a title of their own first.
+    pub fn dropRename(self: *TitleGenerationLoad, reason: []const u8) void {
+        const task = self.rename_task orelse return;
+        debug_trace.logf("session", "event=title_rename_dropped reason={s} session={s}", .{ reason, task.session_id });
+        self.rename_task = null;
+        task.destroy();
+    }
+
+    pub fn takeCompletedRename(self: *TitleGenerationLoad) ?*session_title_generation.Task {
+        const task = self.rename_task orelse return null;
+        if (!task.isDone()) return null;
+        self.rename_task = null;
+        return task;
     }
 
     pub fn start(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {

@@ -6555,6 +6555,7 @@ describe("gateway stream lifecycle", () => {
     );
     lines[300] = needle;
     writeFileSync(join(root.workspace, "large-result.txt"), `${lines.join("\n")}\n`);
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
 
     let step = 0;
     let canonicalHandle = "";
@@ -6665,6 +6666,122 @@ describe("gateway stream lifecycle", () => {
       expect(result.stderr).not.toContain("ResultHandleNotFound");
     } finally {
       gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("per-tool result views stay inline up to max_tool_result_bytes without a 64 KiB ceiling and match across saved and --no-save", async () => {
+    const root = createFixtureRoot("per-tool-result-views");
+    const tracePath = join(root.root, "trace.log");
+    const makeLines = (count: number, width: number, head: string, mid: string, tail: string) => {
+      const lines = Array.from(
+        { length: count },
+        (_, i) => `line ${i.toString().padStart(3, "0")}: ${"v".repeat(width)}`,
+      );
+      lines[0] = head;
+      lines[Math.floor(count / 2)] = mid;
+      lines[lines.length - 1] = tail;
+      return `${lines.join("\n")}\n`;
+    };
+    writeFileSync(join(root.workspace, "file-24k.txt"), makeLines(260, 84, "HEAD_24K", "MID_24K", "TAIL_24K"));
+    writeFileSync(join(root.workspace, "file-64k-under.txt"), makeLines(260, 232, "HEAD_64U", "MID_64U", "TAIL_64U"));
+    writeFileSync(join(root.workspace, "file-64k-over.txt"), makeLines(260, 250, "HEAD_64O", "MID_64O", "TAIL_64O"));
+    writeFileSync(join(root.workspace, "file-210k.txt"), makeLines(260, 800, "HEAD_210K", "MID_210K", "TAIL_210K"));
+
+    const runTool = async (
+      toolName: string,
+      toolInput: Record<string, unknown>,
+      extraArgs: string[],
+      queryNeedle?: string,
+    ): Promise<{ output: string; queried?: string }> => {
+      let step = 0;
+      let captured = "";
+      let queried: string | undefined;
+      const gateway = startGateway((body) => {
+        switch (step++) {
+          case 0:
+            return fakeGatewayToolCall("call_view", toolName, toolInput);
+          case 1: {
+            captured = toolResultOutput(body, "call_view");
+            const handle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(captured)?.[1];
+            if (handle && queryNeedle) {
+              return fakeGatewayToolCall("call_rtr", "read_tool_result", { handle, query: queryNeedle });
+            }
+            return fakeGatewayFinalText("VIEW_OK");
+          }
+          case 2:
+            queried = toolResultOutput(body, "call_rtr");
+            return fakeGatewayFinalText("VIEW_OK");
+          default:
+            return new Response("unexpected request", { status: 500 });
+        }
+      });
+      try {
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", ...extraArgs, `Run ${toolName}`], {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        });
+        expect(res.code).toBe(0);
+        expect(parseAskJson(res.stdout).output).toContain("VIEW_OK");
+        return { output: captured, queried };
+      } finally {
+        gateway.stop();
+      }
+    };
+
+    try {
+      // 24 KiB and 64 KiB read_file stay inline whole and identical across saved and --no-save.
+      for (const [file, head, tail] of [
+        ["file-24k.txt", "HEAD_24K", "TAIL_24K"],
+        ["file-64k-under.txt", "HEAD_64U", "TAIL_64U"],
+      ] as const) {
+        const saved = await runTool("read_file", { path: file }, []);
+        const unsaved = await runTool("read_file", { path: file }, ["--no-save"]);
+        expect(saved.output).toBe(unsaved.output);
+        expect(saved.output).toContain(head);
+        expect(saved.output).toContain(tail);
+        expect(saved.output).not.toContain("<tool_result_preview");
+      }
+
+      // 64 KiB+1 read_file truncates to head+tail within 64 KiB on both saved and --no-save.
+      const saved64Over = await runTool("read_file", { path: "file-64k-over.txt" }, [], "MID_64O");
+      const unsaved64Over = await runTool("read_file", { path: "file-64k-over.txt" }, ["--no-save"]);
+      expect(Buffer.byteLength(saved64Over.output)).toBeLessThanOrEqual(64 * 1024);
+      expect(Buffer.byteLength(unsaved64Over.output)).toBeLessThanOrEqual(64 * 1024);
+      expect(saved64Over.output).toContain("HEAD_64O");
+      expect(saved64Over.output).toContain("TAIL_64O");
+      expect(unsaved64Over.output).toContain("HEAD_64O");
+      expect(unsaved64Over.output).toContain("TAIL_64O");
+      expect(saved64Over.queried).toContain("MID_64O");
+
+      // 210 KB read_file at 128 KiB cap uses >120 KiB and <=128 KiB head+tail (no 64 KiB ceiling).
+      writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 128 * 1024 }));
+      const saved210 = await runTool("read_file", { path: "file-210k.txt" }, [], "MID_210K");
+      const unsaved210 = await runTool("read_file", { path: "file-210k.txt" }, ["--no-save"]);
+      expect(Buffer.byteLength(saved210.output)).toBeGreaterThan(120 * 1024);
+      expect(Buffer.byteLength(saved210.output)).toBeLessThanOrEqual(128 * 1024);
+      expect(Buffer.byteLength(unsaved210.output)).toBeGreaterThan(120 * 1024);
+      expect(Buffer.byteLength(unsaved210.output)).toBeLessThanOrEqual(128 * 1024);
+      expect(saved210.output).toContain("HEAD_210K");
+      expect(saved210.output).toContain("TAIL_210K");
+      expect(unsaved210.output).toContain("HEAD_210K");
+      expect(unsaved210.output).toContain("TAIL_210K");
+      expect(saved210.queried).toContain("MID_210K");
+
+      // 100 KB shell stays capped at 16 KiB head+tail in both saved and --no-save.
+      writeFileSync(join(root.workspace, ".fx.json"), "{}");
+      const shCmd =
+        "python3 -c 'print(\"SH_HEAD\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_MID\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_TAIL\")'";
+      const shSaved = await runTool("shell", { action: "run", command: shCmd }, [], "SH_MID");
+      const shUnsaved = await runTool("shell", { action: "run", command: shCmd }, ["--no-save"]);
+      expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(16 * 1024);
+      expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(16 * 1024);
+      expect(shSaved.output).toContain("SH_HEAD");
+      expect(shSaved.output).toContain("SH_TAIL");
+      expect(shUnsaved.output).toContain("SH_HEAD");
+      expect(shUnsaved.output).toContain("SH_TAIL");
+    } finally {
       rmSync(root.root, { recursive: true, force: true });
     }
   });

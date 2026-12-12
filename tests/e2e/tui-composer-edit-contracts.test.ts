@@ -522,6 +522,41 @@ tmuxTest(
   TIMEOUT,
 );
 
+const PASTE_ARRIVING_NOTICE = "clipboard paste not added while another paste was arriving; paste again";
+
+// tmux keeps fx's OSC 5522 read request, so the test types the terminal's
+// paste event and its text reply into the pane, as kitty sends them.
+tmuxTest(
+  "a paste event's text that lands while a bracketed paste is still arriving leaves that paste whole and sends nothing to the model",
+  async () => {
+    const active = await startFx(true, 1, false, "input,clipboard");
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\"));
+    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("text/plain").toString("base64")}\x1b\\`));
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
+    await waitForTraceOrExit(active, "paste event outcome=paste_event");
+
+    // The text reply and the start of a bracketed paste come in one read.
+    await active.sendHexBytes(hexBytes(
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("cliptext").toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~line1",
+    ));
+    await waitForTraceOrExit(active, "clipboard text reply outcome=text");
+    // The rest of the paste, with a carriage return in it, in a later read.
+    await active.sendHexBytes(hexBytes("line2\rline3\x1b[201~"));
+    await waitForTraceOrExit(active, "paste end owner=composer");
+
+    const pane = await active.waitForPane((pane) => pane.includes("line3"), TIMEOUT);
+    expect(gateway!.requests).toHaveLength(0);
+    expect(pane).toContain(PASTE_ARRIVING_NOTICE);
+    expect(pane).toMatch(/line1line2\s*\n.*line3/);
+    expect(pane).not.toContain("cliptext");
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
 tmuxTest(
   "bracketed paste of only dropped control bytes shows the unsupported notice without a clipboard check",
   async () => {

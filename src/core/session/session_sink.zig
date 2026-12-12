@@ -154,6 +154,8 @@ pub const Fact = enum {
     /// places it, so a resume places it once, and the turn's end, which
     /// hands back the ones it never placed (`inputsPlaced`).
     input_placement,
+    /// The session's title, which the person may choose (`rename`).
+    title,
     /// The whole session, as one snapshot that each save writes again whole
     /// (`wholeSessionChanged`). A store that keeps it keeps no other fact
     /// one by one.
@@ -325,12 +327,12 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none => false,
             .v2 => switch (fact) {
-                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs => true,
+                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs, .title => true,
                 .checkpoints, .input_placement, .whole_session => false,
             },
             .journal => switch (fact) {
                 .turns, .turn_pieces, .checkpoints, .inputs, .input_placement => true,
-                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session => false,
+                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session, .title => false,
             },
             .snapshot_store => fact == .whole_session,
         };
@@ -682,6 +684,14 @@ pub const SessionSink = union(enum) {
             .none, .snapshot_store, .journal => false,
             .v2 => |log| try log.installGeneratedTitle(history, title),
         };
+    }
+
+    /// A title the person chose. A generated title never replaces it.
+    pub fn rename(self: SessionSink, title: []const u8) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => return error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.rename(title),
+        }
     }
 
     /// The client's own system prompt for the session.

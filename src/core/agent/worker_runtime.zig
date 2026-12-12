@@ -7016,8 +7016,10 @@ pub fn dupeSkillBindings(alloc: std.mem.Allocator, bindings: []const SkillBindin
         alloc.free(copy);
     }
     while (filled < bindings.len) : (filled += 1) {
+        const name = try alloc.dupe(u8, bindings[filled].name);
+        errdefer alloc.free(name);
         copy[filled] = .{
-            .name = try alloc.dupe(u8, bindings[filled].name),
+            .name = name,
             .path = try alloc.dupe(u8, bindings[filled].path),
         };
     }
@@ -7045,10 +7047,12 @@ pub fn dupeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []const SkillDispl
         alloc.free(copy);
     }
     while (filled < spans.len) : (filled += 1) {
+        const name = try alloc.dupe(u8, spans[filled].name);
+        errdefer alloc.free(name);
         copy[filled] = .{
             .raw_start = spans[filled].raw_start,
             .raw_end = spans[filled].raw_end,
-            .name = try alloc.dupe(u8, spans[filled].name),
+            .name = name,
             .path = try alloc.dupe(u8, spans[filled].path),
             .display_source = spans[filled].display_source,
             .owns_trailing_separator = spans[filled].owns_trailing_separator,
@@ -7063,6 +7067,53 @@ pub fn freeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []SkillDisplaySpan
         alloc.free(span.path);
     }
     if (spans.len > 0) alloc.free(spans);
+}
+
+test "skill copies free what they copied when an allocation fails" {
+    // From #5779's deep review: a failed path copy left its name's copy.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const bindings = [_]SkillBinding{
+                .{ .name = @constCast("review"), .path = @constCast("/skills/review") },
+                .{ .name = @constCast("build"), .path = @constCast("/skills/build") },
+            };
+            const binding_copy = try dupeSkillBindings(alloc, &bindings);
+            defer freeSkillBindings(alloc, binding_copy);
+            try std.testing.expectEqualStrings("build", binding_copy[1].name);
+            try std.testing.expectEqualStrings("/skills/build", binding_copy[1].path);
+
+            const spans = [_]SkillDisplaySpan{
+                .{ .raw_start = 0, .raw_end = 7, .name = @constCast("review"), .path = @constCast("/skills/review") },
+                .{ .raw_start = 8, .raw_end = 14, .name = @constCast("build"), .path = @constCast("/skills/build"), .owns_trailing_separator = true },
+            };
+            const span_copy = try dupeSkillDisplaySpans(alloc, &spans);
+            defer freeSkillDisplaySpans(alloc, span_copy);
+            try std.testing.expectEqualStrings("build", span_copy[1].name);
+            try std.testing.expectEqualStrings("/skills/build", span_copy[1].path);
+            try std.testing.expectEqual(@as(usize, 14), span_copy[1].raw_end);
+            try std.testing.expect(span_copy[1].owns_trailing_separator);
+        }
+    }.run, .{});
+}
+
+test "a command output event's copy frees what it copied when an allocation fails" {
+    // From #5779's deep review: a failed text copy left the call id's copy.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const event: WorkerEvent = .{ .command_output = .{
+                .lifecycle_id = .{ .turn_id = 4, .call_id = "call-1" },
+                .stream = .stderr,
+                .text = @constCast("line\n"),
+            } };
+            const copy = try dupeWorkerEvent(alloc, event);
+            defer freeWorkerEvent(alloc, copy);
+            const chunk = copy.command_output;
+            try std.testing.expectEqual(@as(u64, 4), chunk.lifecycle_id.?.turn_id);
+            try std.testing.expectEqualStrings("call-1", chunk.lifecycle_id.?.call_id);
+            try std.testing.expectEqual(command_output_content.Stream.stderr, chunk.stream);
+            try std.testing.expectEqualStrings("line\n", chunk.text);
+        }
+    }.run, .{});
 }
 
 /// The `host` trace kind of a worker event: `text` adds transcript
@@ -7176,6 +7227,19 @@ fn dupeContextCompaction(alloc: std.mem.Allocator, value: ContextCompaction) !Co
     };
 }
 
+fn dupeCommandOutputChunk(alloc: std.mem.Allocator, chunk: CommandOutputChunk) !CommandOutputChunk {
+    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycle_id) |id| .{
+        .turn_id = id.turn_id,
+        .call_id = try alloc.dupe(u8, id.call_id),
+    } else null;
+    errdefer if (lifecycle_id) |id| alloc.free(id.call_id);
+    return .{
+        .lifecycle_id = lifecycle_id,
+        .stream = chunk.stream,
+        .text = try alloc.dupe(u8, chunk.text),
+    };
+}
+
 pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEvent {
     return switch (event) {
         .begin_prompt => |prompt| .{ .begin_prompt = try boxOrFree(alloc, try types.dupeUserTurn(alloc, prompt.*), types.freeUserTurn) },
@@ -7206,14 +7270,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .credential_refreshed => |credential| .{
             .credential_refreshed = try boxOrFree(alloc, try credential.clone(alloc), freeCredential),
         },
-        .command_output => |chunk| .{ .command_output = .{
-            .lifecycle_id = if (chunk.lifecycle_id) |id| .{
-                .turn_id = id.turn_id,
-                .call_id = try alloc.dupe(u8, id.call_id),
-            } else null,
-            .stream = chunk.stream,
-            .text = try alloc.dupe(u8, chunk.text),
-        } },
+        .command_output => |chunk| .{ .command_output = try dupeCommandOutputChunk(alloc, chunk) },
         .command_output_complete => |lifecycle_id| .{ .command_output_complete = if (lifecycle_id) |id| .{
             .turn_id = id.turn_id,
             .call_id = try alloc.dupe(u8, id.call_id),
@@ -7590,7 +7647,7 @@ fn makeImagePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8
 }
 
 fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !types.PermissionGrant {
-    return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path), .shell_epoch = shell_epoch };
+    return types.dupePermissionGrant(alloc, .{ .tool_name = @constCast(tool_name), .target_path = @constCast(target_path), .shell_epoch = shell_epoch });
 }
 
 /// Asks `phase` for `runtime`'s agent, as Ctrl+G does for each agent the app

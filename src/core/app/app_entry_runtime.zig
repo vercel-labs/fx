@@ -359,7 +359,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             var shutdown = app.shutdownForProcessExit();
             defer shutdown.deinit(alloc);
-            if (app_lifecycle.claimExitLines()) writeUnsentPrompts(deps, shutdown.dropped_prompts);
+            if (app_lifecycle.claimExitLines()) writeLastWords(deps, shutdown.dropped_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
@@ -474,7 +474,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     // at once, and its handler writes them when this did not take them first
     // (`app_lifecycle.claimExitLines`).
     const writes_last_words = cooperative or app_lifecycle.claimExitLines();
-    if (writes_last_words) writeUnsentPrompts(deps, shutdown.dropped_prompts);
+    if (writes_last_words) writeLastWords(deps, shutdown.dropped_prompts);
     const handoff_value = shutdown.handoff;
     if (shutdown.failure) |err| {
         if (handoff_value) |value| {
@@ -558,6 +558,15 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     }
     debug_trace.logf("shutdown", "exit_ready", .{});
     return .returned;
+}
+
+/// The exit's own end of its last words, before the resume line: the notices no frame showed, which the exit kept
+/// as it began (`app_lifecycle.OwedNotices`), then the line for the prompts it dropped.
+fn writeLastWords(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
+    const owed = app_lifecycle.keptOwedNotices();
+    // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
+    if (owed.len > 0) deps.write_stdout(deps.stdout_ctx, owed) catch {};
+    writeUnsentPrompts(deps, prompts);
 }
 
 /// Says which prompts the exit dropped, on the resume line's stream and
