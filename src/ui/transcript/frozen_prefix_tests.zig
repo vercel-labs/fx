@@ -412,6 +412,42 @@ test "a new tool row rebuilds only the running step" {
     try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
 }
 
+test "a streamed tool group across assistant text still projects as one group" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    for ([_][]const u8{ "before.txt", "after.txt" }, 0..) |path, i| {
+        if (i == 1) {
+            _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "model call", .tone = .neutral, .body = "model", .visibility = .full_only });
+            _ = try runtime.streamAssistantChunk(alloc, &metrics, "Checking the next file.\n");
+            try prepare(alloc, &runtime);
+        }
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
+        defer alloc.free(args);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+            .arguments_json = args,
+        } });
+        const label = try alloc.print("Read {s}", .{path});
+        defer alloc.free(label);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .completed, .summary = label },
+        } });
+    }
+    const text = try preparedText(alloc, &runtime);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Read before.txt, after.txt") != null);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
 test "a write that changes nothing does not move the floor" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
