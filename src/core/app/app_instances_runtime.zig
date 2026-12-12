@@ -266,17 +266,31 @@ pub fn Runtime(comptime App: type) type {
         /// conversation is drawn into its own transcript now, in its own
         /// screen context. Only startup brings a group back.
         pub fn launchResumed(app: *App, session_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
-            return launchWith(app, profile_name, session_id, .startup);
+            return launchWith(app, profile_name, .{ .session_id = session_id }, .startup);
         }
+
+        /// Launches an instance that shows fork `fork_id` of session
+        /// `source_id`, in `profile_name` or the launch profile, with the
+        /// fork's notice, for a `/fork` that leaves its source's turn waiting
+        /// for a sign-in (`forkBeforeSelectedPrompt` in
+        /// `app_session_runtime.zig`).
+        pub fn launchFork(app: *App, fork_id: []const u8, source_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
+            return launchWith(app, profile_name, .{ .session_id = fork_id, .fork_of = source_id }, .startup);
+        }
+
+        /// The saved session an instance opens: one it resumes, or a fork of
+        /// session `fork_of`.
+        const Opening = struct { session_id: []const u8, fork_of: ?[]const u8 = null };
 
         /// The saved session a resumed instance loads, and the instance it loads into.
-        const ResumeInContext = struct { session_id: []const u8, child: *ChildAgent };
+        const ResumeInContext = struct { opening: Opening, child: *ChildAgent };
 
         fn resumeInContext(resumed: ResumeInContext, app: *App, agent: *agents.Agent) anyerror!void {
-            try SessionRuntime.resumeSessionById(app, agent, resumed.session_id);
+            if (resumed.opening.fork_of) |source_id| return SessionRuntime.resumeForkById(app, agent, resumed.opening.session_id, source_id);
+            try SessionRuntime.resumeSessionById(app, agent, resumed.opening.session_id);
         }
 
-        fn launchWith(app: *App, profile_name: ?[]const u8, resume_id: ?[]const u8, starter: Starter) !*ChildAgent {
+        fn launchWith(app: *App, profile_name: ?[]const u8, opening: ?Opening, starter: Starter) !*ChildAgent {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
             const child = try AgentsRuntime.addInstance(app);
@@ -323,9 +337,9 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.syncQueuedPromptLaunchEffort(launch_effort, own);
             } else agent.worker.syncQueuedPromptEffort(agent.effort);
             agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode, starter);
-            try SessionRuntime.initializePersistence(app, agent, resume_id != null);
-            if (resume_id) |id| {
-                try AgentsRuntime.visit(app, child, ResumeInContext{ .session_id = id, .child = child }, resumeInContext);
+            try SessionRuntime.initializePersistence(app, agent, opening != null);
+            if (opening) |value| {
+                try AgentsRuntime.visit(app, child, ResumeInContext{ .opening = value, .child = child }, resumeInContext);
                 child.view_built = true;
             } else {
                 try SessionRuntime.beginInstanceSession(app, agent);
@@ -340,13 +354,13 @@ pub fn Runtime(comptime App: type) type {
             try app_process_runtime.Runtime(App).startAgentWorkerThread(app, agent);
             // A resumed instance sends again the request its session left
             // unfinished, as `fx --resume` does for the first one.
-            if (resume_id != null) SessionRuntime.startPendingResume(app, agent);
+            if (opening != null) SessionRuntime.startPendingResume(app, agent);
             app.instances.launched += 1;
             debug_trace.eventf("host", "instance_launched", .{}, "agent={s} profile={s} instances={d} resumed={s}", .{
                 child.id,
                 name orelse "default",
                 app.instances.launched,
-                if (resume_id != null) "true" else "false",
+                if (opening == null) "false" else if (opening.?.fork_of != null) "fork" else "true",
             });
             return child;
         }

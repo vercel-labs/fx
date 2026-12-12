@@ -3489,6 +3489,19 @@ pub fn Runtime(comptime App: type) type {
         /// terminal and redraws the arriving agent's conversation from the top.
         /// Neither agent's work stops.
         pub fn show(app: *App, target: ?*ChildAgent) !void {
+            return showWith(app, target, .close);
+        }
+
+        /// Shows `target`, the instance a `/fork` opened while its source's
+        /// turn waits for a sign-in, and keeps that sign-in open: it is the
+        /// profile's, the person goes on with it on the fork's screen, and its
+        /// completion continues the turn in its own session
+        /// (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`).
+        pub fn showKeepingSignIn(app: *App, target: *ChildAgent) !void {
+            return showWith(app, target, .keep);
+        }
+
+        fn showWith(app: *App, target: ?*ChildAgent, sign_in: enum { close, keep }) !void {
             const from = app.agent_on_screen;
             if (from == target) return;
             // A hidden instance is never polled, so its picker closes and its
@@ -3502,7 +3515,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "closeFooterMenusForSwitch")) app.closeFooterMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
             // The sign-in picker and its key field take every key on screen,
             // so they close before another agent's draft shows.
-            if (comptime @hasDecl(App, "closeAuthForScreenChange")) app.closeAuthForScreenChange();
+            if (comptime @hasDecl(App, "closeAuthForScreenChange")) {
+                if (sign_in == .close) app.closeAuthForScreenChange();
+            }
             // A `/model <name>` waiting for the catalog was for the agent
             // leaving; its notice goes on that agent's screen, still shown.
             // Only here: shutdown's own `attach` drops nothing.

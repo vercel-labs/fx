@@ -2941,8 +2941,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// Forks the session before the fork menu's selected prompt, with
         /// `copies` of its subagents (D97), and switches to the fork, which
-        /// opens before the source closes (D58). Returns that prompt's text
-        /// for the composer; caller owns it.
+        /// opens before the source closes (D58), or, while the source's turn
+        /// waits for a sign-in, shows it in an instance of its own and keeps
+        /// the source and that turn (`forkOpensBesideWaitingTurn`). Returns
+        /// that prompt's text for the composer; caller owns it.
         fn forkBeforeSelectedPrompt(app: *App, agent: *AppAgent, copies: []const session_adapter.Session.ChildCopy) ![]u8 {
             const menu = &agent.session_persistence.fork_menu;
             const points = menu.points;
@@ -2976,6 +2978,17 @@ pub fn Runtime(comptime App: type) type {
             });
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
+            if (forkOpensBesideWaitingTurn(app, agent)) {
+                if (comptime turn_capture.supported) {
+                    if (agent.session_persistence.workspace_capture) agent.session_persistence.startForkCaptureCopy(app.alloc, fork.store.home, source_id, fork, copies);
+                }
+                const fork_id = try app.alloc.dupe(u8, fork.id());
+                defer app.alloc.free(fork_id);
+                fork_owned = false;
+                fork.close();
+                try app.openForkInInstance(agent, fork_id, source_id);
+                return prompt;
+            }
             try app.prepareLiveSessionResume(agent);
             errdefer noteSwitchLosses(app, agent);
             fork_owned = false;
@@ -2992,6 +3005,25 @@ pub fn Runtime(comptime App: type) type {
             noteSwitchDroppedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
             return prompt;
+        }
+
+        /// A `/fork` while `agent`'s turn waits for a sign-in leaves that turn
+        /// to go on in its own session, which the sign-in continues
+        /// (`continueRequestsWaitingForSignIn` in `app_auth_runtime.zig`):
+        /// the fork opens in an instance of its own, on screen. Every other
+        /// fork switches `agent` to it in place.
+        fn forkOpensBesideWaitingTurn(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasDecl(App, "openForkInInstance") or !@hasDecl(App, "agentWaitsForSignIn")) return false;
+            return app.agentWaitsForSignIn(agent);
+        }
+
+        /// Opens fork `fork_id` of `source_id` in `agent`, a new instance's,
+        /// with the fork's notice, as an in-place fork shows it.
+        pub fn resumeForkById(app: *App, agent: *AppAgent, fork_id: []const u8, source_id: []const u8) !void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return error.SessionPersistenceUnavailable;
+            const v2_store = agent.session_persistence.v2_store orelse return error.SessionPersistenceUnavailable;
+            const v2 = try session_adapter.Session.resumeSession(app.alloc, v2_store, .{ .id = fork_id }, app.workspace_root, .app);
+            try installResumedV2Session(app, agent, v2, .{ .fork = source_id });
         }
 
         /// Makes `v2` the open session, taking ownership, and restores the app

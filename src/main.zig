@@ -4671,6 +4671,15 @@ const App = struct {
         try InstancesAppRuntime.launchAndShow(self, profile_name);
     }
 
+    /// `/fork` while `from`'s turn waits for a sign-in: fork `fork_id` of
+    /// `source_id` opens in another instance, in `from`'s profile, and shows
+    /// with the sign-in still open (`SessionAppRuntime.forkBeforeSelectedPrompt`).
+    pub fn openForkInInstance(self: *App, from: *agents.Agent, fork_id: []const u8, source_id: []const u8) !void {
+        const profile_name: ?[]const u8 = if (from == &self.main_agent) null else from.profile.profile.name;
+        const child = try InstancesAppRuntime.launchFork(self, fork_id, source_id, profile_name);
+        try AgentsAppRuntime.showKeepingSignIn(self, child);
+    }
+
     /// The instances startup was asked for after the first one.
     pub fn launchStartupInstances(self: *App) void {
         InstancesAppRuntime.launchStartupInstances(self);
