@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
@@ -32,6 +33,11 @@ else
 const captured_wait_poll_ms: i64 = 10;
 /// Tests set a long poll, so a run that misses its wake-up shows as slow.
 var test_captured_wait_poll_ms: ?i64 = null;
+
+/// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
+/// which another call can drop its last hold on one of them.
+pub const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
+pub var test_stop_window_hook: ?StopWindowHook = null;
 
 fn capturedWaitPollMs() i64 {
     if (builtin.is_test) {
@@ -1922,12 +1928,25 @@ pub const Runtime = struct {
                 if (mode == .force) entry.force_cancel.store(true, .seq_cst);
                 entry.cancel.store(true, .seq_cst);
                 entry.start_gate.set(zio);
+                // A hold of its own, as `acquireEntry` takes, so the entry outlives the join below: the call that
+                // ran the command can commit its last delivery and release it meanwhile, and the last release of
+                // an entry marked for deletion frees it (`releaseEntry`).
+                entry.active_operations += 1;
                 live[live_len] = entry;
                 live_len += 1;
             }
             entry.mutex.unlock(zio);
         }
         self.mutex.unlock(zio);
+        // Only a stop that has something to wait for is the listed wait.
+        const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or self.background.token.load(.acquire) != null)
+            input_loop_guard.beginKnownWait(.command_threads_stop, &.{ .group_await, .thread_join })
+        else
+            null;
+        defer if (known) |scope| scope.end();
+        if (builtin.is_test) {
+            if (test_stop_window_hook) |hook| hook.run(hook.context);
+        }
         // After the commands are told to end, so a background stop that
         // waits on one returns soon, and before the joins and the caller's
         // teardown, which the tasks still use.
@@ -1936,7 +1955,11 @@ pub const Runtime = struct {
             "background command work awaited at shutdown err={s}",
             .{@errorName(err)},
         );
-        for (live[0..live_len]) |entry| self.joinEntry(entry);
+        if (live_len > 0) input_loop_guard.noteBlockingWork(.thread_join);
+        for (live[0..live_len]) |entry| {
+            self.joinEntry(entry);
+            self.releaseEntry(entry);
+        }
     }
 
     const AdmissionResult = struct {
@@ -2393,6 +2416,10 @@ fn entryCommandContext(
     };
     command_ctx.timeout_ms = input.timeout_ms;
     const approved = admittedFingerprint(input.authority);
+    command_ctx.monitor_kind = approved.monitor_kind;
+    if (approved.monitor_every) |every| {
+        command_ctx.monitor_every = try owned.dupe(u8, every);
+    }
     if (approved.placement == .local) return command_ctx;
     command_ctx.placement = approved.placement;
     if (approved.placement_profile) |name| {
@@ -3366,12 +3393,20 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
     try std.testing.expect(std.mem.find(u8, trace, "sleep 30") == null);
 }
 
+/// The poll the wake-up tests set. A wait that misses its wake-up waits the
+/// poll out, so one that ends within half of it was woken, on a runner of
+/// any speed, where a bound of one second was not (FXC-3859).
+const wake_test_poll_ms: i64 = 60_000;
+/// How long a test waits for a command's first output. It only guards
+/// against a hang: a loaded runner can take seconds to start a shell.
+const first_output_wait_ms: i64 = 30_000;
+
 test "captured run returns when its command ends without waiting out the poll" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
-    test_captured_wait_poll_ms = 5_000;
+    test_captured_wait_poll_ms = wake_test_poll_ms;
     defer test_captured_wait_poll_ms = null;
     var input = StartCapturedInput{
         .execution_id = "managed-wake-on-end",
@@ -3380,16 +3415,16 @@ test "captured run returns when its command ends without waiting out the poll" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * wake_test_poll_ms,
         .command_artifact_dir = null,
-        .yield_time_ms = 30_000,
+        .yield_time_ms = 2 * wake_test_poll_ms,
     };
     input.authority = testAuthority(input);
     const started_ms = io_mod.milliTimestamp();
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expect(elapsed_ms < 1_000);
+    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
     switch (started.snapshot.state) {
         .completed => |status| try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, status),
         else => return error.TestUnexpectedResult,
@@ -3402,7 +3437,7 @@ test "captured wait returns when its command ends without waiting out the poll" 
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
-    test_captured_wait_poll_ms = 5_000;
+    test_captured_wait_poll_ms = wake_test_poll_ms;
     defer test_captured_wait_poll_ms = null;
     var input = StartCapturedInput{
         .execution_id = "managed-wait-on-end",
@@ -3411,7 +3446,7 @@ test "captured wait returns when its command ends without waiting out the poll" 
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * wake_test_poll_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3422,10 +3457,10 @@ test "captured wait returns when its command ends without waiting out the poll" 
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
     const wait_started_ms = io_mod.milliTimestamp();
-    var completed = try runtime.wait(alloc, input.execution_id, 30_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, 2 * wake_test_poll_ms, null);
     defer completed.deinit(alloc);
     const elapsed_ms = io_mod.milliTimestamp() - wait_started_ms;
-    try std.testing.expect(elapsed_ms < 1_000);
+    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
     switch (completed.snapshot.state) {
         .completed => |status| try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, status),
         else => return error.TestUnexpectedResult,
@@ -3438,7 +3473,7 @@ test "captured stop returns when the command settles without waiting out the pol
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
-    test_captured_wait_poll_ms = 5_000;
+    test_captured_wait_poll_ms = wake_test_poll_ms;
     defer test_captured_wait_poll_ms = null;
 
     const OutputSeen = struct {
@@ -3457,12 +3492,12 @@ test "captured stop returns when the command settles without waiting out the pol
     var output_seen: OutputSeen = .{};
     var input = StartCapturedInput{
         .execution_id = "managed-stop-on-settle",
-        .command = "printf 'ready\\n'; sleep 5",
+        .command = "printf 'ready\\n'; sleep 60",
         .cwd = "/tmp",
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * wake_test_poll_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
         .output_chunk_ctx = &output_seen,
@@ -3474,9 +3509,8 @@ test "captured stop returns when the command settles without waiting out the pol
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
     // The stop must follow the command's start, or it lands before the child spawns.
-    const output_wait_ms: i64 = 2_000;
     try output_seen.event.waitTimeout(io_mod.getIo(), .{ .duration = .{
-        .raw = .fromMilliseconds(output_wait_ms),
+        .raw = .fromMilliseconds(first_output_wait_ms),
         .clock = .awake,
     } });
 
@@ -3484,12 +3518,76 @@ test "captured stop returns when the command settles without waiting out the pol
     var stopped = try runtime.stop(alloc, input.execution_id, false);
     defer stopped.deinit(alloc);
     const elapsed_ms = io_mod.milliTimestamp() - stop_started_ms;
-    try std.testing.expect(elapsed_ms < 1_000);
+    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
     switch (stopped.snapshot.state) {
         .stopped => {},
         else => return error.TestUnexpectedResult,
     }
     try runtime.commitDelivery(stopped.snapshot.execution_id, stopped.reservation_id);
+}
+
+test "a shutdown holds each command it stops until it joined it, so a call's last release meanwhile frees nothing it joins" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const OutputSeen = struct {
+        event: std.Io.Event = .unset,
+
+        fn append(
+            raw: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            _: []const u8,
+        ) !void {
+            const seen: *@This() = @ptrCast(@alignCast(raw));
+            seen.event.set(io_mod.getIo());
+        }
+    };
+    var output_seen: OutputSeen = .{};
+    var input = StartCapturedInput{
+        .execution_id = "managed-shutdown-hold",
+        .command = "printf 'ready\\n'; sleep 60",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 2 * wake_test_poll_ms,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+        .output_chunk_ctx = &output_seen,
+        .on_output_chunk = OutputSeen.append,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    try output_seen.event.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(first_output_wait_ms), .clock = .awake } });
+
+    // The shell call that ran the command still holds it, and its last delivery marked it for deletion, as a
+    // cancelled turn's call does while a close stops the command.
+    const Call = struct {
+        runtime: *Runtime,
+        entry: *Entry,
+        kept_through_release: ?bool = null,
+
+        fn release(raw: *anyopaque) void {
+            const call: *@This() = @ptrCast(@alignCast(raw));
+            call.runtime.releaseEntry(call.entry);
+            call.kept_through_release = call.runtime.acquireEntry("managed-shutdown-hold") != null;
+            if (call.kept_through_release.?) call.runtime.releaseEntry(call.entry);
+        }
+    };
+    var call: Call = .{ .runtime = &runtime, .entry = runtime.acquireEntry("managed-shutdown-hold").? };
+    runtime.markDelete(call.entry);
+    test_stop_window_hook = .{ .context = &call, .run = Call.release };
+    defer test_stop_window_hook = null;
+
+    runtime.shutdown();
+
+    try std.testing.expectEqual(@as(?bool, true), call.kept_through_release);
+    try std.testing.expect(runtime.acquireEntry("managed-shutdown-hold") == null);
 }
 
 test "a cancel takes only the running commands steering detached in its turn" {

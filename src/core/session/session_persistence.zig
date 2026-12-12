@@ -4,6 +4,7 @@
 //! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -39,7 +40,7 @@ pub const BackgroundSessionPolicy = enum {
 /// The id of the session whose log holds a switch's recorded input ids, kept
 /// without an allocation, so it is known whenever the ids are: a session id
 /// has at most 255 bytes (`session_layout.validateSessionId`).
-pub const SwitchInputsSession = struct {
+const SwitchInputsSession = struct {
     bytes: [255]u8 = undefined,
     len: u8 = 0,
 
@@ -1201,7 +1202,9 @@ pub const SessionPickerOpen = struct {
         const task = self.task orelse return null;
         if (task.stage == .replay) return null;
         if (!task.done.load(.acquire)) return null;
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
         task.await();
+        finished_wait.end();
         return task;
     }
 
@@ -1293,15 +1296,16 @@ pub const FolderRelaunch = struct {
     /// or for none: fx prints it before the restart instead of sending it.
     /// Owned like `launch_prompt`.
     unsent_prompt: ?[]u8 = null,
-    /// Whether the launch named the session `unsent_prompt` was for. A bare
-    /// `fx --resume` named none (D112).
+    /// Whether `unsent_prompt` had a session of its own: one the launch
+    /// named, or the new one a plain launch opened. A bare `fx --resume`
+    /// names none (D112).
     unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
 
     /// A waiting launch prompt for the restart, whether it is for the
-    /// session the restart opens, and whether the launch named a session.
+    /// session the restart opens, and whether it had a session of its own.
     pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
 
     /// Why fx prints `unsent_prompt` and does not send it.
@@ -1418,6 +1422,14 @@ test "the folder restart passes the launch's waiting first prompt on after --" {
     try std.testing.expectEqualStrings("--resume", with_prompt[2]);
     try std.testing.expectEqualStrings("--", with_prompt[4]);
     try std.testing.expectEqualStrings("-fix the bug", with_prompt[5]);
+}
+
+test "the folder restart says why it prints a launch prompt: it was for another session, or the launch named none (D112)" {
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    // A prompt kept for a restart is for another session unless the launch named none.
+    try std.testing.expectEqualStrings("the first prompt of the launch was for another session, so it was not sent", relaunch.unsentReason());
+    relaunch.unsent_named_session = false;
+    try std.testing.expectEqualStrings("the launch named no session, so its first prompt was not sent", relaunch.unsentReason());
 }
 
 test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
@@ -1837,7 +1849,11 @@ pub const TranscriptArchiveRead = struct {
     pub fn completed(self: *TranscriptArchiveRead) ?*Task {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         task.future = null;
         return task;
     }
@@ -1867,7 +1883,11 @@ pub const TranscriptArchiveRead = struct {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const known = input_loop_guard.beginKnownWait(.archive_read_cancel, &.{.task_await});
+            future.await(io_mod.getIo());
+            known.end();
+        }
         debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
         task.deinit();
     }
@@ -2052,7 +2072,11 @@ pub const PendingInputRestore = struct {
             .idle, .queued => return null,
         };
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         task.future = null;
         self.state = .idle;
         return task;
@@ -2202,11 +2226,13 @@ pub const Persistence = struct {
     /// failed write, which the switch drops for good, for the same notice.
     switch_unsaved_queued_prompts: usize = 0,
     /// The session log's input ids of the prompts `switch_kept_queued_prompts`
-    /// counts, from `std.heap.c_allocator`, so a switch that fails after it
-    /// cleared the queue withdraws them and they do not come back later.
+    /// counts, from the allocator `deinit` takes, so a switch that fails after
+    /// it cleared the queue withdraws them and they do not come back later.
     switch_recorded_input_ids: std.ArrayList(u64) = .empty,
-    /// The session whose log holds those ids: a withdrawal is written there
-    /// only while the person is still in it.
+    /// The saved session the switch began in, whose log holds those ids: a
+    /// withdrawal is written there only while the person is still in it, and
+    /// a switch that failed after it closed that session says so, whatever
+    /// the ids.
     switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
@@ -2419,6 +2445,7 @@ pub const Persistence = struct {
         // Before the session closes: a start capture still running uses it.
         self.turn_capture.deinit();
         self.tool_identities.deinit(std.heap.c_allocator);
+        self.switch_recorded_input_ids.deinit(alloc);
         if (self.v2) |v2| v2.close();
         for (self.fork_copies.items) |copy| copy.finish();
         self.fork_copies.deinit(alloc);
@@ -2502,6 +2529,31 @@ test "persistence in-place initialization preserves empty ownership" {
     try std.testing.expect(persistence.session_picker_load.task == null);
     try std.testing.expect(!persistence.session_picker_cache.ready);
     try std.testing.expect(persistence.resume_handoff_intent == .none);
+}
+
+test "a switch's recorded input ids that no withdrawal took are freed with the persistence" {
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    defer persistence.deinit(std.testing.allocator);
+    try persistence.switch_recorded_input_ids.appendSlice(std.testing.allocator, &.{ 7, 8 });
+    persistence.switch_recorded_session.keep("session-1");
+}
+
+test "a switch's session is kept once, from 1 to 255 bytes, and the first one stays" {
+    var session: SwitchInputsSession = .{};
+    session.keep("");
+    try std.testing.expect(!session.kept());
+    const longest: [255]u8 = @splat('a');
+    const too_long: [256]u8 = @splat('b');
+    session.keep(&too_long);
+    try std.testing.expect(!session.kept());
+    session.keep(&longest);
+    try std.testing.expect(session.kept());
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is(longest[0..254]));
+    session.keep("another");
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is("another"));
 }
 
 /// A saved session with `turns` turns in one compaction cycle, for the

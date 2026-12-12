@@ -205,6 +205,23 @@ pub const Event = struct {
     scope: Scope,
     /// What matchers test, such as the tool name; null when the event has no matcher.
     match_value: ?[]const u8 = null,
+    /// A second name matchers test, such as an MCP tool's permission name
+    /// beside its alias; null when the event has one name.
+    alt_match_value: ?[]const u8 = null,
+    /// Whether a name a hook spells out in a list of names, such as `A|B`, is
+    /// one an older fx gave the tool whose permission name is the second
+    /// argument (`alt_match_value`, or `match_value` when that is null): an MCP
+    /// alias cut at 64 bytes or numbered. A hook that matches only that way
+    /// runs and can deny or ask, but its allow never stands. Null when the
+    /// event's tool never had such a name.
+    older_name: ?*const fn (name: []const u8, permission_name: []const u8) bool = null,
+    /// Whether an allow from a hook stands, for an MCP tool: given whether
+    /// the hook matched `match_value` (the alias), whether it matched the
+    /// permission name (`alt_match_value`, or `match_value` when that is
+    /// null), and whether its matcher names values one by one. An allow that
+    /// does not stand counts as no decision; a deny or ask still stands.
+    /// Null for any other event, where every allow stands.
+    allow_stands: ?*const fn (on_name: bool, on_alt: bool, exact: bool) bool = null,
     /// Event-specific data, such as tool_input; borrowed for one run.
     fields: []const Field = &.{},
     /// The deepest `updatedInput` a PreToolUse answer may give for this call. A call that

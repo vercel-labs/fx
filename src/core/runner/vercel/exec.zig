@@ -1,5 +1,5 @@
 //! The exec of one remote command (V6, V7), the reattach after a quiet close (V8), the stop
-//! on SIGTERM (V10), and the session extension while a command streams (V12). The run thread
+//! on a stop signal (V10), and the session extension while a command streams (V12). The run thread
 //! reads the stream. A watch thread keeps the timers, the stop's kill steps, and the extension,
 //! and it never allocates from the run's arena.
 
@@ -170,7 +170,7 @@ const Seen = struct {
 /// The state the run thread and the watch thread share. The run thread writes the id, and
 /// the watch thread reads it after the acquire load of `id_len`.
 const Shared = struct {
-    /// The stop flag: the runner's cancel, set by SIGTERM (V10).
+    /// The stop flag: the runner's cancel, set by a stop signal (V10).
     stop: *std.atomic.Value(bool),
     /// Cancels the exec, reattach and send reads. The watch sets it; the run thread reads.
     stream_cancel: std.atomic.Value(bool) = .init(false),
@@ -178,10 +178,9 @@ const Shared = struct {
     done: std.atomic.Value(bool) = .init(false),
     id_len: std.atomic.Value(usize) = .init(0),
     id_buf: [max_id_bytes]u8 = undefined,
-    /// Set once the command's exit code has been read, by either connection.
+    /// Set once the command's exit code has been read, by any connection. The stop's kill steps
+    /// end on it (V10).
     exit_seen: std.atomic.Value(bool) = .init(false),
-    /// Set once the exec connection has ended, with or without an exit code.
-    exec_ended: std.atomic.Value(bool) = .init(false),
     /// The extend calls that failed (V12). The run reports them once, after the watch ends.
     extend_failures: std.atomic.Value(usize) = .init(0),
     /// The detail of the first failed extend (N23). Only the watch thread writes it, before the join.
@@ -251,14 +250,14 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
                     shared.stream_cancel.store(true, .seq_cst);
                     stage = .cancelled;
                 },
-                .end_after_15 => if (streamOver(shared)) {
+                .end_after_15 => if (commandEnded(shared)) {
                     stage = .cancelled;
                 } else if (now - stage_at >= quarter) {
                     if (shared.knownId()) |id| sendKill(shared, id, 9, quarter);
                     stage = .end_after_9;
                     stage_at = io_mod.milliTimestamp();
                 },
-                .end_after_9 => if (streamOver(shared)) {
+                .end_after_9 => if (commandEnded(shared)) {
                     stage = .cancelled;
                 } else if (now - stage_at >= quarter) {
                     shared.stream_cancel.store(true, .seq_cst);
@@ -276,9 +275,11 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
     }
 }
 
-/// The stop waits for the command to end (V10): the exit code was read, or the exec stream closed.
-fn streamOver(shared: *const Shared) bool {
-    return shared.exit_seen.load(.seq_cst) or shared.exec_ended.load(.seq_cst);
+/// The stop waits for the command to end (V10), and only its exit code says that. A stream that
+/// closes does not: after the exec stream closes, the run reattaches and can wait on logs or the
+/// exit code with no deadline, so the kill steps go on until the exit is seen or the run returns.
+fn commandEnded(shared: *const Shared) bool {
+    return shared.exit_seen.load(.seq_cst);
 }
 
 /// A stop before the body begins closes the send gate, so the request never goes out. A body
@@ -472,7 +473,6 @@ fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared
     }
     if (line_stream.status != 200) return .{ .unknown = idText(ctx.alloc, shared) };
     _ = readLines(ctx.alloc, line_stream, shared, sinks, seen, .{});
-    shared.exec_ended.store(true, .seq_cst);
     if (seen.code) |code| return exitOutcome(ctx.alloc, shared, code);
     if (shared.knownId() == null) return .{ .unknown = null };
     if (ctx.cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
@@ -1179,13 +1179,99 @@ const RunJob = struct {
     limits: Limits,
     grace_ms: i64 = 30_000,
     outcome: ?Outcome = null,
+    /// Set once the run has returned.
+    ended: std.Io.Event = .unset,
 
     fn go(job: *RunJob) void {
         var request = testRequest(&.{});
         request.grace_ms = job.grace_ms;
         job.outcome = run(job.ctx, "sess_1", request, job.sinks, job.limits);
+        job.ended.set(io_mod.getIo());
+    }
+
+    /// True when the run returns within `ms`, so a test can fail a run that hangs instead of hanging.
+    fn endsWithin(job: *RunJob, ms: i64) bool {
+        const deadline = io_mod.milliTimestamp() + ms;
+        while (!job.ended.isSet()) {
+            const left = deadline - io_mod.milliTimestamp();
+            if (left <= 0) return false;
+            // A timeout here can also be a spurious wake, so the loop checks the event and the clock again.
+            job.ended.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+        }
+        return true;
     }
 };
+
+const Stall = enum { logs, wait };
+
+/// The exec stream ends after the id, so the run reattaches. The stop comes while the run waits on a reply
+/// that never comes: the next line of the logs, or the head of the wait answer. The stop must send kill 15,
+/// then kill 9, cut the read, and end the run within the grace (V8, V10, R2.4).
+fn expectStopEndsStalledReattach(stall: Stall) !void {
+    const started = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":null}}\n";
+    const kill_line = "POST /v2/sandboxes/sessions/sess_1/cmd/cmd_7/kill?teamId=team_1 HTTP/1.1";
+    const grace_ms: i64 = 1_000;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const stalled_logs = [_]test_server.Reply{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_hold, .body = "", .cancel = &cancel },
+        .{ .body = "{}" },
+        .{ .body = "{}" },
+    };
+    const stalled_wait = [_]test_server.Reply{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_close, .body = "" },
+        .{ .mode = .cancel_then_hold, .cancel = &cancel },
+        .{ .body = "{}" },
+        .{ .body = "{}" },
+    };
+    const replies: []const test_server.Reply = switch (stall) {
+        .logs => &stalled_logs,
+        .wait => &stalled_wait,
+    };
+    var server: test_server.Server = .{ .replies = replies, .keep_body = true };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+
+    var job: RunJob = .{ .ctx = &ctx, .sinks = sinks, .limits = test_limits, .grace_ms = grace_ms };
+    // The run is a task this helper owns and awaits (R3.9).
+    var running = try testing.io.concurrent(RunJob.go, .{&job});
+    const in_time = job.endsWithin(grace_ms);
+    // Closing the server drops the held reply, so a run that missed the grace still ends.
+    server.close();
+    running.await(testing.io);
+
+    try testing.expectEqual(true, in_time);
+    try testing.expectEqualDeep(@as(?Outcome, .{ .stopped = false }), job.outcome);
+    try testing.expectEqual(replies.len, server.servedCount());
+    try testing.expect(std.mem.find(u8, server.head(replies.len - 2), kill_line) != null);
+    try testing.expect(std.mem.find(u8, server.head(replies.len - 1), kill_line) != null);
+    try testing.expect(std.mem.find(u8, server.kept[0..server.kept_len], "\"signal\":9") != null);
+}
+
+test "a stop while the reattach reads stalled logs sends kill 15, then 9, cuts the read, and ends within the grace (V8, V10, R2.4)" {
+    try expectStopEndsStalledReattach(.logs);
+}
+
+test "a stop while the reattach waits on a stalled exit code sends kill 15, then 9, cuts the wait, and ends within the grace (V8, V10, R2.4)" {
+    try expectStopEndsStalledReattach(.wait);
+}
 
 /// A grace of 200 ms leaves a stop budget of zero (V10), so a stop in these tests takes no time.
 const instant_stop_grace_ms: i64 = 200;

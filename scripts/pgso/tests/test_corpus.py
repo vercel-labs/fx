@@ -15,6 +15,8 @@ import unittest
 from unittest import mock
 
 from scripts.pgso.corpus import (
+    CONTROL_FAILED,
+    CONTROL_PASSED,
     Corpus,
     CorpusRunError,
     Scenario,
@@ -24,7 +26,7 @@ from scripts.pgso.corpus import (
 )
 from scripts.pgso import corpus as corpus_module
 from scripts.pgso.model import PgsoError
-from scripts.pgso.runner import CommandResult
+from scripts.pgso.runner import CommandFailed, CommandResult, PipelineCancelled
 from scripts.tests import process_state
 
 
@@ -122,14 +124,17 @@ VERIFICATION_E2E_TESTS = (
     "google-sign-in.test.ts",
     "agent-profile-escalation.test.ts",
     "tui-slow-terminal.test.ts",
+    "gateway-endpoint.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
     "ci-shards.test.ts",
     "context-limits-live.test.ts",
+    "file-wait-helpers.test.ts",
     "notifications.test.ts",
     "preloaded-libraries.test.ts",
     "tmux-helpers.test.ts",
+    "trace-report.test.ts",
     "tui-agent.test.ts",
     "tui-command-permissions.test.ts",
     "tui-direct-write-audit.test.ts",
@@ -1671,6 +1676,252 @@ class PgsoCorpusTests(unittest.TestCase):
                 / ".tmux.conf"
             ).read_text(),
         )
+
+    # When a behavior scenario fails on the candidate, it runs once more on
+    # the ReleaseSafe control, to tell a PGSO fault from a plain failure.
+
+    def control_run(self, scenarios, fails_on, *, control_mode=0o755):
+        """run_behavior_corpus with a candidate and a control binary, where
+        `fails_on(binary, scenario)` says which runs fail: True, or an error
+        to raise. Each run is told
+        apart by the bytes of the binary installed at zig-out/bin/fx when it
+        runs. Returns the outcome and the runs, as (binary, scenario,
+        timeout) tuples."""
+        candidate = self.root / "candidate-fx"
+        candidate.write_bytes(b"candidate")
+        control = self.root / "control-fx"
+        control.write_bytes(b"control")
+        control.chmod(control_mode)
+        runs: list[tuple[str, str, float]] = []
+        self.log_paths: list[pathlib.Path] = []
+
+        def command_runner(argv, **kwargs):
+            binary = (self.root / "zig-out" / "bin" / "fx").read_bytes().decode()
+            scenario = pathlib.Path(kwargs["log_path"]).stem.split("-attempt-")[0]
+            runs.append((binary, scenario, kwargs["timeout_s"]))
+            self.log_paths.append(pathlib.Path(kwargs["log_path"]))
+            failure = fails_on(binary, scenario)
+            if isinstance(failure, BaseException):
+                raise failure
+            if failure:
+                # A scenario that ran and failed, as run_checked reports it.
+                raise CommandFailed(f"{scenario} failed on {binary}")
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="ok\n", stderr="", elapsed_seconds=0.25)
+
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", lambda _environment, tmux_dir: tmux_dir.rmdir()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                outcome = run_behavior_corpus(
+                    self.make_corpus(*scenarios),
+                    candidate,
+                    self.root / "behavior",
+                    command_runner=command_runner,
+                    control_binary=control,
+                )
+            except BaseException as error:
+                outcome = error
+        return outcome, runs
+
+    def test_a_failure_on_the_control_too_is_not_a_pgso_fault(self) -> None:
+        outcome, runs = self.control_run(
+            (self.make_scenario("first"), self.make_scenario("broken"), self.make_scenario("later")),
+            lambda _binary, scenario: scenario == "broken",
+        )
+
+        self.assertIsInstance(outcome, CorpusRunError)
+        # The shard fails exactly as it did without the control run.
+        self.assertEqual("behavior corpus scenario failed: broken: broken failed on candidate", str(outcome))
+        self.assertEqual((1, 0, 1), (outcome.result.passed, outcome.result.skipped, outcome.result.failed))
+        self.assertEqual(
+            [("candidate", "first", 5), ("candidate", "broken", 5), ("control", "broken", 5)],
+            runs,
+        )
+        check = outcome.control_check
+        self.assertEqual(("broken", "failed", CONTROL_FAILED), (check.scenario, check.status, check.verdict))
+        self.assertIn("broken failed on control", check.error)
+        self.assertIn(f"broken on the ReleaseSafe control: {CONTROL_FAILED}", outcome.__notes__)
+        # The control run's log and trace go to their own folder, which the
+        # behavior job uploads.
+        self.assertEqual(self.root / "behavior" / "control-check" / "logs" / "broken.json", self.log_paths[-1])
+        self.assertEqual(self.root / "behavior" / "logs" / "broken.json", self.log_paths[-2])
+        # The canonical path holds what it held before either run.
+        self.assertFalse((self.root / "zig-out" / "bin" / "fx").exists())
+
+    def test_a_pass_on_the_control_is_a_possible_pgso_fault_and_still_fails(self) -> None:
+        outcome, runs = self.control_run(
+            (self.make_scenario("miscompiled"),),
+            lambda binary, _scenario: binary == "candidate",
+        )
+
+        self.assertIsInstance(outcome, CorpusRunError)
+        self.assertEqual((0, 0, 1), (outcome.result.passed, outcome.result.skipped, outcome.result.failed))
+        self.assertEqual("failed", outcome.result.results[0].status)
+        self.assertEqual([("candidate", "miscompiled", 5), ("control", "miscompiled", 5)], runs)
+        check = outcome.control_check
+        self.assertEqual(("passed", CONTROL_PASSED, None), (check.status, check.verdict, check.error))
+
+    def test_a_tmux_scenario_keeps_its_retry_and_runs_once_on_the_control(self) -> None:
+        scenario = dataclasses_replace_test_file(self.make_scenario("flaky-ui", requires_tmux=True), "flaky-ui.test.ts")
+        outcome, runs = self.control_run((scenario,), lambda _binary, _scenario: True)
+
+        self.assertIsInstance(outcome, CorpusRunError)
+        self.assertEqual(["candidate", "candidate", "control"], [binary for binary, _name, _limit in runs])
+        self.assertEqual("failed", outcome.control_check.status)
+
+    def test_a_control_that_cannot_run_keeps_the_candidate_failure(self) -> None:
+        candidate = self.root / "candidate-fx"
+        candidate.write_bytes(b"candidate")
+
+        def command_runner(argv, **_kwargs):
+            raise PgsoError("broken on candidate")
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(CorpusRunError) as caught:
+            run_behavior_corpus(
+                self.make_corpus(self.make_scenario("broken")),
+                candidate,
+                self.root / "behavior",
+                command_runner=command_runner,
+                control_binary=self.root / "missing-control-fx",
+            )
+
+        self.assertEqual("behavior corpus scenario failed: broken: broken on candidate", str(caught.exception))
+        self.assertEqual("not_run", caught.exception.control_check.status)
+        self.assertIn("control check could not run", caught.exception.control_check.verdict)
+
+    def test_without_a_control_binary_nothing_runs_again(self) -> None:
+        candidate = self.root / "candidate-fx"
+        candidate.write_bytes(b"candidate")
+        runs: list[str] = []
+
+        def command_runner(argv, **_kwargs):
+            runs.append(argv[1])
+            raise PgsoError("broken")
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(CorpusRunError) as caught:
+            run_behavior_corpus(self.make_corpus(self.make_scenario("broken")), candidate, self.root / "behavior", command_runner=command_runner)
+
+        self.assertEqual(["broken"], runs)
+        self.assertIsNone(caught.exception.control_check)
+
+    def test_a_cancel_of_the_candidate_run_starts_no_control_run(self) -> None:
+        outcome, runs = self.control_run(
+            (self.make_scenario("stopped"),),
+            lambda binary, _scenario: PipelineCancelled("pipeline cancelled by SIGTERM") if binary == "candidate" else False,
+        )
+
+        self.assertIsInstance(outcome, CorpusRunError)
+        self.assertIn("pipeline cancelled by SIGTERM", str(outcome))
+        self.assertEqual([("candidate", "stopped", 5)], runs)
+        self.assertIsNone(outcome.control_check)
+
+    def test_a_cancel_of_the_control_run_is_cancelled_not_a_failure(self) -> None:
+        outcome, runs = self.control_run(
+            (self.make_scenario("broken"),),
+            lambda binary, _scenario: True if binary == "candidate" else PipelineCancelled("pipeline cancelled by SIGTERM"),
+        )
+
+        self.assertEqual("behavior corpus scenario failed: broken: broken failed on candidate", str(outcome))
+        self.assertEqual(["candidate", "control"], [binary for binary, _name, _limit in runs])
+        self.assertEqual(("cancelled", "control check cancelled"), (outcome.control_check.status, outcome.control_check.verdict))
+
+    def test_a_control_binary_that_cannot_run_is_not_run_not_a_failure(self) -> None:
+        outcome, runs = self.control_run(
+            (self.make_scenario("broken"),), lambda _binary, _scenario: True, control_mode=0o644
+        )
+
+        self.assertEqual("behavior corpus scenario failed: broken: broken failed on candidate", str(outcome))
+        self.assertEqual([("candidate", "broken", 5)], runs)
+        self.assertEqual("not_run", outcome.control_check.status)
+        self.assertIn("is not an executable file", outcome.control_check.verdict)
+
+    def test_a_control_that_fails_to_start_is_not_run_not_a_failure(self) -> None:
+        def fails_on(binary, scenario):
+            if binary == "candidate":
+                return True
+            refused = PgsoError("could not start command: [Errno 13] Permission denied")
+            refused.__cause__ = PermissionError(13, "Permission denied")
+            return refused
+
+        outcome, _runs = self.control_run((self.make_scenario("broken"),), fails_on)
+
+        self.assertEqual("behavior corpus scenario failed: broken: broken failed on candidate", str(outcome))
+        self.assertEqual("not_run", outcome.control_check.status)
+        self.assertIn("Permission denied", outcome.control_check.verdict)
+
+    def test_an_unexpected_error_in_the_control_setup_keeps_the_candidate_error(self) -> None:
+        real = corpus_module._run_behavior_scenarios
+        calls = 0
+
+        def setup_breaks_on_the_control(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError("control setup broke")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(corpus_module, "_run_behavior_scenarios", setup_breaks_on_the_control):
+            outcome, runs = self.control_run((self.make_scenario("broken"),), lambda _binary, _scenario: True)
+
+        self.assertIsInstance(outcome, CorpusRunError)
+        self.assertEqual("behavior corpus scenario failed: broken: broken failed on candidate", str(outcome))
+        self.assertEqual([("candidate", "broken", 5)], runs)
+        self.assertEqual("not_run", outcome.control_check.status)
+        self.assertIn("control setup broke", outcome.control_check.verdict)
+        self.assertIn("broken on the ReleaseSafe control: control check could not run: control setup broke", outcome.__notes__)
+
+    def test_a_runner_fault_on_the_control_is_not_run_not_a_failure(self) -> None:
+        outcome, runs = self.control_run(
+            (self.make_scenario("broken"),),
+            lambda binary, _scenario: True if binary == "candidate" else ValueError("runner broke"),
+        )
+
+        self.assertEqual("behavior corpus scenario failed: broken: broken failed on candidate", str(outcome))
+        self.assertEqual(["candidate", "control"], [binary for binary, _name, _limit in runs])
+        self.assertEqual("not_run", outcome.control_check.status)
+        self.assertIn("runner broke", outcome.control_check.verdict)
+
+    def test_a_real_control_failure_whose_log_write_failed_is_a_failure(self) -> None:
+        # Real binaries and the real run_checked: both exit 1, and the
+        # control's log path is a folder, so its log write really fails.
+        candidate = self.root / "candidate-fx"
+        candidate.write_text("#!/bin/sh\nexit 1\n")
+        candidate.chmod(0o755)
+        control = self.root / "control-fx"
+        control.write_text("#!/bin/sh\nexit 1\n")
+        control.chmod(0o755)
+        output = self.root / "behavior"
+        (output / "control-check" / "logs" / "broken.json").mkdir(parents=True)
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(CorpusRunError) as caught:
+            run_behavior_corpus(
+                self.make_corpus(self.make_scenario("broken")), candidate, output, control_binary=control
+            )
+
+        self.assertIn("behavior corpus scenario failed: broken: command failed with exit code 1", str(caught.exception))
+        check = caught.exception.control_check
+        self.assertEqual(("failed", CONTROL_FAILED), (check.status, check.verdict))
+        self.assertIn("its log could not be written", check.error)
+
+    def test_a_cancel_while_checking_the_control_binary_is_cancelled(self) -> None:
+        real = corpus_module.checked_is_file
+
+        def cancelled_on_the_control(path):
+            if pathlib.Path(path).name == "control-fx":
+                raise PipelineCancelled("pipeline cancelled by SIGINT")
+            return real(path)
+
+        with mock.patch.object(corpus_module, "checked_is_file", cancelled_on_the_control):
+            outcome, runs = self.control_run((self.make_scenario("broken"),), lambda _binary, _scenario: True)
+
+        self.assertEqual("behavior corpus scenario failed: broken: broken failed on candidate", str(outcome))
+        self.assertEqual([("candidate", "broken", 5)], runs)
+        self.assertEqual(("cancelled", "control check cancelled"), (outcome.control_check.status, outcome.control_check.verdict))
+
+    def test_a_passing_corpus_never_runs_the_control(self) -> None:
+        outcome, runs = self.control_run((self.make_scenario("fine"),), lambda _binary, _scenario: False)
+
+        self.assertEqual(1, outcome.passed)
+        self.assertEqual([("candidate", "fine", 5)], runs)
 
 
 def dataclasses_replace_env(

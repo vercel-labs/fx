@@ -557,8 +557,8 @@ fn requestRefreshToken(
         return error.ChatGptOAuthRequestFailed;
     }
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "Codex refresh request rejected", .{});
-        if (chatGptRefreshRequiresSignIn(response.body)) {
+        debug_trace.logf("auth", "Codex refresh request rejected status={d}", .{response.status});
+        if (response.refusedByIssuer() and chatGptRefreshRequiresSignIn(response.body)) {
             return error.CredentialRefreshRejected;
         }
         return error.ChatGptOAuthRequestFailed;

@@ -26,7 +26,7 @@ import { waitForCondition } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
-import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, waitForNewTraceReport } from "./trace-report";
 import {
   canonicalSubagentIdForStore,
   confirmationReplay,
@@ -1799,6 +1799,92 @@ describe("effect-aware command permissions", () => {
     TIMEOUT,
   );
 
+  // A TUI-hosted subagent reads another repository's rule file only as its
+  // own read_file would: under its own mode, tools, and rules, never under the
+  // full-access root that started it (vercel-labs/fx/73, vercel-labs/fx/74).
+  async function hostedChildOutsideRules(child: { tools: string[]; denyRead: boolean }) {
+    const root = createIsolatedRoot();
+    const front = join(root.home, "code", "front");
+    mkdirSync(join(front, ".git"), { recursive: true });
+    writeFileSync(join(front, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const rule = "HOSTED_CHILD_FRONT_RULE";
+    writeFileSync(join(front, "AGENTS.md"), `${rule}\n`);
+    writeFileSync(join(front, "app.ts"), "export const app = 1;\n");
+    const settingsPath = join(root.home, ".fx", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    if (child.denyRead) settings.permission = { read: { [join(front, "AGENTS.md")]: "deny" } };
+    writeFileSync(settingsPath, JSON.stringify(settings));
+    const profileDir = join(root.home, ".fx", "agents", "narrow");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
+      description: "A narrow child",
+      tools: child.tools,
+      permission_mode: "ask",
+    }));
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const rootPrompt = "Start the narrow child for the front checkout.";
+    const childBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes(rootPrompt)) {
+        childBodies.push(body);
+        if (body.includes('"toolCallId":"child_glob"')) return finalText("narrow child done");
+        return gatewayToolCall("glob_files", { pattern: "*.ts", path: front }, "child_glob");
+      }
+      if (currentUserText(body).startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        return finalText("hosted child fixture complete");
+      }
+      return gatewayToolCall("subagent", {
+        request: { action: "message", agent: "narrow-child", profile: "narrow", message: "Look at the front checkout." },
+      }, "start_child");
+    });
+
+    activeSession = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: root.workspace,
+      env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "yolo" }),
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    await activeSession.waitForComposer(TIMEOUT);
+    await activeSession.sendText(rootPrompt);
+    await activeSession.waitForReplyAndTurnEnd("hosted child fixture complete", TIMEOUT);
+    await activeSession.kill();
+    activeSession = null;
+    gateway.stop();
+    const globResult = childBodies.find((body) => body.includes('"toolCallId":"child_glob"'));
+    expect(globResult).toBeDefined();
+    return { ruleReachedChild: childBodies.some((body) => body.includes(rule)) };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted ask-mode subagent under a full-access root never gets another repository's rule file its read rules deny",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files", "read_file"], denyRead: true });
+      expect(run.ruleReachedChild).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted subagent without read_file never gets another repository's rule file",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files"], denyRead: false });
+      expect(run.ruleReachedChild).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted subagent that may read gets another repository's rule file",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files", "read_file"], denyRead: false });
+      expect(run.ruleReachedChild).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "TUI trace distinguishes failed edits from failed commands",
     async () => {
@@ -3434,32 +3520,23 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Say ready.");
       await activeSession.waitForReplyAndTurnEnd("TRACE_FAULT_READY", TIMEOUT);
 
-      await activeSession.sendText("/trace");
-      await activeSession.waitForText("Could not create trace.", TIMEOUT);
+      await runFailingTrace(activeSession, TIMEOUT);
+      expect(await activeSession.captureFullScrollback()).toContain("Could not create trace.");
       expect(existsSync(tmpDir)).toBe(false);
 
       // With the folder there, the same session writes a whole trace, and the
       // damaged report reads as unreadable.
       mkdirSync(tmpDir);
-      await activeSession.sendText("/trace");
-      const report = await waitForNewTraceReport(tmpDir);
-      // The job copies the whole file to the clipboard after it names it (osascript on macOS), and fx refuses a
-      // /trace while the last one runs, so the next /trace waits for this job's notice.
-      await activeSession.waitForText(/Trace saved at|Trace copied to clipboard/, TIMEOUT);
+      const report = await runTrace(activeSession, tmpDir, TIMEOUT);
       expect(report.one("last_shutdown").status).toBe("unreadable");
       expect(report.all("transcript_entry").some((entry) => String(entry.text).includes("TRACE_FAULT_READY"))).toBe(true);
-      // The file is in place before the job ends: on macOS the job copies it to the
-      // clipboard after it, and fx refuses a /trace until the job's notice shows.
-      await activeSession.waitForText("Trace saved at", TIMEOUT);
 
       // A report time past year 9999 is left out instead of stopping fx.
       writeFileSync(
         join(root.home, ".fx", "diagnostics", "last-shutdown.json"),
         '{"total_ms":42,"recorded_at_ms":9000000000000000000}',
       );
-      const before = new Set(traceReportNames(tmpDir));
-      await activeSession.sendText("/trace");
-      const farReport = await waitForNewTraceReport(tmpDir, before);
+      const farReport = await runTrace(activeSession, tmpDir, TIMEOUT);
       const farShutdown = farReport.one("last_shutdown");
       expect(farShutdown).toMatchObject({ status: "recorded", total_ms: 42 });
       expect(farShutdown.recorded_at).toBeUndefined();
@@ -4706,7 +4783,7 @@ describe("effect-aware command permissions", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("ask turn default auto complete");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(existsSync(marker)).toBe(true);
       expect(gateway.requests).toHaveLength(2);
     },
@@ -5508,7 +5585,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(0);
       expect(result.stderr).not.toContain("Auto agent approved this request");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(existsSync(marker)).toBe(true);
       expect(readFileSync(marker, "utf8")).toBe("classifier\n");
       const json = JSON.parse(result.stdout.trim()) as any;
@@ -5838,7 +5915,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const stderr = Buffer.concat(stderrChunks).toString();
         expect(stderr).toContain("Running printf cancelled >");
         expect(stderr).not.toContain("Auto agent couldn’t approve because");
-        expect(stderr).not.toContain("permission required");
+        expect(stderr).not.toContain("fx ask can't ask you");
         expect(existsSync(marker)).toBe(false);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.classifierRequests).toHaveLength(1);
@@ -5892,7 +5969,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(readFileSync(marker, "utf8")).toContain(`-p ${prompt}`);
       const json = JSON.parse(result.stdout.trim()) as any;
       expect(json.output).toContain("delegated classifier complete");
@@ -5982,7 +6059,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(cliResult.code).toBe(0);
-      expect(cliResult.stderr).not.toContain("permission required");
+      expect(cliResult.stderr).not.toContain("fx ask can't ask you");
       expect(cliResult.stderr).not.toContain("integer does not fit in destination type");
       const cliJson = JSON.parse(cliResult.stdout.trim()) as any;
       expect(cliJson.output).toContain("large CLI complete");
@@ -6135,8 +6212,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         );
 
         expect(result.code).toBe(1);
-        expect(result.stderr).toContain("permission required");
-        expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+        expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+        expect(result.stderr).not.toContain("reason=");
         expect(gateway.requests).toHaveLength(1);
         expect(existsSync(root.profileMarker)).toBe(false);
         expectNoHostileExecutables(root);
@@ -6166,8 +6243,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(1);
       expect(existsSync(marker)).toBe(false);
-      expect(result.stderr).toContain("permission required");
-      expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+      expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+      expect(result.stderr).not.toContain("reason=");
       expect(existsSync(root.profileMarker)).toBe(false);
       expectNoHostileExecutables(root);
     },
@@ -6195,8 +6272,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(result.code).toBe(1);
-      expect(result.stderr).toContain("permission required");
-      expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+      expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+      expect(result.stderr).not.toContain("reason=");
       expect(existsSync(root.profileMarker)).toBe(false);
       expectNoHostileExecutables(root);
       expectNoCommandArtifacts(root);

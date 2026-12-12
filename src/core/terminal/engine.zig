@@ -2563,7 +2563,9 @@ pub const Grid = struct {
         }
         try out.print("\x1b[{d};{d}H", .{ row, col });
         try emitSgrTransition(out, cell.style);
-        try emitHyperlinkTransition(out, self, 0, cell.style.hyperlink_id);
+        // From the link the terminal holds, which an SGR reset keeps, so a
+        // close goes out only when a link is open (FXC-3787).
+        try emitHyperlinkTransition(out, self, self.current_style.hyperlink_id, cell.style.hyperlink_id);
         try emitCodepoint(out, cell.codepoint);
         if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| try out.writeAll(suffix);
         if (cell.style.hyperlink_id != 0) try emitHyperlinkTransition(out, self, cell.style.hyperlink_id, 0);
@@ -2607,6 +2609,39 @@ pub const Grid = struct {
             try physical.feed("X");
             try std.testing.expectEqual(@as(u21, 'X'), physical.cellAt(2, 1).?.codepoint);
             try std.testing.expect(physical.cellAt(2, 1).?.style.eql(.{}));
+        }
+    }
+
+    test "append pending wrap restore closes a link only when one is open" {
+        // FXC-3787: the restore wrote a link close before an unlinked margin
+        // cell with no link open, once for each append after a full row.
+        const alloc = std.testing.allocator;
+        const open = "\x1b]8;;https://example.com\x1b\\";
+        const close = "\x1b]8;;\x1b\\";
+        const cases = [_]struct { seed: []const u8, closes: bool }{
+            .{ .seed = "12345678", .closes = false },
+            // The terminal still holds a link that the margin cell is not in,
+            // so it closes before the cell.
+            .{ .seed = "12345678" ++ open, .closes = true },
+            // The margin cell is in the link, which opens and closes around it.
+            .{ .seed = "1234567" ++ open ++ "8", .closes = true },
+        };
+        for (cases) |case| {
+            errdefer std.debug.print("seed {any}\n", .{case.seed});
+            var source = try Grid.init(alloc, 8, 2);
+            defer source.deinit();
+            try source.feed(case.seed);
+            // The terminal holds what the seed left, its link too.
+            var physical = try Grid.init(alloc, 8, 2);
+            defer physical.deinit();
+            try physical.feed(case.seed);
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try source.writePendingWrapRestore(1, &out.writer);
+            try std.testing.expectEqual(case.closes, std.mem.find(u8, out.written(), close) != null);
+            try physical.feed(out.written());
+            try std.testing.expect(cellsEqual(source, source.cellAt(1, 8).?, physical, physical.cellAt(1, 8).?));
+            try std.testing.expectEqual(@as(u32, 0), physical.current_style.hyperlink_id);
         }
     }
 
@@ -2731,14 +2766,32 @@ pub const Grid = struct {
         bottom_row: u16,
         out: *std.Io.Writer,
     ) !void {
+        return diffBandHoldingLink(prev, next, top_row, bottom_row, prev.current_style.hyperlink_id, out);
+    }
+
+    /// `diffBand` for a terminal that holds `held_link`, 0 for none, where
+    /// `prev` may not know it: a band written earlier in the same frame
+    /// closed the link `prev` holds. A close goes out only while the terminal
+    /// holds a link, and the band leaves none open (FXC-3804).
+    pub fn diffBandHoldingLink(
+        prev: Grid,
+        next: Grid,
+        top_row: u16,
+        bottom_row: u16,
+        held_link: u32,
+        out: *std.Io.Writer,
+    ) !void {
         std.debug.assert(prev.rows == next.rows);
         std.debug.assert(prev.cols == next.cols);
         if (bottom_row < top_row) return;
         const top = @max(top_row, 1);
         const bot = @min(bottom_row, next.rows);
 
+        // Only the link follows what the terminal holds. The pen stays the
+        // model's, link included, so a later band's first cell with another
+        // link, or none, still writes its style after an earlier band reset.
         var cur_style = prev.current_style;
-        var cur_hyperlink = prev.current_style.hyperlink_id;
+        var cur_hyperlink = held_link;
         var r: u16 = top;
         while (r <= bot) : (r += 1) {
             const prev_base = prev.rowBase(r);
@@ -3694,11 +3747,13 @@ fn applyHyperlinkRemap(style: *Style, remap: []const u32) void {
     if (style.hyperlink_id != 0) style.hyperlink_id = remap[style.hyperlink_id];
 }
 
-/// Transitions between OSC 8 hyperlinks without closing a valid active link first.
+/// Transitions between OSC 8 hyperlinks without closing a valid active link
+/// first. `prev_id` is the link the terminal holds, 0 for none: a close goes
+/// out only when it holds one (FXC-3787).
 fn emitHyperlinkTransition(out: *std.Io.Writer, grid: Grid, prev_id: u32, next_id: u32) !void {
     // OSC 8 permits opening a new link without explicitly closing the active one.
     if (next_id == 0) {
-        try out.writeAll("\x1b]8;;\x1b\\");
+        if (prev_id != 0) try out.writeAll("\x1b]8;;\x1b\\");
         return;
     }
     const url = grid.hyperlinkUrl(next_id) orelse {
@@ -4861,7 +4916,7 @@ test "SGR tracks indexed bg and applies it to written cells" {
     const c3 = g.cellAt(1, 3).?;
     try testing.expect(c1.style.bg.eql(.{ .indexed = 236 }));
     try testing.expect(c2.style.bg.eql(.{ .indexed = 236 }));
-    try testing.expect(c3.style.bg.eql(.default));
+    try testing.expect(c3.style.eql(.{}));
 }
 
 test "EL with active bg fills cleared cells with that bg" {
@@ -5907,7 +5962,7 @@ test "a grid that drops what passes its limits draws on past a long link, string
         try grid.rowTextTrimmed(1, &text);
         try testing.expect(std.mem.startsWith(u8, text.items, "abcde\u{0301}"));
         try testing.expect(std.mem.endsWith(u8, text.items, "f"));
-        for (1..7) |col| try testing.expectEqual(@as(u32, 0), grid.cellAt(1, @intCast(col)).?.style.hyperlink_id);
+        for (1..7) |col| try testing.expect(grid.cellAt(1, @intCast(col)).?.style.eql(.{}));
         const marks = grid.combiningSuffix(grid.cellAt(1, 5).?.combining_suffix_id).?;
         try testing.expect(marks.len > 0 and marks.len <= contracts.max_cell_text_bytes);
 
@@ -5967,9 +6022,11 @@ test "a string a grid drops ends where a terminal ends it, in any reads, and the
         if (case.linked.len > 0) {
             try testing.expectEqualStrings(case.linked, grid.hyperlinkUrl(first).?);
             // Its close ends it before the last character.
-            try testing.expectEqual(@as(u32, 0), grid.cellAt(1, @intCast(case.text.len)).?.style.hyperlink_id);
+            const last = grid.cellAt(1, @intCast(case.text.len)).?;
+            try testing.expect(last.codepoint == case.text[case.text.len - 1] and last.style.eql(.{}));
         } else {
-            try testing.expectEqual(@as(u32, 0), first);
+            const plain = grid.cellAt(1, 1).?;
+            try testing.expect(plain.codepoint == case.text[0] and plain.style.eql(.{}));
         }
     };
 }
@@ -6002,11 +6059,11 @@ test "a link opener too long to keep ends the link open before it, in any reads"
         while (offset < case.bytes.len) : (offset += read) try grid.feed(case.bytes[offset..@min(case.bytes.len, offset + read)]);
         try testing.expect(grid.atControlSequenceBoundary());
         for (case.linked, 1..) |want, col| {
-            const id = grid.cellAt(1, @intCast(col)).?.style.hyperlink_id;
+            const cell = grid.cellAt(1, @intCast(col)).?;
             if (want) |url| {
-                try testing.expectEqualStrings(url, grid.hyperlinkUrl(id).?);
+                try testing.expectEqualStrings(url, grid.hyperlinkUrl(cell.style.hyperlink_id).?);
             } else {
-                try testing.expectEqual(@as(u32, 0), id);
+                try testing.expect(cell.codepoint == "abcde"[col - 1] and cell.style.eql(.{}));
             }
         }
     };
@@ -6052,7 +6109,7 @@ test "a link the pool cannot hold fails a strict grid, and draws unlinked in a g
             try testing.expect(std.mem.startsWith(u8, dropping.hyperlinkUrl(cell.style.hyperlink_id).?, head));
         } else {
             // The rest draw unlinked, never with the link before them.
-            try testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+            try testing.expect(cell.style.eql(.{}));
         }
     }
 }
@@ -6072,7 +6129,10 @@ test "a checkpoint refuses a grid inside a string it drops, and takes it once th
     var restored = try Grid.restoreCheckpoint(alloc, payload);
     defer restored.deinit();
     try restored.feed("c");
-    for (1..4) |col| try testing.expectEqual(@as(u32, 0), restored.cellAt(1, @intCast(col)).?.style.hyperlink_id);
+    for (1..4) |col| {
+        const cell = restored.cellAt(1, @intCast(col)).?;
+        try testing.expect(cell.codepoint == "abc"[col - 1] and cell.style.eql(.{}));
+    }
 }
 
 test "a clone reads past the limits as its grid does" {

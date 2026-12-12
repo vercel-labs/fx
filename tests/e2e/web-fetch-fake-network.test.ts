@@ -7,11 +7,11 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";
@@ -857,30 +857,12 @@ function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
   if (!existsSync(boundary.release)) writeFileSync(boundary.release, "release\n");
 }
 
+// Polls for the file rather than watch its folder: Bun can report a file's
+// creation and no event for a write right after it.
 async function waitForMarkerFile(path: string, timeoutMs = 5_000): Promise<void> {
-  if (existsSync(path)) return;
-  const dir = dirname(path);
-  const base = basename(path);
-  await new Promise<void>((resolve, reject) => {
-    const signal = AbortSignal.timeout(timeoutMs);
-    const onAbort = () => {
-      watcher.close();
-      reject(new Error(`Timed out waiting for ${path}`));
-    };
-    const watcher = watch(dir, (_event, filename) => {
-      if ((filename === null || filename === base) && existsSync(path)) {
-        signal.removeEventListener("abort", onAbort);
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (existsSync(path)) {
-      signal.removeEventListener("abort", onAbort);
-      watcher.close();
-      resolve();
-    }
-  });
+  if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
+    throw new Error(`Timed out after ${timeoutMs} ms waiting for ${path}`);
+  }
 }
 
 describe("the ACP test client's reader", () => {

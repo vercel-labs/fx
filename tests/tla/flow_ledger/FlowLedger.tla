@@ -74,6 +74,16 @@
 \*                                sent again from the start in place of its
 \*                                tail, and cut again, without end (busy
 \*                                loop).
+\*   "mutant_replay_keeps_receipt" a replay retried after a try the terminal
+\*                                took no byte of keeps the ledger of the
+\*                                receipt that try left, as if no row were in
+\*                                scrollback (FXC-3767).
+\*   "mutant_replay_extra_line"   a replay whose screen is full moves down one
+\*                                row more after the flow's last row than the
+\*                                rows under it, so one more row scrolls into
+\*                                scrollback than fx counts, while the screen
+\*                                still shows the view (FXC-3766: the cursor
+\*                                stays on the transcript area's last row).
 \*   "mutant_frame_while_owed"    the frames do not wait while the tail of a
 \*                                cut replay is owed: one is planned, and its
 \*                                rows queue behind that tail.
@@ -122,10 +132,10 @@
 \*                                while the screen still shows its old
 \*                                version, the frame after a cut trusts the
 \*                                rows on screen by their identity alone, as
-\*                                if the rewrite were on screen
-\*                                (`flow_materialized` and `ScreenTop` in
-\*                                `src/ui/transcript/runtime.zig`): it does
-\*                                not send them again, so the old version
+\*                                if the rewrite were on screen (fx checks
+\*                                the rows against the shadow instead:
+\*                                `src/ui/transcript/screen_proof.zig`): it
+\*                                does not send them again, so the old version
 \*                                scrolls into scrollback.
 \*   "mutant_defer_forever"       after the transcript area gets shorter while
 \*                                fx recovers (AreaShrink), the recovery waits
@@ -226,7 +236,8 @@ VARIABLES
                 \* "cut_top", a row such a cut left half painted; or "unknown",
                 \* a screen the shadow could not follow. The mutants alone use
                 \* "lost_as_progress" and "stale_as_progress".
-                \* Every paint sets it (`ScreenTop` in
+                \* Every paint sets it; fx reads it from the shadow
+                \* (`TranscriptRuntime.screenProofRun` in
                 \* `src/ui/transcript/runtime.zig`).
     grown,      \* the area grew back after a deferred paint
     launch,     \* "asking" until fx reads the cursor answer, then "known" or "guessed"
@@ -619,7 +630,7 @@ BusyFrame ==
 \* still move it to the view by scrolling; a deferred frame paints the view
 \* without those rows, so from then they are owed behind the live view, and
 \* the frames after it write them from the ledger as slices, as WholeFrame
-\* and BusyFrame do (`ScreenTop` in
+\* and BusyFrame do (`TranscriptRuntime.screenProofRun` in
 \* `src/ui/transcript/runtime.zig`). Rows keep their identity, so the
 \* model's view, which ends at the flow's last row, does not change. Only
 \* the busy-terminal configs (Take > 0) and mutant_defer_forever take this
@@ -638,7 +649,7 @@ AreaShrink ==
 \* The first frame after the area got shorter defers its projection: it
 \* paints the view, which moved past rows no progress counts, and writes
 \* nothing. Those rows are then on no screen, so the frames after it write
-\* them from the ledger, as slices (`ScreenTop` in
+\* them from the ledger, as slices (`TranscriptRuntime.screenProofRun` in
 \* `src/ui/transcript/runtime.zig`), whether or not the view fits again.
 \* Its commit asks for no further frame, so the next one runs for a change
 \* or for debt it can move.
@@ -660,7 +671,8 @@ DeferPaint ==
 \* that wrapped the composer is sent, or the gap row goes. The next view is
 \* then above the one the deferred frame painted, but the rows between the
 \* progress and it are still on no screen: the screen's top row is a row of
-\* the painted view (`ScreenTop` in `src/ui/transcript/runtime.zig`).
+\* the painted view (`TranscriptRuntime.screenProofRun` in
+\* `src/ui/transcript/runtime.zig`).
 GrowBack ==
     /\ AreaShrinks
     /\ phase = "run" /\ ~alt /\ recovering /\ screenTop # "progress" /\ ~grown /\ changes < MaxChanges
@@ -689,7 +701,8 @@ CutDeferPaint ==
 
 \* As CutDeferPaint, but the terminal took the paint only partway into the
 \* area's top row: that row is part the row it showed, part the view's first
-\* row, and no row is known there (`ScreenTop.unknown`).
+\* row, and no row is known there: the shadow proves none
+\* (`src/ui/transcript/screen_proof.zig`).
 CutDeferPaintTop ==
     /\ AreaShrinks /\ Take > 0 /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress" /\ pres < S
@@ -706,7 +719,8 @@ CutDeferPaintTop ==
 
 \* As DeferPaint, but fx's shadow fails to follow the frame the terminal
 \* took whole, so fx does not know what the screen shows: no row is known at
-\* the area's top (`ScreenTop.unknown`).
+\* the area's top: the shadow proves none
+\* (`src/ui/transcript/screen_proof.zig`).
 ShadowLostPaint ==
     /\ AreaShrinks /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress"
@@ -810,11 +824,16 @@ Theme == phase = "run" /\ changes < MaxChanges /\ changes' = changes + 1 /\ fram
 \* A resize keeps main's one-frame replay: it clears the scrollback and
 \* writes every releasable row above the live view, then the live view. The
 \* replay is a frame, so it waits while a cut replay is still owed.
-Replay ==
+ReplayKeeping(keepsReceipt) ==
     /\ phase = "run" /\ ~alt /\ owed = 0 /\ resets < MaxResets
     /\ LET n == RelRun(1, Max(0, Len(ViewFlow) - S))
-       IN /\ sb' = SubSeq(ViewFlow, 1, n)
-          /\ ledger' = n
+           \* The replay moves down exactly the rows under the flow's last
+           \* row (`prepareResetReplayDocumentWithSkip` in
+           \* `src/ui/transcript/painter.zig`); mutant_replay_extra_line
+           \* moves down one more when the screen is full.
+           extra == IF Variant = "mutant_replay_extra_line" /\ Len(ViewFlow) >= S /\ n < Len(ViewFlow) THEN 1 ELSE 0
+       IN /\ sb' = SubSeq(ViewFlow, 1, n + extra)
+          /\ ledger' = IF keepsReceipt THEN 0 ELSE n
           /\ screen' = [i \in 1..S |-> IF n + i <= Len(ViewFlow) THEN ViewFlow[n + i] ELSE Blank]
     /\ pres' = 0 /\ preLost' = TRUE
     /\ resets' = resets + 1 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
@@ -824,8 +843,24 @@ Replay ==
     /\ UNCHANGED base
     /\ UNCHANGED <<live, liveFinal, card, paced, gen, alt, changes, phase>> /\ UNCHANGED keyVars
 
+Replay == ReplayKeeping(FALSE)
+
 \* The rows the replay writes: the scrollback it writes again, then a screen.
 ReplayRows == RelRun(1, Max(0, Len(ViewFlow) - S)) + S
+
+\* A replay a busy terminal takes no byte of: nothing reaches the terminal,
+\* fx keeps the reset pending, and the next frame is the replay again
+\* (`src/ui/render_engine/terminal_diff.zig` retry at 0 accepted bytes). The
+\* try changes nothing on the terminal, so the model takes it with its
+\* retry, which lands whole or with its tail owed. The retry writes the
+\* whole flow as a replay does, so its ledger is the rows it writes, not
+\* those of the receipt the refused try left; mutant_replay_keeps_receipt
+\* keeps that receipt's (`resolveTransitionTarget` in
+\* `src/ui/transcript/runtime.zig`, FXC-3767).
+ReplayRefused ==
+    /\ Take > 0
+    /\ ReplayKeeping(Variant = "mutant_replay_keeps_receipt")
+    /\ (owed' = 0 \/ \E k \in 1..ReplayRows : owed' = k)
 
 Resize == Replay /\ owed' = 0
 
@@ -961,13 +996,13 @@ Settled(A) == launch # "asking" /\ A /\ UNCHANGED launchVars
 
 Next == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
-     \/ ResizeCut \/ RedrawDrain \/ ResetResend \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
+     \/ ResizeCut \/ RedrawDrain \/ ResetResend \/ ReplayRefused \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 \* Quit, which ends fx, is left out of the fair spec, so liveness reads
 \* "while fx runs".
 FairNext == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled
-     \/ ResizeCut \/ RedrawDrain \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
+     \/ ResizeCut \/ RedrawDrain \/ ReplayRefused \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 Spec == Init /\ [][Next]_vars
 FairSpec == Init /\ [][FairNext]_vars /\ SF_vars(Settled(Frame)) /\ WF_vars(Settled(CtrlOClose))

@@ -1563,8 +1563,11 @@ pub fn Runtime(comptime App: type) type {
                         // A subagent's message draws as its card.
                         const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
                         try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
-                        if (agent.stream.active and agent.stream.phase != .thinking) {
-                            agent.stream.phase = .thinking;
+                        // The model has not read the message yet, so the
+                        // row says Working until it thinks or writes
+                        // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
                             app.shell.render_requests.request(.footer);
                         }
                     },
@@ -1899,9 +1902,22 @@ pub fn Runtime(comptime App: type) type {
             // hidden agent's prompt goes back to the draft that agent keeps
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
-            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) {
-                syncSkillList(app);
-                app.shell.render_requests.request(.footer);
+            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
+            if (comptime @hasField(@TypeOf(app.input_runtime), "model_picker_draft")) {
+                if (app.input_runtime.model_picker_draft) |*set_aside| {
+                    // Only a worker's Gemini key prompt whose field still takes
+                    // keys keeps the draft set aside, and its line holds the
+                    // composer until the field closes, so no key typed after
+                    // this lands in the plain composer (R4.8). The prompt
+                    // waits in that draft, which comes back when it closes.
+                    if (set_aside.draft.holdsInput()) {
+                        debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=set_aside_draft_occupied prompt_bytes={d}", .{prompt.len});
+                        return;
+                    }
+                    try set_aside.draft.fillEmpty(app.alloc, prompt);
+                    debug_trace.logf("worker", "event=restore_failed_prompt_kept_with_set_aside_draft prompt_bytes={d}", .{prompt.len});
+                    return;
+                }
             }
             if (app.input_runtime.composerHoldsInput()) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
@@ -2114,7 +2130,7 @@ pub fn Runtime(comptime App: type) type {
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update follows the
             // provider's admission of a request, which ends the turn's wait to
-            // start, so the row says Thinking at once.
+            // start, so the row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
         }
     };
@@ -2172,19 +2188,19 @@ test "core.app_worker_runtime web progress labels keep the non-bold status style
         try std.testing.expect(std.mem.find(u8, label, "\x1b[1m") == null);
     }
     try std.testing.expectEqualStrings(
-        "● Searching\x1b[0m \x1b[38;5;245mzig terminal\x1b[0m",
+        "● Searching\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig terminal\x1b[0m",
         cases[0],
     );
     try std.testing.expectEqualStrings(
-        "● Found 2 results\x1b[0m \x1b[38;5;245mzig terminal\x1b[0m",
+        "● Found 2 results\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig terminal\x1b[0m",
         cases[1],
     );
     try std.testing.expectEqualStrings(
-        "● Fetching\x1b[0m \x1b[38;5;245mhttps://example.com\x1b[0m",
+        "● Fetching\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com\x1b[0m",
         cases[2],
     );
     try std.testing.expectEqualStrings(
-        "● Converting\x1b[0m \x1b[38;5;245mhttps://example.com\x1b[0m",
+        "● Converting\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com\x1b[0m",
         cases[3],
     );
 }
@@ -5152,7 +5168,7 @@ test "core.app_worker_runtime feedback boundary drains paced text before writing
     try std.testing.expect(!bridge.pacer_pending_when_user_prompt_written);
     try std.testing.expect(bridge.assistant_present_when_user_prompt_written);
     try std.testing.expect(!bridge.pacer.hasPending());
-    try std.testing.expectEqual(types.TurnPhase.thinking, app.agent().stream.phase);
+    try std.testing.expectEqual(types.TurnPhase.working, app.agent().stream.phase);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expectEqualStrings(

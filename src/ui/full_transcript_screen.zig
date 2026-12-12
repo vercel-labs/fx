@@ -761,6 +761,45 @@ test "full transcript shows a notice link as its label and URL" {
     try std.testing.expect(std.mem.find(u8, source, "\x1b") == null);
 }
 
+test "full transcript writes a notice topic as plain text, as it writes the body" {
+    // From #5558's review (FXC-3996): the topic went into the line as it
+    // was, so a link or another escape in it reached the terminal.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example/t\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const Case = struct { topic: []const u8, line: []const u8 };
+    const cases = [_]Case{
+        .{ .topic = link ++ "topic" ++ close, .line = "topic (https://a.example/t): hello" },
+        .{ .topic = link ++ "topic", .line = "topic: hello" },
+        .{ .topic = "\x1b[31mred\x1b[0m", .line = "\\x1b[31mred\\x1b[0m: hello" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("topic {f}\n", .{std.zig.fmtString(case.topic)});
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .semantic_notice = .{
+            .id = 1,
+            .topic = case.topic,
+            .tone = .warning,
+            .body = "hello",
+            .visibility = .compact_and_full,
+        } }};
+        var projection = try buildProjection(
+            alloc,
+            &entries,
+            &.{},
+            &.{},
+            .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" },
+            80,
+            null,
+        );
+        defer projection.deinit(alloc);
+        const source = try renderProjectionViewportSource(alloc, &projection, null, 80, 20, 0);
+        defer alloc.free(source);
+        errdefer std.debug.print("source {f}\n", .{std.zig.fmtString(source)});
+        try std.testing.expect(std.mem.find(u8, source, case.line) != null);
+        try std.testing.expect(std.mem.find(u8, source, "\x1b") == null);
+    }
+}
+
 test "full projection matches file details to full diffs by marker and lifecycle" {
     const alloc = std.testing.allocator;
     const compact_first = try @import("../core/output/diff.zig").wrapWithMarkers(
@@ -1656,6 +1695,148 @@ test "a character drawn as ? takes its marks off the next piece of its text, not
         defer alloc.free(rows);
         try std.testing.expectEqualStrings(if (same_text) "?x" else "?" ++ marks[10..] ++ "x", rows);
     }
+}
+
+test "a character drawn as ? takes the marks after its tab, in one piece or past a page edge" {
+    // FXC-3789: at one column a tab moves no column, so the terminal joins a
+    // mark after it to the `?`. A page edge can fall before the tab, after
+    // it, or between two marks.
+    // From #5540's deep review (FXC-3989): a tab that ended a piece after the
+    // `?` was written before the next piece showed whether a mark followed
+    // it, so the split wrote the tab that one piece drops with the mark, and
+    // the next character drew on the `?`'s cell. Each split now gives the
+    // text's rows in one piece: the same bytes, the same count, and the same
+    // rows in each window, and fx's terminal engine draws them on that count.
+    const alloc = std.testing.allocator;
+    const Case = struct { pieces: []const []const u8, rows: []const u8, total_rows: u32 };
+    const cases = [_]Case{
+        // `?` takes the one column, and what draws next starts a row.
+        .{ .pieces = &.{"日\t\u{301}\t\u{302}x"}, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日", "\t\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日", "\t", "\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日\t", "\t", "", "\u{301}x" }, .rows = "?x", .total_rows = 2 },
+        .{ .pieces = &.{ "日\t\u{301}", "\t\u{302}x" }, .rows = "?x", .total_rows = 2 },
+        // A tab that something other than a mark follows ends the marks. At
+        // the full row it stays on the row's last column, so what comes next
+        // draws there, on the `?`'s row.
+        .{ .pieces = &.{ "日\t", "x\u{301}" }, .rows = "?\tx\u{301}", .total_rows = 1 },
+        .{ .pieces = &.{ "日", "\t", "x\u{301}" }, .rows = "?\tx\u{301}", .total_rows = 1 },
+        .{ .pieces = &.{ "日\tx", "\t\u{301}" }, .rows = "?\tx\t\u{301}", .total_rows = 1 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("pieces {any}\n", .{case.pieces});
+        const whole = try std.mem.concat(alloc, u8, case.pieces);
+        defer alloc.free(whole);
+        const total_rows = case.total_rows;
+        var row: u32 = 0;
+        while (row <= total_rows) : (row += 1) {
+            const start, const visible: u16 = if (row == total_rows) .{ 0, std.math.maxInt(u16) } else .{ row, 1 };
+            var walker = ProjectionRowWalker.initWindow(alloc, 1, start, visible, null);
+            defer walker.deinit();
+            walker.beginText();
+            for (case.pieces) |piece| _ = try walker.appendTextPiece(piece, "");
+            const rows = try walker.toOwnedSlice();
+            defer alloc.free(rows);
+            var one = ProjectionRowWalker.initWindow(alloc, 1, start, visible, null);
+            defer one.deinit();
+            _ = try one.appendWithSoftWrapPrefix(whole, "");
+            const one_rows = try one.toOwnedSlice();
+            defer alloc.free(one_rows);
+            errdefer std.debug.print("window from row {d}: {f}, one piece {f}\n", .{ start, std.zig.fmtString(rows), std.zig.fmtString(one_rows) });
+            try std.testing.expectEqualStrings(one_rows, rows);
+            if (row == total_rows) {
+                try std.testing.expectEqualStrings(case.rows, rows);
+                try std.testing.expectEqual(total_rows, walker.totalRows());
+                try std.testing.expectEqual(total_rows, one.totalRows());
+                var grid = try vt_emulator.Grid.init(alloc, 1, @intCast(total_rows + 2));
+                defer grid.deinit();
+                var stats: vt_emulator.FeedStats = .{};
+                try grid.feedWithStats(rows, &stats);
+                try std.testing.expectEqual(total_rows, @max(stats.max_row_touched, 1));
+            }
+        }
+    }
+}
+
+// From #5363's deep review (FXC-3805): the rows skipped the marks after a
+// `?` with no work counted for them, so a key pressed while they dropped a
+// run of marks, in one piece or over whole pages, stopped nothing (R2.1).
+test "a pending key stops the rows while they drop the marks after a ?" {
+    const alloc = std.testing.allocator;
+    // More marks than the checkpoint's work between two polls.
+    const marks = try alloc.alloc(u8, 2 * 4096 * "\u{301}".len);
+    defer alloc.free(marks);
+    for (0..marks.len / 2) |index| @memcpy(marks[2 * index ..][0..2], "\u{301}");
+    for ([_]bool{ true, false }) |one_piece| {
+        errdefer std.debug.print("marks in one piece: {}\n", .{one_piece});
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        var walker = ProjectionRowWalker.initWindow(alloc, 1, 0, std.math.maxInt(u16), &checkpoint);
+        defer walker.deinit();
+        walker.beginText();
+        if (one_piece) {
+            const text = try std.mem.concat(alloc, u8, &.{ "日", marks, "x" });
+            defer alloc.free(text);
+            try std.testing.expectError(error.InputPending, walker.appendTextPiece(text, ""));
+        } else {
+            // A page of the text that holds only marks.
+            _ = try walker.appendTextPiece("日", "");
+            try std.testing.expectError(error.InputPending, walker.appendTextPiece(marks, ""));
+        }
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+test "a pending key stops a stored result's rows on its pages of marks after a ?" {
+    // FXC-3805: the stored result's pages reach the rows through the same
+    // walk, which no other step of the measure counts.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "results");
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
+    defer alloc.free(result_dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+        alloc,
+        result_dir,
+        .tool_results,
+        .writable,
+    );
+    defer capability.deinit();
+
+    // A wide character, then three pages of its marks.
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    try content.appendSlice(alloc, "日");
+    for (0..3 * result_store.full_read_chunk_bytes / 2) |_| try content.appendSlice(alloc, "\u{301}");
+    try content.appendSlice(alloc, " end\n");
+    const handle = try result_store.storeLargeResultManaged(alloc, &capability, "marks-after-wide", "read_file", content.items);
+    defer alloc.free(handle);
+    // Cleanup only: `tmp.cleanup()` removes the folder anyway.
+    defer result_store.deleteManaged(&capability, handle) catch {};
+
+    var projection = Projection{ .styles = .{} };
+    defer projection.deinit(alloc);
+    try projection.segments.append(alloc, .{ .stored_result = .{
+        .kind = .tool_result,
+        .handle = handle,
+        .preview = null,
+        .line_prefix = detail_indent,
+    } });
+    var probe = PendingInputProbe{};
+    var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+    try std.testing.expectError(
+        error.InputPending,
+        measureProjectionInterruptible(alloc, &projection, &capability, 1, &checkpoint),
+    );
+    // At 2 columns the character draws, and so does each mark, so the same
+    // pages stop the measure there too.
+    probe = .{};
+    checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+    try std.testing.expectError(
+        error.InputPending,
+        measureProjectionInterruptible(alloc, &projection, &capability, 2, &checkpoint),
+    );
 }
 
 test "stored result projection preserves line breaks" {
@@ -4294,9 +4475,15 @@ const ProjectionRowWalker = struct {
     col: u16 = 1,
     row_has_bytes: bool = false,
     /// The last piece of the text ended with a character the row drew as
-    /// `?`, so the zero-width marks that start the next piece are that
-    /// character's, and go with it, as in one piece (FXC-3696).
+    /// `?`, and its marks or tabs, so the zero-width marks that start the
+    /// next piece, after any tabs, are that character's, and go with it, as
+    /// in one piece (FXC-3696, FXC-3789).
     drops_marks: bool = false,
+    /// The tabs after such a `?` that a mark in the next piece can still
+    /// follow. They go with that mark, as in one piece, or draw as tabs once
+    /// something else comes. Held at a text's end, they draw nothing: the
+    /// `?` filled its one-column row (FXC-3989).
+    held_tabs: usize = 0,
     window: ?Window = null,
     build_checkpoint: ?*BuildCheckpoint = null,
     max_output_bytes: usize = std.math.maxInt(usize),
@@ -4492,6 +4679,16 @@ const ProjectionRowWalker = struct {
     /// Starts a text that comes in pieces (`appendTextPiece`).
     fn beginText(self: *ProjectionRowWalker) void {
         self.drops_marks = false;
+        self.held_tabs = 0;
+    }
+
+    /// Writes a tab, which moves to the next stop. At a full row it stays on
+    /// the row's last column, where the next character draws, as fx's
+    /// terminal engine and xterm draw it.
+    fn appendTab(self: *ProjectionRowWalker) !void {
+        try self.emit("\t");
+        self.col = display_width.nextTabStopColumn(self.col, self.cols);
+        self.row_has_bytes = true;
     }
 
     /// Appends `bytes`, the next piece of the text the walker is in, cut
@@ -4504,10 +4701,25 @@ const ProjectionRowWalker = struct {
     ) !bool {
         var index: usize = 0;
         if (self.drops_marks) {
-            index = transcript_blocks.marksRunEnd(bytes, 0);
-            // The marks go on into the next piece only when they fill this one.
-            self.drops_marks = index == bytes.len;
+            index = display_width.marksRunEnd(bytes, 0);
+            // A mark at this piece's start follows the held tabs, so they go
+            // with it.
+            if (index > 0) self.held_tabs = 0;
+            // The marks go on into the next piece only when they, and the
+            // tabs that a mark can still follow, fill this one.
+            self.drops_marks = display_width.marksRunGoesOn(bytes, index);
+            // The bytes of the marks it drops count as work, so a page of them
+            // still polls for input (R2.1).
+            try build_checkpoint.consume(self.build_checkpoint, index);
         }
+        if (self.drops_marks) {
+            try self.holdTabs(bytes.len - index);
+            return !self.windowFilled();
+        }
+        // What comes now is no mark of the `?`, so the tabs held for one
+        // draw as tabs.
+        if (self.windowFilled()) return false;
+        while (self.held_tabs > 0) : (self.held_tabs -= 1) try self.appendTab();
         while (index < bytes.len) {
             try build_checkpoint.tick(self.build_checkpoint);
             if (self.windowFilled()) return false;
@@ -4535,9 +4747,7 @@ const ProjectionRowWalker = struct {
                 continue;
             }
             if (ch == '\t') {
-                try self.emit(bytes[index .. index + 1]);
-                self.col = display_width.nextTabStopColumn(self.col, self.cols);
-                self.row_has_bytes = true;
+                try self.appendTab();
                 index += 1;
                 continue;
             }
@@ -4549,7 +4759,11 @@ const ProjectionRowWalker = struct {
             }
             // A character wider than the row draws as `?`, which the
             // terminal holds where the row count puts it (FXC-3620).
-            const drawn = transcript_blocks.unitOnRow(bytes, index, display_width.displayUnitAt(bytes, index), self.cols);
+            const unit = display_width.displayUnitAt(bytes, index);
+            const drawn = transcript_blocks.unitOnRow(bytes, index, unit, self.cols);
+            // A `?` takes its marks with it in one step, so their bytes count
+            // as work, as each mark that draws counts one.
+            if (drawn.replaced) try build_checkpoint.consume(self.build_checkpoint, drawn.end - index - unit.byte_len);
             const width = drawn.cell_width;
             if (width > 0 and display_width.shouldWrapAt(self.col, @intCast(width), self.cols)) {
                 self.row +|= 1;
@@ -4569,9 +4783,21 @@ const ProjectionRowWalker = struct {
             self.row_has_bytes = true;
             if (width > 0) self.col +|= @intCast(width);
             index = drawn.end;
-            self.drops_marks = drawn.replaced and drawn.end == bytes.len;
+            self.drops_marks = drawn.replaced and display_width.marksRunGoesOn(bytes, drawn.end);
+            if (self.drops_marks) {
+                try self.holdTabs(bytes.len - index);
+                break;
+            }
         }
         return !self.windowFilled();
+    }
+
+    /// Holds the `count` tabs that end a piece after a `?`, until the next
+    /// piece shows whether a mark follows them. Their bytes count as work,
+    /// so a page of them still polls for input (R2.1).
+    fn holdTabs(self: *ProjectionRowWalker, count: usize) !void {
+        self.held_tabs += count;
+        try build_checkpoint.consume(self.build_checkpoint, count);
     }
 
     fn toOwnedSlice(self: *ProjectionRowWalker) ![]u8 {
@@ -4928,6 +5154,11 @@ const PagedLiteralCommandRecord = struct {
     zero_width_run_bytes: usize = 0,
     /// The command decoder hands the text on one codepoint at a time.
     carry: UnitCarry = .{},
+    /// The last piece of the text ended with a character the row drew as
+    /// `?`, and its marks or tabs, so the zero-width marks that start the
+    /// next piece, after any tabs, are that character's, and go with it, as
+    /// in the shared wrap.
+    drops_marks: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
@@ -4956,6 +5187,10 @@ const PagedLiteralCommandRecord = struct {
 
     fn appendUnits(self: *PagedLiteralCommandRecord, alloc: Allocator, text: []const u8) !void {
         var offset: usize = 0;
+        if (self.drops_marks) {
+            offset = display_width.marksRunEnd(text, 0);
+            self.drops_marks = display_width.marksRunGoesOn(text, offset);
+        }
         while (offset < text.len) {
             const byte = text[offset];
             if (byte == '\n') {
@@ -4992,6 +5227,12 @@ const PagedLiteralCommandRecord = struct {
                 self.zero_width_run_bytes = 0;
                 const width: u16 = @intCast(width_usize);
                 try self.appendVisibleUnit(alloc, text[offset .. offset + unit.byte_len], width);
+                if (width > self.contentCols()) {
+                    // The row draws it as `?`, and its marks go with it.
+                    offset = display_width.marksRunEnd(text, offset + unit.byte_len);
+                    self.drops_marks = display_width.marksRunGoesOn(text, offset);
+                    continue;
+                }
             }
             offset += unit.byte_len;
         }
@@ -5065,6 +5306,8 @@ const PagedLiteralCommandRecord = struct {
     fn reset(self: *PagedLiteralCommandRecord) void {
         self.exact.clearRetainingCapacity();
         self.carry.reset();
+        // The next record's marks are its own.
+        self.drops_marks = false;
         self.streaming = false;
         self.pending_row.clearRetainingCapacity();
         self.pending_separator_spaces = 0;
@@ -5275,7 +5518,10 @@ test "a paged command record measures a character that comes in pieces as one ch
         "ab 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} \u{2764}\u{fe0f}x \u{1f1ef}\u{1f1f5} \u{1f469}\u{200d}\u{1f4bb} e\u{301} 日本 " ++
             // FXC-3696: a run of marks longer than the carry after a wide
             // character, and after a character that fits.
-            "日" ++ text_utils.repeat("\u{301}", 30) ++ " x" ++ text_utils.repeat("\u{301}", 30) ++ " ",
+            "日" ++ text_utils.repeat("\u{301}", 30) ++ " x" ++ text_utils.repeat("\u{301}", 30) ++ " " ++
+            // FXC-3789: marks after a tab after a wide character, which the
+            // decoder hands on apart from it.
+            "日\t" ++ text_utils.repeat("\u{301}", 3) ++ "\t\u{302} ",
     );
     const plain = transcript_blocks.Styles{
         .system_notice_label_style = "",
@@ -5317,6 +5563,68 @@ test "a paged command record measures a character that comes in pieces as one ch
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+        // FXC-3646: a character drawn as `?` takes its marks with it, and
+        // FXC-3789: the marks after its tabs too.
+        if (cols == 1) {
+            try std.testing.expect(std.mem.find(u8, actual, "?\u{301}") == null);
+            try std.testing.expect(std.mem.find(u8, actual, "\u{302}") == null);
+        }
+    }
+}
+
+test "a paged command record keeps the marks a line starts with after a line that ends in a ? character" {
+    // From #5422's ship gate: each line ends its record, and `reset` kept
+    // `drops_marks`, so after a line past the exact limit that ended in a
+    // character drawn as `?` with its marks, the next long line lost the
+    // marks it starts with.
+    const alloc = std.testing.allocator;
+    const long = command_record_exact_bytes + 1024;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendNTimes(alloc, 'a', long);
+    try text.appendSlice(alloc, "\u{65e5}\u{301}\n\u{301}");
+    try text.appendNTimes(alloc, 'b', long);
+    try text.append(alloc, '\n');
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const Lines = struct {
+        projector: *PagedLiteralCommandRecord,
+        alloc: Allocator,
+
+        pub fn appendText(self: *@This(), bytes: []const u8) !void {
+            try self.projector.append(self.alloc, bytes);
+        }
+
+        /// A line ends its record, as `StreamProjectionReader.completeRecord`
+        /// ends it.
+        pub fn finishLine(self: *@This()) !void {
+            try self.projector.finish(self.alloc);
+            self.projector.reset();
+        }
+
+        pub fn replaceLine(_: *@This()) !void {}
+    };
+    for ([_]u16{ 1, 80 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+        defer projector.deinit(alloc);
+        var decoder: command_output_content.Decoder = .{};
+        var sink = Lines{ .projector = &projector, .alloc = alloc };
+        try decoder.append(text.items, &sink);
+        try decoder.finish(&sink);
+        const actual = try walker.toOwnedSlice();
+        defer alloc.free(actual);
+        // At 1 column the `?` takes the first line's mark, and the second
+        // line keeps its own.
+        const marks: usize = if (cols == 1) 1 else 2;
+        try std.testing.expectEqual(marks, std.mem.count(u8, actual, "\u{301}"));
     }
 }
 
@@ -6709,6 +7017,11 @@ const ProjectionComposeContext = struct {
         out: *std.Io.Writer.Allocating,
         notice: transcript_blocks.TranscriptEntry.SemanticNoticeEntry,
     ) !bool {
+        // The topic is notice text too, so it goes through the same
+        // conversion as the body and the detail.
+        const shows_topic = notice.topic.len > 0 and !std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic);
+        const topic = try transcript_blocks.noticeLinksAsText(self.alloc, if (shows_topic) notice.topic else "");
+        defer self.alloc.free(topic);
         const body = try transcript_blocks.noticeLinksAsText(self.alloc, notice.body);
         defer self.alloc.free(body);
         const detail = try transcript_blocks.noticeLinksAsText(self.alloc, notice.detail);
@@ -6716,6 +7029,10 @@ const ProjectionComposeContext = struct {
         var safe: std.Io.Writer.Allocating = .init(self.alloc);
         defer safe.deinit();
         var encoder = TerminalSafeIndentedWriter{ .prefix = "" };
+        if (shows_topic) {
+            try encoder.append(&safe.writer, topic);
+            try encoder.append(&safe.writer, ": ");
+        }
         try encoder.append(&safe.writer, body);
         if (detail.len > 0) {
             try encoder.append(&safe.writer, "\n");
@@ -6731,9 +7048,6 @@ const ProjectionComposeContext = struct {
         var clock_buf: [32]u8 = undefined;
         if (full_transcript_metadata.formatLineTime(&clock_buf, notice.created_at_ms, self.previousTimeMs())) |clock| {
             try head.writer.print("{s} · ", .{clock});
-        }
-        if (!std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic) and notice.topic.len > 0) {
-            try head.writer.print("{s}: ", .{notice.topic});
         }
         try head.writer.writeAll(lines.first());
         try self.appendGrayRows(out, head.written());

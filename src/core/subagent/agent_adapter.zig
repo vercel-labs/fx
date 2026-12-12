@@ -684,6 +684,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -1117,23 +1118,20 @@ fn requestToolPermission(
     );
 }
 
-/// A child loads a rule file outside the workspace only when its parent's
-/// live authority does not refuse the read and admission then allows it, as
-/// for a `read_file` the child itself calls.
+/// The agent loop has resolved the child's live authority, mode, and grants
+/// for this read (`InstructionReadCheck`); admission judges it as the child's
+/// own `read_file`.
 fn instructionReadAllowed(
     raw: *anyopaque,
     arena: Allocator,
     path: []const u8,
     mode: types.PermissionMode,
     grants: []const types.PermissionGrant,
+    live: ?agent_runtime.LiveToolAuthority,
 ) !bool {
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = admissionContext(context, &.{}, null);
-    const call = try tool_admission.instructionReadCall(arena, path);
-    const target_kind = try tool_admission.permissionTargetKindForCallWithRegistry(tool_ctx.tool_registry, arena, call);
-    const live = try context.turn.liveToolAuthorityProvider().resolve(arena, call, tool_ctx.workspace_root, path, target_kind);
-    if (live.decision == .deny or live.decision == .unavailable) return false;
-    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live.authority), arena, path, mode, grants);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live), arena, path, mode, grants);
 }
 
 fn requestPreparedFileMutationPermission(
@@ -1204,6 +1202,12 @@ fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolC
     if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .{ .ended = label })) |line| return line;
     const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !?types.McpPermission {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {

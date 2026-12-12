@@ -1,8 +1,8 @@
-// Waits for the hook E2E tests. The process and pipe waits resolve on the event they name; `untilChange` reads
-// the files' state with a limit (`waitForFileState`), because Bun's fs.watch can miss a write under load.
+// Waits for the hook E2E tests. The process and pipe waits resolve on the event they name; `untilChange` polls
+// its check with a limit (`waitForCondition`), because Bun's fs.watch can miss a write under load.
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
-import { FILE_WAIT_TIMEOUT_MS, waitForFileState } from "./fixtures/shared-helpers";
+import { FILE_WAIT_TIMEOUT_MS, shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 
 // Resolves true once `child` has exited, and at once when it already has.
 export function childExited(child: ChildProcess): Promise<boolean> {
@@ -28,12 +28,18 @@ export function untilWritersGone(fifo: string): Promise<boolean> {
   });
 }
 
-// Resolves once `ready()` holds for the files in `dir`, which it checks every 25 ms, and fails
-// after `timeoutMs` with what `dir` holds. It does not wait on `dir`'s change events: Bun can report a file's
-// creation and not the write right after it, as a hook's `echo $$ > path` makes, so a check that ran between
-// the two would never run again.
-export async function untilChange(dir: string, ready: () => boolean, timeoutMs = FILE_WAIT_TIMEOUT_MS): Promise<void> {
-  await waitForFileState(dir, () => ready(), { timeoutMs, describe: "the state the test waits for" });
+// Resolves once `ready()` holds, which it checks every 25 ms, and fails after `timeoutMs` with what `dir`
+// holds and `describe`, what the test waits for. It does not wait on `dir`'s change events: Bun can report a
+// file's creation and not the write right after it, as a hook's `echo $$ > path` makes, so a check that ran
+// between the two would never run again. It reads `dir` only for the failure, and never opens a fifo there.
+export async function untilChange(
+  dir: string,
+  ready: () => boolean,
+  timeoutMs = FILE_WAIT_TIMEOUT_MS,
+  describe = "the state the test waits for",
+): Promise<void> {
+  if (await waitForCondition(ready, timeoutMs)) return;
+  throw new Error(`${dir} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(dir)}`);
 }
 
 // Whether a hook's `echo $$ > path` has written its whole pid line, not only created the file.

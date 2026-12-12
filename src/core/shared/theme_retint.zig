@@ -1,10 +1,10 @@
 //! Rewrites text that fx already drew in one theme into another theme's
-//! colors, by escape bytes. A loaded theme gives each slot that its file sets
-//! its own escape, within the padding limits of `theme.parse`, so each of those
-//! slots maps to its own new color. Slots left to the builtin variant, and
-//! repeats past the limits, share an escape: the first slot that has it
-//! decides its new color. The close after each span it rewrites becomes the
-//! close of the span's new open (`rewrite`).
+//! colors, by escape bytes. Every theme gives each slot its own escape,
+//! within the padding limits of `theme.parse` (the builtins by the same
+//! rule), so each slot maps to its own new color. A repeat past the limits
+//! shares an escape: the first slot that has it decides its new color. The
+//! close after each span it rewrites becomes the close of the span's new
+//! open (`rewrite`).
 
 const std = @import("std");
 const shared_theme = @import("theme.zig");
@@ -21,53 +21,10 @@ pub const Token = struct {
 
 pub const max_tokens = shared_theme.style_slot_count;
 
-// The builtin themes share escapes between slots that change to different
-// colors, so their flips keep a hand-pinned map.
-const dark_to_light_builtin = [_]Token{
-    .{ .from = "\x1b[1;38;5;255m", .to = "\x1b[1;38;5;235m" },
-    .{ .from = "\x1b[38;5;255m", .to = "\x1b[38;5;235m" },
-    .{ .from = "\x1b[1;38;5;252m", .to = "\x1b[1;38;5;238m" },
-    .{ .from = "\x1b[38;5;252m", .to = "\x1b[38;5;238m" },
-    .{ .from = "\x1b[38;5;250m", .to = "\x1b[38;5;241m" },
-    .{ .from = "\x1b[38;5;245m", .to = "\x1b[38;5;247m" },
-    .{ .from = shared_theme.fx_dark.link_style, .to = shared_theme.fx_light.link_style },
-};
-
-const light_to_dark_builtin = [_]Token{
-    .{ .from = "\x1b[1;38;5;235m", .to = "\x1b[1;38;5;255m" },
-    .{ .from = "\x1b[38;5;235m", .to = "\x1b[38;5;255m" },
-    .{ .from = "\x1b[1;38;5;238m", .to = "\x1b[1;38;5;252m" },
-    .{ .from = "\x1b[38;5;238m", .to = "\x1b[38;5;252m" },
-    .{ .from = "\x1b[38;5;241m", .to = "\x1b[38;5;250m" },
-    .{ .from = "\x1b[38;5;247m", .to = "\x1b[38;5;245m" },
-    .{ .from = shared_theme.fx_light.link_style, .to = shared_theme.fx_dark.link_style },
-};
-
-/// True only for a builtin variant itself: its name and every escape slot
-/// match, so a loaded theme that kept a builtin's name still gets a map.
-fn isBuiltin(theme: Theme) bool {
-    const base = shared_theme.builtin(theme.light);
-    if (!std.mem.eql(u8, theme.name, base.name)) return false;
-    for (0..shared_theme.style_slot_count) |index| {
-        if (!std.mem.eql(u8, shared_theme.styleSlot(theme, index), shared_theme.styleSlot(base, index))) return false;
-    }
-    return true;
-}
-
-/// The escape rewrite map from `from` to `to`, built in `buf` or pinned for a
-/// builtin-to-builtin flip. Empty when both are the same builtin or no slot
-/// changes. Any custom theme involved gets a map pairing each slot's old
-/// escape with its new one, the first slot winning when slots share an
-/// escape, longest first so combined forms match before their fg-only
-/// equivalents.
+/// Each slot's old escape paired with its new one. The first slot wins an
+/// escape that slots share, and the longest come first, so a combined form
+/// matches before its fg-only prefix. Empty when no slot changes.
 pub fn tokens(from: Theme, to: Theme, buf: *[max_tokens]Token) []const Token {
-    if (isBuiltin(from) and isBuiltin(to)) {
-        if (from.light == to.light) return &.{};
-        return if (to.light) dark_to_light_builtin[0..] else light_to_dark_builtin[0..];
-    }
-    // Any other pair, same variant or not (a `/theme` switch between two dark
-    // themes included), maps slot by slot; identical slots map to nothing.
-
     var n: usize = 0;
     for (0..max_tokens) |index| {
         n = appendPair(buf, n, shared_theme.styleSlot(from, index), shared_theme.styleSlot(to, index));
@@ -89,8 +46,8 @@ fn appendPair(buf: *[max_tokens]Token, n: usize, from: []const u8, to: []const u
 
 fn sortLongestFirst(map: []Token) void {
     if (map.len < 2) return;
-    // The list is bounded by the theme's slots; a local insertion sort avoids
-    // pulling a general block-sort implementation into this cold path.
+    // At most one entry per slot: an insertion sort keeps a general sort out
+    // of this cold path.
     for (map[1..], 1..) |token, index| {
         var insert_at = index;
         while (insert_at > 0 and token.from.len > map[insert_at - 1].from.len) : (insert_at -= 1) {
@@ -109,38 +66,32 @@ pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var retint: Retint = .{};
-    if (!try retint.feed(&out.writer, bytes, map)) {
+    // An allocating writer fails only when it runs out of memory.
+    if (!(retint.feed(&out.writer, bytes, map) catch return error.OutOfMemory)) {
         out.deinit();
         return null;
     }
     return try out.toOwnedSlice();
 }
 
-/// The most spans `Retint` keeps open on one line. Past it, the oldest
-/// span leaves the stack, so its close stays as it is, and the closes of
-/// the spans after it are still rewritten.
+/// Past this many open spans on one line, the oldest leaves the stack, and
+/// its close stays as it is.
 const max_open_spans = 16;
 
 /// A span that `Retint` saw open.
 const OpenSpan = struct {
-    /// A hash of its open as the text drew it, so the same style drawn again
-    /// on top of it is no new span: fx draws an outer style again after each
-    /// inner span, as a heading after inline code, without closing it.
+    /// fx draws an outer style again after each inner span, as a heading
+    /// after inline code, so the same open drawn on top is no new span.
     open_hash: u64,
-    /// The close fx draws after it, `closingFor` of its open, when that
-    /// close ends something the open set; null when it ends nothing of it,
-    /// as `ESC[39m` ends nothing of an underline.
+    /// `closingFor` of its open, or null when that ends nothing the open
+    /// set, as `ESC[39m` ends nothing of an underline.
     from_close: ?[]const u8,
-    /// What `from_close` becomes: `closingFor` of the span's new open, or
-    /// `from_close` for a span the map leaves alone.
+    /// What `from_close` becomes: `closingFor` of the new open.
     to_close: []const u8,
-    /// The off code of a span that sets one attribute and no color, as
-    /// `ESC[24m` for `ESC[4m`, which fx draws after an attribute it opens on
-    /// its own. It stays as it is.
+    /// The off code fx draws after an attribute it opens on its own, as
+    /// `ESC[24m` after `ESC[4m`. It stays as it is.
     attribute_close: ?[]const u8,
 
-    /// The close at the start of `rest` that ends this span, and what the
-    /// retint writes for it, or null.
     fn closeAt(self: OpenSpan, rest: []const u8) ?Close {
         if (self.from_close) |close| {
             if (std.mem.startsWith(u8, rest, close)) return .{ .from = close, .to = self.to_close };
@@ -179,8 +130,6 @@ const OpenSpans = struct {
         self.len += 1;
     }
 
-    /// The close at the start of `rest` that ends the innermost span, when
-    /// there is one.
     fn closing(self: *const OpenSpans, rest: []const u8) ?Close {
         if (self.len == 0) return null;
         return self.spans[self.len - 1].closeAt(rest);
@@ -197,15 +146,11 @@ const OpenSpans = struct {
 /// closes end the spans the log opened (`tests/tla/assistant_stream/RestoreReplay.tla`
 /// `RestoreMatchesRetint`).
 ///
-/// fx draws a span as its open, its text, and its close: `closingFor(open)`
-/// after a theme's style, or the attribute's own off code after an
-/// attribute it opens on its own, as `ESC[24m` after a link's `ESC[4m`. A
-/// new open that sets bold, italic, or a background the old one did not
+/// A new open that sets bold, italic, or a background the old one did not
 /// would carry it past the span, and one that drops them would end them for
-/// an outer span, so the close after a span that the map rewrites becomes
-/// `closingFor` of its new open. Every SGR that sets something opens a span
-/// here, rewritten or not, and a close ends the innermost span only when it
-/// ends something that span set. A line break or a full reset ends them all,
+/// an outer span, so the close after a rewritten span becomes `closingFor`
+/// of its new open. A close ends the innermost span only when it ends
+/// something that span set, and a line break or a full reset ends them all,
 /// so a close that matches no open of its line stays as it is.
 pub const Retint = struct {
     spans: OpenSpans = .{},
@@ -305,15 +250,11 @@ const SgrParameters = struct {
     sets_closed_by_closing_for: bool = false,
 };
 
-/// Reads the parameters of the SGR `escape` as the pacer's SGR tracker does
-/// (`SgrState` in src/ui/assistant/pacer.zig), so the restore log that reads
-/// resets here and the state agree: each by value; the operands of an
-/// extended color only when all of them follow
-/// (`shared_theme.semicolonColorOperands`), so the 0 of `38;05;0` is an
-/// operand and the 0 of `38;0` resets; and a parameter with a colon as its
-/// own subparameters (`colonForm`), which never reset. An empty parameter,
-/// or one of only zeros, resets every style (ECMA-48 8.3.117). Anything but
-/// a whole SGR reads as nothing.
+/// Reads the SGR `escape` as the pacer's SGR tracker does (`SgrState` in
+/// src/ui/assistant/pacer.zig), so the restore log that reads resets here
+/// and the state agree. An empty or all-zero parameter resets every style
+/// (ECMA-48 8.3.117), but the 0 of `38;05;0` is an operand. Anything but a
+/// whole SGR reads as nothing.
 fn sgrParameters(escape: []const u8) SgrParameters {
     var result: SgrParameters = .{};
     const len = sgrLen(escape) orelse return result;
@@ -323,10 +264,10 @@ fn sgrParameters(escape: []const u8) SgrParameters {
     var parameters = std.mem.splitScalar(u8, escape[2 .. escape.len - 1], ';');
     while (parameters.next()) |parameter| {
         if (std.mem.findScalar(u8, parameter, ':') != null) {
-            switch (colonForm(parameter)) {
-                .nothing => {},
-                .underline, .underline_color => sets_after_reset = true,
-                .color => {
+            switch (shared_theme.colonParameter(parameter)) {
+                .nothing, .underline_off => {},
+                .underline_on, .underline_color => sets_after_reset = true,
+                .foreground, .background => {
                     sets_after_reset = true;
                     result.sets_closed_by_closing_for = true;
                 },
@@ -368,27 +309,6 @@ pub fn resetOf(escape: []const u8) Reset {
     return sgrParameters(escape).reset;
 }
 
-/// What a parameter with colon subparameters sets, as tmux 3.6 reads one
-/// (`SgrState.applySubparameters` in src/ui/assistant/pacer.zig): `4:1` to
-/// `4:5` an underline, as T.416 defines them; a 38 or 48 form a color, and a
-/// 58 form the underline's color. Anything else, such as `4:0`, which ends
-/// an underline, `1:0`, or `:1`, sets nothing, and none resets.
-const ColonForm = enum { nothing, underline, color, underline_color };
-
-fn colonForm(parameter: []const u8) ColonForm {
-    const colon = std.mem.findScalar(u8, parameter, ':') orelse return .nothing;
-    const introducer = std.fmt.parseUnsigned(u16, parameter[0..colon], 10) catch return .nothing;
-    return switch (introducer) {
-        4 => switch (std.fmt.parseUnsigned(u8, parameter[colon + 1 ..], 10) catch return .nothing) {
-            1...5 => .underline,
-            else => .nothing,
-        },
-        38, 48 => .color,
-        58 => .underline_color,
-        else => .nothing,
-    };
-}
-
 /// The off code of an SGR that sets exactly one attribute and no color, as
 /// fx closes an attribute it opens on its own, or null. `escape` is a whole
 /// SGR (`sgrLen`).
@@ -396,7 +316,7 @@ fn attributeClose(escape: []const u8) ?[]const u8 {
     const parameters = escape[2 .. escape.len - 1];
     if (std.mem.findScalar(u8, parameters, ';') != null) return null;
     if (std.mem.findScalar(u8, parameters, ':') != null) {
-        return if (colonForm(parameters) == .underline) "\x1b[24m" else null;
+        return if (shared_theme.colonParameter(parameters) == .underline_on) "\x1b[24m" else null;
     }
     const value = std.fmt.parseUnsigned(u16, parameters, 10) catch return null;
     return switch (value) {
@@ -424,7 +344,7 @@ fn sgrLen(rest: []const u8) ?usize {
 }
 
 /// The escape `escape` maps to, or null when the map does not rewrite it.
-pub fn mapped(escape: []const u8, map: []const Token) ?[]const u8 {
+fn mapped(escape: []const u8, map: []const Token) ?[]const u8 {
     for (map) |token| {
         if (std.mem.eql(u8, token.from, escape)) return token.to;
     }
@@ -790,6 +710,42 @@ test "an SGR the terminal reads as a reset ends the spans, and one it reads as n
     }
 }
 
+test "a colon color form without its mode or all its parts opens no span and is no style after a reset" {
+    // From #5444's deep review (FXC-3798, B2): any 38, 48, or 58 colon form
+    // read as a color, so it opened a span that the close of the span
+    // around it ended, and that close stayed the old one, leaving the new
+    // open's bold on. tmux 3.6 and the pacer's SGR tracker read these as
+    // nothing (`shared_theme.colonParameter`).
+    const alloc = std.testing.allocator;
+    const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
+    for ([_][]const u8{ "38:5", "38:", "38:2:1:2", "38:7:1", "48:5", "58:2:1:2", "38:2:1:2:3:4:5:6", "38:2:1:256:3" }) |form| {
+        errdefer std.debug.print("form {s}\n", .{form});
+        const text = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;1ma\x1b[", form, "mb\x1b[39m" });
+        defer alloc.free(text);
+        const want = try std.mem.concat(alloc, u8, &.{ "\x1b[1;38;5;2ma\x1b[", form, "mb\x1b[39m\x1b[22m" });
+        defer alloc.free(want);
+        const out = (try rewrite(alloc, text, &map)).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(want, out);
+        const after_reset = try std.mem.concat(alloc, u8, &.{ "\x1b[0;", form, "m" });
+        defer alloc.free(after_reset);
+        try std.testing.expectEqual(Reset.reset_only, resetOf(after_reset));
+    }
+    // A whole colon color is a style after a reset.
+    for ([_][]const u8{ "\x1b[0;38:5:1m", "\x1b[0;48:2::1:2:3m", "\x1b[0;38:2:1:2:3m", "\x1b[0;58:5:1m", "\x1b[0;4:3m" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expectEqual(Reset.reset_then_sets, resetOf(escape));
+    }
+}
+
+test "rewrite says it ran out of memory, not that its writer failed" {
+    // From #5444's deep review (FXC-3798, follow-up 2): an allocating
+    // writer that cannot grow fails with `error.WriteFailed`, which reached
+    // the caller in place of `error.OutOfMemory`.
+    const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
+    try std.testing.expectError(error.OutOfMemory, rewrite(std.testing.failing_allocator, "\x1b[38;5;1mword\x1b[39m", &map));
+}
+
 test "every span a live switch between shipped themes rewrites closes as a render in the new theme does" {
     // From #5311's gate: the close after a span stayed the old theme's.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -969,5 +925,39 @@ fn appendWithoutSgrs(alloc: Allocator, list: *std.ArrayList(u8), bytes: []const 
         }
         try list.append(alloc, bytes[index]);
         index += 1;
+    }
+}
+
+test "a flip between any two themes gives every slot its own new style" {
+    // From FXC-3824: fx-dark drew 28 of its slots in escapes that other slots
+    // also drew, and fx-light 24, so a flip from a builtin gave such a slot
+    // the new style of the first slot that shared its escape.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_]bool{ false, true }) |truecolor| {
+        var themes: [2 + 2 * shared_theme.named_themes.len]Theme = undefined;
+        themes[0] = shared_theme.fx_dark;
+        themes[1] = shared_theme.fx_light;
+        for (shared_theme.named_themes, 0..) |named, index| {
+            for ([_]bool{ false, true }, 0..) |light, variant| {
+                themes[2 + 2 * index + variant] = try shared_theme.parse(alloc, named.bytes(light), .{ .truecolor = truecolor });
+            }
+        }
+        for (themes) |from| {
+            for (themes) |to| {
+                var buf: [max_tokens]Token = undefined;
+                const map = tokens(from, to, &buf);
+                for (0..shared_theme.style_slot_count) |index| {
+                    const old = shared_theme.styleSlot(from, index);
+                    if (old.len == 0) continue;
+                    const drawn = try std.mem.concat(alloc, u8, &.{ old, "x" });
+                    const want = try std.mem.concat(alloc, u8, &.{ shared_theme.styleSlot(to, index), "x" });
+                    const got = try rewrite(alloc, drawn, map) orelse drawn;
+                    errdefer std.debug.print("{s} to {s} truecolor={}: slot {d}\n", .{ from.name, to.name, truecolor, index });
+                    try std.testing.expectEqualStrings(want, got);
+                }
+            }
+        }
     }
 }

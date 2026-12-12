@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from scripts.pgso.model import (
@@ -1633,10 +1633,121 @@ _COLD_RODATA_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("config-help", ("config", "--help")),
 )
 
+_COLD_RODATA_POPULATED_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("sessions-populated-json", ("sessions", "--json")),
+    ("sessions-populated-text", ("sessions",)),
+    ("status-populated-json", ("status", "--json")),
+    ("status-populated-text", ("status",)),
+    ("config-populated-json", ("config", "--json")),
+    ("mcp-list-populated-json", ("mcp", "list", "--json")),
+    ("mcp-list-populated-text", ("mcp", "list")),
+)
+
 _COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("tui-first-frame", ()),
     ("tui-debug-record", ("FX_DEBUG_RECORD=1",)),
 )
+
+
+def _prepare_populated_probe_home(
+    paths: PipelinePaths,
+    *,
+    session_fixture_script: pathlib.Path,
+    root_dir: pathlib.Path,
+    base_root: pathlib.Path,
+    base_env: Mapping[str, str],
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, str]]:
+    """Create a hermetic populated user profile (projected sessions,
+    settings.json with model/workspace overrides, mcp.json with stdio + http
+    entries, workspace .fx.json, and a skill) for cold-rodata exclusion probes."""
+    pop_home = base_root / "populated-home"
+    pop_ws = base_root / "populated-workspace"
+    make_folder(pop_home, "cold-rodata populated home")
+    make_folder(pop_ws, "cold-rodata populated workspace")
+    run_checked(
+        (
+            sys.executable,
+            str(session_fixture_script),
+            "--home",
+            str(pop_home),
+            "--workspace",
+            str(pop_ws),
+            "--sessions",
+            "4",
+            "--log-size",
+            "4096",
+        ),
+        cwd=root_dir,
+        env=dict(base_env),
+        timeout_s=30,
+        log_path=paths.logs / "cold-rodata-probe-populated-fixture.json",
+    )
+    pop_fx_dir = pop_home / ".fx"
+    make_folder(pop_fx_dir, "cold-rodata populated profile folder")
+    resolved_ws = str(resolved(pop_ws, "cold-rodata populated workspace"))
+    write_text(
+        pop_fx_dir / "settings.json",
+        json.dumps(
+            {
+                "effort": "high",
+                "model": "anthropic/claude-opus-4.7",
+                "permission_mode": "auto",
+                "workspaces": {
+                    resolved_ws: {
+                        "effort": "medium",
+                        "model": "openai/gpt-5.4",
+                    }
+                },
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        "cold-rodata populated settings",
+    )
+    write_text(
+        pop_fx_dir / "mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "sample-http": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:9/mcp",
+                    },
+                    "sample-stdio": {
+                        "args": ["--flag"],
+                        "command": "/usr/bin/true",
+                        "env": {"DEMO": "1"},
+                    },
+                }
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        "cold-rodata populated MCP config",
+    )
+    write_text(
+        pop_ws / ".fx.json",
+        json.dumps({"max_agent_steps": 40}, sort_keys=True) + "\n",
+        "cold-rodata populated project config",
+    )
+    skill_dir = pop_fx_dir / "skills" / "sample-skill"
+    make_folder(skill_dir, "cold-rodata populated skill folder")
+    write_text(
+        skill_dir / "SKILL.md",
+        "---\nname: sample-skill\ndescription: Sample skill\n---\n# Sample\n",
+        "cold-rodata populated skill",
+    )
+    populated_env = hermetic_environment(pop_home)
+    populated_env.update(
+        {
+            "FX_HOME": str(pop_fx_dir),
+            "FX_SOUND": "0",
+            "FX_AUTO_UPGRADE": "0",
+            "FX_TEST_SKIP_ONBOARDING": "1",
+            "NO_COLOR": "1",
+        }
+    )
+    return pop_home, pop_ws, populated_env
 
 
 def _probe_input_is_file(path: pathlib.Path, what: str) -> bool:
@@ -1727,11 +1838,17 @@ def collect_cold_rodata_exclude_functions(
         raise PgsoError(
             f"cold-rodata TUI probe script is missing: {display(str(first_frame_script))}"
         )
+    session_fixture_script = root_dir / "benchmarks" / "session_list_fixture.py"
+    if not _probe_input_is_file(session_fixture_script, "cold-rodata session fixture script"):
+        raise PgsoError(
+            f"cold-rodata session fixture script is missing: {display(str(session_fixture_script))}"
+        )
     probe_dir = paths.profiles / "cold-rodata-probes"
     make_folder(probe_dir, "cold-rodata probe profile folder")
     raw_files: list[pathlib.Path] = []
     with tempfile.TemporaryDirectory(prefix="fx-pgso-rodata-probe-") as tmp_home:
-        base_env = hermetic_environment(pathlib.Path(tmp_home))
+        tmp_root = pathlib.Path(tmp_home)
+        base_env = hermetic_environment(tmp_root)
         base_env.update(
             {
                 "FX_SOUND": "0",
@@ -1747,6 +1864,29 @@ def collect_cold_rodata_exclude_functions(
                 (str(instrumented_binary), *argv),
                 cwd=paths.root,
                 env={**base_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=30,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+            )
+            produced = _probe_profiles(probe_dir, tag)
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(produced)
+        _pop_home, pop_ws, populated_env = _prepare_populated_probe_home(
+            paths,
+            session_fixture_script=session_fixture_script,
+            root_dir=root_dir,
+            base_root=tmp_root,
+            base_env=base_env,
+        )
+        for tag, argv in _COLD_RODATA_POPULATED_CLI_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tag)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=pop_ws,
+                env={**populated_env, "LLVM_PROFILE_FILE": str(pattern)},
                 timeout_s=30,
                 log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
             )
@@ -1907,6 +2047,7 @@ def apply_profile(
     no_merge_functions: pathlib.Path | None = None,
     cold_rodata_exclude_functions: pathlib.Path | None = None,
     production_flags: bool = False,
+    stderr_check: Callable[[str], None] | None = None,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
@@ -1916,7 +2057,10 @@ def apply_profile(
     The functions listed in `no_outline_functions`, one per line, are marked
     `nooutline` before outlining, so neither outliner moves their code into
     shared helpers placed elsewhere. `production_flags` gives a benchmark the
-    production profile-use flags.
+    production profile-use flags. `stderr_check` judges what profile use
+    wrote to stderr, `check_profile_use_stderr` when it is None; only
+    scripts/pgso/stale.py, which applies an older commit's profile, passes
+    another rule.
     """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
@@ -1981,7 +2125,7 @@ def apply_profile(
             timeout_s=900,
             log_path=paths.logs / "profile-use.json",
         )
-        check_profile_use_stderr(profile_use.stderr)
+        (stderr_check or check_profile_use_stderr)(profile_use.stderr)
     except BaseException as error:
         # The first error stays the one raised; a staged module left behind
         # is noted on it, when ir_size made it or it is still to be seen. A

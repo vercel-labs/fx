@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -35,7 +37,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
@@ -350,7 +352,8 @@ function sandboxSetupPrompt(options: {
 }
 
 // Starts fx in a fresh profile whose settings set experimental.sandbox_execution
-// to `sandboxExecution`, and points it at the module's `gateway`.
+// to `sandboxExecution`, and points it at the module's `gateway`. `command`
+// starts another fx than the built one.
 async function launchSandboxSession(
   sandboxExecution: boolean,
   extras: {
@@ -358,6 +361,7 @@ async function launchSandboxSession(
     sandboxProject?: string;
     lastDestination?: { teamSlug: string; projectName: string };
     workspaceFxJson?: string;
+    command?: string;
   } = {},
 ): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
@@ -396,6 +400,7 @@ async function launchSandboxSession(
     );
   }
   session = await TmuxSession.create({
+    cmd: extras.command,
     cwd: workspace,
     env: {
       HOME: home,
@@ -416,6 +421,22 @@ async function launchSandboxSession(
 
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
+}
+
+/// How often fx wrote `sequence` to the terminal, from its tape. It reads
+/// whole stdout frames and joins their payloads, so a frame still
+/// half-written, a sequence that two writes split, and the input frames that
+/// `FX_RECORD_INPUT` adds cannot change the count. fx records a write after
+/// the terminal takes it, so while fx runs, the newest write can be missing:
+/// each test that counts this way also checks the whole tape once fx exits.
+async function writtenCount(tapePath: string, sequence: string): Promise<number> {
+  const frames = await readWholeStdoutFrames(tapePath, TIMEOUT);
+  return countOccurrences(Buffer.concat(frames.map((frame) => frame.payload)).toString("latin1"), sequence);
+}
+
+/// `writtenCount` over the tape of a session that ended.
+function writtenCountAfterExit(tapePath: string, sequence: string): number {
+  return countOccurrences(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("latin1"), sequence);
 }
 
 function fileMarkerCount(path: string, marker: string): number {
@@ -1805,6 +1826,40 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup names the installed fx after an update replaced the running fx on disk",
+    async () => {
+      const installDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-setup-install-")));
+      workDirs.push(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true, { command: shellQuote(installedFx) });
+      // An update writes the new fx beside the old one and renames it over it
+      // (`upgrade_helpers.replaceBinary`), so the file this fx runs from is gone.
+      const staged = join(installDir, "fx.new");
+      copyFileSync(FX_BIN, staged);
+      chmodSync(staged, 0o755);
+      renameSync(staged, installedFx);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      const setup = prompt.slice(prompt.indexOf("Help me choose where fx runs remote shell commands"));
+      expect(setup).not.toContain("(deleted)");
+      expect(setup).toContain(sandboxSetupPrompt({ fxBin: installedFx }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
     },
     TEST_TIMEOUT,
@@ -3495,10 +3550,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         stderrPath: fixture.stderrPath,
       });
       await session.waitForComposer(10_000);
-      const alternateCount = (sequence: string) =>
-        countOccurrences(readFileSync(tapePath).toString("latin1"), sequence);
-      const entersBeforeSkills = alternateCount("\x1b[?1049h");
-      const leavesBeforeSkills = alternateCount("\x1b[?1049l");
+      const alternateCount = (sequence: string) => writtenCount(tapePath, sequence);
+      const entersBeforeSkills = await alternateCount("\x1b[?1049h");
+      const leavesBeforeSkills = await alternateCount("\x1b[?1049l");
 
       await session.sendKeys("-l '/sk'");
       await session.waitForText("browse and manage skills", 5_000);
@@ -3510,8 +3564,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       // The title shows only the active source; Tab moves through the rest.
       expect(pane).toContain("skills   < All >");
       expect(pane).not.toContain("Claude");
@@ -3547,15 +3601,15 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
 
-      const entersBeforeDollar = alternateCount("\x1b[?1049h");
-      const leavesBeforeDollar = alternateCount("\x1b[?1049l");
+      const entersBeforeDollar = await alternateCount("\x1b[?1049h");
+      const leavesBeforeDollar = await alternateCount("\x1b[?1049l");
 
       await session.sendLiteralText("$work");
       grid = await waitForSkillsMenu(session, 1);
       expect(composerContains(grid.join("\n"), "$work")).toBe(true);
       expect(grid.join("\n")).toContain("𝒇x");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
       await session.sendKeys("C-[");
       await session.waitForPane(
         (current) =>
@@ -3564,8 +3618,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           !current.includes("↑↓ navigate"),
         5_000,
       );
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
       await session.sendKeys("C-u");
 
       await session.sendLiteralText(" $");
@@ -3736,14 +3790,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-[");
       await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
       grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("enter open"),
@@ -3753,8 +3807,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/settings");
       grid = await waitForSettingsMenu(session);
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("←→ change"),
@@ -3765,8 +3819,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForText("Sessions 0", 5_000);
       grid = await session.capturePaneGrid();
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("enter resume"),
@@ -3776,6 +3830,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-u");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(writtenCountAfterExit(tapePath, "\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(writtenCountAfterExit(tapePath, "\x1b[?1049l")).toBe(leavesBeforeSkills);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       session = null;
     },
@@ -3916,10 +3972,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
 
-      const alternateCount = (sequence: string) =>
-        countOccurrences(readFileSync(fixture.tapePath).toString("latin1"), sequence);
-      const entersBeforeModelMenu = alternateCount("\x1b[?1049h");
-      const leavesBeforeModelMenu = alternateCount("\x1b[?1049l");
+      const alternateCount = (sequence: string) => writtenCount(fixture.tapePath, sequence);
+      const entersBeforeModelMenu = await alternateCount("\x1b[?1049h");
+      const leavesBeforeModelMenu = await alternateCount("\x1b[?1049l");
 
       await session.sendLiteralText("/mode");
       await session.sendKeys("Enter");
@@ -3941,8 +3996,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       expect(stagedPane).not.toMatch(/^models\s/m);
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       await session.sendKeys("Escape");
       await session.sendKeys("C-u");
       await session.waitForPane(hasEmptyComposer, 5_000);
@@ -3952,8 +4007,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       // The title shows only the active provider; Tab cycles the rest.
       expect(pane).toContain("models   < All >");
       expect(pane).not.toContain("OpenAI");
@@ -4037,6 +4092,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       session = null;
       expect(existsSync(fixture.tapePath)).toBe(true);
       const replay = JSON.parse(
@@ -4714,7 +4771,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("Keep this model turn active.");
-        await session.waitForText("Thinking", 10_000);
+        await session.waitForText("Working", 10_000);
 
         await session.sendLiteralText("/model");
         await session.sendKeys("Tab");
@@ -5098,6 +5155,87 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       session = null;
     },
     TEST_TIMEOUT,
+  );
+
+  // The Token Pass start model takes its speeds from the rule fx ask and
+  // fx acp use (`token_pass.runSpeeds`): the settings', then the launch's
+  // speed flags, and Token Pass turns off only the speeds no flag set.
+  test(
+    "the Token Pass start model keeps the launch's speed flags and turns off only the speeds no flag set",
+    async () => {
+      const builtinDefault = "google/gemini-4-neon";
+      const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+      // Every model takes fast mode, so only the start model's rule decides it.
+      const models = [...tokenPassPickerModels, { id: builtinDefault, type: "language", released: 50, tags: ["tool-use"], context_window: 128_000 }]
+        .map((model) => ({ ...model, fast_options: [{ type: "toggle" }] }));
+      const speedOf = (request: { body: string }) => {
+        const options = JSON.parse(request.body).providerOptions;
+        return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+      };
+      const cases = [
+        // `fx --fast` on a team with Token Pass: the flag stays on.
+        { name: "--fast, Token Pass", args: "--fast", settings: {}, saved: "has_pass", hasPass: true, sent: `${tokenPassDefault} fast` },
+        // `fx --no-fast` with fast mode in the settings, a saved Token Pass
+        // answer that the check ends: the built-in default stays at standard.
+        { name: "--no-fast, has_pass to no_pass", args: "--no-fast", settings: { fast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} standard` },
+        // Ultrafast mode in the settings on a team with Token Pass: no flag set
+        // it, so the Token Pass start model turns it off.
+        { name: "ultrafast_mode setting, Token Pass", args: "", settings: { ultrafast_mode: true }, saved: null, hasPass: true, sent: `${tokenPassDefault} standard` },
+        // FX_ULTRAFAST counts as a setting, not a flag.
+        { name: "FX_ULTRAFAST=1, Token Pass", args: "", env: { FX_ULTRAFAST: "1" }, settings: {}, saved: null, hasPass: true, sent: `${tokenPassDefault} standard` },
+        // `--no-ultrafast` holds on the built-in default too.
+        { name: "--no-ultrafast, ultrafast_mode setting, has_pass to no_pass", args: "--no-ultrafast", settings: { ultrafast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} standard` },
+        // With no flag, the built-in default goes back to the settings' speed.
+        { name: "fast_mode setting, has_pass to no_pass", args: "", settings: { fast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} fast` },
+      ] as const;
+      const results: Record<string, string> = {};
+      const expected: Record<string, string> = {};
+      for (const testCase of cases) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-start-speed-key-${cases.indexOf(testCase)}`;
+        const tracePath = join(fixture.home, "trace.log");
+        writeFileSync(fixture.settingsPath, JSON.stringify(testCase.settings));
+        const settingsBefore = readFileSync(fixture.settingsPath, "utf8");
+        if (testCase.saved) {
+          writeFileSync(join(fixture.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: testCase.saved } }));
+        }
+        gateway = startFakeGateway([fakeGatewayFinalText("START_SPEED_REPLY")], {
+          models,
+          usage: tokenPassCredits(() => testCase.hasPass),
+          titleResponses: [fakeGatewayFinalText("Start speed title")],
+        });
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)}${testCase.args ? ` ${testCase.args}` : ""}`,
+          cwd: fixture.workspace,
+          stderrPath: fixture.stderrPath,
+          env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), ...("env" in testCase ? testCase.env : {}) },
+          width: 160,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForComposer(10_000);
+        // The check answers before the first prompt, so the start model
+        // follows its answer, not only the saved one.
+        await waitForTokenPassAnswer(tracePath, testCase.hasPass ? "has_pass" : "no_pass");
+        await session.sendText("Which speed?");
+        // A speed the model cannot take fails the request, so either shows.
+        const pane = await session.waitForPane((text) => text.includes("START_SPEED_REPLY") || text.includes("Request failed"), 10_000);
+        const failed = pane.split("\n").find((line) => line.includes("Request failed"));
+        if (!failed) await session.waitForReplyAndTurnEnd("START_SPEED_REPLY", 10_000);
+        // The start model's speeds show no notice and save nothing.
+        const quiet = !(await session.capturePane()).includes("ltrafast") && readFileSync(fixture.settingsPath, "utf8") === settingsBefore;
+        results[testCase.name] = `${failed?.trim() ?? gateway.requests.map((request) => `${chatModelOf(request)} ${speedOf(request)}`).join(",")}${quiet ? "" : " (notice or save)"}`;
+        expected[testCase.name] = testCase.sent;
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+        gateway.stop();
+        gateway = null;
+      }
+      expect(results).toEqual(expected);
+    },
+    TEST_TIMEOUT * 3,
   );
 
   test(
@@ -6049,7 +6187,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("Request the catalog approval fixture.");
-      await session.waitForText("Thinking", 10_000);
+      await session.waitForText("Working", 10_000);
       await session.sendLiteralText("$");
       await waitForSkillsMenu(session, 4);
 
@@ -6743,11 +6881,11 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     await session.waitForPane((screen) => screen.includes("config: 1 configuration issue (ctrl+o to view)"), TIMEOUT);
     await session.sendHexBytes(CTRL_O);
     await session.waitForPane(
-      (screen) => screen.includes("invalid_shortcuts") && screen.includes("/permissions ask is not available from shortcuts"),
+      (screen) => screen.includes("the shortcuts map is ignored") && screen.includes("/permissions ask is not available from shortcuts"),
       TIMEOUT,
     );
     await session.sendKeys("Escape");
-    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("invalid_shortcuts"), TIMEOUT);
+    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("the shortcuts map is ignored"), TIMEOUT);
 
     // The key does nothing: no command runs, no draft is staged, and the permission mode stays auto.
     await session.sendKeys("Up");
@@ -7799,6 +7937,35 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       );
       // Ctrl+U in `quit` clears only the text before the cursor.
       await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  // Polls the frames until the list draws `expected` highlighted.
+  async function waitForHighlightedSkill(open: TmuxSession, expected: string) {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const highlighted = highlightedSkill(await open.capturePaneEscapes());
+      if (highlighted === expected) return;
+      if (Date.now() > deadline) throw new Error(`the $ list highlights "${highlighted}", not "${expected}"`);
+      await Bun.sleep(25);
+    }
+  }
+
+  test(
+    "a $ word typed while another $ list shows starts its own list on its first row",
+    async () => {
+      const { fixture, open } = await start(false);
+      // With no query yet, the list starts at the fx skill.
+      await open.sendLiteralText("$");
+      await waitForHighlightedSkill(open, "workflow-helper");
+      await open.sendKeys("Down");
+      await waitForHighlightedSkill(open, "zig-best-practices");
+      // A `$` right after the first starts another `$` word, a new query.
+      await open.sendLiteralText("$");
+      await open.waitForPane((pane) => composerContains(pane, "$$") && listRow(pane, "workflow-helper"), 5_000);
+      await waitForHighlightedSkill(open, "workflow-helper");
       await quit(open, fixture);
     },
     TEST_TIMEOUT,

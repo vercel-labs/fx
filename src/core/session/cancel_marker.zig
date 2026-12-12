@@ -24,6 +24,7 @@
 //! that end.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -142,7 +143,9 @@ fn stopLocked(io: std.Io) void {
     running.store(false, .seq_cst);
     stop_asked.store(true, .seq_cst);
     wakes.raise();
+    const known = input_loop_guard.beginKnownWait(.session_close_cancel_marker, &.{.task_await});
     task.await(io);
+    known.end();
     marker = null;
     _ = stops.fetchAdd(1, .seq_cst);
     scanned.raise();

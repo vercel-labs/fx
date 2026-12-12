@@ -2065,8 +2065,10 @@ async function blocksInsideCompaction(fixture: Fixture, gateway: any, id: string
   try {
     expect((await ask(probe, gateway, args, extraEnv)).code).toBe(0);
     const text = readFileSync(join(storeRoot(probe.home), id, "log.jsonl"), "utf8");
-    const start = text.lastIndexOf('{"v":1', text.indexOf('"kind":"compacted"'));
-    expect(start).toBeGreaterThan(0);
+    // The line's start, whatever format version its header has.
+    const kind = text.indexOf('"kind":"compacted"');
+    expect(kind).toBeGreaterThan(0);
+    const start = text.lastIndexOf("\n", kind) + 1;
     const length = text.indexOf("\n", start) - start;
     expect(length).toBeGreaterThan(8 * SH_LIMIT_BLOCK);
     return Math.floor((start + length / 2) / SH_LIMIT_BLOCK);
@@ -2244,6 +2246,129 @@ test("a turn whose compaction after a tool step the disk refuses still ends fx a
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+// A long turn that two crashes stop: the first while a compaction inside it
+// runs, the second right after the resume's own compaction landed and before
+// the turn's continuation was on disk. Its saved record M1 must still hold
+// the whole turn (`tests/tla/compaction/OpenTurnParts.tla` `SavedTurnExact`,
+// `open-turn-parts-design-b`).
+
+const doubleCrashPrompt = "Run the double crash job.";
+const doubleCrashSecondPrompt = "Run the double crash second job.";
+const doubleCrashModel = "fixture/double-crash";
+
+test.skipIf(!tmuxAvailable())("a long turn that crashes during a compaction, and again after the resume's compaction, saves its record whole", async () => {
+  const fixture = createFixture("fx-v2-double-crash-");
+  // Each step reads a file of its own, so its line in M1 names it.
+  const fileLine = "Double crash file line. ".repeat(250);
+  for (let n = 1; n <= 80; n += 1) writeFileSync(join(fixture.workspace, `dc-${n}.txt`), `DC_FILE_${n}\n${fileLine}\n`);
+  type Phase = "first" | "resumed" | "finishing" | "second" | "done";
+  let phase: Phase = "first";
+  let steps = 0;
+  let finishingSteps = 0;
+  let compactions = 0;
+  let resumedCompactions = 0;
+  let secondCompactions = 0;
+  const holds: Hold[] = [];
+  let firstHeld: () => void = () => {};
+  const firstHold = new Promise<void>((resolve) => (firstHeld = resolve));
+  let secondHeld: () => void = () => {};
+  const secondHold = new Promise<void>((resolve) => (secondHeld = resolve));
+  const hold = (then: () => void) => {
+    const held: Hold = { started: false, cancelled: false };
+    holds.push(held);
+    then();
+    return heldReply(held, "");
+  };
+  // Each reply reports the request's size as its usage, as a provider does,
+  // so a resume sizes the stopped turn by it and compacts before it sends.
+  const step = (body: string) => {
+    steps += 1;
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: `dc_${steps}`, toolName: "read_file", input: { path: `dc-${steps}.txt` } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: Math.ceil(body.length / 4) }, outputTokens: { total: 5 } } },
+    ]);
+  };
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You write compaction notes")) {
+      compactions += 1;
+      // The first run dies while its fourth compaction waits on its notes.
+      if (phase === "first" && compactions === 4) return hold(firstHeld);
+      if (phase === "resumed") resumedCompactions += 1;
+      if (phase === "second") secondCompactions += 1;
+      return fakeGatewayFinalText("Double crash notes.");
+    }
+    if (body.includes(doubleCrashSecondPrompt) && phase !== "first" && phase !== "resumed") {
+      phase = "second";
+      // A compaction in the second job folds the long turn whole, and so saves M1.
+      if (secondCompactions > 0) {
+        phase = "done";
+        return fakeGatewayFinalText("DOUBLE_CRASH_SECOND_DONE");
+      }
+      return step(body);
+    }
+    if (phase === "first") return step(body);
+    // The resume compacts first; the request after its compaction never returns.
+    if (phase === "resumed") return resumedCompactions > 0 ? hold(secondHeld) : step(body);
+    if (phase === "finishing") {
+      finishingSteps += 1;
+      if (finishingSteps > 4) return fakeGatewayFinalText("DOUBLE_CRASH_DONE");
+      return step(body);
+    }
+    return fakeGatewayFinalText("DOUBLE_CRASH_UNEXPECTED");
+  }, { models: [{ id: doubleCrashModel, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+  const appEnv = {
+    FX_MODEL: doubleCrashModel,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_PERMISSION_MODE: "full-access",
+  };
+  try {
+    const app = await startApp(fixture, gateway, [], true, appEnv);
+    await app.session.sendText(doubleCrashPrompt);
+    await firstHold;
+    const id = onlySessionId(fixture.home);
+    Bun.spawnSync(["kill", "-9", String(app.session.processPid())]);
+    await app.session.kill();
+
+    phase = "resumed";
+    const resumed = await startApp(fixture, gateway, ["--resume", id], false, appEnv);
+    await secondHold;
+    // The resume's compaction is in the log before the turn's continuation.
+    await waitForLog(fixture, id, '"crashes":1');
+    Bun.spawnSync(["kill", "-9", String(resumed.session.processPid())]);
+    await resumed.session.kill();
+    const kinds = logLines(fixture.home, id).filter((line) => ["compacted", "turn_started", "turn_interrupted"].includes(line.kind));
+    const stopped = kinds.findIndex((line) => line.kind === "turn_interrupted");
+    expect(kinds.slice(stopped, stopped + 3).map((line) => [line.kind, line.kind === "compacted" ? (line as any).turn ?? null : (line as any).turn])).toEqual([
+      ["turn_interrupted", 1],
+      ["compacted", null],
+      ["turn_started", 2],
+    ]);
+
+    phase = "finishing";
+    const finished = await startApp(fixture, gateway, ["--resume", id], false, appEnv);
+    await finished.session.waitForText("DOUBLE_CRASH_DONE", TIMEOUT * 2);
+    await finished.session.waitForComposer(TIMEOUT);
+    const longTurnSteps = steps;
+    await finished.session.sendText(doubleCrashSecondPrompt);
+    await finished.session.waitForText("DOUBLE_CRASH_SECOND_DONE", TIMEOUT * 2);
+    await quitApp(finished);
+
+    const recordPath = compactionRecordPath(fixture.home, id, "compacted-M1.txt");
+    expect(recordPath).toBeDefined();
+    const record = readFileSync(recordPath!, "utf8");
+    expect(record).toContain(doubleCrashPrompt);
+    // Every step of the long turn is in its record once, in order.
+    const read = [...record.matchAll(/\[T\d+ read_file: dc-(\d+)\.txt/g)].map((match) => Number(match[1]));
+    expect(read).toEqual(Array.from({ length: longTurnSteps }, (_, index) => index + 1));
+    expect(record).toContain("DOUBLE_CRASH_DONE");
+    expect(record).not.toContain("This saved turn is partial");
+  } finally {
+    for (const held of holds) held.release?.();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 8);
 
 /// The fault fixture's session opened from a second workspace once its own is
 /// gone, so the session moves there (D112): the turn's runtime context then
@@ -4692,6 +4817,70 @@ test("ACP lists more than a page of sessions with a cursor, newest first, each o
   }
 }, TIMEOUT * 4);
 
+test("every surface reads back its own cursor when a page ends on a v1 session from before 1970", async () => {
+  const fixture = createFixture("fx-v2-negative-cursor-");
+  const gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("ACP_PAGE"));
+  let client: AcpRpc | undefined;
+  try {
+    // 99 readable v1 sessions, then two unreadable v1 roots whose folders
+    // date from 1969: 101 sessions, one more than ACP's page. The first
+    // page ends on the newer unreadable root, so its cursor holds a time
+    // below zero.
+    const [template] = copyV1Fixture(fixture.home, "plain", 1, fixture.workspace) as [string];
+    const sessions = join(fixture.home, ".fx", "sessions");
+    const readable = [template];
+    for (let index = 1; index < 99; index += 1) readable.push(`readable${String(index).padStart(2, "0")}`);
+    const base = JSON.parse(readFileSync(join(sessions, template, "session.json"), "utf8")).updated_at_ms;
+    readable.forEach((id, index) => {
+      const folder = join(sessions, id);
+      if (id !== template) cpSync(join(sessions, template), folder, { recursive: true });
+      const updated = base - index * 1000;
+      const metadata = JSON.parse(readFileSync(join(folder, "session.json"), "utf8"));
+      writeFileSync(join(folder, "session.json"), JSON.stringify({ ...metadata, id, created_at_ms: updated, updated_at_ms: updated }), { mode: 0o600 });
+      utimesSync(join(folder, "events.jsonl"), updated / 1000, updated / 1000);
+    });
+    const unreadable = [["unreadable1", -1000], ["unreadable2", -2000]] as const;
+    for (const [id, seconds] of unreadable) {
+      const folder = join(sessions, id);
+      mkdirSync(folder, { mode: 0o700 });
+      writeFileSync(join(folder, "session.json"), "{", { mode: 0o600 });
+      // A Date, since utimesSync takes a number below zero as now.
+      utimesSync(folder, new Date(seconds * 1000), new Date(seconds * 1000));
+    }
+
+    client = await AcpRpc.start(fixture, gateway);
+    const first = await client.ok("session/list", {});
+    expect(first.nextCursor).toBe("v1:-1000000:unreadable1");
+    // ACP leaves out a session whose workspace is unknown.
+    expect(first.sessions.map((s: any) => s.sessionId)).toEqual(readable);
+    const second = await client.ok("session/list", { cursor: first.nextCursor });
+    expect(second).toEqual({ sessions: [] });
+    expect(await client.close()).toBe(0);
+    client = undefined;
+
+    // fx sessions shows the unreadable roots too, oldest last.
+    const seen: string[] = [];
+    const cursors: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const args = ["sessions", "--all", "--limit", "50", "--json", ...(cursor ? ["--cursor", cursor] : [])];
+      const page = await command(fixture, gateway, args);
+      expect(page.code).toBe(0);
+      expect(page.stderr).toBe("");
+      const result = JSON.parse(page.stdout);
+      seen.push(...result.sessions.map((summary: any) => summary.id));
+      cursor = result.next_cursor ?? undefined;
+      if (cursor) cursors.push(cursor);
+    } while (cursor);
+    expect(seen).toEqual([...readable, "unreadable1", "unreadable2"]);
+    expect(cursors).toEqual([`v1:${base - 49_000}:${readable[49]}`, "v1:-1000000:unreadable1"]);
+  } finally {
+    if (client) await client.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 /// A catalog whose model can see images, so fx sends them to it as they are.
 const VISION_MODEL: FakeGatewayOptions = {
   models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }],
@@ -5337,10 +5526,15 @@ test("a named subagent keeps its id, history and instructions across fx ask runs
   const fixture = createFixture("fx-v2-subagent-named-");
   const childBodies: string[] = [];
   let round: 1 | 2 = 1;
-  const gateway = startDynamicFakeGateway((body) => {
+  // The child answers only once the parent has saved the turn that sent its
+  // message, so its report starts the next turn instead of joining that one.
+  const hold = holdChildAnswer(fixture.home);
+  const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body)) {
-      childBodies.push(body);
-      return fakeGatewayFinalText(childBodies.length === 1 ? "REVIEW_ONE" : "REVIEW_TWO");
+      const answer = childBodies.push(body) === 1 ? "REVIEW_ONE" : "REVIEW_TWO";
+      const refused = await hold.wait();
+      if (refused) return refused;
+      return fakeGatewayFinalText(answer);
     }
     if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "FIRST_REPORT_READ" : "SECOND_REPORT_READ");
     const call = round === 1 ? "delegate-one" : "delegate-two";
@@ -5350,13 +5544,17 @@ test("a named subagent keeps its id, history and instructions across fx ask runs
       : fakeGatewayToolCall(call, "subagent", { request: { action: "message", agent: "reviewer", message: "Review round two." } });
   }, { classifierDecision: "clear" });
   try {
+    hold.mark();
     const first = await ask(fixture, gateway, ["First review."]);
+    hold.check();
     expect(first.code).toBe(0);
     expect(JSON.parse(first.stdout).output).toContain("FIRST_DONE");
     expect(JSON.parse(first.stdout).output).toContain("FIRST_REPORT_READ");
     const id = JSON.parse(first.stdout).session_id;
     round = 2;
+    hold.mark();
     const second = await ask(fixture, gateway, ["--resume", id, "Second review."]);
+    hold.check();
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
     expect(JSON.parse(second.stdout).output).toContain("SECOND_DONE");
@@ -5930,28 +6128,68 @@ test("fx ask: [Image #1] in main's message to its subagent on a turn its report 
   const fixture = createFixture("fx-v2-subagent-image-later-");
   const childBodies: string[] = [];
   let sentImage = false;
-  const gateway = startDynamicFakeGateway((body) => {
+  let committedAtReport = -1;
+  let committedAtSecondReport = -1;
+  // The child answers each message only once main has saved the turn that
+  // sent it, so each report starts main's next turn instead of joining that one.
+  const hold = holdChildAnswer(fixture.home);
+  // Main's saved turns when it sent each message, and when the child answered it.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // Main's turn that sent a message ends only once the child has asked about
+  // it, so an answer that does not wait for that save always comes too early,
+  // not only when main happens to be slow.
+  const childAsked = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body)) {
-      childBodies.push(body);
-      return fakeGatewayFinalText(childBodies.length === 1 ? "QC_CHILD_REPORT" : "QC_CHILD_SAW");
+      const asked = childBodies.push(body);
+      childAsked[asked - 1]?.resolve();
+      const refused = await hold.wait();
+      if (refused) return refused;
+      committedAtAnswer.push(committedRootTurns(fixture.home));
+      return fakeGatewayFinalText(asked === 1 ? "QC_CHILD_REPORT" : "QC_CHILD_SAW");
     }
-    if (turnHasToolResult(body)) return fakeGatewayFinalText("QC_PARENT_OK");
+    if (turnHasToolResult(body)) {
+      await childAsked[committedAtMessage.length - 1]?.promise;
+      return fakeGatewayFinalText("QC_PARENT_OK");
+    }
     // The child's report starts main's next turn, which sends the image on.
     if (isReportTurn(body) && !sentImage) {
       sentImage = true;
+      committedAtReport = committedRootTurns(fixture.home);
+      committedAtMessage.push(committedAtReport);
+      hold.mark();
       return fakeGatewayToolCall("later", "subagent", { request: { action: "message", agent: "polish", message: "QC_LOOK at [Image #1]." } });
     }
-    if (isReportTurn(body)) return fakeGatewayFinalText("QC_PARENT_DONE");
+    if (isReportTurn(body)) {
+      committedAtSecondReport = committedRootTurns(fixture.home);
+      return fakeGatewayFinalText("QC_PARENT_DONE");
+    }
+    committedAtMessage.push(committedRootTurns(fixture.home));
+    hold.mark();
     return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QC_TASK no image yet." } });
   }, { ...VISION_MODEL, classifierDecision: "clear" });
   try {
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
     const result = await ask(fixture, gateway, ["--image", image, "Have a subagent look at [Image #1] later."]);
+    hold.check();
     expect(result.code).toBe(0);
     const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
     expect(images.length).toBe(1);
     expect(sentImage).toBe(true);
+    // Each answer went out only after main had saved the turn that sent its
+    // message.
+    expect(committedAtMessage.length).toBe(2);
+    expect(committedAtAnswer.length).toBe(2);
+    expect(committedAtAnswer[0]).toBeGreaterThan(committedAtMessage[0]!);
+    expect(committedAtAnswer[1]).toBeGreaterThan(committedAtMessage[1]!);
+    // The report started a turn of its own: main had saved its first turn
+    // when the report's request came. A report that came while that turn's
+    // last request was open joins the turn, with a request of the same shape.
+    expect(committedAtReport).toBeGreaterThanOrEqual(1);
+    // So did the report on the image: main had saved its second turn.
+    expect(committedAtSecondReport).toBeGreaterThanOrEqual(2);
     const later = childBodies.map(latestUserOf).find((text) => text.includes("QC_LOOK"));
     expect(later).toBeDefined();
     expect(later).toContain(`QC_LOOK at [Image #1 (image/png) is saved at ${JSON.stringify(images[0]!.path)}.].`);
@@ -5967,7 +6205,11 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   const SEEING_MODEL = "google/gemini-2.5-flash";
   let looked = false;
   let seen = "";
-  const gateway = startDynamicFakeGateway((body) => {
+  let committedAtReport = -1;
+  // The child answers only once main has saved the turn that sent its
+  // message, so its report starts main's next turn instead of joining that one.
+  const hold = holdChildAnswer(fixture.home);
+  const gateway = startDynamicFakeGateway(async (body) => {
     // The model that can see answers the vision tool's request, which lists
     // the images it is given (`vision_executor.zig` writeUserPrompt).
     if (body.includes("image_id=1 media_type=")) {
@@ -5975,7 +6217,11 @@ test("fx ask: a turn a subagent's report started can look at the session's image
     }
     // The first turn has main look at the image its model can't see.
     if (body.includes('"toolChoice":{"type":"required"}')) return fakeGatewayToolCall("first_look", "vision", { image_ids: [1], focus: "first" });
-    if (isChildRequest(body)) return fakeGatewayFinalText("QV_CHILD_REPORT");
+    if (isChildRequest(body)) {
+      const refused = await hold.wait();
+      if (refused) return refused;
+      return fakeGatewayFinalText("QV_CHILD_REPORT");
+    }
     // The child's report starts main's next turn, which looks at the image.
     if (isReportTurn(body)) {
       if (turnHasToolResult(body)) {
@@ -5984,6 +6230,7 @@ test("fx ask: a turn a subagent's report started can look at the session's image
       }
       if (looked) return fakeGatewayFinalText("QV_PARENT_DONE");
       looked = true;
+      committedAtReport = committedRootTurns(fixture.home);
       return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
     }
     if (!body.includes('"delegate"')) {
@@ -6000,9 +6247,14 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   try {
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    hold.mark();
     const result = await ask(fixture, gateway, ["--image", image, "Delegate, then look at [Image #1] later."], { FX_MODEL: MAIN_MODEL });
+    hold.check();
     expect(result.code).toBe(0);
     expect(looked).toBe(true);
+    // The report started a turn of its own: main had saved its first turn
+    // when the report's request came (see the test above).
+    expect(committedAtReport).toBeGreaterThanOrEqual(1);
     // The vision call on the report's turn read the session's image.
     expect(seen).toContain("QV_MARK");
     // No request to main's model, which can't see, carries the image.
@@ -7330,8 +7582,16 @@ function latestUserPlainText(body: string): string {
 test("fx sessions --live leaves out a subagent its parent closed for good", async () => {
   const fixture = createFixture("fx-v2-live-closed-");
   let held = false;
+  // Each child answers only once the parent has saved the turn that sent its
+  // message: a report that joined that turn would make the parent's next
+  // request a report turn, and the goner would get no message.
+  const hold = holdChildAnswer(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
-    if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("Come back.") ? "GONER_BACK" : "CLOSED_CHILD_ANSWER");
+    if (isChildRequest(body)) {
+      const refused = await hold.wait();
+      if (refused) return refused;
+      return fakeGatewayFinalText(body.includes("Come back.") ? "GONER_BACK" : "CLOSED_CHILD_ANSWER");
+    }
     if (isReportTurn(body)) return fakeGatewayFinalText("CLOSED_REPORT_READ");
     const latest = latestUserPlainText(body);
     if (latest.includes("Start the goner again.")) {
@@ -7355,7 +7615,10 @@ test("fx sessions --live leaves out a subagent its parent closed for good", asyn
   }, { classifierDecision: "clear" });
   let holder: ReturnType<typeof spawnAsk> | undefined;
   try {
-    const id = JSON.parse((await ask(fixture, gateway, ["Start two helpers."])).stdout).session_id;
+    hold.mark();
+    const started = await ask(fixture, gateway, ["Start two helpers."]);
+    hold.check();
+    const id = JSON.parse(started.stdout).session_id;
     await waitForSettledChild(fixture, id, 2);
     expect((await ask(fixture, gateway, ["--resume", id, "Close the goner."])).code).toBe(0);
     const keeper = childLines(fixture.home, id).find((line) => line.data.agent === "keeper").child;
@@ -7378,7 +7641,10 @@ test("fx sessions --live leaves out a subagent its parent closed for good", asyn
     await holder.exited;
     held = false;
     // fx ask exits only after its subagent's report, so the work is done.
-    expect((await ask(fixture, gateway, ["--resume", id, "Start the goner again."])).code).toBe(0);
+    hold.mark();
+    const restarted = await ask(fixture, gateway, ["--resume", id, "Start the goner again."]);
+    hold.check();
+    expect(restarted.code).toBe(0);
     holder = spawnAsk(fixture, gateway, ["--resume", id, "Hold the closed check."]);
     await until(() => held, "the second held turn");
     const again = await liveSessions(fixture, gateway);

@@ -10,6 +10,7 @@ const json_comparison = @import("../core/shared/json_comparison.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const served_model = @import("../core/config/served_model.zig");
 const secret = @import("../core/auth/secret.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
     const source = replay orelse return null;
@@ -701,6 +702,7 @@ pub const StreamCallbacks = struct {
     on_content: stream_provider.StreamCallback,
     on_tool_start: ?stream_provider.ToolStartCallback = null,
     on_reasoning: ?stream_provider.StreamCallback = null,
+    on_reasoning_start: ?stream_provider.ReasoningStartCallback = null,
     on_tool_input: ?stream_provider.StreamCallback = null,
 };
 
@@ -882,6 +884,10 @@ pub const Reducer = struct {
     /// model is compared with (`served_model.fromReply`). Empty when the
     /// caller does not compare, so any model the reply names is kept.
     requested_model: []const u8 = "",
+    /// The secrets the request sent, borrowed until deinit. The failure
+    /// detail masks each before its cut, so a cut that splits one shows none
+    /// of its bytes (RULES.md R4.8).
+    secrets: []const []const u8 = &.{},
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -985,6 +991,7 @@ pub const Reducer = struct {
                 }
             } else if (std.mem.eql(u8, item_type, "reasoning")) {
                 try self.reconcile_reasoning(alloc, output_index, item.object, .identity, limits);
+                if (callbacks.on_reasoning_start) |callback| callback(callbacks.context);
             } else if (std.mem.eql(u8, item_type, "message")) {
                 _ = try self.reconcile_message(alloc, output_index, try text_identity(item.object, "id"), try assistantMessagePhase(item.object), limits);
             } else {
@@ -1207,9 +1214,13 @@ pub const Reducer = struct {
         const code = stringField(fields, "code") orelse "provider_error";
         const message = stringField(fields, "message") orelse "Provider response failed";
         // Decoded text, which can quote the key, so each copy here is wiped.
-        var bounded_code = types.ModelFailureDiagnostic.init(code);
+        const masked_code = try chat_completions_protocol.maskedForCut(alloc, code, self.secrets, types.ModelFailureDiagnostic.max_bytes);
+        defer secret.zeroAndFree(alloc, masked_code);
+        const masked_message = try chat_completions_protocol.maskedForCut(alloc, message, self.secrets, types.ModelFailureDiagnostic.max_bytes);
+        defer secret.zeroAndFree(alloc, masked_message);
+        var bounded_code = types.ModelFailureDiagnostic.init(masked_code);
         defer std.crypto.secureZero(u8, &bounded_code.bytes);
-        var bounded_message = types.ModelFailureDiagnostic.init(message);
+        var bounded_message = types.ModelFailureDiagnostic.init(masked_message);
         defer std.crypto.secureZero(u8, &bounded_message.bytes);
         var buffer: [2 * types.ModelFailureDiagnostic.max_bytes + 2]u8 = undefined;
         defer std.crypto.secureZero(u8, &buffer);
@@ -1550,6 +1561,7 @@ test "Responses output kinds remain exclusive across item event stages" {
     for (items[0..3], 0..) |initial, from| {
         for (items, 0..) |replacement, to| {
             for ([_][]const u8{ "response.output_item.added", "response.output_item.done", "response.completed" }) |stage| {
+                errdefer std.debug.print("failed case: from={d} to={d} stage={s}\n", .{ from, to, stage });
                 var stream = ToolRecordTest.init(std.testing.allocator);
                 defer stream.deinit();
                 const start = try stream.alloc.print("{{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{s}}}", .{initial});
@@ -1709,6 +1721,7 @@ test "Responses message replay rejects ambiguous or invalid spans" {
 
 test "Responses message replay excludes separators and uncaptured bytes" {
     for (0..6) |capture_limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{capture_limit});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         stream.capture_limit = capture_limit;
@@ -1898,6 +1911,7 @@ test "Responses reasoning replay counts unique bytes and phase at the exact boun
     }
     const phase = "{\"type\":\"message\",\"offset\":0,\"length\":1,\"phase\":\"commentary\"}";
     for ([_]usize{ state.len + phase.len + 1, state.len + phase.len }) |limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{limit});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(event);
@@ -2052,6 +2066,7 @@ test "Responses terminal failure classification is conservative and diagnostics 
         .{ "unknown_code", true },
     };
     inline for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case[0]});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try std.json.Stringify.valueAlloc(std.testing.allocator, .{

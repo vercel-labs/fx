@@ -23,6 +23,7 @@ const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const io_mod = @import("../../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -1134,9 +1135,15 @@ pub const PreparedTranscriptSurfacePaint = struct {
     // producer facts. Empty candidates mean the whole flow is final.
     finality_candidates: transcript_release.Candidates = .{},
     cursor: ViewportCursorResult = .{ .cursor_row = 1, .cursor_col = 1, .replaceable_row = 1 },
+    /// The screen proof of the frame that plans from this paint, measured
+    /// by its first reader, so the planner, the retained body and seal read
+    /// one proof (`TranscriptRuntime.measureFrameProof`). Null when no frame
+    /// plans from this paint.
+    frame_proof: ?*FrameProofCell = null,
 
     pub fn deinit(self: *PreparedTranscriptSurfacePaint, alloc: Allocator) void {
         self.finality_candidates.deinit(alloc);
+        if (self.frame_proof) |cell| cell.destroy();
         if (self.owns_bytes and self.bytes.len > 0) alloc.free(self.bytes);
         if (self.owns_source_lines) {
             if (self.source_visible_lines.len > 0) alloc.free(self.source_visible_lines);
@@ -2605,7 +2612,7 @@ pub fn controlBoundaryAt(
         try prepareControlBoundary(alloc, bytes, cols, raw_offset);
     errdefer boundary.deinit(alloc);
     if (source_preparation.prefix_oracle and from != null) {
-        try checkControlBoundaryAgainstFull(alloc, bytes, cols, raw_offset, &boundary);
+        try checkControlBoundaryAgainstFull(bytes, cols, raw_offset, &boundary);
     }
     return boundary;
 }
@@ -2636,17 +2643,77 @@ fn advanceControlBoundary(
     return captureControlBoundary(alloc, &state);
 }
 
+/// The state a full feed of a flow's first bytes gives, which the oracles
+/// compare each resumed state with. Its bytes belong to `oracle_feeds`.
+const OracleFeed = struct {
+    resume_bytes: []const u8,
+    steady_bytes: []const u8,
+    cursor_col: u16,
+    pending_wrap: bool,
+};
+
+/// A flow's first bytes, by two hashes of them, their length and the width,
+/// and whether the grid that feeds them keeps colors
+/// (`vt_emulator.colors_enabled`).
+const OracleFeedKey = struct {
+    hash: u64,
+    check: u64,
+    len: usize,
+    cols: u16,
+    colors_enabled: bool,
+};
+
+/// The full feeds the oracles made, for the test run (test builds only). A
+/// full feed depends only on the bytes it feeds and the width, so the same
+/// bytes give the same state, and each resumed state is still compared with
+/// it; only the feed is not made again. Two prefixes with the same key
+/// would give one of them the other's state, and the compare would then fail
+/// the test, not pass it.
+var oracle_feeds: std.AutoHashMapUnmanaged(OracleFeedKey, OracleFeed) = .empty;
+var oracle_feed_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+var oracle_feed_lock: std.Io.Mutex = .init;
+
+/// The state a full feed of `bytes[0..raw_offset]` at `cols` gives, fed
+/// once per test run.
+fn oracleFullFeed(bytes: []const u8, cols: u16, raw_offset: usize) !OracleFeed {
+    if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
+    const prefix = bytes[0..raw_offset];
+    const key: OracleFeedKey = .{
+        .hash = std.hash.Wyhash.hash(0, prefix),
+        .check = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, prefix),
+        .len = raw_offset,
+        .cols = cols,
+        .colors_enabled = vt_emulator.colors_enabled,
+    };
+    oracle_feed_lock.lockUncancelable(io_mod.getIo());
+    defer oracle_feed_lock.unlock(io_mod.getIo());
+    if (oracle_feeds.get(key)) |feed| return feed;
+    // The feed allocates from its own arena, not the caller's allocator, so
+    // a test that counts or fails the caller's allocations sees the same
+    // ones whether the feed was made before or not.
+    var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const full = try prepareControlBoundary(scratch.allocator(), bytes, cols, raw_offset);
+    const arena = oracle_feed_arena.allocator();
+    const feed: OracleFeed = .{
+        .resume_bytes = try arena.dupe(u8, full.resume_bytes),
+        .steady_bytes = try arena.dupe(u8, full.steady_bytes),
+        .cursor_col = full.cursor_col,
+        .pending_wrap = full.pending_wrap,
+    };
+    try oracle_feeds.put(std.heap.page_allocator, key, feed);
+    return feed;
+}
+
 /// The oracle for an advanced boundary: feeds the whole prefix and compares.
 /// A mismatch fails a test; otherwise the full boundary wins.
 fn checkControlBoundaryAgainstFull(
-    alloc: Allocator,
     bytes: []const u8,
     cols: u16,
     raw_offset: usize,
     advanced: *const PreparedControlBoundary,
 ) !void {
-    var full = try prepareControlBoundary(alloc, bytes, cols, raw_offset);
-    defer full.deinit(alloc);
+    const full = try oracleFullFeed(bytes, cols, raw_offset);
     if (std.mem.eql(u8, full.resume_bytes, advanced.resume_bytes) and
         std.mem.eql(u8, full.steady_bytes, advanced.steady_bytes) and
         full.cursor_col == advanced.cursor_col and
@@ -2663,15 +2730,13 @@ fn checkControlBoundaryAgainstFull(
 /// whole prefix up to `offset` and compares the endpoint. A mismatch fails a
 /// test.
 fn checkResumeEndpointAgainstFull(
-    alloc: Allocator,
     bytes: []const u8,
     cols: u16,
     base_offset: usize,
     offset: usize,
     advanced: *const PreparedResumeDocumentAppend,
 ) !void {
-    var full = try prepareControlBoundary(alloc, bytes, cols, offset);
-    defer full.deinit(alloc);
+    const full = try oracleFullFeed(bytes, cols, offset);
     if (std.mem.eql(u8, full.resume_bytes, advanced.endpoint_resume_bytes) and
         full.cursor_col == advanced.endpoint_cursor_col and
         full.pending_wrap == advanced.endpoint_pending_wrap) return;
@@ -2855,7 +2920,7 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
                 );
                 defer advanced.deinit(alloc);
                 if (source_preparation.prefix_oracle) {
-                    try checkResumeEndpointAgainstFull(alloc, prepared.bytes, cols, base_offset, offset, &advanced);
+                    try checkResumeEndpointAgainstFull(prepared.bytes, cols, base_offset, offset, &advanced);
                 }
                 if (prepared.projection_resume_bytes.len > 0) {
                     alloc.free(prepared.projection_resume_bytes);
@@ -2947,6 +3012,62 @@ pub fn prepareTranscriptDocumentAppend(
 pub const KnownControlBoundary = struct {
     offset: usize,
     boundary: PresentationBoundary,
+};
+
+/// Where a frame keeps its screen proof once a reader measured it. The
+/// readers see the paint as const, so the paint holds a pointer to it.
+pub const FrameProofCell = struct {
+    alloc: Allocator,
+    measured: bool = false,
+    proof: ?MeasuredScreenProof = null,
+
+    pub fn create(alloc: Allocator) !*FrameProofCell {
+        const cell = try alloc.create(FrameProofCell);
+        cell.* = .{ .alloc = alloc };
+        return cell;
+    }
+
+    /// Forgets the proof, so the next reader measures it again.
+    pub fn clear(self: *FrameProofCell) void {
+        if (self.proof) |*proof| proof.deinit(self.alloc);
+        self.proof = null;
+        self.measured = false;
+    }
+
+    pub fn destroy(self: *FrameProofCell) void {
+        self.clear();
+        self.alloc.destroy(self);
+    }
+};
+
+/// How many screen rows from `area_top` hold the visual rows of `flow` from
+/// `first_row` at `cols` columns, at most `max_rows` (`run`), with the
+/// presentation state at `first_row` (`state`), as the runtime measured them
+/// for one frame. Owns the state's resume bytes.
+pub const MeasuredScreenProof = struct {
+    flow: []const u8,
+    first_row: u32,
+    area_top: u16,
+    max_rows: u16,
+    cols: u16,
+    run: u16,
+    state: ?KnownControlBoundary = null,
+
+    pub fn deinit(self: *MeasuredScreenProof, alloc: Allocator) void {
+        if (self.state) |state| if (state.boundary.resume_bytes.len > 0) alloc.free(state.boundary.resume_bytes);
+        self.* = undefined;
+    }
+
+    /// The run this proof gives for the same rows with at most `max_rows`
+    /// of them, or null when it measured other rows. Fewer rows of the same
+    /// wire are the first rows of the same grid, so the run is the measured
+    /// one, cut to `max_rows`.
+    pub fn runFor(self: MeasuredScreenProof, flow: []const u8, first_row: u32, area_top: u16, max_rows: u16, cols: u16) ?u16 {
+        if (flow.ptr != self.flow.ptr or flow.len != self.flow.len) return null;
+        if (first_row != self.first_row or area_top != self.area_top or cols != self.cols) return null;
+        if (max_rows > self.max_rows) return null;
+        return @min(self.run, max_rows);
+    }
 };
 
 /// Like `prepareTranscriptDocumentAppend`, but when `known` lies at or before
@@ -3173,9 +3294,9 @@ pub fn prepareResetReplayDocument(
     visible_lines: []const VisibleTranscriptLine,
     line_visual_rows: []const u16,
     transcript_ends_with_newline: bool,
-    padding_rows: u16,
+    rows_below_last_row: u16,
 ) ![]u8 {
-    const document = try prepareResetReplayDocumentWithSkip(self, alloc, transcript_bytes, visible_lines, line_visual_rows, transcript_ends_with_newline, padding_rows, null);
+    const document = try prepareResetReplayDocumentWithSkip(self, alloc, transcript_bytes, visible_lines, line_visual_rows, transcript_ends_with_newline, rows_below_last_row, null);
     return document.bytes;
 }
 
@@ -3185,6 +3306,8 @@ pub const ResetReplayDocument = struct {
     bytes: []u8 = &.{},
     document_len: usize = 0,
     skip: ?render_engine.frame_scroll_plan.DocumentSkip = null,
+    /// The document ends its last line with a line feed of its own.
+    ends_last_line: bool = false,
 
     pub fn document(self: ResetReplayDocument) []const u8 {
         return self.bytes[0..self.document_len];
@@ -3195,6 +3318,12 @@ pub const ResetReplayDocument = struct {
 /// that the rest of it scrolls off a screen that tall (`DocumentSkip`), so
 /// the grids that check a reset frame need not feed them
 /// (`src/ui/render_engine/terminal_diff.zig` `feedWithSkip`).
+/// `rows_below_last_row` is how many screen rows are under the row the
+/// frame paints the flow's last row on: the document moves the cursor down
+/// exactly that many rows after its last row, so the rows it scrolls are
+/// the rows the frame counts above the screen. A line feed that ends the
+/// last line is one of them, also when the cursor stays on that row because
+/// it is the transcript area's last (FXC-3766).
 pub fn prepareResetReplayDocumentWithSkip(
     self: anytype,
     alloc: Allocator,
@@ -3202,7 +3331,7 @@ pub fn prepareResetReplayDocumentWithSkip(
     visible_lines: []const VisibleTranscriptLine,
     line_visual_rows: []const u16,
     transcript_ends_with_newline: bool,
-    padding_rows: u16,
+    rows_below_last_row: u16,
     screen_rows: ?u16,
 ) !ResetReplayDocument {
     if (visible_lines.len != line_visual_rows.len) {
@@ -3210,6 +3339,10 @@ pub fn prepareResetReplayDocumentWithSkip(
     }
     const visual_rows = totalVisualRows(line_visual_rows);
     if (visual_rows == 0) return .{};
+    const ends_last_line = rows_below_last_row > 0 and
+        (transcript_ends_with_newline or
+            std.meta.activeTag(visible_lines[visible_lines.len - 1]) == .folded_line);
+    const padding_rows = rows_below_last_row - @intFromBool(ends_last_line);
     // The skip ends at the last line end that leaves at least a screen of
     // rows, with `reset_skip_spare_rows` to spare, after it.
     const skip_limit: ?u32 = if (screen_rows) |rows| blk: {
@@ -3274,10 +3407,7 @@ pub fn prepareResetReplayDocumentWithSkip(
             const final_source_line = final_render and
                 row_index + 1 == rendered.rows.items.len and
                 row.line_index + 1 == visible_lines.len;
-            const terminate_line = line_complete and
-                (!final_source_line or
-                    transcript_ends_with_newline or
-                    std.meta.activeTag(visible_lines[row.line_index]) == .folded_line);
+            const terminate_line = line_complete and (!final_source_line or ends_last_line);
             if (terminate_line) {
                 try output.writer.writeAll("\r\n");
                 try feedCountingAdvances(&presentation, "\r\n", &advances);
@@ -3319,6 +3449,7 @@ pub fn prepareResetReplayDocumentWithSkip(
     return .{
         .bytes = bytes,
         .document_len = document_len,
+        .ends_last_line = ends_last_line,
         .skip = if (keep_skip) .{
             .len = skip_len.?,
             .rows = @intCast(skip_rows),
@@ -4756,4 +4887,88 @@ test "the transcript's append and reset grids read past a link longer than the e
     const reset = try prepareResetReplayDocumentWithSkip(&host, alloc, batch.transcript_bytes, batch.lines, batch.line_visual_rows, false, 0, 8);
     defer if (reset.bytes.len > 0) alloc.free(reset.bytes);
     try std.testing.expect(std.mem.find(u8, reset.document(), "tail") != null);
+}
+
+/// `count` lines `line 1` to `line N`, with no line feed after the last.
+fn numberedLinesForTest(alloc: Allocator, count: usize) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (1..count + 1) |line| {
+        if (line > 1) try text.append(alloc, '\n');
+        try text.print(alloc, "line {d}", .{line});
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+test "a reset replay whose last row lands on the transcript area's last row scrolls only the rows above it" {
+    // 30 lines on a 12-row screen whose transcript area ends at row 10, the
+    // flow ending with a line feed: the cursor stays on row 10, the area's
+    // last, but the replay's last line still ends with a line feed. The
+    // replay must leave line 30 on row 10, so exactly 20 rows scroll
+    // (FXC-3766).
+    const alloc = std.testing.allocator;
+    const text = try numberedLinesForTest(alloc, 30);
+    defer alloc.free(text);
+    var batch = try transcriptTestBatch(alloc, text, 20);
+    defer batch.deinit(alloc);
+    var host = TestTranscriptPainterHost.init(alloc, testLayout(20, 12, 10));
+    defer host.deinit();
+    const replay = try prepareResetReplayDocumentWithSkip(&host, alloc, batch.transcript_bytes, batch.lines, batch.line_visual_rows, true, 2, null);
+    defer if (replay.bytes.len > 0) alloc.free(replay.bytes);
+
+    var terminal = try vt_emulator.Grid.init(alloc, 20, 12);
+    defer terminal.deinit();
+    var stats: vt_emulator.FeedStats = .{};
+    try terminal.feedWithStats(replay.document(), &stats);
+    try std.testing.expectEqual(@as(u16, 20), stats.scroll_rows);
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    try terminal.rowTextTrimmed(10, &row_text);
+    try std.testing.expectEqualStrings("line 30", row_text.items);
+}
+
+test "a reset replay moves down as many rows as before except where its last row is the area's last and ends with a line feed" {
+    // Before FXC-3766 the replay moved down `rows - cursor row` after its
+    // last line, and the cursor rule (`calculateViewportCursor`) keeps the
+    // cursor on the last row when that row is the area's last. Every other
+    // geometry must give the same line feeds as then, so the replays of a
+    // theme change, a footer close, or a resume keep their bytes.
+    const alloc = std.testing.allocator;
+    var fault_cases: usize = 0;
+    var rows: u16 = 2;
+    while (rows <= 14) : (rows += 1) {
+        var area_top: u16 = 1;
+        while (area_top <= rows) : (area_top += 1) {
+            var area_bottom: u16 = area_top;
+            while (area_bottom <= rows) : (area_bottom += 1) {
+                var last_row: u16 = area_top;
+                while (last_row <= area_bottom) : (last_row += 1) {
+                    for ([_]bool{ false, true }) |ends_with_newline| {
+                        errdefer std.debug.print("rows {d} area {d}..{d} last row {d} line feed {}\n", .{ rows, area_top, area_bottom, last_row, ends_with_newline });
+                        const lines: usize = @as(usize, last_row - area_top + 1) + 2;
+                        const text = try numberedLinesForTest(alloc, lines);
+                        defer alloc.free(text);
+                        var batch = try transcriptTestBatch(alloc, text, 20);
+                        defer batch.deinit(alloc);
+                        const layout: types.Layout = .{ .rows = rows, .cols = 20, .content_bottom = area_bottom, .divider_top_row = rows, .input_row = rows, .divider_bottom_row = rows, .hint_row = rows };
+                        var host = TestTranscriptPainterHost.init(alloc, layout);
+                        defer host.deinit();
+                        const replay = try prepareResetReplayDocumentWithSkip(&host, alloc, batch.transcript_bytes, batch.lines, batch.line_visual_rows, ends_with_newline, rows - last_row, null);
+                        defer if (replay.bytes.len > 0) alloc.free(replay.bytes);
+                        const new_line_feeds = std.mem.count(u8, replay.document(), "\n");
+
+                        const cursor = calculateViewportCursor(layout, area_bottom, lines, 0, 0, area_top, "line", last_row, false, area_top, ends_with_newline, false, area_top);
+                        const old_line_feeds = (lines - 1) + @intFromBool(ends_with_newline) + (rows - cursor.cursor_row);
+                        if (ends_with_newline and last_row == area_bottom) {
+                            fault_cases += 1;
+                            try std.testing.expectEqual(old_line_feeds - 1, new_line_feeds);
+                        } else {
+                            try std.testing.expectEqual(old_line_feeds, new_line_feeds);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try std.testing.expect(fault_cases > 0);
 }

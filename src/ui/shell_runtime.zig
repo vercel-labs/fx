@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
@@ -382,6 +383,8 @@ pub const TerminalState = struct {
             debug_trace.logf("resize", "tmux_clear_screen_failed pane={s} err={s}", .{ pane, @errorName(err) });
             return;
         };
+        const known = input_loop_guard.beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+        defer known.end();
         waitForTmuxScreenClear(alloc, pane);
         clearTmuxHistoryForPane(alloc, pane);
     }
@@ -1523,9 +1526,16 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
             std.c._exit(0);
         }
         _ = std.c.close(orphan_pipe[0]);
-        _ = std.c.close(orphan_pipe[1]);
         _ = std.c.close(res_pipe[1]);
+        // The grandchild may read only once its process group is orphaned,
+        // when its parent has exited and it has a new parent outside this
+        // session: only then does the read fail with EIO. The parent's files
+        // close before its children get their new parent, so the pipe ends
+        // here, after the parent is reaped. A read before that sends SIGTTIN
+        // and stops the grandchild, and the SIGHUP that the newly orphaned
+        // group then gets kills it before it reports.
         child_wait.reapBlocking(p2);
+        _ = std.c.close(orphan_pipe[1]);
         var wait_done: [1]u8 = undefined;
         while (true) {
             const r = std.c.read(done_pipe[0], &wait_done, 1);

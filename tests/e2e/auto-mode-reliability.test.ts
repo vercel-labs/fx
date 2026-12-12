@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
-import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { runTrace } from "./trace-report";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -189,15 +189,6 @@ function startGateway(
   const gateway = startFakeGateway(responses, { ...options, classifierResponses });
   gateways.push(gateway);
   return gateway;
-}
-
-// Runs /trace in a TUI session whose clipboard always fails, so the trace is
-// saved under TMPDIR, and returns that trace.
-async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport> {
-  const before = new Set(traceReportNames(tmp));
-  await session.sendText("/trace");
-  await waitForEither(session, ["Clipboard copy failed", "Trace saved at"], TIMEOUT);
-  return waitForNewTraceReport(tmp, before);
 }
 
 // A failing clipboard for /trace, first on PATH.
@@ -571,7 +562,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(0);
       const json = JSON.parse(result.stdout.trim()) as {
@@ -2133,7 +2124,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(existsSync(rejectedMarker)).toBe(false);
       expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2442,7 +2433,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("noninteractive_permission_prompt_unavailable");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2635,7 +2626,7 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toBe("");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("NonInteractivePermissionRequired");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -3278,7 +3269,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(heldMarker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(2);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 2,
         reused: 1,
@@ -3373,7 +3364,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(1);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 1,
         reused: 0,
@@ -3539,7 +3530,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([

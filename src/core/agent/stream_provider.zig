@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 /// Transport parser callback shapes. Provider boundaries expose `EventSink`;
 /// concrete reducers may use these adapters internally.
 pub const StreamCallback = *const fn (ctx: *anyopaque, chunk: []const u8) void;
+pub const ReasoningStartCallback = *const fn (ctx: *anyopaque) void;
 /// A streamed tool call's id and its arguments so far, which may stop
 /// anywhere. Both are borrowed for the call only.
 pub const ToolInputProgressCallback = *const fn (ctx: *anyopaque, id: []const u8, arguments: []const u8) void;
@@ -53,6 +54,9 @@ pub const Event = union(enum) {
     /// reply may still stream text after it. Borrowed only for synchronous
     /// event delivery.
     provider_tool_result: types.ToolCall,
+    /// The provider began a reasoning block. It carries no text, so it also
+    /// comes for reasoning the provider encrypts or redacts.
+    reasoning_started,
 };
 
 pub const EventSink = struct {
@@ -72,6 +76,10 @@ pub const EventSink = struct {
 
     pub fn onReasoningChunk(context: *anyopaque, chunk: []const u8) void {
         fromContext(context).emit(.{ .reasoning_delta = chunk });
+    }
+
+    pub fn onReasoningStart(context: *anyopaque) void {
+        fromContext(context).emit(.reasoning_started);
     }
 
     pub fn onToolInputChunk(context: *anyopaque, chunk: []const u8) void {
@@ -183,6 +191,11 @@ pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
     expired_wait: ?ExpiredWait = null,
+    /// The adapter's words for a connection it could not make, such as a
+    /// gateway on this machine that is not running, so the person is not
+    /// told that the network is down. Borrowed until the attempt's failure is
+    /// handled.
+    unreachable_text: ?[]const u8 = null,
 };
 
 /// The words that name the connection, the bound, and the setting to raise,
@@ -1156,6 +1169,10 @@ test "event sink callback adapters emit the matching events" {
     const on_reasoning: StreamCallback = EventSink.onReasoningChunk;
     on_reasoning(&sink, "thought");
     try std.testing.expectEqualStrings("thought", capture.last.?.reasoning_delta);
+
+    const on_reasoning_start: ReasoningStartCallback = EventSink.onReasoningStart;
+    on_reasoning_start(&sink);
+    try std.testing.expect(capture.last.? == .reasoning_started);
 
     const on_tool_input: StreamCallback = EventSink.onToolInputChunk;
     on_tool_input(&sink, "{\"a\"");
