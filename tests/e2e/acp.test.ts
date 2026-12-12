@@ -6339,6 +6339,7 @@ describe("acp: model-independent", () => {
         expect(compact.promptResult.error).toBeUndefined();
         expect(compact.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(4);
+        expect(compact.promptResult.result.usage?.totalTokens).toBe(155);
         expect(compact.promptResult.result.usage?.inputTokens).toBe(120);
         expect(compact.promptResult.result.usage?.outputTokens).toBe(35);
 
@@ -9944,7 +9945,7 @@ describe("acp: model-independent", () => {
         expect(notice?.severity).toBe("warning");
         // The blocked turn answers as a refused prompt, not as a JSON-RPC error.
         expect(prompt.promptResult.error).toBeUndefined();
-        expect(prompt.promptResult.result).toEqual({ stopReason: "refusal", usage: {} });
+        expect(prompt.promptResult.result).toEqual({ stopReason: "refusal" });
       } finally {
         await client?.close();
         gateway.stop();
@@ -24790,7 +24791,7 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         // The turn that sends work (2 requests), the child, and the report turn.
         expect(gateway.requests).toHaveLength(4);
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 700, outputTokens: 7, cacheReadTokens: 70 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 707, inputTokens: 700, outputTokens: 7, cachedReadTokens: 70 });
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -24835,7 +24836,7 @@ describe("acp: model-independent", () => {
         // Two requests of the first turn, the first child, two of the second turn, the second child, and the third turn.
         expect(gateway.requests).toHaveLength(7);
         expect(JSON.stringify(result.messages)).toContain("ACP_USAGE_ALL_DONE");
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 3100, outputTokens: 31, cacheReadTokens: 310 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 3131, inputTokens: 3100, outputTokens: 31, cachedReadTokens: 310 });
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -24878,7 +24879,7 @@ describe("acp: model-independent", () => {
         client.send({ jsonrpc: "2.0", id: 6821, method: "session/cancel", params: {} });
         const response = await readResponse(client, promptId);
         expect(response.result.stopReason).toBe("cancelled");
-        expect(response.result.usage).toEqual({ inputTokens: 300, outputTokens: 3, cacheReadTokens: 30 });
+        expect(response.result.usage).toEqual({ totalTokens: 303, inputTokens: 300, outputTokens: 3, cachedReadTokens: 30 });
         expect(client.stderr).toBe("");
       } finally {
         held.release("ACP_USAGE_CANCEL_LATE");
@@ -24918,7 +24919,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const result = await runPrompt(client, "Delegate the failing task.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 300, outputTokens: 3, cacheReadTokens: 30 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 303, inputTokens: 300, outputTokens: 3, cachedReadTokens: 30 });
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -24942,7 +24943,59 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const result = await runPrompt(client, "Answer once.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 123, outputTokens: 45, cacheReadTokens: 6 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 168, inputTokens: 123, outputTokens: 45, cachedReadTokens: 6 });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP's prompt usage reports cachedWriteTokens and thoughtTokens, and omits usage when unmeasured",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-usage-acp-fields-");
+      let turn = 0;
+      const gateway = startDynamicFakeGateway(() => {
+        turn += 1;
+        if (turn === 1) {
+          return fakeGatewaySse([
+            { type: "text-delta", id: "acp_usage_full", delta: "ACP_USAGE_FULL" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: {
+                inputTokens: { total: 200, cacheRead: 80, cacheWrite: 20 },
+                outputTokens: { total: 50, reasoning: 15 },
+              },
+            },
+          ]);
+        }
+        return fakeGatewaySse([
+          { type: "text-delta", id: "acp_usage_none", delta: "ACP_USAGE_NONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        const full = await runPrompt(client, "First turn with full usage.", TIMEOUT);
+        expect(full.promptResult.result.stopReason).toBe("end_turn");
+        expect(full.promptResult.result.usage).toEqual({
+          totalTokens: 250,
+          inputTokens: 200,
+          outputTokens: 50,
+          cachedReadTokens: 80,
+          cachedWriteTokens: 20,
+          thoughtTokens: 15,
+        });
+
+        const none = await runPrompt(client, "Second turn without usage.", TIMEOUT);
+        expect(none.promptResult.result.stopReason).toBe("end_turn");
+        expect(none.promptResult.result.usage).toBeUndefined();
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

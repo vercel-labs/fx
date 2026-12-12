@@ -438,23 +438,41 @@ pub fn writePromptResponseWithUsage(
 ) !void {
     try w.writeAll("{\"stopReason\":");
     try writeJsonStr(protocol.stopReasonString(reason), w);
-    try w.writeAll(",\"usage\":{");
-    var first = true;
-    inline for (.{
-        .{ "inputTokens", usage.input_tokens },
-        .{ "outputTokens", usage.output_tokens },
-        .{ "cacheReadTokens", usage.cache_read_tokens },
-        .{ "cacheWriteTokens", usage.cache_write_tokens },
-        .{ "reasoningTokens", usage.reasoning_tokens },
-    }) |field| {
-        if (field[1]) |value| {
-            if (!first) try w.writeByte(',');
-            first = false;
-            try writeJsonStr(field[0], w);
-            try w.print(":{d}", .{value});
-        }
+    switch (protocol) {
+        .acp => {
+            // ACP v1 `Usage` requires totalTokens, inputTokens, and outputTokens.
+            // Omit `usage` when either count is absent rather than emitting an
+            // invalid object.
+            if (usage.input_tokens) |input| if (usage.output_tokens) |output| {
+                const total = input +| output;
+                try w.print(",\"usage\":{{\"totalTokens\":{d},\"inputTokens\":{d},\"outputTokens\":{d}", .{ total, input, output });
+                if (usage.cache_read_tokens) |value| try w.print(",\"cachedReadTokens\":{d}", .{value});
+                if (usage.cache_write_tokens) |value| try w.print(",\"cachedWriteTokens\":{d}", .{value});
+                if (usage.reasoning_tokens) |value| try w.print(",\"thoughtTokens\":{d}", .{value});
+                try w.writeByte('}');
+            };
+            try w.writeByte('}');
+        },
+        .libfx => {
+            try w.writeAll(",\"usage\":{");
+            var first = true;
+            inline for (.{
+                .{ "inputTokens", usage.input_tokens },
+                .{ "outputTokens", usage.output_tokens },
+                .{ "cacheReadTokens", usage.cache_read_tokens },
+                .{ "cacheWriteTokens", usage.cache_write_tokens },
+                .{ "reasoningTokens", usage.reasoning_tokens },
+            }) |field| {
+                if (field[1]) |value| {
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try writeJsonStr(field[0], w);
+                    try w.print(":{d}", .{value});
+                }
+            }
+            try w.writeAll("}}");
+        },
     }
-    try w.writeAll("}}");
 }
 
 pub fn writeAvailableCommandsUpdate(w: *std.Io.Writer, commands_json: []const u8) !void {
@@ -580,6 +598,11 @@ test "prompt responses send ACP stop reasons and keep libfx's names" {
             defer used.deinit();
             try std.testing.expectEqualStrings(expected, used.value.object.get("stopReason").?.string);
             try std.testing.expectEqual(@as(i64, 3), used.value.object.get("usage").?.object.get("inputTokens").?.integer);
+            if (protocol == .acp) {
+                try std.testing.expectEqual(@as(i64, 5), used.value.object.get("usage").?.object.get("totalTokens").?.integer);
+            } else {
+                try std.testing.expect(used.value.object.get("usage").?.object.get("totalTokens") == null);
+            }
 
             for ([_]SteeringDelivery{ .absorbed, .dropped }) |delivery| {
                 out.clearRetainingCapacity();
@@ -596,6 +619,61 @@ test "prompt responses send ACP stop reasons and keep libfx's names" {
     }
     try std.testing.expectEqual(PromptProtocol.libfx, PromptProtocol.of(true));
     try std.testing.expectEqual(PromptProtocol.acp, PromptProtocol.of(false));
+}
+
+test "writePromptResponseWithUsage sends ACP Usage fields and keeps libfx's names" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+
+    const full: core_types.Usage = .{
+        .input_tokens = 120,
+        .output_tokens = 45,
+        .cache_read_tokens = 80,
+        .cache_write_tokens = 10,
+        .reasoning_tokens = 15,
+    };
+
+    try writePromptResponseWithUsage(&out.writer, .end_turn, full, .acp);
+    try std.testing.expectEqualStrings(
+        "{\"stopReason\":\"end_turn\",\"usage\":{\"totalTokens\":165,\"inputTokens\":120,\"outputTokens\":45,\"cachedReadTokens\":80,\"cachedWriteTokens\":10,\"thoughtTokens\":15}}",
+        out.written(),
+    );
+
+    out.clearRetainingCapacity();
+    try writePromptResponseWithUsage(&out.writer, .end_turn, full, .libfx);
+    try std.testing.expectEqualStrings(
+        "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":120,\"outputTokens\":45,\"cacheReadTokens\":80,\"cacheWriteTokens\":10,\"reasoningTokens\":15}}",
+        out.written(),
+    );
+
+    // ACP omits `usage` when required counts are absent; libfx keeps `{}`.
+    for ([_]core_types.Usage{
+        .{},
+        .{ .input_tokens = 10 },
+        .{ .output_tokens = 5 },
+    }) |incomplete| {
+        out.clearRetainingCapacity();
+        try writePromptResponseWithUsage(&out.writer, .cancelled, incomplete, .acp);
+        try std.testing.expectEqualStrings("{\"stopReason\":\"cancelled\"}", out.written());
+    }
+
+    out.clearRetainingCapacity();
+    try writePromptResponseWithUsage(&out.writer, .cancelled, .{}, .libfx);
+    try std.testing.expectEqualStrings("{\"stopReason\":\"cancelled\",\"usage\":{}}", out.written());
+
+    // totalTokens saturates on overflow instead of wrapping.
+    out.clearRetainingCapacity();
+    try writePromptResponseWithUsage(
+        &out.writer,
+        .end_turn,
+        .{ .input_tokens = std.math.maxInt(u64), .output_tokens = 1 },
+        .acp,
+    );
+    try std.testing.expectEqualStrings(
+        "{\"stopReason\":\"end_turn\",\"usage\":{\"totalTokens\":18446744073709551615,\"inputTokens\":18446744073709551615,\"outputTokens\":1}}",
+        out.written(),
+    );
 }
 
 test "StopReason jsonString values" {
