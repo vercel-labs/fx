@@ -60,6 +60,7 @@ const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_threads = @import("../shared/testing_threads.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const capture_store = @import("capture_store.zig");
@@ -609,7 +610,11 @@ pub const ForkCopy = struct {
     /// the task.
     pub fn finish(self: *ForkCopy) void {
         self.cancel.store(true, .release);
+        // A copy that has run returns at once, so on the input loop, where
+        // the next fork frees it, this is a finished wait.
+        const finished_wait = input_loop_guard.beginFinishedWait(self.finished.load(.acquire));
         self.future.await(io_mod.getIo());
+        finished_wait.end();
         self.arena.deinit();
         std.heap.c_allocator.destroy(self);
     }
@@ -1849,6 +1854,30 @@ test "a fork copy finished at once skips what it has not begun and leaves no tas
     const profile_root = try profile_paths.rootDir(arena, t.home);
     const stores = try capture_store.listStoreDirs(arena, std.testing.io, try std.Io.Dir.path.join(arena, &.{ profile_root, "captures" }));
     try std.testing.expectEqual(@as(usize, 0), stores.len);
+}
+
+test "the next fork frees a fork copy that has run on the input loop as a finished wait" {
+    if (!supported) return error.SkipZigTest;
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const fork = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = @import("../shared/types.zig").ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer fork.close();
+    const task = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
+    var spins: u64 = 0;
+    while (!task.done() and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(task.done());
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    task.finish();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
 test "a fork keeps the source's and a copied subagent's captures, even once the source's are evicted" {

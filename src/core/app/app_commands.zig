@@ -536,9 +536,10 @@ pub fn Handlers(comptime App: type) type {
         fn handleFeedback(app: *App) !void {
             try app.flushBeforeBlockingExternalWork();
             const opened = if (comptime @hasDecl(App, "urlOpener")) blk: {
-                const known = input_loop_guard.beginKnownWait(.feedback_browser, &.{.process_run_child});
-                defer known.end();
-                break :blk app.urlOpener().open(app.alloc, feedback_runtime.url) catch false;
+                const opener = app.urlOpener();
+                const known = if (opener.starts_child) input_loop_guard.beginKnownWait(.feedback_browser, &.{.process_run_child}) else null;
+                defer if (known) |scope| scope.end();
+                break :blk opener.open(app.alloc, feedback_runtime.url) catch false;
             } else false;
             if (opened) {
                 try app.writeDomainNotice(.{
@@ -1849,9 +1850,10 @@ pub fn Handlers(comptime App: type) type {
 
         /// Copies one reply for `/copy`. True when the clipboard took it.
         fn copyReply(app: *App, text: []const u8) bool {
-            const known = input_loop_guard.beginKnownWait(.copy_command_clipboard, &.{.process_spawn});
-            defer known.end();
-            return app.clipboard().copy(text) catch false;
+            const clipboard = app.clipboard();
+            const known = if (clipboard.starts_child) input_loop_guard.beginKnownWait(.copy_command_clipboard, &.{.process_spawn}) else null;
+            defer if (known) |scope| scope.end();
+            return clipboard.copy(text) catch false;
         }
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
