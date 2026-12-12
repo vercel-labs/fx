@@ -272,6 +272,9 @@ pub const ConfigDiagnosticCause = enum {
     retired_skill_match_fuzzy,
     invalid_context_limits,
     invalid_tool_placement,
+    /// The profile keeps a `tool_placement` value in an older word, such as
+    /// `toolbox`. fx reads it as the new word forever; `message` is the note.
+    older_tool_placement_words,
     invalid_shortcuts,
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
@@ -316,6 +319,7 @@ pub const ConfigDiagnostic = struct {
             => true,
             .invalid_additional_directories,
             .invalid_shortcuts,
+            .older_tool_placement_words,
             .ignored_project_user_only_setting,
             .legacy_workspace_preferences,
             .manual_backup_available,
@@ -409,7 +413,9 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
         .manual_backup_available => try writer.print("a backup you can restore is at {f}", .{text_utils.terminalSafe(diagnostic.recovery_path orelse "")}),
         .retired_skill_match_fuzzy => try writer.writeAll("it sets skill_match_fuzzy, which fx no longer reads; remove it, since fx now loads a skill only when it is asked for by name"),
         .invalid_context_limits => try writer.writeAll("each context_limits key must be one of " ++ context_limits.name_list ++ ", with a whole number of bytes or \"off\""),
-        .invalid_tool_placement => try writer.writeAll("each tool_placement key must be a built-in tool that can move (" ++ tool_placement.movable_list ++ "), with the value \"toolbox\" or \"direct\""),
+        .invalid_tool_placement => try writer.writeAll("each tool_placement key must be a built-in tool that can move (" ++ tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\""),
+        // Its message is the startup note, which says the same with the file's name.
+        .older_tool_placement_words => return writeOlderToolPlacementProblem(writer, key),
         .invalid_shortcuts => {
             try writer.writeAll("the shortcuts map is ignored, and other settings still load; ");
             // The key names the problem, unless it names only the map.
@@ -1314,6 +1320,8 @@ pub fn loadMergedSettingsDetailedFor(
         }
     }
 
+    if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &diagnostics, parsed.value, workspace_root);
+
     if (comptime !build_options.libfx) {
         const mods_root = if (home_dir) |home| try profile_paths.modsDir(alloc, home) else null;
         defer if (mods_root) |path| alloc.free(path);
@@ -1721,6 +1729,48 @@ fn mergeDetailedSettingsLayer(
             .cause = diagnosticCauseForParseError(err),
         });
     }
+}
+
+/// One note for the profile's `tool_placement` values in an older word, at
+/// its top level and in this folder's entry, unless startup ignores the file
+/// and says why.
+fn appendOlderToolPlacementNote(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    root: std.json.Value,
+    workspace_root: []const u8,
+) Allocator.Error!void {
+    for (diagnostics.items) |diagnostic| {
+        if (diagnostic.layer == .user and diagnostic.ignoresFile()) return;
+    }
+    var entries: tool_placement.OlderEntries = .{};
+    if (root.object.get("tool_placement")) |value| entries.collect(value, false);
+    if (root.object.get("workspaces")) |workspaces| if (workspaces == .object) {
+        if (workspaces.object.get(workspace_root)) |folder| if (folder == .object) {
+            if (folder.object.get("tool_placement")) |value| entries.collect(value, true);
+        };
+    };
+    if (entries.len == 0) return;
+    const listed = try alloc.print("{f}", .{&entries});
+    errdefer alloc.free(listed);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    errdefer note.deinit();
+    note.writer.print("In {s}, ", .{diagnosticFile(.user)}) catch return error.OutOfMemory;
+    writeOlderToolPlacementProblem(&note.writer, text_utils.terminalSafe(listed)) catch return error.OutOfMemory;
+    const message = try note.toOwnedSlice();
+    errdefer alloc.free(message);
+    try diagnostics.append(alloc, .{
+        .layer = .user,
+        .cause = .older_tool_placement_words,
+        .setting_key = listed,
+        .message = message,
+    });
+}
+
+/// "tool_placement uses older words: web_search is toolbox, now called
+/// on_demand. ...", as startup's note and `fx doctor` say it.
+fn writeOlderToolPlacementProblem(writer: *std.Io.Writer, entries: anytype) std.Io.Writer.Error!void {
+    try writer.print("tool_placement uses older words: {f}. They work the same, and keep working", .{entries});
 }
 
 fn appendProviderWarnings(
@@ -3962,6 +4012,61 @@ test "review_model parses, merges, and yields to FX_REVIEW_MODEL" {
     var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("process/review", result.settings.review_model.?);
+}
+
+test "a profile with older tool_placement words loads them as the new words, with one note that names each entry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+    const home = try TestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    const text = try std.testing.allocator.print(
+        "{{\"tool_placement\":{{\"web_search\":\"toolbox\",\"monitor\":\"always\"}},\"workspaces\":{{\"{s}\":{{\"tool_placement\":{{\"shell\":\"direct\"}}}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(text);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+    var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tool_placement.Placement.on_demand, result.settings.tool_placement.get(.web_search).?);
+    try std.testing.expectEqual(tool_placement.Placement.always, result.settings.tool_placement.get(.shell).?);
+    try std.testing.expectEqual(@as(usize, 1), result.diagnostics.len);
+    const note = result.diagnostics[0];
+    try std.testing.expectEqual(ConfigDiagnosticCause.older_tool_placement_words, note.cause);
+    try std.testing.expect(!note.ignoresFile() and !note.reportAtStartup());
+    try std.testing.expectEqualStrings(
+        "In ~/.fx/settings.json, tool_placement uses older words: web_search is toolbox, now called on_demand; " ++
+            "shell in this folder's entry is direct, now called always. They work the same, and keep working",
+        note.note().?,
+    );
+    var line: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer line.deinit();
+    try writeDiagnosticLine(&line.writer, note);
+    try std.testing.expectEqualStrings(
+        "~/.fx/settings.json: tool_placement uses older words: web_search is toolbox, now called on_demand; " ++
+            "shell in this folder's entry is direct, now called always. They work the same, and keep working",
+        line.written(),
+    );
+
+    // The new words say nothing, and a file fx ignores says only why.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"tool_placement\":{\"web_search\":\"on_demand\",\"shell\":\"always\"}}\n");
+    var current = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), current.diagnostics.len);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"tool_placement\":{\"web_search\":\"toolbox\",\"shell\":\"hidden\"}}\n");
+    var refused = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer refused.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), refused.diagnostics.len);
+    try std.testing.expectEqual(ConfigDiagnosticCause.invalid_tool_placement, refused.diagnostics[0].cause);
+    line.clearRetainingCapacity();
+    try writeDiagnosticLine(&line.writer, refused.diagnostics[0]);
+    try std.testing.expect(std.mem.endsWith(u8, line.written(), "with the value \"always\" or \"on_demand\""));
 }
 
 test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Vercel name" {
@@ -6540,8 +6645,13 @@ test "the settings list names every value the settings enums accept" {
     for (std.meta.tags(types.CredentialSource)) |source| {
         if (types.parseCredentialSource(@tagName(source)) != null) try std.testing.expect(listed.has("credential_source", @tagName(source)));
     }
-    for (std.meta.tags(tool_placement.Placement)) |placement| try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
-    try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
+    // Each placement is listed in its new word and its older one, which a
+    // settings file may keep forever.
+    for (std.meta.tags(tool_placement.Placement)) |placement| {
+        try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
+        try std.testing.expect(listed.has("tool_placement", placement.olderWord()));
+    }
+    try std.testing.expectEqual(2 * std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
 }
 
 test "experimental.monitor is read from the profile only and stays off by default" {

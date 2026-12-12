@@ -181,7 +181,7 @@ pub const ResumeTarget = union(enum) {
 
 pub const LaunchModifiers = struct {
     context_limit_overrides: []config_runtime.context_limits.Override = &.{},
-    /// `--tool-placement <tool>=<toolbox|direct>`, in order; never saved.
+    /// `--tool-placement <tool>=<always|on_demand>`, in order; never saved.
     tool_placement_overrides: []config_runtime.tool_placement.Override = &.{},
     additional_directories: [][]u8 = &.{},
     saved_directories_suppressed: bool = false,
@@ -2327,6 +2327,10 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
         try writeStderr(deps, writer.written());
         return usage_failure;
     };
+    try writeOlderPlacementWarning(alloc, deps, switch (parsed_launch) {
+        .interactive => |launch| launch.modifiers.tool_placement_overrides,
+        .noninteractive => |launch| launch.global_args.modifiers.tool_placement_overrides,
+    });
     switch (parsed_launch) {
         .interactive => |*launch| {
             if (launch.requested_resume) |*target| {
@@ -2357,6 +2361,20 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
             return runNonInteractiveWithDeps(alloc, &noninteractive, cfg, deps);
         },
     }
+}
+
+/// One warning for the older words, such as `toolbox`, that a run's
+/// `--tool-placement` values used: what each is now, and the release that
+/// stops taking them.
+fn writeOlderPlacementWarning(alloc: Allocator, deps: RunDeps, overrides: []const config_runtime.tool_placement.Override) !void {
+    const words = config_runtime.tool_placement.olderWordsOf(overrides);
+    if (words.count() == 0) return;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    try line.writer.writeAll("fx: --tool-placement: ");
+    try config_runtime.tool_placement.writeCommandLineWarning(&line.writer, words, command_specs.old_spelling_removal);
+    try line.writer.writeByte('\n');
+    try writeStderr(deps, line.written());
 }
 
 fn runNonInteractiveWithDeps(
@@ -4350,7 +4368,7 @@ test "a config problem names its file and says what is wrong in words, never a c
     try std.testing.expectEqualStrings(
         "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" ++
             "fx: ~/.fx/settings.json is ignored: each tool_placement key must be a built-in tool that can move (" ++
-            config_runtime.tool_placement.movable_list ++ "), with the value \"toolbox\" or \"direct\"\n" ++
+            config_runtime.tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\"\n" ++
             "fx: ~/.fx/settings.json is ignored: it sets skill_match_fuzzy, which fx no longer reads; remove it, " ++
             "since fx now loads a skill only when it is asked for by name\n" ++
             "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
@@ -6292,9 +6310,9 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
         error.InvalidPermissionModeValue => agent_run_flags.valueRule(.permission_mode),
-        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=toolbox or <tool>=direct",
+        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=always or <tool>=on_demand",
         error.UnknownToolPlacementTool => "--tool-placement names a built-in tool that can move: " ++ config_runtime.tool_placement.movable_list,
-        error.InvalidToolPlacementValue => "--tool-placement puts a tool in toolbox or direct",
+        error.InvalidToolPlacementValue => "--tool-placement takes always or on_demand after the tool's name",
         error.UnknownContextLimit => "--context-limit names one of these limits: " ++ config_runtime.context_limits.name_list,
         error.InvalidContextLimitOverride => "--context-limit takes <limit>=<bytes> or <limit>=off",
         error.InvalidContextLimitValue => "--context-limit takes a whole number of bytes or off after its limit's name",
@@ -6565,6 +6583,13 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
     if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
         defer alloc.free(warning);
         try writeStderrLine(alloc, deps, message_line, warning);
+    }
+    const older = cli_config.olderWordOf(opts.key.?, opts.value);
+    if (older.count() > 0) {
+        var warning: std.Io.Writer.Allocating = .init(alloc);
+        defer warning.deinit();
+        try config_runtime.tool_placement.writeCommandLineWarning(&warning.writer, older, command_specs.old_spelling_removal);
+        try writeStderrLine(alloc, deps, message_line, warning.written());
     }
     return .handled_success;
 }
@@ -9037,6 +9062,40 @@ test "a bad --context-limit says what it takes, in words" {
         try std.testing.expectEqualStrings("", capture.stdout.written());
         try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), case.expected));
         try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "invalid global launch option") == null);
+    }
+}
+
+test "--tool-placement takes always and on_demand quietly, and the older words with one warning that names the new words" {
+    const cases = [_]struct { args: []const [:0]const u8, stderr: []const u8 }{
+        .{ .args = &.{ @constCast("--tool-placement"), @constCast("web_search=on_demand"), @constCast("--tool-placement=shell=Always"), @constCast("--version") }, .stderr = "" },
+        .{
+            .args = &.{ @constCast("--tool-placement"), @constCast("web_search=toolbox"), @constCast("--version") },
+            .stderr = "fx: --tool-placement: toolbox is now on_demand; fx " ++ command_specs.old_spelling_removal ++ " stops taking the older word\n",
+        },
+        .{
+            .args = &.{ @constCast("--tool-placement"), @constCast("web_search=toolbox"), @constCast("--tool-placement"), @constCast("shell=direct"), @constCast("--tool-placement"), @constCast("web_fetch=toolbox"), @constCast("--version") },
+            .stderr = "fx: --tool-placement: toolbox is now on_demand, and direct is now always; fx " ++ command_specs.old_spelling_removal ++ " stops taking the older words\n",
+        },
+    };
+    for (cases) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(std.testing.allocator, case.args, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunResult.handled_success, result);
+        try std.testing.expectEqualStrings("0.0.0\n", capture.stdout.written());
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+
+    const refused = [_]struct { arg: [:0]const u8, message: []const u8 }{
+        .{ .arg = "shell", .message = "fx: --tool-placement takes <tool>=always or <tool>=on_demand\n" },
+        .{ .arg = "shell=hidden", .message = "fx: --tool-placement takes always or on_demand after the tool's name\n" },
+    };
+    for (refused) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("--tool-placement"), @constCast(case.arg), @constCast("--version") }, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), case.message));
     }
 }
 

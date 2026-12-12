@@ -322,8 +322,8 @@ function outerQuestionCall() {
 }
 
 // The same question asked through toolbox, as the model asks it when
-// `tool_placement.ask_user_question` is `toolbox`.
-const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "toolbox" } };
+// `tool_placement.ask_user_question` is `on_demand`.
+const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "on_demand" } };
 const TOOLBOX_QUESTION_CALL = {
   id: QUESTION_CALL.id,
   name: "toolbox",

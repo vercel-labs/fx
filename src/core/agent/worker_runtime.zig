@@ -1963,7 +1963,10 @@ pub const WorkerRuntime = struct {
         try self.enqueuePromptLocked(alloc, queued);
         // Under the lock, so the trace orders it against the turn's takes
         // (`tests/tla/drivers/subagent/main-mail.test.ts`).
-        debug_trace.eventf("worker", "mail_posted", .{ .turn_id = self.active_turn_id }, "worker={x} mail={s} delivery={s}", .{ @intFromPtr(self), @tagName(queued.mail), if (joins) "joined" else "waits" });
+        // Held mail keeps the running turn as its target, which takes it if the hold ends while the turn runs, but
+        // it joins nothing while a switch holds the worker (`joinsActiveTurnLocked`).
+        const delivery = if (!joins) "waits" else if (self.switchHeldLocked()) "held" else "joined";
+        debug_trace.eventf("worker", "mail_posted", .{ .turn_id = self.active_turn_id }, "worker={x} mail={s} delivery={s}", .{ @intFromPtr(self), @tagName(queued.mail), delivery });
     }
 
     /// Whether mail waiting in this queue joins the running turn at its next
@@ -2348,7 +2351,8 @@ pub const WorkerRuntime = struct {
 
     /// The reason a wait for mail to join `turn_id` need not block, or null when
     /// it should: mail can still join, and none has yet. The checks are the
-    /// terms of the rule in `postMailWith`. The caller holds `worker_mutex`.
+    /// terms of the rule in `postMailWith`, and a switch hold, under which no
+    /// mail joins (`joinsActiveTurnLocked`). The caller holds `worker_mutex`.
     fn joinedMailWakeLocked(self: *const WorkerRuntime, turn_id: u64) ?JoinedMailWake {
         if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .interrupted;
         if (!self.worker_processing or self.active_turn_id != turn_id or self.direct_steering_closed) return .closed;
@@ -2891,13 +2895,7 @@ pub const WorkerRuntime = struct {
         return messages;
     }
 
-    pub fn holdSessionTransition(self: *WorkerRuntime) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        self.session_transition_held = true;
-    }
-
-    /// Holds turn starts for a session switch, as `holdSessionTransition`, and returns whether this call took the
+    /// Holds turn starts for a session switch (`session_transition_held`), and returns whether this call took the
     /// hold. False when it was held already, by a switch that releases it itself.
     pub fn takeSessionTransitionHold(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -3229,6 +3227,13 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.yield_held = true;
+        // The turn stopped at the save before its next request, so the tools
+        // of the step before it all ended, even when that step's phase still
+        // says it works on them: a steer ends the hold and joins the held
+        // request (`tests/e2e/tui-resume.test.ts` "upgrade ctrl-g: a steer
+        // sent while the restart holds a turn at the last step joins its
+        // request").
+        self.tool_phase_step_id = null;
         // Wakes a thread that waits to see the hold start.
         self.worker_cond.broadcast(io_mod.getIo());
         defer self.yield_held = false;
@@ -7660,6 +7665,42 @@ test "mail does not join a turn while a root's session switch holds the worker, 
 
     _ = runtime.releaseParentSwitchHold();
     try std.testing.expect(runtime.queuedMailJoinsTurn());
+}
+
+test "mail posted while a switch holds the worker is traced as held, not joined" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "held-mail.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker");
+
+    // Two workers, each in a running turn, so the first's waiting mail does not decide the second's.
+    var free = WorkerRuntime{};
+    defer free.deinit(alloc);
+    var held = WorkerRuntime{};
+    defer held.deinit(alloc);
+    for ([_]*WorkerRuntime{ &free, &held }) |runtime| {
+        try std.testing.expect(runtime.beginDirectProcessing(41));
+        var report = try makePrompt(alloc, "a report", "model");
+        report.author = .child;
+        report.mail = .report;
+        if (runtime == &held) _ = runtime.holdForParentSwitch();
+        try runtime.postMail(alloc, report);
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "event=mail_posted"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "delivery=joined"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "delivery=held"));
 }
 
 test "a root's session switch holds a subagent's steering and its next turn until it lets go" {
@@ -12681,7 +12722,7 @@ test "session transition hold keeps an existing queued prompt until released" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "test/model"));
-    runtime.holdSessionTransition();
+    try std.testing.expect(runtime.takeSessionTransitionHold());
     try std.testing.expect(!runtime.tryHoldTurnStart());
     try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
@@ -12798,6 +12839,49 @@ test "a held turn wakes when the restart is cancelled" {
     try std.testing.expectEqual(WorkerRuntime.TurnActivity.held_for_restart, held_while_waiting);
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.go_on, result);
     try std.testing.expectEqual(WorkerRuntime.TurnActivity.running, activity_after);
+}
+
+test "a steer ends the restart's hold and joins the held request, also after the step before it ran tools" {
+    const Holder = struct {
+        fn run(held: *WorkerRuntime, result: *WorkerRuntime.RestartHoldEnd) void {
+            result.* = held.holdForRestart();
+        }
+    };
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    defer runtime.worker_processing = false;
+    runtime.active_turn_id = 41;
+    // The step before the hold worked on tool calls, which all ended.
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+    askRestartForTest(&runtime, &phase);
+    var result: WorkerRuntime.RestartHoldEnd = .stop;
+    const thread = try std.Thread.spawn(.{}, Holder.run, .{ &runtime, &result });
+    var joined = false;
+    defer if (!joined) {
+        cancelRestartForTest(&runtime, &phase);
+        thread.join();
+    };
+    runtime.worker_mutex.lockUncancelable(io);
+    while (!runtime.yield_held) try runtime.worker_cond.wait(io, &runtime.worker_mutex);
+    runtime.worker_mutex.unlock(io);
+
+    // The steer asks no tool to yield: it ends the hold, which the app lets
+    // go once the steer is queued, and the held step takes it in place.
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer the held turn", "model"));
+    try std.testing.expect(runtime.isCancelRequested());
+    try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
+    cancelRestartForTest(&runtime, &phase);
+    thread.join();
+    joined = true;
+    try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.cancelled, result);
+    const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
+    defer freeSteeringMessages(alloc, guidance);
+    try std.testing.expectEqual(@as(usize, 1), guidance.len);
+    try std.testing.expectEqualStrings("steer the held turn", guidance[0].text);
 }
 
 test "a cancelled restart takes back the nudge it made" {

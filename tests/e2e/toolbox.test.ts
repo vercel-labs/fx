@@ -709,16 +709,16 @@ describe("toolbox", () => {
 
   test("tool placement moves a built-in tool behind toolbox or out of it for the run", async () => {
     const root = createRoot();
-    // The profile sends install_skill directly; the flag puts glob_files
-    // behind toolbox for this run.
-    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct" } }));
+    // The profile sends install_skill always; the flag puts glob_files
+    // behind toolbox, on demand, for this run.
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "always" } }));
     writeFileSync(join(root.workspace, "PLACEMENT_NOTES.md"), "notes\n");
     const active = start([
       fakeGatewayToolCall("find_glob", "toolbox", { search: "list files" }),
       fakeGatewayToolCall("run_glob", "toolbox", { run: "glob_files", arguments: { pattern: "*.md" } }),
       fakeGatewayFinalText("TOOL_PLACEMENT_DONE"),
     ]);
-    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--json", "--auto", "--no-save", "List the markdown files."], {
+    const result = await runFx(["--tool-placement", "glob_files=on_demand", "ask", "--json", "--auto", "--no-save", "List the markdown files."], {
       cwd: root.workspace,
       env: env(root, active),
       timeoutMs: 30_000,
@@ -748,6 +748,34 @@ describe("toolbox", () => {
     expect(toolResultName(body(raws[2]!), "run_glob")).toBe("toolbox");
     expect(toolNames(body(raws[2]!))).toEqual(toolNames(first));
     expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a settings file, a flag, and --config with the older words toolbox and direct place tools as before, with one note and one warning each", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct", web_fetch: "toolbox" } }));
+    const active = start([fakeGatewayFinalText("OLDER_WORDS_DONE")]);
+    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--config", "tool_placement.grep_files=Toolbox", "--json", "--auto", "--no-save", "Say done."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("OLDER_WORDS_DONE");
+    expect(result.stderr).toBe(
+      "fx: --tool-placement: toolbox is now on_demand; fx 0.0.24 stops taking the older word\n" +
+        "fx ask: --config: toolbox is now on_demand; fx 0.0.24 stops taking the older word\n" +
+        "fx ask: note: In ~/.fx/settings.json, tool_placement uses older words: install_skill is direct, now called always; " +
+        "web_fetch is toolbox, now called on_demand. They work the same, and keep working\n",
+    );
+    const first = body(modelRequests(active)[0]!);
+    expect(toolNames(first)).toContain("install_skill");
+    expect(toolNames(first)).not.toContain("glob_files");
+    expect(toolNames(first)).not.toContain("web_fetch");
+    expect(toolNames(first)).not.toContain("grep_files");
+    const menu = systemTexts(first).find((text) => text.includes("<toolbox>")) ?? "";
+    expect(menu).toContain("- glob_files:");
+    expect(menu).toContain("- web_fetch:");
+    expect(menu).toContain("- grep_files:");
   }, 40_000);
 
   test("fx ask never lists, finds, or opens the monitor tool, even placed behind toolbox", async () => {
@@ -990,7 +1018,7 @@ describe("toolbox", () => {
         request: { action: "message", agent: "finder-child", profile: "finder", message: childTask },
       });
     }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--json", "--auto", "Start the finder."], {
+    const result = await runFx(["--tool-placement", "glob_files=on_demand", "ask", "--json", "--auto", "Start the finder."], {
       cwd: root.workspace,
       env: env(root, gateway),
       timeoutMs: 40_000,

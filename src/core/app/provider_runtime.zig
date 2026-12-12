@@ -33,7 +33,7 @@ pub const Runtime = struct {
     pub fn ensureGatewayHttpPool(self: *Self) void {
         if (self.gateway_http_pool != null) return;
         const pool = self.alloc.create(http_pool.HttpPool) catch return;
-        pool.* = http_pool.HttpPool.init(self.alloc);
+        pool.init(self.alloc);
         self.gateway_http_pool = pool;
     }
 
