@@ -1135,13 +1135,14 @@ fn zeroWidthRunEndPastEscapes(text: []const u8, start: usize) usize {
 }
 
 /// Where the line that holds `start` ends when, from `start` to there, it
-/// holds only spaces, escapes, and at least one zero-width character; null
-/// otherwise. Such a rest draws no cell after a break (FXC-3828).
+/// holds only spaces, tabs, escapes, and at least one zero-width character;
+/// null otherwise. Such a rest draws no cell after a break (FXC-3828): a tab
+/// there moves to a stop and draws no cell of the line's own (FXC-4008).
 fn zeroWidthRestOfLine(text: []const u8, start: usize) ?usize {
     var zero_width = false;
     var i = start;
     while (i < text.len and text[i] != '\n' and text[i] != '\r') {
-        if (text[i] == ' ') {
+        if (text[i] == ' ' or text[i] == '\t') {
             i += 1;
             continue;
         }
@@ -3376,6 +3377,36 @@ test "the marks after a character read the escapes before it once" {
     }
     errdefer std.debug.print("{d} escape checks for 100 marks, {d} for 1000\n", .{ checks[0], checks[1] });
     try std.testing.expectEqual(checks[0], checks[1]);
+}
+
+// FXC-4008, left out by #5687: the rest of a line after its last break went
+// with the break only when it held spaces, escapes, and zero-width
+// characters, so a tab there kept them, and they drew on a row of only the
+// gutter and the tab's blanks. After a break a tab draws no cell of the
+// line's own either, so it goes with them.
+test "the zero-width characters after a line's last break go with it past a tab" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    for ([_]Case{
+        .{ .text = "abc \t\u{200b}", .cols = 5, .want = "  abc" },
+        .{ .text = "abc   \t\u{200b}\t", .cols = 5, .want = "  abc" },
+        .{ .text = "abc \t\u{301} \t\u{200b}\ndef", .cols = 5, .want = "  abc\n  def" },
+        .{ .text = "abcd \t\u{200b}", .cols = 3, .want = "  a\n  b\n  c\n  d" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
+        defer alloc.free(wrapped);
+        try std.testing.expectEqualStrings(case.want, wrapped);
+        try expectNoMarkOnRowBlanks(wrapped, case.cols);
+    }
+    // A tab that a character follows starts the next row, as before, and a
+    // rest of only blanks keeps its bytes.
+    for ([_][]const u8{ "abc \tx", "abc \t " }) |text| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text, 5, null);
+        defer alloc.free(wrapped);
+        try std.testing.expect(std.mem.findScalar(u8, wrapped, '\n') != null);
+    }
 }
 
 // From #5687's gate (FXC-4024): a mark right after a tab at a line's text
