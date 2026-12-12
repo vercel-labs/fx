@@ -470,8 +470,10 @@ SaysQueuedDrop(base) == base /\ Mutant # "misses_queued_prompts"
 EnterSessionChange == shown /\ Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop, SaysQueuedDrop(SaysSwitchChildDrop), FALSE)
 
 (* A switch while the agent's turn runs cancels the turn and waits for it  *)
-(* to end, deferred in the terminal, which can take seconds for a command  *)
-(* that ignores its stop, and only then stops the subagents and counts     *)
+(* to end: the native terminal blocks in `prepareLiveSessionTransition`,   *)
+(* and the browser terminal, or a pending resize, defers the switch. That  *)
+(* can take seconds for a command that ignores its stop. Only then does    *)
+(* the switch stop the subagents and count                                *)
 (* their prompts (`resetSessionWithBackgroundPolicy`,                      *)
 (* `prepareLiveSessionTransition`, `stopSubagentsForSwitch`). It holds the *)
 (* subagents with the agent from its start (`holdSubagentsForSwitch`): no  *)

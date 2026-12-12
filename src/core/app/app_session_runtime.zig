@@ -1359,7 +1359,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(agent.worker), "holdSessionTransition")) {
                 agent.worker.holdSessionTransition();
             }
-            // A busy agent's switch waits for its turn, deferred, and its subagents wait with it.
+            // A busy agent's switch waits for its turn, blocked in `prepareLiveSessionTransition` or deferred, and
+            // its subagents wait with it.
             holdSubagentsForSwitch(app, agent);
             errdefer {
                 agent.session_persistence.pending_live_session_wait = null;

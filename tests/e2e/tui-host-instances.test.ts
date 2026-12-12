@@ -1678,7 +1678,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     );
   }
 
-  for (const command of ["/new", "/reset"] as const) {
+  for (const command of ["/new", "/clear", "/reset"] as const) {
     test(
       `${command} holds every subagent's next turn while it waits for main's own command, so a subagent's queued prompt is never sent`,
       async () => {
