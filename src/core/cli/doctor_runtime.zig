@@ -140,6 +140,9 @@ const CollectOptions = struct {
     /// fx's tools, so a rule or a profile that names none of them gets a
     /// warning; null warns only of a name fx no longer uses.
     tools: ?tool_dispatch.Registry = null,
+    /// The configured MCP servers' names, for the advice of a rule warning
+    /// (`control_names.Known`).
+    mcp_servers: []const []const u8 = &.{},
 };
 
 /// The checks of `options.areas` that read only this machine, except the
@@ -228,7 +231,7 @@ pub fn collect(
         try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
         try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);
         try appendUnknownSettingChecks(&checks, alloc, paths);
-        try appendPermissionRuleChecks(&checks, alloc, detailed.settings.permission_rules, options.tools);
+        try appendPermissionRuleChecks(&checks, alloc, detailed.settings.permission_rules, .{ .tools = options.tools, .mcp_servers = options.mcp_servers });
         try appendProfileToolChecks(&checks, alloc, snapshot.workspace_root, options.tools);
     }
     if (areas.contains(.mcp)) {
@@ -264,11 +267,11 @@ fn appendWorkspaceChecks(snapshot: *Snapshot, checks: *std.ArrayList(Check), all
 
 /// One warning for each configured permission rule written with a name fx
 /// no longer uses, or naming no tool of fx (`control_names.writeRuleWarning`).
-fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, rules: types.PermissionRuleSet, tools: ?tool_dispatch.Registry) !void {
+fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, rules: types.PermissionRuleSet, known: control_names.Known) !void {
     for (rules.rules, 0..) |rule, index| {
         var text: std.Io.Writer.Allocating = .init(alloc);
         errdefer text.deinit();
-        const warned = control_names.writeRuleWarning(&text.writer, "The", rule, rules.rules[0..index], tools) catch return error.OutOfMemory;
+        const warned = control_names.writeRuleWarning(&text.writer, "The", rule, rules.rules[0..index], known) catch return error.OutOfMemory;
         if (!warned) {
             text.deinit();
             continue;

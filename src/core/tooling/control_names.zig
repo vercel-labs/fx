@@ -16,6 +16,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const wildcard = @import("../shared/wildcard.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
+const tool_presentation = @import("tool_presentation.zig");
+const tool_names = @import("../mcp/tool_names.zig");
 
 /// The names fx no longer uses: what a toolbox search and a toolbox open of
 /// an MCP server or tool were decided as.
@@ -66,51 +68,168 @@ pub fn closest(name: []const u8, surface: Surface, tools: tool_dispatch.Registry
     return nearest.best;
 }
 
+/// What a rule warning checks a rule's name against.
+pub const Known = struct {
+    /// fx's tools. With none, only a retired name is warned of: a rule that
+    /// names no tool is found only against them.
+    tools: ?tool_dispatch.Registry = null,
+    /// The configured MCP servers' names, so the advice for an open rule
+    /// written for a server names the other servers its tool rule also covers.
+    mcp_servers: []const []const u8 = &.{},
+};
+
 /// Writes what is wrong with configured rule `rule`, whose earlier rules are
 /// `earlier`, as one sentence that starts with `article` ("the" or "The"),
-/// and returns true; returns false and writes nothing when nothing is. A rule
-/// that names no tool is found only against `tools`, fx's tools; with none,
-/// only a retired name is. Terminal-safe.
+/// and returns true; returns false and writes nothing when nothing is.
+/// Terminal-safe.
 pub fn writeRuleWarning(
     writer: *std.Io.Writer,
     article: []const u8,
     rule: types.PermissionRule,
     earlier: []const types.PermissionRule,
-    tools: ?tool_dispatch.Registry,
+    known: Known,
 ) std.Io.Writer.Error!bool {
     if (std.mem.eql(u8, rule.permission, "capability_search")) {
         try writeSearchRule(writer, article, rule, earlier);
         return true;
     }
     if (std.mem.eql(u8, rule.permission, "mcp_select_tool")) {
-        try writeOpenRule(writer, article, rule, earlier);
+        try writeOpenRule(writer, article, rule, earlier, known.mcp_servers);
         return true;
     }
-    const known = tools orelse return false;
-    if (namesNoTool(rule.permission, .rule, known)) {
+    if (isProviderSearchName(rule.permission)) {
+        try writer.print("{f} is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule {s} {f} changes nothing. ", .{
+            text_utils.terminalSafe(rule.permission),
+            @tagName(rule.action),
+            text_utils.terminalSafe(rule.permission),
+        });
+        if (rule.action == .allow) {
+            try writer.writeAll("Remove the rule.");
+        } else {
+            try writer.print("Write {s} web_search instead.", .{@tagName(rule.action)});
+        }
+        return true;
+    }
+    const tools = known.tools orelse return false;
+    if (namesNoTool(rule.permission, .rule, tools)) {
         try writer.print("fx has no tool named {f}, so the rule {s} {f} matches none of fx's tools.", .{
             text_utils.terminalSafe(rule.permission),
             @tagName(rule.action),
             text_utils.terminalSafe(rule.permission),
         });
-        try writeDidYouMean(writer, closest(rule.permission, .rule, known));
+        try writeDidYouMean(writer, closest(rule.permission, .rule, tools));
         return true;
     }
     return false;
 }
 
-/// Whether an earlier deny or ask names `permission`, so an allow after it
-/// still undoes that rule for the same search or open.
-fn undoesEarlier(permission: []const u8, earlier: []const types.PermissionRule) bool {
-    for (earlier) |rule| {
-        if (rule.action != .allow and wildcard.match(rule.permission, permission)) return true;
+/// The names a provider gives web search, which the model is offered in
+/// place of `web_search` and fx's rules decide as `web_search`
+/// (`tool_presentation.isWebSearchName`).
+fn isProviderSearchName(name: []const u8) bool {
+    return !std.mem.eql(u8, name, "web_search") and tool_presentation.isWebSearchName(name);
+}
+
+/// The one target every toolbox search is decided for (`toolbox.lookupOf`).
+const search_target = "*";
+
+/// Whether an earlier deny or ask could decide a search or an open that
+/// `rule`, an allow, also matches, so the allow still undoes it there: the
+/// earlier rule names the same permission and its pattern can match a target
+/// the allow's pattern matches. A search has the one target `*`.
+fn undoesEarlier(rule: types.PermissionRule, earlier: []const types.PermissionRule, search: bool) bool {
+    for (earlier) |prior| {
+        if (prior.action == .allow or !wildcard.match(prior.permission, rule.permission)) continue;
+        const shared = if (search)
+            wildcard.match(prior.pattern, search_target) and wildcard.match(rule.pattern, search_target)
+        else
+            patternsOverlap(prior.pattern, rule.pattern);
+        if (shared) return true;
     }
     return false;
 }
 
+/// The longest patterns `patternsOverlap` and `canStartWith` compare; a
+/// longer one is taken to overlap, which only keeps a warning cautious.
+const max_compared_bytes = 127;
+
+/// Whether some name matches both `a` and `b`, two rule patterns
+/// (`wildcard.match`: `*` any run, `?` one byte).
+fn patternsOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len > max_compared_bytes or b.len > max_compared_bytes) return true;
+    const width = b.len + 1;
+    var reached: std.bit_set.Static((max_compared_bytes + 1) * (max_compared_bytes + 1)) = .empty;
+    reached.set(0);
+    // Every step moves forward in `a` or `b`, so one pass in order reaches all.
+    for (0..a.len + 1) |i| for (0..b.len + 1) |j| {
+        if (!reached.isSet(i * width + j)) continue;
+        const a_star = i < a.len and a[i] == '*';
+        const b_star = j < b.len and b[j] == '*';
+        if (a_star) {
+            reached.set((i + 1) * width + j);
+            if (j < b.len) reached.set(i * width + j + 1);
+        }
+        if (b_star) {
+            reached.set(i * width + j + 1);
+            if (i < a.len) reached.set((i + 1) * width + j);
+        }
+        if (!a_star and !b_star and i < a.len and j < b.len and (a[i] == '?' or b[j] == '?' or a[i] == b[j])) {
+            reached.set((i + 1) * width + j + 1);
+        }
+    };
+    return reached.isSet(a.len * width + b.len);
+}
+
+/// Whether `pattern` matches some name that starts with `prefix`.
+fn canStartWith(pattern: []const u8, prefix: []const u8) bool {
+    if (pattern.len > max_compared_bytes) return true;
+    const Set = std.bit_set.Static(max_compared_bytes + 1);
+    var at: Set = .empty;
+    at.set(0);
+    closeStars(pattern, &at);
+    for (prefix) |byte| {
+        var next: Set = .empty;
+        for (0..pattern.len) |i| {
+            if (!at.isSet(i)) continue;
+            if (pattern[i] == '*') next.set(i) else if (pattern[i] == '?' or pattern[i] == byte) next.set(i + 1);
+        }
+        closeStars(pattern, &next);
+        if (next.count() == 0) return false;
+        at = next;
+    }
+    // What is left of the pattern matches some rest of a name.
+    return true;
+}
+
+/// Adds to `at` each place a `*` there lets the pattern skip to.
+fn closeStars(pattern: []const u8, at: *std.bit_set.Static(max_compared_bytes + 1)) void {
+    for (0..pattern.len) |i| {
+        if (at.isSet(i) and pattern[i] == '*') at.set(i + 1);
+    }
+}
+
+fn hasWildcard(pattern: []const u8) bool {
+    return std.mem.findAny(u8, pattern, "*?") != null;
+}
+
+/// Writes the rule pattern that matches the permission name of every tool of
+/// each server `server` names: `mcp_`, the server written as its tools'
+/// permission names write it (`tool_names.permissionNameOf`), then `_*`.
+/// `server` is a pattern whose `*` and `?` stay when `keep_wildcards` is set,
+/// and a server's own name otherwise.
+fn writeServerToolsPattern(writer: *std.Io.Writer, server: []const u8, keep_wildcards: bool) std.Io.Writer.Error!void {
+    try writer.writeAll(types.mcp_tool_prefix);
+    if (server.len == 0) try writer.writeAll("server");
+    for (server) |byte| {
+        const wild = keep_wildcards and (byte == '*' or byte == '?');
+        try writer.writeByte(if (wild) byte else tool_names.segmentByte(byte));
+    }
+    try writer.writeAll("_*");
+}
+
 fn writeSearchRule(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule, earlier: []const types.PermissionRule) std.Io.Writer.Error!void {
     switch (rule.action) {
-        .allow => if (undoesEarlier(rule.permission, earlier))
+        .allow => if (undoesEarlier(rule, earlier, true))
             try writer.print("{s} rule allow capability_search only undoes an earlier rule for searches of skills and tools: fx doesn't ask before the agent searches skills and tools, and no longer uses the name capability_search.", .{article})
         else
             try writer.print("{s} rule allow capability_search does nothing now: fx doesn't ask before the agent searches skills and tools. Remove the rule.", .{article}),
@@ -119,13 +238,22 @@ fn writeSearchRule(writer: *std.Io.Writer, article: []const u8, rule: types.Perm
     }
 }
 
-fn writeOpenRule(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule, earlier: []const types.PermissionRule) std.Io.Writer.Error!void {
+/// An open rule's pattern decides an open of a server by the server's name
+/// and an open of a tool by the tool's names. The advice writes a tool rule
+/// for each, so following it covers every tool the open rule covered.
+fn writeOpenRule(
+    writer: *std.Io.Writer,
+    article: []const u8,
+    rule: types.PermissionRule,
+    earlier: []const types.PermissionRule,
+    servers: []const []const u8,
+) std.Io.Writer.Error!void {
     const every = std.mem.eql(u8, rule.pattern, "*");
     const target = text_utils.terminalSafe(rule.pattern);
     if (rule.action == .allow) {
         try writer.print("{s} rule allow mcp_select_tool", .{article});
         if (!every) try writer.print(" for {f}", .{target});
-        if (undoesEarlier(rule.permission, earlier)) {
+        if (undoesEarlier(rule, earlier, false)) {
             try writer.writeAll(" only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool.");
         } else {
             try writer.writeAll(" does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule.");
@@ -133,48 +261,127 @@ fn writeOpenRule(writer: *std.Io.Writer, article: []const u8, rule: types.Permis
         return;
     }
     const deny = rule.action == .deny;
-    try writer.print("{s} rule {s} mcp_select_tool", .{ article, @tagName(rule.action) });
-    const server = !every and !std.mem.startsWith(u8, rule.pattern, "mcp_") and std.mem.findAny(u8, rule.pattern, "*?") == null;
+    const action = @tagName(rule.action);
+    try writer.print("{s} rule {s} mcp_select_tool", .{ article, action });
     if (every) {
         try writer.writeAll(if (deny) " still stops the agent from opening MCP servers and tools" else " still makes fx ask before the agent opens an MCP server or tool");
-    } else if (server) {
-        try writer.print(" for {f}", .{target});
+        try writer.writeAll(", but fx no longer uses the name mcp_select_tool. ");
+        try writer.writeAll(if (deny)
+            "To keep MCP tools from the agent, write deny mcp_*: that hides them from search and refuses to run them."
+        else
+            "To have fx ask before it runs an MCP tool, write ask mcp_*.");
+        return;
+    }
+    const wild = hasWildcard(rule.pattern);
+    // Every tool's names start with mcp_; a server's name may too.
+    const names_tools = canStartWith(rule.pattern, types.mcp_tool_prefix);
+    const names_servers = !std.mem.startsWith(u8, rule.pattern, types.mcp_tool_prefix) or namesAServer(rule.pattern, servers);
+    const what = if (names_servers and names_tools) "the MCP servers and tools it names" else if (names_servers) "the MCP servers it names" else "the MCP tools it names";
+    try writer.print(" for {f}", .{target});
+    if (!wild and names_servers and !names_tools) {
         if (deny) {
             try writer.print(" still stops the agent from opening server {f}", .{target});
         } else {
             try writer.print(" still makes fx ask before the agent opens server {f}", .{target});
         }
-    } else if (std.mem.startsWith(u8, rule.pattern, "mcp_")) {
-        try writer.print(" for {f}", .{target});
+    } else if (!wild and names_tools and !names_servers) {
         try writer.writeAll(if (deny) " still stops the agent from opening that tool" else " still makes fx ask before the agent opens that tool");
+    } else if (deny) {
+        try writer.print(" still stops the agent from opening {s}", .{what});
     } else {
-        try writer.print(" for {f}", .{target});
-        try writer.writeAll(if (deny) " still stops the agent from opening the MCP servers and tools it names" else " still makes fx ask before the agent opens the MCP servers and tools it names");
+        try writer.print(" still makes fx ask before the agent opens {s}", .{what});
     }
     try writer.writeAll(", but fx no longer uses the name mcp_select_tool. ");
-    if (every) {
-        try writer.writeAll(if (deny)
-            "To keep MCP tools from the agent, write deny mcp_*: that hides them from search and refuses to run them."
-        else
-            "To have fx ask before it runs an MCP tool, write ask mcp_*.");
-    } else if (std.mem.startsWith(u8, rule.pattern, "mcp_")) {
-        if (deny) {
-            try writer.print("To keep that tool from the agent, write deny {f}: that hides it from search and refuses to run it.", .{target});
+
+    const whose = if (!wild) "server's" else "servers'";
+    if (deny) {
+        if (!wild and names_servers and !names_tools) {
+            try writer.print("To keep server {f}'s tools from the agent, write deny ", .{target});
+        } else if (!wild and names_tools and !names_servers) {
+            try writer.writeAll("To keep that tool from the agent, write deny ");
+        } else if (names_servers and names_tools) {
+            try writer.print("To keep the {s} tools and the tools it names from the agent, write deny ", .{whose});
+        } else if (names_servers) {
+            try writer.writeAll("To keep the tools of the servers it names from the agent, write deny ");
         } else {
-            try writer.print("To have fx ask before it runs that tool, write ask {f}.", .{target});
-        }
-    } else if (server) {
-        if (deny) {
-            try writer.print("To keep server {f}'s tools from the agent, write deny mcp_{f}_*, or set enabled to false for {f} in mcp.json.", .{ target, target, target });
-        } else {
-            try writer.print("To have fx ask before it runs server {f}'s tools, write ask mcp_{f}_*.", .{ target, target });
+            try writer.writeAll("To keep the tools it names from the agent, write deny ");
         }
     } else {
-        try writer.writeAll(if (deny)
-            "To keep MCP tools from the agent, deny them by their names, such as mcp_files_*."
-        else
-            "To have fx ask before it runs MCP tools, ask for them by their names, such as mcp_files_*.");
+        if (!wild and names_servers and !names_tools) {
+            try writer.print("To have fx ask before it runs server {f}'s tools, write ask ", .{target});
+        } else if (!wild and names_tools and !names_servers) {
+            try writer.writeAll("To have fx ask before it runs that tool, write ask ");
+        } else if (names_servers and names_tools) {
+            try writer.print("To have fx ask before it runs the {s} tools and the tools it names, write ask ", .{whose});
+        } else if (names_servers) {
+            try writer.writeAll("To have fx ask before it runs the tools of the servers it names, write ask ");
+        } else {
+            try writer.writeAll("To have fx ask before it runs the tools it names, write ask ");
+        }
     }
+    if (names_servers) try writeServerToolsPattern(writer, rule.pattern, true);
+    if (names_servers and names_tools) try writer.print(" and {s} ", .{action});
+    if (names_tools) try writer.print("{f}", .{target});
+    const plural = names_servers or wild;
+    if (!deny) {
+        try writer.writeByte('.');
+    } else if (!wild and names_servers and !names_tools) {
+        try writer.print(": that hides them from search and refuses to run them. Or set enabled to false for {f} in mcp.json.", .{target});
+    } else {
+        try writer.writeAll(if (names_servers and names_tools)
+            ": those hide them from search and refuse to run them."
+        else if (plural)
+            ": that hides them from search and refuses to run them."
+        else
+            ": that hides it from search and refuses to run it.");
+    }
+    if (names_servers) try writeAlsoCovers(writer, action, rule.pattern, servers);
+}
+
+/// Whether `pattern` matches one of the configured servers' names.
+fn namesAServer(pattern: []const u8, servers: []const []const u8) bool {
+    for (servers) |server| if (wildcard.match(pattern, server)) return true;
+    return false;
+}
+
+/// Names each configured server `pattern` does not name whose tools the
+/// rule `writeServerToolsPattern` writes for it can match too, as `a` and
+/// `a_b` share the start `mcp_a_`. That rule covers more than the open rule.
+fn writeAlsoCovers(writer: *std.Io.Writer, action: []const u8, pattern: []const u8, servers: []const []const u8) std.Io.Writer.Error!void {
+    var pattern_buffer: [max_compared_bytes + 1]u8 = undefined;
+    var pattern_writer: std.Io.Writer = .fixed(&pattern_buffer);
+    writeServerToolsPattern(&pattern_writer, pattern, true) catch {
+        if (servers.len > 0) try writer.writeAll(" It may also match tools of other servers whose names start the same way.");
+        return;
+    };
+    const tools_pattern = pattern_writer.buffered();
+    var count: usize = 0;
+    for (servers) |server| {
+        if (alsoCovers(tools_pattern, pattern, server)) count += 1;
+    }
+    if (count == 0) return;
+    try writer.print(" {s} {s} may also match tools of {s} ", .{ action, tools_pattern, if (count == 1) "server" else "servers" });
+    var written: usize = 0;
+    for (servers) |server| {
+        if (!alsoCovers(tools_pattern, pattern, server)) continue;
+        if (written > 0) try writer.writeAll(if (written + 1 == count) " and " else ", ");
+        try writer.print("{f}", .{text_utils.terminalSafe(server)});
+        written += 1;
+    }
+    try writer.writeByte('.');
+}
+
+/// Whether `tools_pattern`, the tool rule written for open rule pattern
+/// `pattern`, can match a tool of `server`, a server `pattern` does not name.
+fn alsoCovers(tools_pattern: []const u8, pattern: []const u8, server: []const u8) bool {
+    if (wildcard.match(pattern, server)) return false;
+    var prefix_buffer: [max_compared_bytes + 1]u8 = undefined;
+    var prefix_writer: std.Io.Writer = .fixed(&prefix_buffer);
+    // A name too long to compare may match: saying so only keeps the advice cautious.
+    writeServerToolsPattern(&prefix_writer, server, false) catch return true;
+    // `mcp_<server>_`, without the pattern's last `*`.
+    const prefix = prefix_writer.buffered();
+    return canStartWith(tools_pattern, prefix[0 .. prefix.len - 1]);
 }
 
 /// Writes what is wrong with entry `entry` of profile `profile`'s `tools`, as
@@ -183,11 +390,18 @@ fn writeOpenRule(writer: *std.Io.Writer, article: []const u8, rule: types.Permis
 pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: []const u8, tools: tool_dispatch.Registry) std.Io.Writer.Error!bool {
     const name = if (entry.len > 1 and entry[0] == '!') entry[1..] else entry;
     if (isRetired(name)) {
-        try writer.print("Profile {f} lists {f}, a name fx no longer uses; fx reads it as before. ", .{ text_utils.terminalSafe(profile), text_utils.terminalSafe(entry) });
-        try writer.writeAll(if (entry[0] == '!')
-            "To keep the agent from MCP tools, leave their servers out of mcp_servers."
-        else
-            "Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
+        try writer.print("Profile {f} lists {f}, a name fx no longer uses; fx reads it as before", .{ text_utils.terminalSafe(profile), text_utils.terminalSafe(entry) });
+        if (entry[0] != '!') {
+            try writer.writeAll(". Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
+        } else if (std.mem.eql(u8, name, "capability_search")) {
+            try writer.writeAll(", so the agent still can't search skills and tools. No other entry keeps only searches from the agent: to keep MCP tools out of search, leave their servers out of mcp_servers, and to keep the agent from searching, opening, and running tools, write !toolbox.");
+        } else {
+            try writer.writeAll(", so the agent still can't open MCP servers or tools. To keep the agent from MCP tools, leave their servers out of mcp_servers.");
+        }
+        return true;
+    }
+    if (isProviderSearchName(name)) {
+        try writer.print("Profile {f} lists {f}, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.", .{ text_utils.terminalSafe(profile), text_utils.terminalSafe(entry) });
         return true;
     }
     if (std.mem.eql(u8, name, "*") or !namesNoTool(name, .profile, tools)) return false;
@@ -206,10 +420,10 @@ fn writeDidYouMean(writer: *std.Io.Writer, suggestion: ?[]const u8) std.Io.Write
     try writer.print(" Did you mean {s}?", .{name});
 }
 
-fn ruleText(alloc: std.mem.Allocator, rule: types.PermissionRule, earlier: []const types.PermissionRule, tools: ?tool_dispatch.Registry) !?[]u8 {
+fn ruleText(alloc: std.mem.Allocator, rule: types.PermissionRule, earlier: []const types.PermissionRule, known: Known) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    if (!try writeRuleWarning(&out.writer, "The", rule, earlier, tools)) {
+    if (!try writeRuleWarning(&out.writer, "The", rule, earlier, known)) {
         out.deinit();
         return null;
     }
@@ -245,14 +459,35 @@ test "a rule's tool is known by a tool's name, a permission name, an MCP name, o
 test "rule warnings say what each rule does now and what to write instead" {
     const alloc = std.testing.allocator;
     const tools = testRegistry();
-    const Case = struct { rule: types.PermissionRule, earlier: []const types.PermissionRule = &.{}, text: ?[]const u8 };
+    const Case = struct { rule: types.PermissionRule, earlier: []const types.PermissionRule = &.{}, servers: []const []const u8 = &.{}, text: ?[]const u8 };
     const cases = [_]Case{
         .{ .rule = testRule("capability_search", "*", .allow), .text = "The rule allow capability_search does nothing now: fx doesn't ask before the agent searches skills and tools. Remove the rule." },
         .{ .rule = testRule("capability_search", "*", .allow), .earlier = &.{testRule("*", "*", .ask)}, .text = "The rule allow capability_search only undoes an earlier rule for searches of skills and tools: fx doesn't ask before the agent searches skills and tools, and no longer uses the name capability_search." },
         .{ .rule = testRule("capability_search", "*", .deny), .text = "The rule deny capability_search still stops the agent from searching skills and tools, but fx no longer uses the name capability_search. To keep an MCP tool out of search, deny it by its name, such as mcp_files_*." },
         .{ .rule = testRule("mcp_select_tool", "mcp_files_read_page", .deny), .text = "The rule deny mcp_select_tool for mcp_files_read_page still stops the agent from opening that tool, but fx no longer uses the name mcp_select_tool. To keep that tool from the agent, write deny mcp_files_read_page: that hides it from search and refuses to run it." },
         .{ .rule = testRule("mcp_select_tool", "mcp_files_read_page", .ask), .text = "The rule ask mcp_select_tool for mcp_files_read_page still makes fx ask before the agent opens that tool, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs that tool, write ask mcp_files_read_page." },
-        .{ .rule = testRule("mcp_select_tool", "linear", .deny), .text = "The rule deny mcp_select_tool for linear still stops the agent from opening server linear, but fx no longer uses the name mcp_select_tool. To keep server linear's tools from the agent, write deny mcp_linear_*, or set enabled to false for linear in mcp.json." },
+        .{ .rule = testRule("mcp_select_tool", "linear", .deny), .text = "The rule deny mcp_select_tool for linear still stops the agent from opening server linear, but fx no longer uses the name mcp_select_tool. To keep server linear's tools from the agent, write deny mcp_linear_*: that hides them from search and refuses to run them. Or set enabled to false for linear in mcp.json." },
+        // A server's tools' permission names write each byte that is not a letter, a digit, `-`, or `_` as `_`.
+        .{ .rule = testRule("mcp_select_tool", "my.fixture", .deny), .text = "The rule deny mcp_select_tool for my.fixture still stops the agent from opening server my.fixture, but fx no longer uses the name mcp_select_tool. To keep server my.fixture's tools from the agent, write deny mcp_my_fixture_*: that hides them from search and refuses to run them. Or set enabled to false for my.fixture in mcp.json." },
+        .{ .rule = testRule("mcp_select_tool", "my.fixture", .ask), .text = "The rule ask mcp_select_tool for my.fixture still makes fx ask before the agent opens server my.fixture, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs server my.fixture's tools, write ask mcp_my_fixture_*." },
+        // The tool rule for a server also covers a server whose name starts the same way.
+        .{ .rule = testRule("mcp_select_tool", "a", .deny), .servers = &.{ "a", "a_b", "b" }, .text = "The rule deny mcp_select_tool for a still stops the agent from opening server a, but fx no longer uses the name mcp_select_tool. To keep server a's tools from the agent, write deny mcp_a_*: that hides them from search and refuses to run them. Or set enabled to false for a in mcp.json. deny mcp_a_* may also match tools of server a_b." },
+        .{ .rule = testRule("mcp_select_tool", "a_b", .ask), .servers = &.{ "a", "a_b", "a.b" }, .text = "The rule ask mcp_select_tool for a_b still makes fx ask before the agent opens server a_b, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs server a_b's tools, write ask mcp_a_b_*. ask mcp_a_b_* may also match tools of servers a and a.b." },
+        // A pattern names servers by their names and tools by theirs.
+        .{ .rule = testRule("mcp_select_tool", "lin*", .deny), .servers = &.{ "linear", "linear_dev", "other" }, .text = "The rule deny mcp_select_tool for lin* still stops the agent from opening the MCP servers it names, but fx no longer uses the name mcp_select_tool. To keep the tools of the servers it names from the agent, write deny mcp_lin*_*: that hides them from search and refuses to run them." },
+        .{ .rule = testRule("mcp_select_tool", "*echo*", .deny), .servers = &.{"fixture"}, .text = "The rule deny mcp_select_tool for *echo* still stops the agent from opening the MCP servers and tools it names, but fx no longer uses the name mcp_select_tool. To keep the servers' tools and the tools it names from the agent, write deny mcp_*echo*_* and deny *echo*: those hide them from search and refuse to run them. deny mcp_*echo*_* may also match tools of server fixture." },
+        .{ .rule = testRule("mcp_select_tool", "mcp_fs_*", .deny), .text = "The rule deny mcp_select_tool for mcp_fs_* still stops the agent from opening the MCP tools it names, but fx no longer uses the name mcp_select_tool. To keep the tools it names from the agent, write deny mcp_fs_*: that hides them from search and refuses to run them." },
+        .{ .rule = testRule("mcp_select_tool", "mcp_fs_*", .ask), .text = "The rule ask mcp_select_tool for mcp_fs_* still makes fx ask before the agent opens the MCP tools it names, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs the tools it names, write ask mcp_fs_*." },
+        .{ .rule = testRule("mcp_select_tool", "mcp_x", .deny), .servers = &.{"mcp_x"}, .text = "The rule deny mcp_select_tool for mcp_x still stops the agent from opening the MCP servers and tools it names, but fx no longer uses the name mcp_select_tool. To keep the server's tools and the tools it names from the agent, write deny mcp_mcp_x_* and deny mcp_x: those hide them from search and refuse to run them." },
+        // An allow undoes only an earlier rule that can match one of its opens.
+        .{ .rule = testRule("mcp_select_tool", "other", .allow), .earlier = &.{testRule("mcp_select_tool", "fixture", .deny)}, .text = "The rule allow mcp_select_tool for other does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule." },
+        .{ .rule = testRule("mcp_select_tool", "fixture", .allow), .earlier = &.{testRule("mcp_select_tool", "fix*", .deny)}, .text = "The rule allow mcp_select_tool for fixture only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool." },
+        .{ .rule = testRule("capability_search", "*", .allow), .earlier = &.{testRule("capability_search", "docs", .deny)}, .text = "The rule allow capability_search does nothing now: fx doesn't ask before the agent searches skills and tools. Remove the rule." },
+        // A provider's name for web search is a tool the model is offered, decided as web_search.
+        .{ .rule = testRule("exa_search", "*", .deny), .text = "exa_search is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule deny exa_search changes nothing. Write deny web_search instead." },
+        .{ .rule = testRule("perplexity_search", "*", .ask), .text = "perplexity_search is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule ask perplexity_search changes nothing. Write ask web_search instead." },
+        .{ .rule = testRule("google_search", "*", .allow), .text = "google_search is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule allow google_search changes nothing. Remove the rule." },
+        .{ .rule = testRule("web_search", "*", .deny), .text = null },
         .{ .rule = testRule("mcp_select_tool", "*", .deny), .text = "The rule deny mcp_select_tool still stops the agent from opening MCP servers and tools, but fx no longer uses the name mcp_select_tool. To keep MCP tools from the agent, write deny mcp_*: that hides them from search and refuses to run them." },
         .{ .rule = testRule("mcp_select_tool", "mcp_fixture_echo", .allow), .text = "The rule allow mcp_select_tool for mcp_fixture_echo does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule." },
         .{ .rule = testRule("mcp_select_tool", "mcp_fixture_echo", .allow), .earlier = &.{testRule("mcp_select_tool", "*", .deny)}, .text = "The rule allow mcp_select_tool for mcp_fixture_echo only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool." },
@@ -264,16 +499,16 @@ test "rule warnings say what each rule does now and what to write instead" {
     };
     // "toolbox" shows only as a name to write, never as a word for what the agent does.
     for (cases) |case| {
-        const text = try ruleText(alloc, case.rule, case.earlier, tools) orelse continue;
+        const text = try ruleText(alloc, case.rule, case.earlier, .{ .tools = tools, .mcp_servers = case.servers }) orelse continue;
         defer alloc.free(text);
         try std.testing.expect(std.ascii.findIgnoreCase(text, "toolbox") == null);
     }
     // With no list of fx's tools, only a retired name is found.
-    try std.testing.expect(try ruleText(alloc, testRule("read_fil", "*", .deny), &.{}, null) == null);
-    const retired_text = (try ruleText(alloc, testRule("capability_search", "*", .deny), &.{}, null)).?;
+    try std.testing.expect(try ruleText(alloc, testRule("read_fil", "*", .deny), &.{}, .{}) == null);
+    const retired_text = (try ruleText(alloc, testRule("capability_search", "*", .deny), &.{}, .{})).?;
     alloc.free(retired_text);
     for (cases) |case| {
-        const text = try ruleText(alloc, case.rule, case.earlier, tools);
+        const text = try ruleText(alloc, case.rule, case.earlier, .{ .tools = tools, .mcp_servers = case.servers });
         defer if (text) |value| alloc.free(value);
         if (case.text) |expected| {
             try std.testing.expectEqualStrings(expected, text orelse return error.TestExpectedWarning);
@@ -289,7 +524,13 @@ test "profile warnings name a retired or unknown tool and what to write" {
     try std.testing.expectEqualStrings("Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.", out.written());
     out.clearRetainingCapacity();
     try std.testing.expect(try writeProfileWarning(&out.writer, "worker", "!capability_search", tools));
-    try std.testing.expectEqualStrings("Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before. To keep the agent from MCP tools, leave their servers out of mcp_servers.", out.written());
+    try std.testing.expectEqualStrings("Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before, so the agent still can't search skills and tools. No other entry keeps only searches from the agent: to keep MCP tools out of search, leave their servers out of mcp_servers, and to keep the agent from searching, opening, and running tools, write !toolbox.", out.written());
+    out.clearRetainingCapacity();
+    try std.testing.expect(try writeProfileWarning(&out.writer, "worker", "!mcp_select_tool", tools));
+    try std.testing.expectEqualStrings("Profile worker lists !mcp_select_tool, a name fx no longer uses; fx reads it as before, so the agent still can't open MCP servers or tools. To keep the agent from MCP tools, leave their servers out of mcp_servers.", out.written());
+    out.clearRetainingCapacity();
+    try std.testing.expect(try writeProfileWarning(&out.writer, "worker", "exa_search", tools));
+    try std.testing.expectEqualStrings("Profile worker lists exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.", out.written());
     out.clearRetainingCapacity();
     try std.testing.expect(try writeProfileWarning(&out.writer, "worker", "toolbx", tools));
     try std.testing.expectEqualStrings("Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?", out.written());
@@ -298,4 +539,33 @@ test "profile warnings name a retired or unknown tool and what to write" {
         try std.testing.expect(!try writeProfileWarning(&out.writer, "worker", entry, tools));
     }
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "two rule patterns overlap when one name can match both" {
+    for ([_]struct { a: []const u8, b: []const u8, overlap: bool }{
+        .{ .a = "fixture", .b = "fixture", .overlap = true },
+        .{ .a = "fixture", .b = "other", .overlap = false },
+        .{ .a = "fix*", .b = "fixture", .overlap = true },
+        .{ .a = "*", .b = "", .overlap = true },
+        .{ .a = "a*", .b = "*b", .overlap = true },
+        .{ .a = "a*", .b = "b*", .overlap = false },
+        .{ .a = "a?c", .b = "abc", .overlap = true },
+        .{ .a = "a?c", .b = "ac", .overlap = false },
+        .{ .a = "*x*", .b = "*y*", .overlap = true },
+        .{ .a = "mcp_a_*", .b = "mcp_b_*", .overlap = false },
+    }) |case| {
+        try std.testing.expectEqual(case.overlap, patternsOverlap(case.a, case.b));
+        try std.testing.expectEqual(case.overlap, patternsOverlap(case.b, case.a));
+    }
+}
+
+test "a pattern can match a name that starts with a prefix" {
+    try std.testing.expect(canStartWith("mcp_a_*", "mcp_a_"));
+    try std.testing.expect(canStartWith("mcp_a_*", "mcp_a_b_"));
+    try std.testing.expect(canStartWith("mcp_a_b_*", "mcp_a_"));
+    try std.testing.expect(!canStartWith("mcp_a_*", "mcp_ab_"));
+    try std.testing.expect(!canStartWith("mcp_lin*_*", "mcp_other_"));
+    try std.testing.expect(canStartWith("*echo*", "mcp_"));
+    try std.testing.expect(!canStartWith("lin*", "mcp_"));
+    try std.testing.expect(canStartWith("m?p_*", "mcp_"));
 }

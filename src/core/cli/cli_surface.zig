@@ -2916,6 +2916,7 @@ fn runNonInteractiveWithDeps(
                 .runtime_grants_available = false,
                 .mcp_permission_only_names = permission_only_names.items,
                 .tools = cfg.tool_set.registry,
+                .mcp_servers = mcp_servers,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
@@ -7052,6 +7053,16 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     if (progress.erase) progress.line("checking fx setup...\n");
     var mcp_inspection = try cfg.inspect_mcp_local_config(alloc, workspace_root);
     defer mcp_inspection.deinit(alloc);
+    // A rule warning's advice names the configured servers; an MCP config fx can't read costs only that.
+    const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, workspace_root) catch |err| blk: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        debug_trace.logf("doctor", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+        break :blk &.{};
+    } else &.{};
+    defer {
+        for (mcp_servers) |name| alloc.free(name);
+        if (mcp_servers.len > 0) alloc.free(mcp_servers);
+    }
     var snapshot = try doctor_runtime.collect(
         alloc,
         cfg.secret_store,
@@ -7066,6 +7077,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
             .summarize_hooks = deps.summarize_hooks,
             .areas = opts.areas,
             .tools = cfg.tool_set.registry,
+            .mcp_servers = mcp_servers,
         },
     );
     defer snapshot.deinit(alloc);

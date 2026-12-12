@@ -3292,6 +3292,9 @@ pub const PermissionsSnapshot = struct {
     /// (`control_names.writeRuleWarning`); null warns only of a name fx no
     /// longer uses.
     tools: ?tool_dispatch.Registry = null,
+    /// The configured MCP servers' names, so the advice for an open rule
+    /// written for a server names the other servers its tool rule covers.
+    mcp_servers: []const []const u8 = &.{},
 
     pub const SavedRule = struct {
         /// What `/permissions revoke` takes.
@@ -3300,6 +3303,10 @@ pub const PermissionsSnapshot = struct {
         /// The tool and arguments the rule matches, as it was remembered.
         identity: []const u8,
     };
+
+    fn known(self: PermissionsSnapshot) control_names.Known {
+        return .{ .tools = self.tools, .mcp_servers = self.mcp_servers };
+    }
 
     pub fn render(self: PermissionsSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -3320,7 +3327,7 @@ pub const PermissionsSnapshot = struct {
         for (self.rules.rules, 0..) |rule, index| {
             var named: std.Io.Writer.Allocating = .init(alloc);
             defer named.deinit();
-            if (try control_names.writeRuleWarning(&named.writer, "the", rule, self.rules.rules[0..index], self.tools)) {
+            if (try control_names.writeRuleWarning(&named.writer, "the", rule, self.rules.rules[0..index], self.known())) {
                 try w.writeAll("[permissions] warning: ");
                 try w.writeAll(named.written());
                 try w.writeByte('\n');
@@ -3371,7 +3378,7 @@ pub const PermissionsSnapshot = struct {
         )) });
         for (self.rules.rules, 0..) |rule, index| {
             var warning: std.Io.Writer.Allocating = .init(alloc);
-            if (try control_names.writeRuleWarning(&warning.writer, "The", rule, self.rules.rules[0..index], self.tools)) {
+            if (try control_names.writeRuleWarning(&warning.writer, "The", rule, self.rules.rules[0..index], self.known())) {
                 // Said by `control_names`.
             } else if (self.namesOlderAlias(rule)) {
                 try writeOlderAliasWarning(&warning.writer, "The", rule);

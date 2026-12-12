@@ -1397,6 +1397,76 @@ describe("MCP tool names", () => {
     return { server: alias.slice("mcp_".length, cut), tool: alias.slice(cut + 1) };
   }
 
+  // The advice for an old open rule written for a server is a tool rule that,
+  // applied alone, keeps every tool of that server from the agent, whatever
+  // bytes its name has and whether its tools' names are hashed.
+  test("the tool rule a warning advises for `deny mcp_select_tool for <server>`, applied alone, keeps the server's tools from search, open, and run", async () => {
+    for (const [server, advised] of [
+      ["my.fixture", "mcp_my_fixture_*"],
+      [LONG_SENDER, `mcp_${LONG_SENDER}_*`],
+      ["fixture", "mcp_fixture_*"],
+    ] as const) {
+      const listed = listedRoot([server], { permission: { mcp_select_tool: { [server]: "deny" } } });
+      serve(listed, server, ["echo"]);
+      const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+      const warning = shown.stdout.split("\n").find((line) => line.includes("mcp_select_tool for")) ?? "";
+      // The rule the warning says to write, whatever words follow it.
+      const written = /write deny (\S+?)[:,]? /.exec(warning)?.[1] ?? "";
+
+      // With no rule, the tool is there and runs: so what the advised rule hides is that tool.
+      writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify({}));
+      let names: Record<string, string> = {};
+      const free = await askIn(listed, [
+        fakeGatewayToolCall("list_free", "toolbox", { search: "", server }),
+        (raw: string) => {
+          names = searchedNames(body(raw), "list_free");
+          return fakeGatewayToolCall("run_free", "toolbox", { run: names.echo, arguments: { text: "free" } });
+        },
+        fakeGatewayFinalText("FREE_DONE"),
+      ], ["--no-save", "Run echo."]);
+      expect({ server, code: free.result.code }).toEqual({ server, code: 0 });
+      const alias = names.echo!;
+      expect(resultValue(free.requests.at(-1)!, "run_free")).toContain("RAN_echo");
+
+      writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify({ permission: { [written]: "deny" } }));
+      const held = await askIn(listed, [
+        fakeGatewayToolCall("search_held", "toolbox", { search: "echo" }),
+        fakeGatewayToolCall("open_server_held", "toolbox", { open: server, kind: "mcp_server" }),
+        fakeGatewayToolCall("open_tool_held", "toolbox", { open: alias }),
+        fakeGatewayToolCall("run_held", "toolbox", { run: alias, arguments: { text: "held" } }),
+        fakeGatewayFinalText("HELD_DONE"),
+      ], ["--no-save", "Find and run echo."]);
+      expect({ server, code: held.result.code }).toEqual({ server, code: 0 });
+      const last = held.requests.at(-1)!;
+      const seen = {
+        server,
+        search: resultValue(last, "search_held").includes("The echo tool of the listed-tools fixture"),
+        serverList: resultValue(last, "open_server_held").includes(alias),
+        open: resultValue(last, "open_tool_held").includes("inputSchema"),
+        run: resultValue(last, "run_held").includes("RAN_echo"),
+      };
+      expect(seen).toEqual({ server, search: false, serverList: false, open: false, run: false });
+      expect({ server, called: calledTools(listed, server) }).toEqual({ server, called: ["echo"] });
+      expect({ server, written }).toEqual({ server, written: advised });
+    }
+  }, 240_000);
+
+  test("fx permissions names the other servers a server's advised tool rule also covers, and an allow for another target undoes nothing", async () => {
+    const listed = listedRoot(["a", "a_b", "fixture", "other"], {
+      permission: { mcp_select_tool: { a: "deny", a_b: "ask", fixture: "deny", other: "allow" }, exa_search: "deny" },
+    });
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    const warnings = shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "));
+    expect(warnings).toEqual([
+      "[permissions] warning: the rule deny mcp_select_tool for a still stops the agent from opening server a, but fx no longer uses the name mcp_select_tool. To keep server a's tools from the agent, write deny mcp_a_*: that hides them from search and refuses to run them. Or set enabled to false for a in mcp.json. deny mcp_a_* may also match tools of server a_b.",
+      "[permissions] warning: the rule ask mcp_select_tool for a_b still makes fx ask before the agent opens server a_b, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs server a_b's tools, write ask mcp_a_b_*. ask mcp_a_b_* may also match tools of server a.",
+      "[permissions] warning: the rule deny mcp_select_tool for fixture still stops the agent from opening server fixture, but fx no longer uses the name mcp_select_tool. To keep server fixture's tools from the agent, write deny mcp_fixture_*: that hides them from search and refuses to run them. Or set enabled to false for fixture in mcp.json.",
+      "[permissions] warning: the rule allow mcp_select_tool for other does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule.",
+      "[permissions] warning: exa_search is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule deny exa_search changes nothing. Write deny web_search instead.",
+    ]);
+  }, 60_000);
+
   test("a hashed name never reaches the tool of the server its start spells, across a resume", async () => {
     const listed = listedRoot([LONG_SENDER]);
     serve(listed, LONG_SENDER, ["send_message"]);

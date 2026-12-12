@@ -401,8 +401,10 @@ pub fn Commands(comptime App: type) type {
             const alloc = arena.allocator();
             var mcp_permission_names: []const []const u8 = &.{};
             var mcp_permission_only_names: []const []const u8 = &.{};
+            var mcp_servers: []const []const u8 = &.{};
             if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "permissionNames")) {
                 mcp_permission_names = try app.mcp.permissionNames(alloc);
+                mcp_servers = try app.mcp.serverNames(alloc);
                 const exact_allows = try @import("../mcp/tool_names.zig").exactAllowNames(alloc, app.permission_engine.rules);
                 mcp_permission_only_names = try app.mcp.permissionOnlyNames(alloc, exact_allows);
             }
@@ -415,6 +417,7 @@ pub fn Commands(comptime App: type) type {
                 .mcp_permission_names = mcp_permission_names,
                 .mcp_permission_only_names = mcp_permission_only_names,
                 .tools = if (comptime @hasDecl(App, "baseToolSet")) app.baseToolSet().registry else null,
+                .mcp_servers = mcp_servers,
             };
             const rows = try snapshot.panelRows(alloc);
             return .{ .arena = arena, .rows = rows, .facts = permissionsFacts(app, agent), .inputs = .permissions };

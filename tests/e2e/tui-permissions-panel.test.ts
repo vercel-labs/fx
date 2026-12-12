@@ -149,7 +149,7 @@ scenario("a rule written with mcp_select_tool or for no tool shows what it does 
   expectPanel(report!, "auto");
   expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
   const rows = report!.rows.join(" ").replace(/\s+/g, " ");
-  expect(rows).toContain("The rule deny mcp_select_tool for linear still stops the agent from opening server linear, but fx no longer uses the name mcp_select_tool. To keep server linear's tools from the agent, write deny mcp_linear_*, or set enabled to false for linear in mcp.json.");
+  expect(rows).toContain("The rule deny mcp_select_tool for linear still stops the agent from opening server linear, but fx no longer uses the name mcp_select_tool. To keep server linear's tools from the agent, write deny mcp_linear_*: that hides them from search and refuses to run them. Or set enabled to false for linear in mcp.json.");
   expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe("fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?");
 });
 
