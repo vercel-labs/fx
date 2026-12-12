@@ -346,9 +346,10 @@ pub fn marksRunGoesOn(text: []const u8, end: usize) bool {
 }
 
 /// The end of the zero-width units at `text[start..]` that are not ASCII. It
-/// stops at the first ASCII byte, such as a tab, without reading past it, so
-/// `marksRunEnd` reads each unit of a run once (vercel-labs/fx/89).
-fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
+/// stops at the first ASCII byte, such as a tab, a line break, or an escape,
+/// without reading past it, so `marksRunEnd` reads each unit of a run once
+/// (vercel-labs/fx/89).
+pub fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len and text[end] >= 0x80) {
         const unit = displayUnitAt(text, end);
