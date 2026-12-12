@@ -1397,8 +1397,8 @@ test "N22: a link whose name holds control bytes is named terminal-safe" {
     } else |err| err;
     var out: std.Io.Writer.Allocating = .init(arena);
     try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, state, parent, err));
-    try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x1b) == null);
-    try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, out.written(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, out.written(), 0x07) == null);
     const expected = try arena.print("fx: did not run: the runner state folder could not be opened: {f} is a link, which fx does not follow\n", .{text_utils.terminalSafe(link)});
     try std.testing.expectEqualStrings(expected, out.written());
 }
