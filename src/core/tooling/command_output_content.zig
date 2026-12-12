@@ -725,6 +725,10 @@ test "an unfinished escape writes the C1 controls it holds as text" {
         .{ .raw = "\x1b[\xc3\xa9\xff\x01\n", .record = "\\x1b[\xc3\xa9\\xff\\x01" },
         // An OSC that the stream ends before its terminator.
         .{ .raw = "\x1b]\xc2\x9d0;title", .record = "\\x1b]\\u{009d}0;title" },
+        // The bytes of a letter that the stream cut keep their place: at the
+        // end of the escape, and before the ASCII after them (FXC-4066).
+        .{ .raw = "\x1b]\xe2\x82", .record = "\\x1b]\\xe2\\x82" },
+        .{ .raw = "\x1b[\xc2?25\x01", .record = "\\x1b[\\xc2?25\\x01" },
     };
     for (cases) |case| {
         var output = try normalizeForTest(alloc, &.{case.raw});
