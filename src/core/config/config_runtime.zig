@@ -548,6 +548,14 @@ fn resolve_provider_selection(settings: *Settings, default_provider: DefaultProv
 }
 
 /// Reads profile-global and enabled-mod connection definitions. Caller owns the registry.
+/// The profile `settings.json` as it is on disk, or null when there is none.
+/// The caller owns the bytes.
+pub fn readProfileSettings(alloc: Allocator) !?[]u8 {
+    var paths = try discoverPaths(alloc, ".");
+    defer paths.deinit(alloc);
+    return readOptionalUserSettingsFile(alloc, paths);
+}
+
 pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
     var paths = try discoverPaths(alloc, ".");
     defer paths.deinit(alloc);
@@ -6379,6 +6387,13 @@ test "the settings list gives the types, values, and bounds the settings parser 
         // shortcut tests check that, so the whole-file refusal below doesn't apply.
         if (key.kind == .shortcuts) continue;
         const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
+        // A bad `gateway_endpoint` fails only itself: the Gateway credential
+        // says why, and the rest of the profile still loads.
+        if (std.mem.eql(u8, key.name, "gateway_endpoint")) {
+            try expectSettingForTest(layer, key.name, "\"wrong\"", true);
+            try expectSettingForTest(layer, key.name, "{}", true);
+            continue;
+        }
         const wrong = switch (key.kind) {
             .string, .string_or_null => try alloc.dupe(u8, "5"),
             .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children()[0]}),

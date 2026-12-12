@@ -18,6 +18,7 @@
   { "file": "file-tool-paths.test.ts", "weight": 1 },
   { "file": "poisoned-repository.test.ts", "weight": 2 },
   { "file": "file-tool-permissions.test.ts", "weight": 1 },
+  { "file": "gateway-endpoint.test.ts", "weight": 6 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 389 },
   { "file": "google-provider.test.ts", "weight": 20 },
   { "file": "google-sign-in.test.ts", "weight": 34 },
