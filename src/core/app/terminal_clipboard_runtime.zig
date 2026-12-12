@@ -37,6 +37,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             app.terminal_input_runtime.pending_clipboard_read = .ctrl_v_image;
+            notePendingKeyEntries(app);
             app.terminal.requestClipboardImage() catch |err| {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
@@ -47,6 +48,18 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             debug_trace.logf("clipboard", "clipboard image requested from terminal", .{});
+        }
+
+        /// The read fx just asked for keeps how many key fields had opened.
+        fn notePendingKeyEntries(app: *App) void {
+            app.terminal_input_runtime.pending_clipboard_key_entries = provider_picker_runtime.Runtime(App).keyEntriesOpened(app);
+        }
+
+        /// What a reply that would write the composer does now, by the rule
+        /// for late composer writes.
+        fn lateReply(app: *App) provider_picker_runtime.LateComposerWrite {
+            const key_rules = provider_picker_runtime.Runtime(App);
+            return key_rules.lateComposerWrite(app, key_rules.keyFieldOpenedSince(app, app.terminal_input_runtime.pending_clipboard_key_entries));
         }
 
         /// Applies the reader's deadlines and handles finished requests and
@@ -83,18 +96,18 @@ pub fn Runtime(comptime App: type) type {
                 try disablePasteEventsAfterDenial(app);
                 return;
             }
-            // A key field may have opened while the terminal answered;
-            // nothing else writes the composer while it is open.
-            if (outcome == .image and provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) {
+            // A key field may have opened while the terminal answered.
+            const late = if (outcome == .image) lateReply(app) else .lands;
+            if (late != .lands) {
                 debug_trace.logf(
                     "clipboard",
-                    "clipboard image dropped bytes={d} reason=key_field_holds_composer",
-                    .{outcome.image.items.len},
+                    "clipboard image dropped bytes={d} reason={t}",
+                    .{ outcome.image.items.len, late },
                 );
                 try app.writeDomainNotice(.{
                     .topic = "images",
                     .tone = .neutral,
-                    .body = input_paste_runtime.key_field_image_notice,
+                    .body = input_paste_runtime.keyFieldImageNotice(late),
                 }, true);
                 return;
             }
@@ -142,6 +155,7 @@ pub fn Runtime(comptime App: type) type {
             const capture: input_paste_runtime.PasteCaptureTarget = .{
                 .owner = kept.owner,
                 .buffer_limit = kept.buffer_limit,
+                .key_entries_opened = app.terminal_input_runtime.pending_clipboard_key_entries,
             };
 
             switch (outcome) {
@@ -296,6 +310,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 };
                 app.terminal_input_runtime.pending_clipboard_read = .paste_event_image;
+                notePendingKeyEntries(app);
             } else {
                 reader.beginText(now_ms, capture.buffer_limit +| 1, mime) catch {
                     debug_trace.logf("clipboard", "paste event read skipped reason=request_pending", .{});
@@ -307,6 +322,7 @@ pub fn Runtime(comptime App: type) type {
                     .buffer_limit = capture.buffer_limit,
                     .max_input_len = limits.forOwner(capture.owner),
                 } };
+                notePendingKeyEntries(app);
             }
 
             app.terminal.requestClipboardPasteRead(request_bytes) catch |err| {

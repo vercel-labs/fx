@@ -59,7 +59,7 @@ Spec == Init /\ [][Next]_<<model, i>>
 Safe ==
     /\ CR!TypeOK /\ CR!LoopNeverWaits /\ CR!OneChild /\ CR!ChildOnlyWhileReading
     /\ CR!ImageToRequester /\ CR!DropOnlyWhenClosed /\ CR!NothingIntoClosed
-    /\ CR!PickerComposerUntouched /\ CR!KeyFieldUntouched /\ CR!NoTextAfterKeyField
+    /\ CR!PickerComposerUntouched /\ CR!KeyFieldUntouched /\ CR!NoWriteAfterKeyFieldOpened
     /\ CR!NoSwapDuringHandoff
     /\ CR!PasteStaysImageOnly
     /\ CR!ShutdownNeverWaitsForDeadline /\ CR!EveryReadSettles /\ CR!NoReadAfterExit

@@ -20399,6 +20399,85 @@ test "a clipboard image or text that arrives while the sign-in picker's staged k
     }
 }
 
+test "a paste event or Ctrl+V the person makes while a turn hides the sign-in picker's staged key field lands in the composer they see, and one asked for before the field opened is dropped" {
+    const alloc = std.testing.allocator;
+    const Arrival = enum { terminal_image, paste_event_text };
+    for (std.enums.values(StagedKeyField)) |field| {
+        for (std.enums.values(Arrival)) |arrival| {
+            // Whether the person's act came after the field opened, or fx
+            // asked for the clipboard before it opened.
+            for ([_]bool{ true, false }) |asked_after_open| {
+                var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+                defer sink.close(io_mod.getIo());
+                var write_buf: [512]u8 = undefined;
+                var write_sink: std.Io.Writer = .fixed(&write_buf);
+                var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+                app.terminal.test_write_sink = &write_sink;
+                defer app.shell.deinit(alloc);
+                defer app.pacer.deinit(alloc);
+                defer app.input_runtime.deinit(alloc);
+                defer app.terminal_input_runtime.deinit(alloc);
+                defer App.AgentsAppRuntime.deinitChildren(&app);
+                defer app.auth.closePicker(alloc);
+                defer app.main_agent.session_persistence.deinit(alloc);
+                defer app.main_agent.pending_images.deinit(alloc);
+                defer app.clearPendingImages(&app.main_agent);
+
+                if (asked_after_open) {
+                    try openTestStagedKeyField(&app, field);
+                    app.main_agent.stream.active = true;
+                }
+                switch (arrival) {
+                    .terminal_image => try App.TerminalClipboardAppRuntime.request(&app),
+                    .paste_event_text => {
+                        deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+                        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+                        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+                        try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+                    },
+                }
+                if (!asked_after_open) {
+                    try openTestStagedKeyField(&app, field);
+                    app.main_agent.stream.active = true;
+                }
+                const composer_menus = @import("core/app/composer_menu.zig");
+                try std.testing.expectEqual(composer_menus.SignInPicker.Place.hidden, composer_menus.Menus(App).signInPlace(&app, &app.main_agent));
+                switch (arrival) {
+                    .terminal_image => {
+                        deliverTestClipboardPacket(&app, "type=read:status=OK");
+                        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+                        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    },
+                    .paste_event_text => {
+                        deliverTestClipboardPacket(&app, "type=read:status=OK");
+                        // "clip text"
+                        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcCB0ZXh0");
+                        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    },
+                }
+                try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+                try std.testing.expect(app.auth.apiKeyEntryActive());
+                try std.testing.expectEqualStrings("sk-test", app.auth.api_key_input.items);
+                if (asked_after_open) {
+                    try std.testing.expectEqualStrings(switch (arrival) {
+                        .terminal_image => "keep my draft[Image #1]",
+                        .paste_event_text => "keep my draftclip text",
+                    }, app.input_runtime.edit_state.input.items);
+                } else {
+                    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+                    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, switch (arrival) {
+                        .terminal_image => "image not attached because a key field opened during it; paste again",
+                        .paste_event_text => "paste not added because a key field opened during it; paste again",
+                    }) != null);
+                }
+            }
+        }
+    }
+}
+
 test "a clipboard image or text that arrives while a /provider key saves is dropped with a notice and leaves the saving line alone" {
     const alloc = std.testing.allocator;
     const Arrival = enum { terminal_image, paste_event_text };

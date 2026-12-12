@@ -21,29 +21,33 @@
 (*                                                                         *)
 (* Each event the code handles is one action: Press (the terminal delivers *)
 (* a key), ReadText, Paste, Quit, ChildExits, TimeOut, CancelKill,         *)
-(* Collect, Exit, Switch, Close, CloseFirst, Reopen, Borrow, Handoff, and  *)
-(* KeyField. The environment acts through Press, ChildExits (osascript may *)
-(* also never exit: the action has no fairness), Switch, Close,            *)
-(* CloseFirst, Reopen, Borrow, Handoff, and KeyField. Agent "main" is the  *)
-(* first instance: /close may close it while another agent is open in slot *)
-(* "sub", which then takes the screen, and it never opens again. Slot      *)
-(* "sub" holds one other agent at a time, and a new one opened after a     *)
-(* close has the next generation, as a reused address would. Handoff is a  *)
-(* scrollback handoff (/clear or /new) that a frame has not finished: its  *)
-(* rows own the screen, so no hidden agent's transcript may be swapped     *)
-(* onto it. KeyField opens or closes an API key entry: the inline masked  *)
-(* field (a typed `/provider ... api-key `, or a worker's Gemini key       *)
-(* prompt), whose line holds the composer until its key saves, or the      *)
-(* sign-in picker's staged field, which takes the composer's place. While  *)
-(* one is open nothing else writes the composer, so a read that would      *)
-(* attach an image or paste text ends then is dropped with a notice, never *)
-(* held: held, Ctrl+V would read the clipboard text once the field closes, *)
-(* when it may hold the key just pasted there. A read that writes nothing  *)
-(* (no image for /paste, a timeout, a failure) says how it ended. For the  *)
-(* same reason a Ctrl+V read that a key field opened during never pastes   *)
-(* text, even once the field has closed. The keys go to the field, so no   *)
-(* paste key starts a read then; the model lets one through, a superset of *)
-(* fx.                                                                     *)
+(* Collect, Exit, Switch, Close, CloseFirst, Reopen, Borrow, Handoff,      *)
+(* KeyField, and Hide. The environment acts through Press, ChildExits      *)
+(* (osascript may also never exit: the action has no fairness), Switch,    *)
+(* Close, CloseFirst, Reopen, Borrow, Handoff, KeyField, and Hide. Agent   *)
+(* "main" is the first instance: /close may close it while another agent   *)
+(* is open in slot "sub", which then takes the screen, and it never opens  *)
+(* again. Slot "sub" holds one other agent at a time, and a new one opened *)
+(* after a close has the next generation, as a reused address would.       *)
+(* Handoff is a scrollback handoff (/clear or /new) that a frame has not   *)
+(* finished: its rows own the screen, so no hidden agent's transcript may  *)
+(* be swapped onto it. KeyField opens or closes an API key entry: the      *)
+(* inline masked field (a typed `/provider ... api-key `, or a worker's    *)
+(* Gemini key prompt), whose line holds the composer until its key saves,  *)
+(* or the sign-in picker's staged field, which takes the composer's place. *)
+(* Hide is a turn that does not wait for the staged field starting or      *)
+(* ending: while it runs the field waits unseen ("hidden"), and the        *)
+(* composer takes the person's keys and pastes (#5646), so a paste key     *)
+(* starts a read and its result lands there. While a field holds the       *)
+(* composer (inline, or staged and shown) nothing else writes it, so a     *)
+(* read that would attach an image or paste text ends then is dropped with *)
+(* a notice, never held: held, Ctrl+V would read the clipboard text once   *)
+(* the field closes, when it may hold the key just pasted there. For the   *)
+(* same reason a read that a key field opened during never lands, even     *)
+(* once the field has closed or while it is hidden. A read that writes     *)
+(* nothing (no image for /paste, a timeout, a failure) says how it ended.  *)
+(* While a field holds the composer its keys go to the field, so no paste  *)
+(* key starts a read then; the model lets one through, a superset of fx.   *)
 (*                                                                         *)
 (* Variant selects the design or one planted defect:                       *)
 (*   fixed            the design                                           *)
@@ -71,8 +75,10 @@
 (*                    as it would with no field                            *)
 (*   inline_only      only the inline key field drops a read, not the      *)
 (*                    staged one                                           *)
-(*   no_open_mark     a Ctrl+V read that a key field opened during pastes  *)
-(*                    the clipboard text once the field has closed         *)
+(*   no_open_mark     a read that a key field opened during lands once the *)
+(*                    field has closed or while it is hidden               *)
+(*   hidden_drops     a read the person started while a turn hides a       *)
+(*                    staged field is dropped as if the field showed       *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -81,13 +87,14 @@ CONSTANTS Variant, MaxPastes, MaxGen
 Variants == {"fixed", "blocking", "no_guard", "no_timeout", "no_cancel", "screen_agent",
              "drop_hidden", "no_forget", "no_forget_first", "no_borrow_check",
              "no_handoff_check", "silent_drop", "text_to_screen", "paste_reads_text",
-             "no_key_check", "inline_only", "no_open_mark"}
+             "no_key_check", "inline_only", "no_open_mark", "hidden_drops"}
 Slots == {"main", "sub"}
 \* "paste" is /paste or an empty paste, "ctrlv" is Ctrl+V.
 Keys == {"text", "paste", "ctrlv", "quit"}
 PasteKeys == {"paste", "ctrlv"}
 Results == {"image", "no_image", "failed"}
-KeyKinds == {"inline", "staged"}
+\* "hidden" is a staged field that a running turn hides.
+KeyKinds == {"inline", "staged", "hidden"}
 Agents == [slot: Slots, gen: 0..MaxGen]
 NoAgent == [slot |-> "none", gen |-> 0]
 Outs == {"none", "reading", "busy", "skipped", "search", "inserted", "text", "no_image",
@@ -124,7 +131,7 @@ VARIABLES
     keyed,     \* an image or clipboard text landed while a key field took keys
     keyKind,   \* the open key field's kind, a KeyKind, or "none"
     openedDuring, \* a key field opened while the read ran or waited to be collected
-    leaked,    \* Ctrl+V's clipboard text landed from a read a key field opened during
+    leaked,    \* an image or clipboard text landed from a read a key field opened during
     out        \* what the last step showed
 
 vars == <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open, gen,
@@ -228,13 +235,16 @@ CancelKill ==
                    swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
 
 \* The loop's fact collection takes the outcome. It waits while a scrollback
-\* handoff is pending. While a key field is open it drops an outcome that
-\* would land with a notice, and shows any other as it ended; otherwise it
-\* waits while the model picker holds the composer. A Ctrl+V read that a
-\* key field opened during is dropped with a notice instead of pasting the
-\* clipboard text. The fx before this change took it inside the paste,
-\* with the loop waiting.
-KeyDrops == keyField /\ Variant # "no_key_check" /\ (Variant # "inline_only" \/ keyKind = "inline")
+\* handoff is pending. While a key field holds the composer it drops an
+\* outcome that would land with a notice, and shows any other as it ended;
+\* otherwise it waits while the model picker holds the composer. A read
+\* that a key field opened during is dropped with a notice instead of
+\* landing (`provider_picker_runtime.Runtime.lateComposerWrite`). The fx
+\* before this change took it inside the paste, with the loop waiting.
+KeyHolds == keyField /\ keyKind # "hidden"
+KeyDrops ==
+    /\ (IF Variant = "hidden_drops" THEN keyField ELSE KeyHolds)
+    /\ Variant # "no_key_check" /\ (Variant # "inline_only" \/ keyKind = "inline")
 
 Collect ==
     /\ app = "running" /\ job = "done"
@@ -250,7 +260,7 @@ Collect ==
            keep == IF Variant = "screen_agent" THEN TRUE
                    ELSE IF Variant = "drop_hidden" THEN req.slot = screen /\ ~gone
                    ELSE Seems(req)
-           refused == pastesText /\ openedDuring /\ Variant # "no_open_mark"
+           refused == openedDuring /\ Variant # "no_open_mark"
        \* A read for an agent that closed is dropped, with a notice on screen
        \* only when it held an image; anything else goes to the agent that
        \* asked, which a hidden one shows on its own transcript: an image,
@@ -261,7 +271,9 @@ Collect ==
                   /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed, leaked>>
           ELSE IF lands /\ (KeyDrops \/ refused)
              THEN /\ out' = "dropped"
-                  /\ UNCHANGED <<wrong, misdropped, clobbered, lost, swapped, textForPaste, keyed, leaked>>
+                  \* Dropped with neither reason: the person's own paste.
+                  /\ misdropped' = (misdropped \/ (~KeyHolds /\ ~openedDuring))
+                  /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed, leaked>>
           ELSE IF lands
              THEN /\ out' = IF result = "image" THEN "inserted" ELSE "text"
                   /\ wrong' = (wrong \/ target # req)
@@ -269,8 +281,8 @@ Collect ==
                   /\ lost' = (lost \/ ~IsOpen(target))
                   /\ swapped' = (swapped \/ (handoff /\ target.slot # screen))
                   /\ textForPaste' = (textForPaste \/ (pastesText /\ mode = "notice"))
-                  /\ keyed' = (keyed \/ keyField)
-                  /\ leaked' = (leaked \/ (pastesText /\ openedDuring))
+                  /\ keyed' = (keyed \/ KeyHolds)
+                  /\ leaked' = (leaked \/ openedDuring)
                   /\ UNCHANGED misdropped
              ELSE /\ out' = result
                   /\ swapped' = (swapped \/ (handoff /\ req.slot # screen))
@@ -360,12 +372,23 @@ KeyField(k) ==
                    gen, borrowed, handoff, key, pastes, started, settled, wrong, misdropped,
                    clobbered, lost, swapped, textForPaste, waited, keyed, leaked>>
 
+\* A turn that does not wait for the staged field starts, and hides it, or
+\* ends, and shows it. No key field opens, so no read is marked.
+Hide ==
+    /\ Running /\ keyKind \in {"staged", "hidden"}
+    /\ keyKind' = IF keyKind = "staged" THEN "hidden" ELSE "staged"
+    /\ out' = "none"
+    /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
+                   gen, borrowed, handoff, key, pastes, started, settled, wrong, misdropped,
+                   clobbered, lost, swapped, textForPaste, waited, keyField, keyed, openedDuring, leaked>>
+
 Next ==
     \/ \E k \in Keys : Press(k)
     \/ ReadText \/ Paste \/ Quit
     \/ \E r \in Results : ChildExits(r)
     \/ TimeOut \/ CancelKill \/ Collect \/ Exit
     \/ Switch \/ Close \/ CloseFirst \/ Reopen \/ Borrow \/ Handoff \/ \E k \in KeyKinds : KeyField(k)
+    \/ Hide
 
 \* osascript may hang, so ChildExits has no fairness, and the person may
 \* never quit or close the picker. Everything fx does itself is fair.
@@ -398,21 +421,23 @@ ChildOnlyWhileReading == alive > 0 => job = "reading"
 \* The image, or Ctrl+V's clipboard text, goes to the agent that asked, on
 \* screen or hidden.
 ImageToRequester == ~wrong
-\* It is dropped only when that agent has closed, or while a key field takes
-\* keys (KeyFieldUntouched).
+\* It is dropped only when that agent has closed, while a key field holds
+\* the composer (KeyFieldUntouched), or when a key field opened during the
+\* read (NoWriteAfterKeyFieldOpened): the person's own Ctrl+V or /paste
+\* while a turn hides a staged field lands in the composer they see.
 DropOnlyWhenClosed == ~misdropped
 \* And then it is dropped: it never goes into the closed agent.
 NothingIntoClosed == ~lost
 \* Never into the composer the model picker holds.
 PickerComposerUntouched == ~clobbered
-\* Nothing lands while a key field takes keys: neither in its line, where the
-\* key would mix with clipboard text, nor anywhere else, where Ctrl+V's text
-\* read could take the key the person just pasted into the field.
+\* Nothing lands while a key field holds the composer: neither in its line,
+\* where the key would mix with clipboard text, nor anywhere else, where
+\* Ctrl+V's text read could take the key the person just pasted into it.
 KeyFieldUntouched == ~keyed
-\* And a Ctrl+V read that a key field opened during never pastes the
-\* clipboard text, even once the field has closed: the clipboard may now
-\* hold the key the person copied for it.
-NoTextAfterKeyField == ~leaked
+\* And a read that a key field opened during never lands, even once the
+\* field has closed or while a turn hides it: the clipboard may now hold the
+\* key the person copied for it.
+NoWriteAfterKeyFieldOpened == ~leaked
 \* No hidden agent's transcript goes onto the screen a scrollback handoff
 \* still owns (src/ui/transcript/runtime.zig swapSlot).
 NoSwapDuringHandoff == ~swapped

@@ -61,13 +61,12 @@ pub const NoImage = enum { notice, paste_text };
 /// A read the loop took. `requester` is the agent that asked, compared by
 /// address only and never read, or null once that agent has closed
 /// (`Runtime.forget`). `on_no_image` is what the read was started with.
-/// `text_refused` says a key field opened while a `.paste_text` read ran, so
-/// it pastes no text (`Runtime.noteKeyEntriesOpened`). The caller owns
-/// `outcome`.
+/// `key_field_opened` says a key field opened while the read ran or waited
+/// to be taken (`Runtime.noteKeyEntriesOpened`). The caller owns `outcome`.
 pub const Finished = struct {
     requester: ?*const anyopaque,
     on_no_image: NoImage,
-    text_refused: bool = false,
+    key_field_opened: bool = false,
     outcome: Outcome,
 };
 
@@ -114,9 +113,9 @@ pub const Runtime = struct {
     /// How many key fields had opened when the loop last said
     /// (`noteKeyEntriesOpened`). Loop thread only.
     key_entries_seen: u32 = 0,
-    /// A key field opened while this `.paste_text` read ran or waited to be
-    /// taken. Loop thread only.
-    text_refused: bool = false,
+    /// A key field opened while this read ran or waited to be taken. Loop
+    /// thread only.
+    key_field_opened: bool = false,
     /// Tests only: the next task fails to start with this error.
     test_spawn_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
@@ -218,30 +217,31 @@ pub const Runtime = struct {
         self.requester = null;
         const on_no_image = self.on_no_image;
         self.on_no_image = .notice;
-        const text_refused = self.text_refused;
-        self.text_refused = false;
-        debug_trace.logf("images", "event=clipboard_read_taken outcome={s} requester={s} on_no_image={s} text_refused={}", .{
+        const key_field_opened = self.key_field_opened;
+        self.key_field_opened = false;
+        debug_trace.logf("images", "event=clipboard_read_taken outcome={s} requester={s} on_no_image={s} key_field_opened={}", .{
             @tagName(outcome),
             if (requester == null) "closed" else "open",
             @tagName(on_no_image),
-            text_refused,
+            key_field_opened,
         });
-        return .{ .requester = requester, .on_no_image = on_no_image, .text_refused = text_refused, .outcome = outcome };
+        return .{ .requester = requester, .on_no_image = on_no_image, .key_field_opened = key_field_opened, .outcome = outcome };
     }
 
-    /// The loop says, before it takes a read, how many key fields have
-    /// opened so far (`auth_runtime.Runtime.apiKeyEntriesOpened`). When one
-    /// opened since it last said, a Ctrl+V read still running or waiting to
-    /// be taken pastes no text: the clipboard may hold the key the person
-    /// copied for that field, even once it has closed (`ClipboardRead.tla`
-    /// NoTextAfterKeyField). The count is compared, not watched, so a field
-    /// that opened and closed within one read of input still counts.
+    /// The loop says how many key fields have opened so far
+    /// (`auth_runtime.Runtime.apiKeyEntriesOpened`) before it starts a read
+    /// and before it takes one. When one opened since it last said, the read
+    /// still running or waiting to be taken is marked, and it writes nothing
+    /// to the composer: the clipboard may hold the key the person copied for
+    /// that field, even once it has closed (`ClipboardRead.tla`
+    /// NoWriteAfterKeyFieldOpened). The count is compared, not watched, so a
+    /// field that opened and closed within one read of input still counts.
     pub fn noteKeyEntriesOpened(self: *Runtime, opened: u32) void {
         if (opened == self.key_entries_seen) return;
         self.key_entries_seen = opened;
-        if (self.on_no_image != .paste_text or self.text_refused) return;
-        self.text_refused = true;
-        debug_trace.logf("images", "event=clipboard_read_text_refused reason=key_field_opened", .{});
+        if (self.task == null or self.key_field_opened) return;
+        self.key_field_opened = true;
+        debug_trace.logf("images", "event=clipboard_read_marked reason=key_field_opened", .{});
     }
 
     /// Whether the read's task has set `.done`, its last step.
