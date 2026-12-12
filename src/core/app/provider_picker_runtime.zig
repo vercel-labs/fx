@@ -2397,7 +2397,11 @@ test "a /provider column follows its text whatever edits and picker keys made it
     // they began.
     var token_beside_login_answers: usize = 0;
     var token_beside_key_answers: usize = 0;
+    var token_beside_gateway_key_answers: usize = 0;
     var token_beside_plan_answers: usize = 0;
+    var token_beside_other_answers: usize = 0;
+    // Vercel sign-ins on `needs_sign_in` answers with no token at all.
+    var vercel_sign_ins_with_no_token: usize = 0;
     var oidc_switches_beside_other: usize = 0;
     // A team list that arrives and could not load answers too, through
     // `continueOauthChoice`, in a step with no answer to Enter on oauth.
@@ -2413,23 +2417,28 @@ test "a /provider column follows its text whatever edits and picker keys made it
         edited.auth.available = randomDetectedKeysForTest(random);
         // Half the walks have a saved Google plan to pick; the rest sign in.
         if (random.boolean()) edited.auth.available.insert(.google_subscription);
-        // All walks but one in eight have an ambient OIDC token, which Enter
-        // on oauth switches to in place of a sign-in, whatever other
-        // credential is in use. The walk's index picks them and what is in
-        // use, so the walk draws no more random numbers than before: the
-        // token itself, nothing, the fx login, or a stored key. The fx login
-        // and the stored key get two walks in eight each, since Enter on
-        // oauth is rare in a walk and their answers must still be many.
-        switch (walk % 8) {
-            0 => edited.auth.source = .vercel_oidc_token,
-            2, 3 => edited.auth.source = .fx_login,
-            6, 7 => {
-                edited.auth.available.insert(.stored_key);
-                edited.auth.source = .stored_key;
-            },
-            else => {},
+        // The walk's index picks how each walk starts, so the walk draws no
+        // more random numbers than before. What each walk starts with in
+        // use, in walks of 32, beside an ambient OIDC token that Enter on
+        // oauth switches to in place of a sign-in: the token itself (4), the
+        // fx login (8), a stored key (5), the AI Gateway key (4), the Google
+        // plan (4), or nothing (2). The other 5 have no token and nothing in
+        // use. Enter on oauth is rare in a walk, so each start's answers are
+        // counted below with a minimum.
+        const start = walk % 32;
+        const in_use: ?credentials.Source = switch (start) {
+            0...3 => .vercel_oidc_token,
+            4...11 => .fx_login,
+            12...16 => .stored_key,
+            17...20 => .ai_gateway_api_key,
+            21...24 => .google_subscription,
+            else => null,
+        };
+        if (in_use) |source| {
+            if (source != .vercel_oidc_token and source != .fx_login) edited.auth.available.insert(source);
+            edited.auth.source = source;
         }
-        if (walk % 8 != 5) edited.auth.available.insert(.vercel_oidc_token);
+        if (start < 27) edited.auth.available.insert(.vercel_oidc_token);
         // The provider whose oauth Enter started the team list that loads.
         var teams_loading_for: ?model_provider.ProviderId = null;
         // Half the walks start after Enter on oauth began a team list, so the
@@ -2502,6 +2511,7 @@ test "a /provider column follows its text whatever edits and picker keys made it
                 fx_login_switches_by_outcome[outcome] += fx_login_switched;
                 if (!token_there) {
                     no_token_answers_by_outcome[outcome] += 1;
+                    if (outcome == @backingInt(TeamOutcome.needs_sign_in)) vercel_sign_ins_with_no_token += vercel_began;
                 } else if (token_in_use) {
                     token_in_use_answers_by_outcome[outcome] += 1;
                     oidc_switches_with_token_in_use += oidc_switched;
@@ -2511,8 +2521,10 @@ test "a /provider column follows its text whatever edits and picker keys made it
                     if (switches_to_token) if (source_before) |other| {
                         switch (other) {
                             .fx_login => token_beside_login_answers += 1,
-                            .stored_key, .ai_gateway_api_key => token_beside_key_answers += 1,
-                            else => token_beside_plan_answers += 1,
+                            .stored_key => token_beside_key_answers += 1,
+                            .ai_gateway_api_key => token_beside_gateway_key_answers += 1,
+                            .google_subscription => token_beside_plan_answers += 1,
+                            else => token_beside_other_answers += 1,
                         }
                         oidc_switches_beside_other += oidc_switched;
                     };
@@ -2662,19 +2674,35 @@ test "a /provider column follows its text whatever edits and picker keys made it
     try std.testing.expect(blocked_no_token > 0);
     // A token there while another credential is in use is still the one to
     // switch to: the person's other credential is no reason to open a Vercel
-    // sign-in. Enough answers in that state for each kind of credential that
-    // a guard on any credential in use fails by many.
+    // sign-in. Enough answers in that state for each credential a walk starts
+    // with in use that a guard on any of them fails by many: the fx login and
+    // a stored key at least 15 each, the AI Gateway key and the Google plan
+    // at least 5 each.
     const min_beside_other = 15;
-    const beside_other_answers = token_beside_login_answers + token_beside_key_answers + token_beside_plan_answers;
+    const min_beside_rare = 5;
+    const beside_other_answers = token_beside_login_answers + token_beside_key_answers + token_beside_gateway_key_answers + token_beside_plan_answers + token_beside_other_answers;
     // The rest of the answers with a token to switch to had nothing in use.
     const token_beside_nothing = sign_in_with_token + blocked_with_token - beside_other_answers;
-    if (token_beside_login_answers < min_beside_other or token_beside_key_answers < min_beside_other or token_beside_nothing == 0 or oidc_switches_beside_other != beside_other_answers) {
-        std.debug.print("{d} OIDC switches began on {d} needs_sign_in and blocked answers with a token to switch to and another credential in use: {d} with the fx login, {d} with a key, {d} with the Google plan; {d} such answers had nothing in use\n", .{ oidc_switches_beside_other, beside_other_answers, token_beside_login_answers, token_beside_key_answers, token_beside_plan_answers, token_beside_nothing });
+    if (token_beside_login_answers < min_beside_other or token_beside_key_answers < min_beside_other or
+        token_beside_gateway_key_answers < min_beside_rare or token_beside_plan_answers < min_beside_rare or
+        token_beside_nothing == 0 or oidc_switches_beside_other != beside_other_answers)
+    {
+        std.debug.print("{d} OIDC switches began on {d} needs_sign_in and blocked answers with a token to switch to and another credential in use: {d} with the fx login, {d} with a stored key, {d} with the AI Gateway key, {d} with the Google plan, {d} with another; {d} such answers had nothing in use\n", .{ oidc_switches_beside_other, beside_other_answers, token_beside_login_answers, token_beside_key_answers, token_beside_gateway_key_answers, token_beside_plan_answers, token_beside_other_answers, token_beside_nothing });
     }
     try std.testing.expect(token_beside_nothing > 0);
     try std.testing.expect(token_beside_login_answers >= min_beside_other);
     try std.testing.expect(token_beside_key_answers >= min_beside_other);
+    try std.testing.expect(token_beside_gateway_key_answers >= min_beside_rare);
+    try std.testing.expect(token_beside_plan_answers >= min_beside_rare);
     try std.testing.expectEqual(beside_other_answers, oidc_switches_beside_other);
+    // With no token at all, `needs_sign_in` opens one Vercel sign-in, on
+    // enough answers that a plant on that branch fails by many.
+    const sign_in_no_token = no_token_answers_by_outcome[@backingInt(TeamOutcome.needs_sign_in)];
+    if (sign_in_no_token < min_beside_rare or vercel_sign_ins_with_no_token != sign_in_no_token) {
+        std.debug.print("{d} Vercel sign-ins began on {d} needs_sign_in answers with no token\n", .{ vercel_sign_ins_with_no_token, sign_in_no_token });
+    }
+    try std.testing.expect(sign_in_no_token >= min_beside_rare);
+    try std.testing.expectEqual(sign_in_no_token, vercel_sign_ins_with_no_token);
     // A token that is the credential already is no reason to switch again.
     if (oidc_switches_with_token_in_use != 0) {
         std.debug.print("{d} OIDC switches began on {d} answers whose token was in use\n", .{ oidc_switches_with_token_in_use, sign_in_token_in_use + blocked_token_in_use });
