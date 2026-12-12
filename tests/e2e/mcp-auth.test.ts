@@ -23,15 +23,15 @@ import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
 import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
-import { LEGACY_REMOTE_TOOL_RESULT, startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
-import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
+import { LEGACY_REMOTE_TOOL_RESULT, startLegacyStreamableHttpFixture as startLegacyStreamableHttpFixtureOnce } from "./fixtures/mcp-legacy-remote";
+import { startModernMcpHttpFixture as startModernMcpHttpFixtureOnce } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   isComposerLine,
-  startFakeGateway,
+  startFakeGateway as startFakeGatewayOnce,
   TmuxSession,
   tmuxAvailable,
   type FakeGatewayResponse,
@@ -50,6 +50,35 @@ const FX_SLACK_CLIENT_ID = "12364000946.12017137861236";
 const inheritedKeychainDisable = process.env.FX_DISABLE_KEYCHAIN;
 
 type AuthFixture = ReturnType<typeof startAuthFixture>;
+
+/** Every gateway and fixture server the running test started, which `afterEach` stops, so none stays open past
+ * its test, also when a test or a helper starts more than one. A server the test stopped itself stops again, which
+ * does nothing. */
+const startedServers: Array<{ stop(): void }> = [];
+
+function startFakeGateway(...args: Parameters<typeof startFakeGatewayOnce>) {
+  const started = startFakeGatewayOnce(...args);
+  startedServers.push(started);
+  return started;
+}
+
+function startModernMcpHttpFixture(...args: Parameters<typeof startModernMcpHttpFixtureOnce>) {
+  const started = startModernMcpHttpFixtureOnce(...args);
+  startedServers.push(started);
+  return started;
+}
+
+function startLegacyStreamableHttpFixture(...args: Parameters<typeof startLegacyStreamableHttpFixtureOnce>) {
+  const started = startLegacyStreamableHttpFixtureOnce(...args);
+  startedServers.push(started);
+  return started;
+}
+
+function startAuthFixture(...args: Parameters<typeof startAuthFixtureOnce>) {
+  const started = startAuthFixtureOnce(...args);
+  startedServers.push(started);
+  return started;
+}
 
 const cleanupRoots: string[] = [];
 let upstream: ReturnType<typeof startModernMcpHttpFixture> | null = null;
@@ -194,12 +223,13 @@ afterEach(async () => {
   activeAuth?.stop();
   activeUpstream?.stop();
   activeLegacyStreamable?.stop();
+  for (const started of startedServers.splice(0)) started.stop();
   for (const dir of activeCleanupRoots) {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-function startAuthFixture(
+function startAuthFixtureOnce(
   upstreamUrl: string,
   options: {
     rejectRefresh?: boolean;
