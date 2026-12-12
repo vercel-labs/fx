@@ -25568,6 +25568,142 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  // The client changes the mode while the model is still answering. The tool
+  // call in that answer is the turn's next tool step, so it runs under the new
+  // mode, and the PreToolUse hook reports the mode the step runs under.
+  for (const row of [
+    { saved: "ask", method: "session/set_mode", to: "full-access", reported: "full-access", asked: false, ran: true },
+    { saved: "yolo", method: "session/set_config_option", to: "ask", reported: "ask", asked: true, ran: false },
+  ] as const) {
+    test(
+      `a ${row.method} change to ${row.to} during a turn applies at its next tool step`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mid-turn-mode-");
+        const marker = join(root.workspace, "mid-turn-ran.txt");
+        const hookPayload = join(root.root, "pre-tool-use.json");
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true }, permission_mode: row.saved }));
+        mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+        writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+          hooks: { PreToolUse: [{ hooks: [{ type: "command", command: `cat > '${hookPayload}.part' && mv '${hookPayload}.part' '${hookPayload}'` }] }] },
+        }));
+        await trustProjectHooks(root);
+        let modelAsked!: () => void;
+        const asked = new Promise<void>((resolve) => (modelAsked = resolve));
+        let releaseReply!: () => void;
+        const released = new Promise<void>((resolve) => (releaseReply = resolve));
+        const gateway = startFakeGateway([
+          async () => {
+            modelAsked();
+            await released;
+            return fakeShellRun("mid_turn_command", `printf ran > ${JSON.stringify(marker)}`);
+          },
+          finalText("mid-turn done"),
+        ]);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          await client.request("session/new", { mcpServers: [] }, 2);
+          await client.readLine();
+          const promptId = 4;
+          client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "Write the marker." }] } });
+          await asked;
+
+          const params = row.method === "session/set_mode" ? { modeId: row.to } : { configId: "mode", value: row.to };
+          const changed = await client.request(row.method, params, 3) as any;
+          expect(changed.error).toBeUndefined();
+          if (row.method === "session/set_config_option") {
+            expect(changed.result.configOptions.find((option: any) => option.id === "mode").currentValue).toBe(row.to);
+          }
+          releaseReply();
+
+          const messages: any[] = [];
+          let promptResult: any;
+          while (!promptResult) {
+            const message = await client.readLine(TIMEOUT) as any;
+            if (message.id === promptId) promptResult = message;
+            else messages.push(message);
+          }
+          expect(promptResult.result.stopReason).toBe("end_turn");
+          expect({
+            asked: messages.some((message) => message.method === "session/request_permission"),
+            ran: existsSync(marker),
+            reported: JSON.parse(readFileSync(hookPayload, "utf8")).permission_mode,
+          }).toEqual({ asked: row.asked, ran: row.ran, reported: row.reported });
+          expect(gateway.classifierRequests).toHaveLength(0);
+          expect(gateway.evaluationRequests).toHaveLength(0);
+        } finally {
+          releaseReply();
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  // A subagent follows its session's mode at each tool call, as in the
+  // terminal: the work was sent under full access, the client lowers the
+  // session to ask while the child's model answers, and the child's write asks.
+  test(
+    "a subagent's next tool call asks after the client lowers the session to ask during the turn",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-mid-turn-child-mode-");
+      const marker = join(root.workspace, "child-ran.txt");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "yolo" }));
+      const createId = "acp_mode_child";
+      let childAsked!: () => void;
+      const asked = new Promise<void>((resolve) => (childAsked = resolve));
+      let releaseChild!: () => void;
+      const released = new Promise<void>((resolve) => (releaseChild = resolve));
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          if (body.includes("child_write")) return finalText("child done");
+          childAsked();
+          await released;
+          return fakeShellRun("child_write", `printf ran > ${JSON.stringify(marker)}`);
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_CHILD_MODE_REPORT_DONE");
+        if (body.includes(createId)) return finalText("ACP_CHILD_MODE_TURN_DONE");
+        return fakeGatewayToolCall(createId, "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the marker." },
+        });
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine();
+        const promptId = 4;
+        client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "Delegate the marker." }] } });
+        await asked;
+        const changed = await client.request("session/set_mode", { modeId: "ask" }, 3) as any;
+        expect(changed.error).toBeUndefined();
+        releaseChild();
+
+        const messages: any[] = [];
+        let promptResult: any;
+        while (!promptResult) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === promptId) promptResult = message;
+          else messages.push(message);
+        }
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect({
+          asked: messages.some((message) => message.method === "session/request_permission"),
+          ran: existsSync(marker),
+        }).toEqual({ asked: true, ran: false });
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseChild();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("acp: model catalog authentication", () => {
