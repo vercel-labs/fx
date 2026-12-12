@@ -2477,37 +2477,18 @@ pub const WorkerRuntime = struct {
         const accepted_hooks: ?AcceptedInputHooks = if (comptime runtime_profile.host.durable_sessions) self.accepted_input_hooks else null;
         self.worker_mutex.unlock(io_mod.getIo());
 
-        // Record accepted input outside worker_mutex because the host writes to
-        // storage and must not stall UI snapshots (R2.1).
-        if (comptime runtime_profile.host.durable_sessions) {
-            if (queued.input_id == null and
-                queued.author == .user and
-                queued.work_id == null and
-                queued.resumed.checkpoint == null and
-                queued.resumed.request == null)
-            {
-                if (accepted_hooks) |hooks| {
-                    if (hooks.record_accepted(hooks.ctx, queued.prompt, queued.images)) |input_id| {
-                        queued.input_id = input_id;
-                    } else {
-                        debug_trace.eventf(
-                            "worker",
-                            "accepted_input_unrecorded",
-                            .{ .turn_id = queued.turn_id },
-                            "kind={s} bytes={d} reason=record_failed",
-                            .{ @tagName(queued.author), queued.prompt.len },
-                        );
-                    }
-                } else {
-                    debug_trace.eventf(
-                        "worker",
-                        "accepted_input_unrecorded",
-                        .{ .turn_id = queued.turn_id },
-                        "kind={s} bytes={d} reason=no_hook",
-                        .{ @tagName(queued.author), queued.prompt.len },
-                    );
-                }
-            }
+        // A prompt that comes with its id was recorded before it reached the worker, such as one the submit gate
+        // held (`acceptUserInput`), so its one record goes on with it, and a refusal leaves it to its caller.
+        // Recorded outside worker_mutex because the host writes to storage and must not stall UI snapshots (R2.1).
+        var recorded_here: ?u64 = null;
+        if (queued.input_id == null and
+            queued.author == .user and
+            queued.work_id == null and
+            queued.resumed.checkpoint == null and
+            queued.resumed.request == null)
+        {
+            recorded_here = recordAcceptedUserInput(accepted_hooks, queued.turn_id, queued.prompt, queued.images);
+            queued.input_id = recorded_here;
         }
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -2516,13 +2497,13 @@ pub const WorkerRuntime = struct {
         if (self.finalization_failure != null) {
             self.worker_mutex.unlock(io_mod.getIo());
             locked = false;
-            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
+            withdrawUnadmittedInput(accepted_hooks, recorded_here);
             return error.TurnFinalizationDeliveryFailed;
         }
         if (self.worker_stop_requested) {
             self.worker_mutex.unlock(io_mod.getIo());
             locked = false;
-            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
+            withdrawUnadmittedInput(accepted_hooks, recorded_here);
             return error.WorkerStopped;
         }
         if (queued.resumed.checkpoint != null and
@@ -2533,7 +2514,7 @@ pub const WorkerRuntime = struct {
         {
             self.worker_mutex.unlock(io_mod.getIo());
             locked = false;
-            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
+            withdrawUnadmittedInput(accepted_hooks, recorded_here);
             return error.RecoveryBusy;
         }
         queued.agent_settings = self.agent_turn_settings;
@@ -2555,7 +2536,7 @@ pub const WorkerRuntime = struct {
         self.enqueuePromptLocked(alloc, queued) catch |err| {
             self.worker_mutex.unlock(io_mod.getIo());
             locked = false;
-            withdrawUnadmittedInput(accepted_hooks, queued.input_id);
+            withdrawUnadmittedInput(accepted_hooks, recorded_here);
             return err;
         };
         // Only a prompt the worker took asks its running tool to yield, so a
@@ -2585,6 +2566,46 @@ pub const WorkerRuntime = struct {
         const input_id = maybe_id orelse return;
         const hooks = accepted_hooks orelse return;
         hooks.record_withdrawn(hooks.ctx, input_id);
+    }
+
+    /// Writes the `input_accepted` line of a prompt the person typed and returns its id, or null when the session
+    /// keeps no log or the write failed, so the prompt goes on unrecorded (E8). Traces kind and size, never text.
+    fn recordAcceptedUserInput(
+        accepted_hooks: ?AcceptedInputHooks,
+        turn_id: u64,
+        text: []const u8,
+        images: []const types.ImageAttachment,
+    ) ?u64 {
+        if (comptime !runtime_profile.host.durable_sessions) return null;
+        const hooks = accepted_hooks orelse {
+            debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=no_hook", .{text.len});
+            return null;
+        };
+        return hooks.record_accepted(hooks.ctx, text, images) orelse {
+            debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=record_failed", .{text.len});
+            return null;
+        };
+    }
+
+    /// Records a prompt the person typed that waits before this worker, such as one the submit gate holds while a
+    /// hook check runs, through the same writer as the worker's own admission, so a crash during the wait keeps
+    /// it (R3.4). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
+    /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
+    pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
+        if (comptime !runtime_profile.host.durable_sessions) return null;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        const hooks = self.accepted_input_hooks;
+        self.worker_mutex.unlock(io_mod.getIo());
+        return recordAcceptedUserInput(hooks, turn_id, text, images);
+    }
+
+    /// Withdraws a record `acceptUserInput` wrote, for a prompt that left before this worker took it.
+    pub fn withdrawAcceptedInput(self: *WorkerRuntime, input_id: u64) void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        const hooks = self.accepted_input_hooks;
+        self.worker_mutex.unlock(io_mod.getIo());
+        withdrawUnadmittedInput(hooks, input_id);
     }
 
     /// Whether the steering preview shows `prompt` while it waits in the queue.
@@ -14652,6 +14673,66 @@ test "eb03: admitPrompt OOM rolls back accepted input and popQueuedSteerForEdit 
     try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
     try std.testing.expectEqual(@as(?u64, 202), runtime.queued_prompts.items[0].input_id);
+}
+
+test "FXC-4084: a prompt recorded before the worker keeps its one record through admission, and a refusal leaves it to the caller" {
+    const alloc = std.testing.allocator;
+    const HookState = struct {
+        next_id: u64 = 300,
+        accepted_count: usize = 0,
+        withdrawn_count: usize = 0,
+        last_withdrawn: u64 = 0,
+
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.accepted_count += 1;
+            self.next_id += 1;
+            return self.next_id;
+        }
+        fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.withdrawn_count += 1;
+            self.last_withdrawn = input_id;
+        }
+    };
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var state = HookState{};
+    runtime.accepted_input_hooks = .{
+        .ctx = &state,
+        .record_accepted = HookState.recordAccepted,
+        .record_withdrawn = HookState.recordWithdrawn,
+    };
+
+    // The submit gate records the prompt when it leaves the composer, through the worker's own writer.
+    const input_id = runtime.acceptUserInput(7, "held prompt", &.{}).?;
+    try std.testing.expectEqual(@as(u64, 301), input_id);
+
+    // A refused admission writes nothing: the record is the caller's, which still has the prompt.
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var refused = try makePrompt(alloc, "held prompt", "model");
+    defer freeQueuedPrompt(alloc, refused);
+    refused.input_id = input_id;
+    try std.testing.expectError(error.OutOfMemory, runtime.enqueuePrompt(failing.allocator(), refused));
+    try std.testing.expectEqual(@as(usize, 1), state.accepted_count);
+    try std.testing.expectEqual(@as(usize, 0), state.withdrawn_count);
+
+    // The caller withdraws it when it drops the prompt.
+    runtime.withdrawAcceptedInput(input_id);
+    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
+    try std.testing.expectEqual(input_id, state.last_withdrawn);
+
+    // An admitted prompt goes on with the id it came with and gets no second record.
+    var taken = try makePrompt(alloc, "held prompt", "model");
+    taken.input_id = runtime.acceptUserInput(8, "held prompt", &.{});
+    try runtime.enqueuePrompt(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 2), state.accepted_count);
+    try std.testing.expectEqual(@as(?u64, 302), runtime.queued_prompts.items[0].input_id);
+
+    // Without a session log there is no record, and admission tries none either.
+    runtime.accepted_input_hooks = null;
+    try std.testing.expectEqual(@as(?u64, null), runtime.acceptUserInput(9, "unsaved", &.{}));
 }
 
 test "crash snapshot of the worker returns null at once while another thread holds its lock" {

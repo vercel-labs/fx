@@ -1740,7 +1740,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Says how many prompts that had not started were not sent, how many queued prompts the switch's
         /// subagents had, and what became of the root agent's queued prompts, which the switch had cleared from
-        /// the queue before it failed. The worker never had the first, so no session log keeps them. Each
+        /// the queue before it failed. The worker never had the first, and the switch withdrew their records. Each
         /// sentence follows from where the root's prompts are kept, relative to the session the person is in
         /// now: where the person stayed, the recorded ones are withdrawn and will not come back, and one whose
         /// withdrawal was not written comes back when this session is reopened; where the switch had closed
