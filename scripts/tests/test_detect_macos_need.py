@@ -374,6 +374,7 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
             "scripts/unit_test_shards.py",
+            "scripts/unit_test_weights.json",
             "scripts/zig_imports.py",
             "scripts/zig_text.py",
             "tests/e2e/ci-run-files.sh",

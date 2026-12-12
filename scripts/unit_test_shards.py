@@ -22,22 +22,28 @@ not, such as U+2028.
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
 same shard, because a filter is a substring match and cannot be anchored. It
-then deals the groups to the shards, largest first, by their number of tests.
-The split comes from the source tree on every run, so a new folder needs no
-list entry, and every named test belongs to exactly one shard.
+then deals the groups out, costliest first, by test count and measured run
+time (WEIGHTS). The split comes from the source tree on every run, so a new
+folder needs no list entry, and every named test belongs to exactly one shard.
 
 Usage:
   python3 -m scripts.unit_test_shards filters <index> <count>
   python3 -m scripts.unit_test_shards check <count>
   python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+  python3 -m scripts.unit_test_shards time <test-binary>...
 """
 
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import re
+import subprocess
 import sys
+import time
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 
 from scripts import zig_facts, zig_text
 from scripts.zig_imports import WHITESPACE, display, show_error, string_value
@@ -47,6 +53,22 @@ SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 IMPORTS_FILE = "unit_test_files.zig"
+# The run seconds of each group whose tests ran for MIN_LISTED_RUN_SECONDS or
+# more; a group it does not list runs in about no time. A few slow tests decide
+# a shard's run time, so a split by test count alone left one shard running for
+# ten minutes and another for one. `check` fails on a listed group that the
+# tree no longer has. `time` writes the file: it runs shard test binaries, each
+# built with `zig build install-test -Doptimize=ReleaseSafe` and a shard's
+# filters, outside the build runner, which then prints each test's name as it
+# starts.
+WEIGHTS = REPO_ROOT / "scripts" / "unit_test_weights.json"
+
+# The compile time each test adds to its shard, in seconds: a shard's test
+# binary with 6426 tests compiled in 766 seconds and three with 7336 in 760 to
+# 816, on 8 CPUs, so most of a compile is the same for every shard.
+COMPILE_SECONDS_PER_TEST = 0.03
+# The weights file lists a group whose tests ran this many seconds or more.
+MIN_LISTED_RUN_SECONDS = 5.0
 
 # Builds that are separate from fx's own test binary and that `zig build test`
 # runs unconditionally (`test_step.dependOn(...)` in build.zig). CI runs them in
@@ -253,9 +275,10 @@ def test_name_prefix(namespace: str) -> str:
     return namespace.replace("/", ".") + ".test."
 
 
-def plan(files: dict[str, int], count: int) -> list[list[str]]:
+def plan(files: dict[str, int], count: int, run_seconds: Mapping[str, float] | None = None) -> list[list[str]]:
     """Deals the groups of `files` into `count` shards, each a sorted list of
-    groups."""
+    groups, by each group's cost: its tests' compile time and, from
+    `run_seconds`, its tests' run time."""
     if count < 1:
         raise ValueError("the shard count must be at least 1")
     sizes: dict[str, int] = defaultdict(int)
@@ -279,32 +302,119 @@ def plan(files: dict[str, int], count: int) -> list[list[str]]:
     clusters: dict[str, list[str]] = defaultdict(list)
     for group in sizes:
         clusters[root(group)].append(group)
-    ordered = sorted(
-        clusters.values(),
-        key=lambda members: (-sum(sizes[g] for g in members), sorted(members)),
-    )
+    measured = run_seconds or {}
+
+    def cost(members: list[str]) -> float:
+        return sum(sizes[g] * COMPILE_SECONDS_PER_TEST + measured.get(g, 0.0) for g in members)
+
+    ordered = sorted(clusters.values(), key=lambda members: (-cost(members), sorted(members)))
     shards: list[list[str]] = [[] for _ in range(count)]
-    totals = [0] * count
+    totals = [0.0] * count
     for members in ordered:
         target = totals.index(min(totals))
         shards[target].extend(members)
-        totals[target] += sum(sizes[g] for g in members)
+        totals[target] += cost(members)
     return [sorted(shard) for shard in shards]
 
 
-def filters(files: dict[str, int], index: int, count: int) -> list[str]:
+def filters(files: dict[str, int], index: int, count: int, run_seconds: Mapping[str, float] | None = None) -> list[str]:
     if count < 1:
         raise ValueError("the shard count must be at least 1")
     if not 0 <= index < count:
         raise ValueError(f"the shard index must be from 0 to {count - 1}")
-    return [filter_of(group) for group in plan(files, count)[index]]
+    return [filter_of(group) for group in plan(files, count, run_seconds)[index]]
 
 
-def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | None = None) -> list[str]:
+def read_weights(path: pathlib.Path = WEIGHTS) -> dict[str, float]:
+    """The measured run seconds of each listed group."""
+    value = json.loads(path.read_text(encoding="utf-8"))
+    groups = value.get("run_seconds") if isinstance(value, dict) else None
+    if not isinstance(groups, dict) or not all(isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) for k, v in groups.items()):
+        raise ValueError(f"{path.name} must hold run_seconds, a map of each group to its seconds")
+    return {group: float(seconds) for group, seconds in groups.items()}
+
+
+def weights_problems(files: dict[str, int], run_seconds: Mapping[str, float]) -> list[str]:
+    """Each listed group the tree no longer has, and each time that is not
+    positive."""
+    groups = {group_of(namespace) for namespace in files}
+    found = [
+        f"scripts/{WEIGHTS.name} lists {group}, which no unit test file is in: remove it, or run `time` again"
+        for group in sorted(set(run_seconds) - groups)
+    ]
+    found += [f"scripts/{WEIGHTS.name} gives {group} {seconds} seconds, not a positive number" for group, seconds in sorted(run_seconds.items()) if not seconds > 0]
+    return found
+
+
+# A test's line as the test runner prints it outside the build runner: its
+# number and the test count, then its name and `...`, before the test runs.
+_TEST_START = re.compile(rb"(?:^|\n)(\d+)/\d+ ")
+_TEST_LINE = re.compile(r"(?m)^(\d+)/\d+ (.+?)\.\.\.")
+
+
+def test_seconds(chunks: Iterable[tuple[float, bytes]], end: float) -> dict[str, float]:
+    """Each test's run time from a test binary's output: its chunks of bytes,
+    each with the time it arrived, and the time the binary ended. A test runs
+    from its line's start until the next test's line, or the end."""
+    starts: dict[int, float] = {}
+    output = bytearray()
+    for at, chunk in chunks:
+        # The end of the output before the chunk joins a line split across
+        # chunks; a start found there again keeps its first time.
+        for found in _TEST_START.finditer(bytes(output[-64:]) + chunk):
+            starts.setdefault(int(found.group(1)), at)
+        output += chunk
+    names = {int(number): name for number, name in _TEST_LINE.findall(output.decode("utf-8", "replace"))}
+    order = sorted(starts)
+    return {
+        names.get(number, f"#{number}"): (starts[order[index + 1]] if index + 1 < len(order) else end) - starts[number]
+        for index, number in enumerate(order)
+    }
+
+
+def group_seconds(seconds: Mapping[str, float], files: Iterable[str]) -> dict[str, float]:
+    """The run seconds of each group, from each test's run seconds; a name
+    that no test file starts is left out."""
+    prefixes = sorted(((test_name_prefix(namespace), group_of(namespace)) for namespace in files), key=lambda item: -len(item[0]))
+    totals: dict[str, float] = defaultdict(float)
+    for name, value in seconds.items():
+        group = next((group for prefix, group in prefixes if name.startswith(prefix)), None)
+        if group is not None:
+            totals[group] += value
+    return dict(totals)
+
+
+def weights_text(totals: Mapping[str, float]) -> str:
+    """The weights file for the run seconds `totals`: each group that ran for
+    MIN_LISTED_RUN_SECONDS or more, to the tenth of a second."""
+    listed = {group: round(seconds, 1) for group, seconds in sorted(totals.items()) if seconds >= MIN_LISTED_RUN_SECONDS}
+    return json.dumps({"run_seconds": listed}, indent=2) + "\n"
+
+
+def time_binary(binary: str) -> dict[str, float]:
+    """Runs one test binary as the build runner would, without TMUX and with
+    TMUX_TMPDIR in the cache folder (build_test_env.zig), and gives each
+    test's run seconds. A binary that fails gives no times."""
+    environment = {name: value for name, value in os.environ.items() if name not in ("TMUX", "TMUX_PANE")}
+    environment["TMUX_TMPDIR"] = ".zig-cache"
+    started = time.monotonic()
+    chunks = []
+    with subprocess.Popen([binary], cwd=REPO_ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        assert child.stdout is not None
+        while chunk := os.read(child.stdout.fileno(), 65536):
+            chunks.append((time.monotonic() - started, chunk))
+    if child.returncode != 0:
+        raise RuntimeError(f"{binary} failed with exit status {child.returncode}, so its times are not written")
+    return test_seconds(chunks, time.monotonic() - started)
+
+
+def problems(
+    files: dict[str, int], count: int, names: dict[str, list[str]] | None = None, run_seconds: Mapping[str, float] | None = None
+) -> list[str]:
     """Lists every test that no shard or more than one shard selects, and every
-    shard with no tests. Without `names`, it checks each file's test name
-    prefix only."""
-    shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
+    shard with no tests, in the plan that `run_seconds` weighs. Without
+    `names`, it checks each file's test name prefix only."""
+    shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count, run_seconds)]
     non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
@@ -539,7 +649,7 @@ def main(argv: list[str]) -> int:
 
 def run(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "filters":
-        for value in filters(test_files(), int(argv[2]), int(argv[3])):
+        for value in filters(test_files(), int(argv[2]), int(argv[3]), read_weights()):
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
@@ -551,13 +661,21 @@ def run(argv: list[str]) -> int:
         except zig_facts.FactsError as error:
             show_error("error", error)
             return 2
-        found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
+        run_seconds = read_weights()
+        found = line_breaks + imports_problems(SRC, files) + outside + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)
         return 1 if found else 0
     if len(argv) == 2 and argv[1] == "imports":
         sys.stdout.write(imports_text(test_files()))
+        return 0
+    if len(argv) >= 3 and argv[1] == "time":
+        files = test_files()
+        seconds: dict[str, float] = {}
+        for binary in argv[2:]:
+            seconds.update(time_binary(binary))
+        WEIGHTS.write_text(weights_text(group_seconds(seconds, files)), encoding="utf-8")
         return 0
     print(__doc__, file=sys.stderr)
     return 2

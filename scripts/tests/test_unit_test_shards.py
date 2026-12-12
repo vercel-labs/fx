@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import io
 import os
 import pathlib
@@ -248,12 +249,80 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_the_real_shards_are_balanced(self) -> None:
         files = shards.test_files()
+        run_seconds = shards.read_weights()
         sizes: dict[str, int] = {}
         for namespace, count in files.items():
             group = shards.group_of(namespace)
             sizes[group] = sizes.get(group, 0) + count
-        totals = [sum(sizes[g] for g in shard) for shard in shards.plan(files, 3)]
-        self.assertLess(max(totals) - min(totals), sum(totals) // 10)
+        cost = lambda shard: sum(sizes[g] * shards.COMPILE_SECONDS_PER_TEST + run_seconds.get(g, 0.0) for g in shard)
+        plan = shards.plan(files, 3, run_seconds)
+        totals = [cost(shard) for shard in plan]
+        # The slowest group alone can outweigh a third of the run time, so a
+        # shard costs at most that group or an even share, and a little more.
+        even = sum(totals) / 3
+        largest = max(cost([g]) for g in sizes)
+        self.assertLess(max(totals), max(largest, even) * 1.15, totals)
+        # No shard runs two groups of a minute or more while another runs none.
+        slow = [sum(1 for g in shard if run_seconds.get(g, 0.0) >= 60) for shard in plan]
+        self.assertLessEqual(max(slow) - min(slow), 1, slow)
+
+    def test_a_slow_group_takes_a_shard_of_its_own_and_the_rest_share_by_count(self) -> None:
+        files = {f"core/x/g{i}/file": 100 for i in range(6)}
+        by_count = shards.plan(files, 3)
+        self.assertEqual([2, 2, 2], [len(shard) for shard in by_count])
+        weighted = shards.plan(files, 3, {"core/x/g0": 1000.0})
+        self.assertIn(["core/x/g0"], weighted)
+        self.assertEqual([1, 2, 3], sorted(len(shard) for shard in weighted))
+        # A listed group the tree does not have weighs nothing.
+        self.assertEqual(by_count, shards.plan(files, 3, {"core/gone": 1000.0}))
+
+    def test_the_weights_name_only_groups_the_tree_has_and_positive_times(self) -> None:
+        files = {"core/x/g0/file": 3, "ui/view": 2}
+        self.assertEqual([], shards.weights_problems(files, {"core/x/g0": 12.5, "ui/view": 5.0}))
+        found = shards.weights_problems(files, {"core/x/gone": 7.0, "ui/view": 0.0})
+        self.assertEqual(2, len(found), found)
+        self.assertIn("lists core/x/gone, which no unit test file is in", found[0])
+        self.assertIn("gives ui/view 0.0 seconds, not a positive number", found[1])
+        self.assertEqual([], shards.weights_problems(shards.test_files(), shards.read_weights()))
+
+    def test_a_weights_file_must_map_groups_to_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "unit_test_weights.json"
+            for text in ('{"run_seconds": {"ui/view": "5"}}', '{"run_seconds": [1]}', '{"ui/view": 5}', '{"run_seconds": {"ui/view": true}}'):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "must hold run_seconds"):
+                        shards.read_weights(path)
+            path.write_text('{"run_seconds": {"ui/view": 5}}', encoding="utf-8")
+            self.assertEqual({"ui/view": 5.0}, shards.read_weights(path))
+
+    def test_each_test_runs_from_its_line_until_the_next_one(self) -> None:
+        chunks = [
+            (0.0, b"1/3 core.a.test.first..."),
+            (1.0, b"OK\n2/3 core.a"),
+            (1.5, b".test.second...a line the test printed\n"),
+            (3.5, b"OK\n3/3 ui.view.test.third..."),
+            (3.75, b"OK\n"),
+        ]
+        self.assertEqual({"core.a.test.first": 1.0, "core.a.test.second": 2.5, "ui.view.test.third": 0.5}, shards.test_seconds(chunks, 4.0))
+        # A test number split between two chunks counts from the chunk that ends it.
+        split = [(0.0, b"1/2 a.test.x...OK\n"), (2.0, b"2"), (3.0, b"/2 a.test.y...OK\n")]
+        self.assertEqual({"a.test.x": 3.0, "a.test.y": 1.0}, shards.test_seconds(split, 4.0))
+
+    def test_test_times_add_up_by_group_and_only_slow_groups_are_listed(self) -> None:
+        files = ["core/x/g0/file", "core/x/g0/other", "ui/view"]
+        seconds = {"core.x.g0.file.test.a": 3.0, "core.x.g0.other.test.b": 2.25, "ui.view.test.c": 4.9, "gone.test.d": 9.0}
+        totals = shards.group_seconds(seconds, files)
+        self.assertEqual({"core/x/g0": 5.25, "ui/view": 4.9}, totals)
+        self.assertEqual({"run_seconds": {"core/x/g0": 5.2}}, json.loads(shards.weights_text(totals)))
+
+    def test_the_filters_command_uses_the_weights_file(self) -> None:
+        files = shards.test_files()
+        for index in range(3):
+            printed = subprocess.run(
+                [sys.executable, "-m", "scripts.unit_test_shards", "filters", str(index), "3"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+            ).stdout.split()
+            self.assertEqual([f"-Dtest-filter={value}" for value in shards.filters(files, index, 3, shards.read_weights())], printed)
 
     def test_named_tests_are_counted_and_unnamed_ones_are_not(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
