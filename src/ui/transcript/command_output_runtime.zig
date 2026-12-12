@@ -21,6 +21,7 @@ const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const derived = @import("derived/derived.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1997,7 +1998,22 @@ pub fn renderFullDetailCommandOutputRecord(
     text: []const u8,
     cols: u16,
 ) ![]u8 {
-    const wrapped = try assistant_wrap.wrapLiteralToolOutput(alloc, text, cols);
+    return renderFullDetailCommandOutputRecordInterruptible(alloc, styles, text, cols, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+/// `renderFullDetailCommandOutputRecord` that polls `checkpoint` while it
+/// wraps, so a pending key stops a long record (R2.1).
+pub fn renderFullDetailCommandOutputRecordInterruptible(
+    alloc: Allocator,
+    styles: Styles,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
+    const wrapped = try assistant_wrap.wrapLiteralToolOutputInterruptible(alloc, text, cols, checkpoint);
     defer alloc.free(wrapped);
 
     var out: std.ArrayList(u8) = .empty;
