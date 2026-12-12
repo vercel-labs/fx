@@ -194,13 +194,22 @@ function signal(): { fired: Promise<void>; fire: () => void } {
   return { fired, fire };
 }
 
-// `text` without its terminal escape sequences.
+// `text` without its terminal escape sequences: OSC, CSI, and every other
+// ECMA-35 escape, such as ESC 7 or ESC ( B, whose final byte can be below `@`.
 function withoutEscapes(text: string): string {
   return text
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-_]/g, "");
+    .replace(/\x1b[ -/]*[0-~]/g, "");
 }
+
+// From #5696's deep review (FXC-4037): the last pattern took only escapes
+// whose final byte is from `@` to `_`, so ESC 7, ESC 8, ESC =, ESC >, ESC c,
+// and ESC ( B left a byte as text, joined to the word after it.
+test("withoutEscapes leaves no byte of an escape as text", () => {
+  const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
+  for (const escape of escapes) expect(withoutEscapes(`pa01${escape}pa02`), JSON.stringify(escape)).toBe("pa01pa02");
+});
 
 // Which of `texts` fx ever drew, read from the tapes FX_RECORD wrote, one
 // per process: the screen after every write, through fx's own terminal

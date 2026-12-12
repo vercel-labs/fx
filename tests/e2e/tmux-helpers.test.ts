@@ -34,6 +34,7 @@ import { bunSpawnFx, bunSpawnFxSync, execFxSync, fxProcessEnv, spawnFx, spawnFxS
 import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { readTapeFrames } from "./render-lab/tape";
 import {
   buildObservedCommand,
   buildTmuxLaunchCommand,
@@ -860,6 +861,50 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
     rmSync(root, { recursive: true, force: true });
   }
 }, HELD_ENV_TEST_TIMEOUT_MS);
+
+// From #5696's deep review (FXC-4037): a developer's FX_SYNC_UPDATES=0
+// reached every test's fx, which then wrote no synchronized update, so the
+// tests that look for one failed only in that shell.
+tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized updates", async () => {
+  const socketName = `fx-sync-env-${process.pid}-${Date.now().toString(36)}`;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-sync-env-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const tape = join(root, "fx.fxtape");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const original = process.env.FX_SYNC_UPDATES;
+  let session: TmuxSession | undefined;
+  try {
+    // The test's own tmux server starts from this environment, as a
+    // developer's long-lived server does from their shell.
+    process.env.FX_SYNC_UPDATES = "0";
+    session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: workspace,
+      socketName,
+      env: { HOME: home, FX_RECORD: tape, FX_AUTO_UPGRADE: "0" },
+    });
+    await session.waitForComposer(15_000);
+    await session.kill();
+    const written = Buffer.concat(
+      readTapeFrames(tape, { ignoreTruncatedTail: true })
+        .filter((frame) => frame.kind === 1)
+        .map((frame) => frame.payload),
+    );
+    expect(written.includes(Buffer.from("\x1b[?2026h")), "fx wrote no synchronized update").toBe(true);
+    // A process the harness spawns itself drops it too.
+    expect(fxChildEnv({}).FX_SYNC_UPDATES).toBeUndefined();
+  } finally {
+    await session?.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+    if (original === undefined) delete process.env.FX_SYNC_UPDATES;
+    else process.env.FX_SYNC_UPDATES = original;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 tmuxTest("pane environment does not poison a shared tmux server", async () => {
   const socketName = `fx-pe-${process.pid}-${Date.now().toString(36)}`;
