@@ -3698,11 +3698,11 @@ pub const Runtime = struct {
     /// `signOut` revokes. Returns it, owned, or null when nothing was kept.
     fn keepHeldSignOut(r: *Runtime, i: usize) !?KeptSignOut {
         const s = r.resolved.servers[i];
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The credential holds its tokens and client secret, and the writer
+        // gives back each block it grows out of, so every block is wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         if (!try r.engine.writeSignOutCredential(s.name, &out.writer)) return null;
         return r.keepSignOut(out.written(), s.url.?);
     }
@@ -3711,7 +3711,9 @@ pub const Runtime = struct {
     /// its revocation is sent. Returns it, owned, or null when it revokes
     /// nothing or wasn't kept; the debug trace says why.
     fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?KeptSignOut {
-        var arena: std.heap.ArenaAllocator = .init(r.gpa);
+        // The tokens decode into the arena, so its blocks are wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
         const found = kept_sign_outs.tokensOf(arena.allocator(), saved, url) catch |err| {
             debug_trace.logf("mcp", "MCP sign-out not kept err={s}", .{@errorName(err)});
@@ -6662,6 +6664,56 @@ test "a logout cancelled while it is still queued ends with Cancelled and change
     const a = arena.allocator();
     try testing.expectEqualStrings("{\"access\":\"w1\"}", (try store.lookup(a, key)).?);
     try testing.expectEqual(@as(?[]u8, null), try keptSignOutsRecord(a, f.home));
+}
+
+test "keeping the held sign-out gives back no block that still holds its credential" {
+    const needle = "SECRET_MARK_mcp_held_sign_out";
+    // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    const login = "{\"access\":\"" ++ needle ++ "\",\"refresh\":\"" ++ padding ++ "\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://a.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://a.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "a", .url = "https://a.example.invalid/mcp" }, login);
+    try testing.expect(try r.pickUpLogin(0));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    // No revocation endpoint, so nothing is kept: only the writer and the decode run.
+    try testing.expect(try r.keepHeldSignOut(0) == null);
+    try scan.expectWiped();
+}
+
+test "keeping a sign-out gives back no block of its decode that still holds a token" {
+    const needle = "SECRET_MARK_mcp_kept_sign_out";
+    // `\u0053` is `S`: an escaped token is decoded into the arena, and a plain one is not.
+    const saved = "{\"access\":\"\\u0053" ++ needle[1..] ++ "\",\"refresh\":\"\\u0053" ++ needle[1..] ++ "_refresh\",\"revocation_endpoint\":null,\"client_id\":\"c1\",\"client_secret\":\"\\u0053" ++ needle[1..] ++ "_client\",\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    try testing.expect(r.keepSignOut(saved, "https://a.example.invalid/mcp") == null);
+    try scan.expectWiped();
 }
 
 test "a logout whose revocation wait is cancelled stays signed out, and its revocation stays kept to send again" {
