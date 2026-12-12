@@ -1618,7 +1618,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
           return answerByLetter(body);
         };
-        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" }, remainOnExit: true }, async ({ session }) => {
+        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session }) => {
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);

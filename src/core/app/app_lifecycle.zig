@@ -312,13 +312,21 @@ pub const OwedNotices = struct {
     used: usize = 0,
     entries: [max_entries]Entry = undefined,
     count: usize = 0,
-    /// Notices past `max_entries`, whose screen is not kept: the next paint of any transcript clears them.
+    /// Notices past `max_entries`, whose own entries are not kept.
     untracked: usize = 0,
+    /// The screen every untracked notice went to, or null once they went to more than one: then no paint
+    /// can tell which it showed, so the count stays, and may count one a paint showed, but never drops one.
+    untracked_screen: ?u64 = null,
 
     /// A notice `body` went to the transcript of the agent on screen `screen`.
     pub fn note(self: *OwedNotices, screen: u64, body: []const u8) void {
         if (body.len == 0) return;
         if (self.count == max_entries) {
+            if (self.untracked == 0) {
+                self.untracked_screen = screen;
+            } else if (self.untracked_screen != screen) {
+                self.untracked_screen = null;
+            }
             self.untracked += 1;
             return;
         }
@@ -342,14 +350,17 @@ pub const OwedNotices = struct {
         var used: usize = 0;
         for (self.entries[0..self.count]) |entry| {
             if (entry.screen == screen) continue;
-            std.mem.copyForwards(u8, self.bytes[used..][0..entry.len], self.bytes[entry.start..][0..entry.len]);
+            @memmove(self.bytes[used..][0..entry.len], self.bytes[entry.start..][0..entry.len]);
             self.entries[kept] = .{ .screen = entry.screen, .start = @intCast(used), .len = entry.len };
             used += entry.len;
             kept += 1;
         }
         self.count = kept;
         self.used = used;
-        self.untracked = 0;
+        if (self.untracked_screen == screen) {
+            self.untracked = 0;
+            self.untracked_screen = null;
+        }
     }
 
     fn leftOut(self: *const OwedNotices) bool {
@@ -3098,6 +3109,28 @@ test "a frame of another agent's transcript leaves a notice owed, and the exit w
     owed.note(3, "on the new agent");
     owed.painted(0);
     try std.testing.expectEqualStrings("on the new agent\n", owed.take());
+}
+
+test "past the entry limit, a paint clears the count only of notices that all went to its own screen" {
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+
+    // Every untracked notice went to main's transcript: another agent's paint keeps them, main's clears them.
+    owed.note(0, "past the limit on main");
+    owed.painted(5);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+    owed.painted(0);
+    try std.testing.expectEqualStrings("", owed.take());
+
+    // Untracked notices on two screens: no paint can tell which it showed, so the count stays and may count
+    // one that a paint showed, but never drops one.
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "past the limit on main");
+    owed.note(3, "past the limit on another agent");
+    owed.painted(5);
+    owed.painted(0);
+    owed.painted(3);
+    try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
 }
 
 test "an owed notice with a style of its own ends with a reset, so the exit's next line has none" {
