@@ -19,7 +19,16 @@ import {
   unsignedFunctionCallError,
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
-import { isComposerLine, startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import {
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  isComposerLine,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+  shellQuote,
+} from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
 
@@ -1524,6 +1533,107 @@ tmuxTest(
     expect(pane).not.toContain(typedKey);
     expect(readFileSync(tracePath, "utf8")).not.toContain(typedKey);
     expect(tape.includes(Buffer.from(typedKey))).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// A turn that does not wait for the sign-in hides the sign-in picker
+// (`composer_menu.SignInPicker.place`), so a key typed under it goes to the
+// composer, never to the hidden code entry, and the entry shows again with
+// the turn's end.
+tmuxTest(
+  "TUI: a key typed under a turn that a child's report starts goes to the composer, not the hidden Google code entry, which shows again after the turn",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-hidden-code-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const google = startFakeGoogleOAuth({ email: "tui-hidden-code@example.com", sub: "sub-tui-hidden-code-1" });
+    cleanups.push(() => google.stop());
+
+    // Main starts a background child and ends its turn. The child's reply
+    // waits for the test, and its report then starts a turn of main's,
+    // whose reply waits for the test too.
+    let releaseChild!: () => void;
+    const childWaits = new Promise<void>((resolve) => (releaseChild = resolve));
+    cleanups.push(() => releaseChild());
+    let releaseReportTurn!: () => void;
+    const reportTurnWaits = new Promise<void>((resolve) => (releaseReportTurn = resolve));
+    cleanups.push(() => releaseReportTurn());
+    let reportTurnStarted!: () => void;
+    const reportTurnIsHeld = new Promise<void>((resolve) => (reportTurnStarted = resolve));
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("HIDDEN_CODE_TASK")) {
+        if (body.includes("HIDDEN_CODE_CHILD_DONE")) {
+          reportTurnStarted();
+          await reportTurnWaits;
+          return fakeGatewayFinalText("HIDDEN_CODE_REPORT_DONE");
+        }
+        if (body.includes("call_hidden_code")) return fakeGatewayFinalText("HIDDEN_CODE_FIRST_DONE");
+        return fakeGatewayToolCall("call_hidden_code", "subagent", {
+          request: { action: "message", agent: "worker", message: "HIDDEN_CODE_CHILD" },
+        });
+      }
+      await childWaits;
+      return fakeGatewayFinalText("HIDDEN_CODE_CHILD_DONE");
+    });
+    cleanups.push(() => gateway.stop());
+
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "test-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_AUTO_UPGRADE: "0",
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 34,
+    });
+    cleanups.push(() => session.kill());
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("HIDDEN_CODE_TASK start worker");
+    await session.waitForText("HIDDEN_CODE_FIRST_DONE", TIMEOUT);
+
+    // Main is idle and the child is held: open the Google sign-in and its
+    // code entry.
+    await session.sendText("/provider");
+    await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("plan    · Sign in with Google (AI Ultra)"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("Browser didn't return? press tab to paste the callback URL"), TIMEOUT);
+    await session.sendKeys("Tab");
+    const codeEntry = await session.waitForPane(
+      (pane) => pane.includes("Paste the full callback URL from your browser") && pane.includes("enter submits URL"),
+      TIMEOUT,
+    );
+
+    // The child's report starts main's turn, which hides the sign-in.
+    releaseChild();
+    await reportTurnIsHeld;
+    await session.waitForPane((pane) => pane.includes("Working") && !pane.includes("Sign in with Google"), TIMEOUT);
+
+    await session.sendLiteral("a");
+    const typed = await session.waitForPane((pane) => composerRow(pane) === "┃ a", TIMEOUT);
+    expect(typed).not.toContain("Sign in with Google");
+
+    // The turn ends, and the code entry shows again with nothing typed in it.
+    releaseReportTurn();
+    await session.waitForText("HIDDEN_CODE_REPORT_DONE", TIMEOUT);
+    const shownAgain = await session.waitForPane((pane) => pane.includes("enter submits URL"), TIMEOUT);
+    const entryRows = (pane: string) => pane.slice(pane.indexOf("Sign in with Google")).trimEnd();
+    expect(entryRows(shownAgain)).toBe(entryRows(codeEntry));
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
