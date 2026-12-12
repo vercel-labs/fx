@@ -1,6 +1,7 @@
 #!/bin/sh
 # Model-check CliHangup: CLI read/write hang-up classification vs open-terminal
-# and file errors, and CliHangupEffects: no effect after a hang-up (`src/core/cli/`, `src/core/auth/`, `src/ui/ask_presentation.zig`,
+# and file errors, CliHangupEffects: no effect after a hang-up, and CliHangupAsk: fx ask's refused request
+# and subagent tree after a hang-up (`src/core/cli/`, `src/core/auth/`, `src/ui/ask_presentation.zig`,
 # `src/core/app/app_entry_runtime.zig`).
 set -eu
 
@@ -31,4 +32,9 @@ CliHangupEffects effects-mutant-stderr-only NoEffectAfterGone
 CliHangupEffects effects-mutant-closed-counts ClosedIsNotGone
 CliHangupEffects effects-simulate-ideal simulate $sim
 CliHangupEffects effects-simulate-nonideal simulate $sim
+CliHangupAsk ask-design -
+CliHangupAsk ask-today-quiet RefusedAfterGoneIsQuiet
+CliHangupAsk ask-today-tree NoTurnAfterGone
+CliHangupAsk ask-mutant-presenter-only RefusedAfterGoneIsQuiet
+CliHangupAsk ask-mutant-tree-question-only NoTurnAfterGone
 EOF
