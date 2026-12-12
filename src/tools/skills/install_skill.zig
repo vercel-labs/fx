@@ -73,7 +73,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const input = erased.as(Input);
     const output = executeFromSource(ctx.allocator, ctx.skills_dir, input.source, input.skill) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "install_skill failed: {s}", .{@errorName(err)}) },
+        else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "install_skill failed: {s}", .{@errorName(err)}), err),
     };
     return .{ .success = output };
 }

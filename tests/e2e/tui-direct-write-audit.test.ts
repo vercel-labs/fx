@@ -22,6 +22,8 @@ type Fixture = {
   path: string;
   source: string;
   accepted: boolean;
+  /** For a rejected fixture: the function the audit must name for the write. */
+  functionName?: string;
 };
 
 function writeSource(root: string, path: string, source: string): void {
@@ -60,7 +62,8 @@ function failedFixtures(fixtures: Fixture[]): string[] {
     const result = runFixture(fixture);
     const held = fixture.accepted
       ? result.status === 0 && String(result.stdout).includes("frame_commit=1")
-      : result.status !== 0 && String(result.stderr).includes(`unclassified_direct_write ${fixture.path}`);
+      : result.status !== 0 && String(result.stderr).includes(`unclassified_direct_write ${fixture.path}`) &&
+        (fixture.functionName === undefined || String(result.stderr).includes(` function=${fixture.functionName} primitive=`));
     if (!held) failed.push(fixture.name);
   }
   return failed;
@@ -103,8 +106,6 @@ describe("tui: direct-write audit", () => {
     expect(output).toMatch(
       /path=src\/core\/terminal\/native_session\.zig .*function=runLauncher .*category=subprocess_protocol_transport/,
     );
-    expect(output).toContain("function=clearTmuxScreenAndHistory");
-    expect(output).toContain("category=terminal_reset");
     expect(output).toContain("path=src/core/app/app_entry_runtime.zig");
     expect(output).toContain("function=writeRealStdout");
   });
@@ -131,9 +132,9 @@ describe("tui: direct-write audit", () => {
           }`,
       },
       {
-        name: "tmux history reset",
+        name: "tmux history reset outside the frame",
         path: "src/ui/shell_runtime.zig",
-        accepted: true,
+        accepted: false,
         source: `const std = @import("std");
           fn clearTmuxScreenAndHistory() !void {
             const stdout_file = std.Io.File.stdout();
@@ -447,6 +448,7 @@ describe("tui: direct-write audit", () => {
         name: "stdout in a function whose struct return type spans lines",
         path: "src/ui/transcript/runtime.zig",
         accepted: false,
+        functionName: "rogue",
         source: `const std = @import("std");
           fn rogue(
             x: usize,
@@ -464,6 +466,7 @@ describe("tui: direct-write audit", () => {
         name: "stdout in a function whose packed struct return type nests its backing type three deep",
         path: "src/ui/transcript/runtime.zig",
         accepted: false,
+        functionName: "rogue",
         source: `const std = @import("std");
           fn rogue() packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {
             width: u32,
@@ -477,6 +480,7 @@ describe("tui: direct-write audit", () => {
         name: "stdout in a function whose struct return type declares a method",
         path: "src/ui/transcript/runtime.zig",
         accepted: false,
+        functionName: "rogue",
         source: `const std = @import("std");
           fn rogue() struct {
             fn helper() void {}
@@ -489,6 +493,7 @@ describe("tui: direct-write audit", () => {
         name: "stdout in a function whose struct parameter declares a method",
         path: "src/ui/transcript/runtime.zig",
         accepted: false,
+        functionName: "rogue",
         source: `const std = @import("std");
           fn rogue(
             options: struct {
@@ -505,6 +510,7 @@ describe("tui: direct-write audit", () => {
         name: "stdout in a function whose return type breaks the line between packed and struct",
         path: "src/ui/transcript/runtime.zig",
         accepted: false,
+        functionName: "rogue",
         source: [
           `const std = @import("std");`,
           `fn rogue() packed`,
@@ -516,6 +522,139 @@ describe("tui: direct-write audit", () => {
           `    _ = s;`,
           `}`,
         ].join("\n"),
+      },
+      {
+        name: "stdout in a function whose union(enum(...)) return type spans its parentheses over lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue() union(enum(
+            u8
+          )) {
+            width: u8,
+          }
+          {
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose return type puts packed, struct, (u32) and its brace on lines of their own",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() packed`,
+          `struct`,
+          `(u32)`,
+          `{`,
+          `    width: u32,`,
+          `}`,
+          `{`,
+          `    const s = std.Io.File.stdout();`,
+          `    _ = s;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("reads a method of an inline struct as a function of its own, then the function around it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a function after a method of a struct in its body",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue(items: []u32) void {
+            std.mem.sort(u32, items, {}, struct {
+              fn lessThan(_: void, a: u32, b: u32) bool {
+                return a < b;
+              }
+            }.lessThan);
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a method of a function's inline struct return type",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: `const std = @import("std");
+          fn rogue() struct {
+            pub fn helper() void {
+              const s = std.Io.File.stdout();
+              _ = s;
+            }
+          } {
+            return .{};
+          }`,
+      },
+      {
+        name: "stdout in a method of a function's inline struct parameter type",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: `const std = @import("std");
+          fn rogue(
+            options: struct {
+              pub fn helper() void {
+                const s = std.Io.File.stdout();
+                _ = s;
+              }
+            },
+          ) void {
+            _ = options;
+          }`,
+      },
+      {
+        name: "stdout in a method of an extern prototype's packed struct parameter that nests its backing type three deep",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: `const std = @import("std");
+          extern "c" fn rogue(
+            options: packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {
+              width: u32,
+              fn helper() void {
+                const s = std.Io.File.stdout();
+                _ = s;
+              }
+            },
+          ) void;`,
+      },
+      {
+        name: "stored stdout handle after an extern prototype whose struct parameter declares a method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: true,
+        source: `const std = @import("std");
+          extern "c" fn write(
+            options: struct {
+              fn helper() void {}
+            },
+          ) isize;
+          const Holder = struct {
+            stdout_file: std.Io.File = std.Io.File.stdout(),
+          };`,
+      },
+      {
+        // A signature's line belongs to its function, not to the top level,
+        // whose stored handles the transcript runtime may keep.
+        name: "stdout as a field default of a function's inline struct return type",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: `const std = @import("std");
+          fn rogue() struct {
+            out: std.Io.File = std.Io.File.stdout(),
+          } {
+            return .{};
+          }`,
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);

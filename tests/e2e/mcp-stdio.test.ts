@@ -25,8 +25,8 @@ import {
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
-  startDynamicFakeGateway,
-  startFakeGateway,
+  startDynamicFakeGateway as startDynamicFakeGatewayOnce,
+  startFakeGateway as startFakeGatewayOnce,
   TmuxSession,
   tmuxAvailable,
   shellQuote,
@@ -71,6 +71,22 @@ type WireEntry = {
   };
 };
 
+/** Every fake gateway the running test started, which `afterEach` stops, so none stays open past its test,
+ * also when a test or a helper starts more than one. */
+const startedGateways: Array<{ stop(): void }> = [];
+
+function startFakeGateway(...args: Parameters<typeof startFakeGatewayOnce>) {
+  const started = startFakeGatewayOnce(...args);
+  startedGateways.push(started);
+  return started;
+}
+
+function startDynamicFakeGateway(...args: Parameters<typeof startDynamicFakeGatewayOnce>) {
+  const started = startDynamicFakeGatewayOnce(...args);
+  startedGateways.push(started);
+  return started;
+}
+
 let tui: TmuxSession | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let cleanupRoot: string | null = null;
@@ -85,6 +101,8 @@ afterEach(async () => {
 
   if (activeTui) await activeTui.kill();
   activeGateway?.stop();
+  // A gateway the test stopped itself stops again here, which does nothing.
+  for (const started of startedGateways.splice(0)) started.stop();
   if (activeCleanupRoot) {
     rmSync(activeCleanupRoot, { recursive: true, force: true });
   }
@@ -5435,6 +5453,62 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       if (existsSync(root.wireLogPath)) await expectFixtureProcessesExited(readWire(root.wireLogPath));
     }
   }, 15_000);
+
+  // Sends one toolbox call to fx ask against a server whose tools/list never answers, then a SIGINT once fx has traced
+  // the model's call and the server has the list request the call waits on: fx starts the server for the call itself,
+  // so the run's one tools/list is that read.
+  async function cancelDuringStalledList(label: string, id: string, args: Record<string, unknown>, tool = "toolbox") {
+    const root = createRoot(label, MODERN_FIXTURE, { mode: "stall_list", operationTimeoutMs: 30_000 });
+    const tracePath = join(root.root, "trace.log");
+    gateway = startFakeGateway([
+      fakeGatewayToolCall(id, tool, args),
+      fakeGatewayFinalText("Unexpected continuation."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const proc = bunSpawnFx(["ask", "--json", "--auto", "--no-save", "Use the fixture tool"], {
+      cwd: root.workspace,
+      env: fxChildEnv({ ...fixtureEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "tool" }),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      const traced = () => existsSync(tracePath) && new RegExp(`event=returned_tool_call [^\\n]*call_id=${id}`).test(readFileSync(tracePath, "utf8"));
+      const listed = () => existsSync(root.wireLogPath) && readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list");
+      expect(await waitForCondition(() => traced() && listed(), 10_000)).toBe(true);
+      expect(gateway.requests).toHaveLength(1);
+      const sent = Date.now();
+      proc.kill("SIGINT");
+      // A bound, not a wait for an event: the test proves fx exits this soon after the signal, where it waited for the
+      // 30-second operation timeout before.
+      const CANCEL_EXIT_BOUND_MS = 2_000;
+      const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(CANCEL_EXIT_BOUND_MS).then(() => false)]);
+      expect(exited).toBe(true);
+      expect(Date.now() - sent).toBeLessThan(CANCEL_EXIT_BOUND_MS);
+      // An exit by the signal itself is what a shell reports as 130.
+      expect({ code: proc.exitCode, signal: proc.signalCode }).toEqual(proc.exitCode === null ? { code: null, signal: "SIGINT" } : { code: 130, signal: null });
+      expect(gateway.requests).toHaveLength(1);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+      await proc.exited;
+      if (existsSync(root.wireLogPath)) await expectFixtureProcessesExited(readWire(root.wireLogPath));
+    }
+  }
+
+  test("a SIGINT stops fx ask while a toolbox open's permission check waits on a tools/list that never answers", async () => {
+    // The open's admission reads the server's list to learn the tool's names; the list stalls, and the cancel must
+    // end that read at once instead of after the 30-second operation timeout.
+    await cancelDuringStalledList("permission-lookup-cancel", "open_stalled", { open: "mcp_fixture_echo" });
+  }, 30_000);
+
+  test("a SIGINT stops fx ask while a toolbox run's check that the tool exists waits on a tools/list that never answers", async () => {
+    // A run asks the catalog whether it has the tool before its permission check; that read stops at the cancel too.
+    await cancelDuringStalledList("run-lookup-cancel", "run_stalled", { run: "mcp_fixture_echo", arguments: { text: "hi" } });
+  }, 30_000);
+
+  test("a SIGINT stops fx ask while a direct MCP call's check that the tool exists waits on a tools/list that never answers", async () => {
+    // A call by the MCP alias itself asks the catalog whether it has the tool before any permission check; that read
+    // reads the server's list, and the cancel must end it at once.
+    await cancelDuringStalledList("direct-lookup-cancel", "direct_stalled", { text: "hi" }, "mcp_fixture_echo");
+  }, 30_000);
 
   test.skipIf(!tmuxAvailable())(
     "the TUI cancels a stalled stdio request and accepts a follow-up prompt",

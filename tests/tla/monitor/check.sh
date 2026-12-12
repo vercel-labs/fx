@@ -43,4 +43,13 @@ MonitorRecords records-mutant-keep-after-post NoDuplicateNote
 MonitorRecords records-mutant-clear-on-load NoteNotLostBeforePost
 MonitorRecords records-mutant-write-after-unlock NoConcurrentClobber
 MonitorRecords records-simulate simulate $sim
+MonitorSchedule schedule-design -
+MonitorSchedule schedule-mutant-timeout-sets-baseline TimeoutNeverSetsBaseline
+MonitorSchedule schedule-mutant-overlap-allowed NoOverlapAndNoReminderProcess
+MonitorSchedule schedule-mutant-first-ok-emits FirstRunOkSilent
+MonitorSchedule schedule-mutant-skip-policy-recheck NoRunAfterPolicyRevoked
+MonitorSchedule schedule-mutant-drop-until-on-full NoDroppedTerminalOnQueueFull
+MonitorSchedule schedule-mutant-burst-after-sleep SingleCatchUpAfterSleep
+MonitorSchedule schedule-mutant-reminder-dedup ReminderNeverSuppressed
+MonitorSchedule schedule-simulate simulate $sim
 VERDICTS

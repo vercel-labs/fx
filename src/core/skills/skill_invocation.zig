@@ -842,7 +842,7 @@ fn loadByIdentityWithOptions(
             return attachOwnedDiscoveryNotice(alloc, .{ .failure = .{ .model_output = try boundedSkillError(alloc, message, primary_budget) } }, &discovery_notice, max_tool_result_bytes);
         }
         const notice = if (!std.mem.eql(u8, output, full.written()))
-            alloc.dupe(u8, "[context] Skill content was sanitized before delivery.\n") catch |err| {
+            alloc.dupe(u8, "fx removed unsafe characters from the skill before the model read it\n") catch |err| {
                 alloc.free(output);
                 return err;
             }
@@ -1417,14 +1417,7 @@ fn formatSkillFileBlockedNotice(
 ) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    out.writer.writeAll("[context] skill resource \"") catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, skill_name) catch return error.OutOfMemory;
-    out.writer.writeByte('/') catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, resource) catch return error.OutOfMemory;
-    out.writer.print(
-        "\" remainder blocked: observed={d} bytes effective={d} bytes source={s}; override with --context-limit skill_file_bytes=BYTES|off",
-        .{ observed_bytes, limit.effectiveBytes(), limit.source.label() },
-    ) catch return error.OutOfMemory;
+    writeSkillFileNotice(&out.writer, "The rest of skill file \"", skill_name, resource, observed_bytes, limit, .skill_file_bytes, "\" was not loaded") catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -1438,15 +1431,30 @@ fn formatSkillChunkNotice(
 ) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    out.writer.writeAll("[context] skill resource \"") catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, skill_name) catch return error.OutOfMemory;
-    out.writer.writeByte('/') catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, resource) catch return error.OutOfMemory;
-    out.writer.print(
-        "\" truncated: observed={d} bytes effective={d} bytes source={s}; continue with offset={d} or override with --context-limit skill_chunk_bytes=BYTES|off",
-        .{ observed_bytes, limit.effectiveBytes(), limit.source.label(), next_offset },
-    ) catch return error.OutOfMemory;
+    writeSkillFileNotice(&out.writer, "Skill file \"", skill_name, resource, observed_bytes, limit, .skill_chunk_bytes, "\" was cut") catch return error.OutOfMemory;
+    out.writer.print("; the model can read the rest from byte {d}", .{next_offset}) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+/// `<lead><skill>/<resource><what>: it is N bytes, over <limit>; change it
+/// with --context-limit <name>=BYTES|off`.
+fn writeSkillFileNotice(
+    writer: *std.Io.Writer,
+    lead: []const u8,
+    skill_name: []const u8,
+    resource: []const u8,
+    observed_bytes: usize,
+    limit: context_limits.Resolved,
+    limit_name: context_limits.Name,
+    what: []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll(lead);
+    try model_context_encoding.writeScalar(writer, skill_name);
+    try writer.writeByte('/');
+    try model_context_encoding.writeScalar(writer, resource);
+    try writer.print("{s}: it is {d} bytes, over ", .{ what, observed_bytes });
+    try context_limits.writeLimit(writer, limit_name, limit.effectiveBytes(), "bytes", limit.source);
+    try context_limits.writeChangeHint(writer, limit_name);
 }
 
 test "skill limit notices encode untrusted names and resource paths" {
@@ -1461,6 +1469,21 @@ test "skill limit notices encode untrusted names and resource paths" {
     defer alloc.free(blocked);
     try expectContains(blocked, "bad&quot;&#x1b;/asset&#x0a;.txt");
     try expectNotContains(blocked, "\x1b");
+
+    const plain_chunk = try formatSkillChunkNotice(alloc, "review", "notes.md", 20, limit, 4);
+    defer alloc.free(plain_chunk);
+    try std.testing.expectEqualStrings(
+        "Skill file \"review/notes.md\" was cut: it is 20 bytes, over 4 bytes, the skill_chunk_bytes limit set on the command line; " ++
+            "change it with --context-limit skill_chunk_bytes=BYTES|off; the model can read the rest from byte 4",
+        plain_chunk,
+    );
+    const plain_blocked = try formatSkillFileBlockedNotice(alloc, "review", "notes.md", 20, limit);
+    defer alloc.free(plain_blocked);
+    try std.testing.expectEqualStrings(
+        "The rest of skill file \"review/notes.md\" was not loaded: it is 20 bytes, over 4 bytes, the skill_file_bytes limit set on the command line; " ++
+            "change it with --context-limit skill_file_bytes=BYTES|off",
+        plain_blocked,
+    );
 }
 
 test "skill results carry context notices without inspecting model output" {

@@ -569,6 +569,31 @@ describe("fx doctor exit code and output", () => {
     }
   }, TIMEOUT);
 
+  // From #5639's deep review (FXC-4027): a mark that the wrap left alone in a
+  // header value drew a line of only its indent.
+  test.skipIf(!tmuxAvailable())("a header value draws no line for a mark that the wrap leaves alone", async () => {
+    const r = makeRoot();
+    // The folder's name puts a mark between two spaces right where the
+    // Workspace value wraps: the value's column starts at 15, and the pane is
+    // as wide as the path up to the mark.
+    const before = join(r.workspace, "a");
+    const after = "b".repeat(before.length);
+    const folder = `${before} \u0301 ${after}`;
+    mkdirSync(folder);
+    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor config; echo DOCTOR-ENDED`)}`;
+    const session = await TmuxSession.create({ cmd, cwd: folder, env: env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), remainOnExit: true, width: 15 + before.length });
+    try {
+      await session.waitForText("DOCTOR-ENDED", 15_000);
+      const screen = await session.captureFullScrollback();
+      const lines = screen.split("\n").map((line) => line.trimEnd());
+      const workspace = lines.findIndex((line) => line.startsWith("  Workspace    "));
+      expect(lines[workspace], screen).toBe(`  Workspace    ${before}`);
+      expect(lines[workspace + 1], screen).toBe(`${" ".repeat(15)}${after}`);
+    } finally {
+      await session.kill();
+    }
+  }, TIMEOUT);
+
   // Needs Linux's procfs, where the kernel names a running binary whose file an update replaced.
   test.skipIf(!existsSync("/proc/self/exe"))("an fx that an update replaced on disk is named where it is installed, not as another fx on PATH", () => {
     const r = makeRoot();
