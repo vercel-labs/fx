@@ -225,7 +225,9 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
     var stage: StopStage = .none;
     var stage_at: i64 = 0;
     var next_extend: i64 = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
-    while (!shared.done.load(.acquire)) {
+    while (true) {
+        // Read before the stop flag, so a stop that came before the run's end is seen on this pass.
+        const run_over = shared.done.load(.seq_cst);
         const now = io_mod.milliTimestamp();
         if (shared.sent.load(.acquire)) {
             if (sent_at == null) sent_at = now;
@@ -242,7 +244,9 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
             if (!shared.sent.load(.acquire)) {
                 closeSendGate(shared);
             } else switch (stage) {
-                .wait_id => if (shared.knownId()) |id| {
+                .wait_id => if (commandEnded(shared)) {
+                    stage = .cancelled;
+                } else if (shared.knownId()) |id| {
                     sendKill(shared, id, 15, quarter);
                     stage = .end_after_15;
                     stage_at = io_mod.milliTimestamp();
@@ -265,10 +269,13 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
                 },
                 .none, .cancelled => {},
             }
-        } else if (shared.knownId() != null and now >= next_extend) {
+        } else if (!run_over and shared.knownId() != null and now >= next_extend) {
             extendOnWatch(shared);
             next_extend = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
         }
+        // Once the run has read its last stream, only a kill 9 still to send after kill 15 keeps the
+        // watch: no id can come then, and the wait after kill 9 is for a stream to bring the exit (V10).
+        if (run_over and stage != .end_after_15) return;
         // No event covers the cadence clock (V12) or the stop flag (V10), so the watch checks both every poll_ns.
         // The sleep is cancelable: a cancel of the watch task ends the loop at once.
         try io.sleep(.{ .nanoseconds = @intCast(poll_ns) }, .real);
@@ -276,8 +283,10 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
 }
 
 /// The stop waits for the command to end (V10), and only its exit code says that. A stream that
-/// closes does not: after the exec stream closes, the run reattaches and can wait on logs or the
-/// exit code with no deadline, so the kill steps go on until the exit is seen or the run returns.
+/// closes does not, and neither does a run that stops reading: after a stream closes, the run
+/// reattaches and can wait on logs or the exit code with no deadline, and a reattach can fail. So the
+/// kill steps go on until the exit is seen or the stop budget ends (`tests/tla/runner/RemoteRun.tla`
+/// Kill, StopExitUnconfirmed).
 fn commandEnded(shared: *const Shared) bool {
     return shared.exit_seen.load(.seq_cst);
 }
@@ -296,9 +305,9 @@ fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: i64) void {
     while (!stop.load(.seq_cst) and io_mod.milliTimestamp() < deadline) io_mod.sleep(poll_ns);
 }
 
-/// One kill call (V10) on the watch thread. Its own arena and the page allocator, because the
-/// run's arena is not thread-safe. A failed kill is not retried here: the later stop steps
-/// and the stream's end report the outcome.
+/// One kill call (V10) on the watch thread, its connect included, within `total_ms`. Its own arena and
+/// the page allocator, because the run's arena is not thread-safe. A failed kill is not retried here:
+/// the later stop steps and the stream's end report the outcome.
 fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -315,7 +324,7 @@ fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
         shared.session_id,
         id,
         signal,
-        .{ .total_ms = total_ms },
+        .{ .connect_ms = @min(stream.connect_limit_ms, total_ms), .total_ms = total_ms },
     ) catch |err| {
         debug_trace.logf("remote run", "event=kill_failed signal={d} reason={s}", .{ signal, @errorName(err) });
         return;
@@ -410,7 +419,7 @@ pub fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sink
     var watch = io.concurrent(watchLoop, .{ &shared, io }) catch return .{ .not_sent = "a task could not start" };
     var seen: Seen = .{};
     const outcome = execOnce(ctx, path, body, &shared, sinks, &seen);
-    shared.done.store(true, .release);
+    shared.done.store(true, .seq_cst);
     watch.await(io) catch {};
     if (shared.extend_failures.load(.seq_cst) > 0) {
         writeExtendNote(sinks.stderr, shared.extend_detail[0..shared.extend_detail_len]);
@@ -475,7 +484,9 @@ fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared
     _ = readLines(ctx.alloc, line_stream, shared, sinks, seen, .{});
     if (seen.code) |code| return exitOutcome(ctx.alloc, shared, code);
     if (shared.knownId() == null) return .{ .unknown = null };
-    if (ctx.cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
+    // A stop's kill steps go on until the exit is seen, and the reattach can still read it. Only the
+    // cut at the end of the stop budget ends the reading (V10).
+    if (shared.stream_cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
     return null;
 }
 
@@ -531,11 +542,13 @@ const Attempt = enum { done, gone, failed, pending };
 
 /// Reattach (V8): read the logs, skipping what this run wrote, then wait for the exit code.
 /// Attempts repeat while they connect. Three failed attempts in a row end the run as lost
-/// contact (N4). A sandbox that answers 404 or 410 is gone (N13).
+/// contact (N4). A sandbox that answers 404 or 410 is gone (N13). A stop does not end the
+/// attempts, because the exit they read confirms its kill: only the cut at the end of the stop
+/// budget does (V10).
 fn reattach(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen) Outcome {
     const id = shared.knownId() orelse return .{ .unknown = null };
     var failures: u8 = 0;
-    while (!ctx.cancel.load(.seq_cst)) {
+    while (!shared.stream_cancel.load(.seq_cst)) {
         switch (reattachOnce(ctx, shared, sinks, seen, id)) {
             .done => return exitOutcome(ctx.alloc, shared, seen.code.?),
             .gone => return .gone,
@@ -1271,6 +1284,115 @@ test "a stop while the reattach reads stalled logs sends kill 15, then 9, cuts t
 
 test "a stop while the reattach waits on a stalled exit code sends kill 15, then 9, cuts the wait, and ends within the grace (V8, V10, R2.4)" {
     try expectStopEndsStalledReattach(.wait);
+}
+
+/// The id line of an exec stream that `quietCloseAfterStop` ends.
+const quiet_close_id_line = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":null}}\n";
+
+/// The exec stream sends the id, then the stop comes and the stream ends quietly at once, before the
+/// watch can have sent a kill, as a close in the watch's poll gap does. The server's second reply
+/// answers every request after the exec: the reattach's and the kills. Runs one exec with a 1 s
+/// grace, a 200 ms quarter, and returns its outcome once the run and its watch have ended.
+fn quietCloseAfterStop(arena: Allocator, server: *test_server.Server, cancel: *std.atomic.Value(bool), state_dir: *io_mod.VerifiedDir) !Outcome {
+    try server.listen();
+    try server.start();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = execContext(arena, cancel, base, &capture, state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+    var request = testRequest(&.{});
+    request.grace_ms = 1_000;
+    return run(&ctx, "sess_1", request, sinks, test_limits);
+}
+
+/// The kill requests `server` read, of the requests it kept the head of.
+fn killsServed(server: *test_server.Server) usize {
+    var kills: usize = 0;
+    for (0..@min(server.servedCount(), test_server.max_recorded)) |index| {
+        if (std.mem.find(u8, server.head(index), "POST /v2/sandboxes/sessions/sess_1/cmd/cmd_7/kill?teamId=team_1 HTTP/1.1") != null) kills += 1;
+    }
+    return kills;
+}
+
+test "a stop whose exec stream closes before the exit reattaches, and the exit the reattach reads confirms the stop (V8, V10)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var server: test_server.Server = .{
+        .replies = &.{
+            .{ .mode = .lines_then_close, .body = quiet_close_id_line, .cancel = &cancel },
+            // The reattach's logs give the exit of the killed command. A kill gets the same answer.
+            .{ .body = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":143}}\n" },
+        },
+    };
+    defer server.close();
+    const outcome = try quietCloseAfterStop(arena, &server, &cancel, &state_dir);
+    try testing.expectEqualDeep(Outcome{ .stopped = true }, outcome);
+}
+
+test "a stop whose reattach loses contact still sends kill 9 after kill 15, within the grace (V8, V10, N4)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var server: test_server.Server = .{
+        .replies = &.{
+            .{ .mode = .lines_then_close, .body = quiet_close_id_line, .cancel = &cancel },
+            // Logs that hold no line of a command fail each reattach. A kill gets the same answer.
+            .{ .body = "{}" },
+        },
+    };
+    defer server.close();
+    const started_at = io_mod.milliTimestamp();
+    const outcome = try quietCloseAfterStop(arena, &server, &cancel, &state_dir);
+    const elapsed = io_mod.milliTimestamp() - started_at;
+    server.close();
+    try testing.expectEqualDeep(Outcome{ .stopped = false }, outcome);
+    try testing.expectEqual(@as(usize, 2), killsServed(&server));
+    try testing.expect(elapsed < 1_000);
+}
+
+test "a kill whose connect never completes gives up within its share of the stop budget, not the 10 s connect limit (V10, V11)" {
+    stream.connect_hold.begin();
+    defer stream.connect_hold.end();
+    var buffer: [64]u8 = undefined;
+    // Nothing listens here: the hold takes every connect before it reaches the address.
+    const base = try baseFor(&buffer, 9);
+    var stop = std.atomic.Value(bool).init(true);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = stopBudget(1_000),
+        .limits = test_limits,
+    };
+    const quarter = @divFloor(shared.stop_budget_ms, 4);
+    const started_at = io_mod.milliTimestamp();
+    sendKill(&shared, "cmd_7", 15, quarter);
+    const elapsed = io_mod.milliTimestamp() - started_at;
+    if (elapsed >= quarter + 2_000) {
+        std.debug.print("the kill gave up after {d} ms, past its {d} ms share and the slack\n", .{ elapsed, quarter });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(std.mem.find(u8, capture.captured(), "step kill, failed ConnectTimeout") != null);
 }
 
 /// A grace of 200 ms leaves a stop budget of zero (V10), so a stop in these tests takes no time.
