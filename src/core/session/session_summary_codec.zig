@@ -174,24 +174,43 @@ fn fuzzListCursor(_: void, smith: *std.testing.Smith) !void {
         error.InvalidListCursor => {},
     }
 
-    // A position the writer gives, at any time and for any session id, reads back as itself.
+    // A position the writer gives, at any time and for any session id, reads back as itself. The id bytes map
+    // into the id alphabet, and an id the store refuses (empty, `.`, `..`, `v2`) starts with `s` instead, so
+    // this check runs on every input.
     const time = smith.value(i64);
     var id_buf: [session_layout.max_session_id_bytes]u8 = undefined;
-    const id = id_buf[0..smith.slice(&id_buf)];
+    var id = id_buf[0..smith.slice(&id_buf)];
     for (id) |*byte| byte.* = session_id_alphabet[byte.* % session_id_alphabet.len];
-    session_layout.validateSessionId(id) catch return;
+    if (session_layout.validateSessionId(id)) |_| {} else |_| {
+        id_buf[0] = 's';
+        id = id_buf[0..@max(id.len, 1)];
+    }
     const position = try parseListCursor(try formatListCursor(&written_buf, .{ .updated_at_ms = time, .id = id }));
     try std.testing.expectEqual(time, position.updated_at_ms);
     try std.testing.expectEqualStrings(id, position.id);
 }
 
+/// Inline seeds: each cursor text, then a position at each end of i64, at -1, and at 0, so the read-back runs on
+/// those times in every replay.
+const fuzz_list_cursor_seeds = blk: {
+    const fuzz_seed = @import("fuzz_seed");
+    const longest_id: [session_layout.max_session_id_bytes]u8 = @splat('b');
+    break :blk fuzz_seed.slicesThen(.{ "", "v1:1792257545742:cb1PK0RGxCmY" }, &.{
+        &.{ fuzz_seed.value(i64, std.math.minInt(i64)), .{ .bytes = "a" } },
+        &.{ fuzz_seed.value(i64, std.math.maxInt(i64)), .{ .bytes = &longest_id } },
+        &.{ fuzz_seed.value(i64, -1), .{ .bytes = "cb1PK0RGxCmY" } },
+        &.{ fuzz_seed.value(i64, 0), .{ .bytes = "" } },
+    });
+};
+
 test "a session list cursor parses or is refused on fuzzed bytes, a parsed one writes back the same, and every written one reads back" {
     try std.testing.fuzz({}, fuzzListCursor, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "v1:1792257545742:cb1PK0RGxCmY",
-        }) ++ @import("fuzz_corpus").session_list_cursor.*),
+        .corpus = &(fuzz_list_cursor_seeds ++ @import("fuzz_corpus").session_list_cursor.*),
     });
+}
+
+test "every inline seed of the session_list_cursor fuzz target is read to its end" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzListCursor, &fuzz_list_cursor_seeds);
 }
 
 test "every saved input of the session_list_cursor fuzz target starts with the length of the bytes it holds, within its buffer" {
