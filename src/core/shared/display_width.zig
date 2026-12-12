@@ -790,45 +790,64 @@ pub fn onlyZeroWidthCharacters(text: []const u8) bool {
     return zero_width;
 }
 
-/// How many bytes at the start of `rest`, one line from a row's start, are
-/// rows of only zero-width characters when `wrapCutIgnoringAnsi` cuts it into
-/// rows of `columns`, with the break spaces after them. A break can leave
-/// such characters alone, such as a combining mark between two spaces. tmux
-/// 3.6 draws such a character on the space before it, which the wrap drops at
-/// the break, so the characters go with that break and make no row of their
-/// own (FXC-3803). After a break, a rest of only such characters goes with it
-/// too. A `whole_line` of only such characters keeps its last row, as an
-/// empty line keeps its row.
-pub fn zeroWidthRowsLen(rest: []const u8, columns: usize, whole_line: bool) usize {
+/// How many bytes at the start of `line`, a whole line from a row's start,
+/// are rows of only zero-width characters when `wrapCutIgnoringAnsi` cuts it
+/// into rows of `columns`, with the break spaces after them. A break can
+/// leave such characters alone, such as a combining mark between two spaces.
+/// tmux 3.6 draws such a character on the space before it, which the wrap
+/// drops at the break, so the characters go with that break and make no row
+/// of their own (FXC-3803). A line of only such characters keeps its last
+/// row, as an empty line keeps its row.
+pub fn zeroWidthRowsLenAtLineStart(line: []const u8, columns: usize) usize {
+    return zeroWidthRows(line, columns).len;
+}
+
+/// `zeroWidthRowsLenAtLineStart` for `rest`, the line after a break: a rest
+/// of only zero-width characters goes with the break too.
+pub fn zeroWidthRowsLenAfterBreak(rest: []const u8, columns: usize) usize {
+    const rows = zeroWidthRows(rest, columns);
+    return if (rows.only) rest.len else rows.len;
+}
+
+const ZeroWidthRows = struct {
+    /// The rows of only zero-width characters before the first row that
+    /// draws a cell, with the break spaces after each; when every row holds
+    /// only such characters, all but the last.
+    len: usize,
+    /// Whether every row holds only such characters.
+    only: bool,
+};
+
+fn zeroWidthRows(text: []const u8, columns: usize) ZeroWidthRows {
     var skipped: usize = 0;
-    while (skipped < rest.len) {
-        const row = wrapCutIgnoringAnsi(rest[skipped..], columns);
-        if (!onlyZeroWidthCharacters(row)) return skipped;
-        const after = trimBreakWhitespace(rest[skipped + row.len ..]);
-        if (after.len == 0) return if (whole_line) skipped else rest.len;
-        skipped = rest.len - after.len;
+    while (skipped < text.len) {
+        const row = wrapCutIgnoringAnsi(text[skipped..], columns);
+        if (!onlyZeroWidthCharacters(row)) return .{ .len = skipped, .only = false };
+        const after = trimBreakWhitespace(text[skipped + row.len ..]);
+        if (after.len == 0) return .{ .len = skipped, .only = true };
+        skipped = text.len - after.len;
     }
-    return skipped;
+    return .{ .len = skipped, .only = false };
 }
 
 test "the rows of only zero-width characters that a break leaves alone make no row" {
     // A mark or a zero-width space between two break spaces.
-    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLen("\u{301} cd", 2, true));
-    try std.testing.expectEqual(@as(usize, "\u{301} \u{200b} ".len), zeroWidthRowsLen("\u{301} \u{200b} cd", 2, false));
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAtLineStart("\u{301} cd", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{200b} ".len), zeroWidthRowsLenAfterBreak("\u{301} \u{200b} cd", 2));
     // A row with a cell, or one that a zero-width character starts before
     // its text with no break, stays.
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("ab cd", 2, false));
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301}cd", 2, false));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("ab cd", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\u{301}cd", 2));
     // After a break, a rest of only such characters goes with the break; a
     // line of only them keeps its last row.
-    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLen("\u{301}", 2, false));
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301}", 2, true));
-    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLen("\u{301}  \u{302}", 1, true));
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLenAfterBreak("\u{301}", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301}", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLenAtLineStart("\u{301}  \u{302}", 1));
     // An escape draws no cell, but it is no zero-width character.
     try std.testing.expect(!onlyZeroWidthCharacters("\x1b[1m\u{301}"));
     try std.testing.expect(!onlyZeroWidthCharacters(" \t"));
     try std.testing.expect(onlyZeroWidthCharacters(" \u{301}\t"));
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\x1b[1m\u{301} cd", 2, false));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\x1b[1m\u{301} cd", 2));
 }
 
 // From #5639's deep review (FXC-4027): each guard of the rule has a case
@@ -850,24 +869,24 @@ test "each guard of the zero-width row rule has a case that fails without it" {
     try std.testing.expect(onlyZeroWidthCharacters("\t\u{200d}"));
 
     // Nothing to skip.
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("", 2, true));
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("", 2, false));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("", 2));
     // A row of no columns holds nothing, so nothing is skipped.
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301} cd", 0, false));
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301} cd", 0, true));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\u{301} cd", 0));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301} cd", 0));
     // The skip stops at the first row that draws a cell, after one row or
     // more, and takes the break spaces after each row it skips.
-    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLen("\u{301} ab \u{302} cd", 2, true));
-    try std.testing.expectEqual(@as(usize, "\u{301} \u{302}\t".len), zeroWidthRowsLen("\u{301} \u{302}\tab", 1, false));
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAtLineStart("\u{301} ab \u{302} cd", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{302}\t".len), zeroWidthRowsLenAfterBreak("\u{301} \u{302}\tab", 1));
     // A mark that a cut leaves alone before a character too wide for the
     // row goes too, and the wide character stays.
-    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLen("\u{301}\u{65e5}", 1, true));
-    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLen("\u{301} \u{65e5}", 1, false));
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLenAtLineStart("\u{301}\u{65e5}", 1));
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAfterBreak("\u{301} \u{65e5}", 1));
     // A whole line of only such rows keeps its last row, and one that fits
     // in a row keeps it whole; after a break, they all go.
-    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLen("\u{301}  \u{302}", 1, true));
-    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301} \u{302}", 1, true));
-    try std.testing.expectEqual(@as(usize, "\u{301}  \u{302}".len), zeroWidthRowsLen("\u{301}  \u{302}", 1, false));
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLenAtLineStart("\u{301}  \u{302}", 1));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301} \u{302}", 1));
+    try std.testing.expectEqual(@as(usize, "\u{301}  \u{302}".len), zeroWidthRowsLenAfterBreak("\u{301}  \u{302}", 1));
 }
 
 fn isCombining(codepoint: u21) bool {
@@ -1051,14 +1070,30 @@ fn isWordPieceWhitespace(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
 }
 
-pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool) usize {
+/// The end of the word piece at `start`, with the whitespace after it. A
+/// piece ends at whitespace or before a character two or more cells wide,
+/// which is a piece of its own. The bytes of an ANSI escape sequence count
+/// as text.
+pub fn nextWordPieceEnd(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .text);
+}
+
+/// `nextWordPieceEnd` for text with ANSI escape sequences in it: a sequence
+/// takes no cell, and a piece never ends inside one.
+pub fn nextWordPieceEndIgnoringAnsi(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .ignored);
+}
+
+const AnsiEscapes = enum { text, ignored };
+
+fn wordPieceEnd(bytes: []const u8, start: usize, escapes: AnsiEscapes) usize {
     if (start >= bytes.len) return bytes.len;
     var i = start;
     var saw_visible = false;
 
     while (i < bytes.len) {
         const byte = bytes[i];
-        if (skip_ansi_escapes and byte == 0x1b) {
+        if (escapes == .ignored and byte == 0x1b) {
             const end = ansiSequenceEnd(bytes, i);
             i = if (end > i) end else i + 1;
             continue;
@@ -1880,13 +1915,14 @@ fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
 
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, false));
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, true));
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len));
+    try std.testing.expectEqual(text.len, nextWordPieceEndIgnoringAnsi(text, text.len));
 
-    for ([_]bool{ false, true }) |skip_ansi| {
+    inline for (.{ .{ nextWordPieceEnd, false }, .{ nextWordPieceEndIgnoringAnsi, true } }) |case| {
+        const pieceEnd, const skip_ansi = case;
         var pos: usize = 0;
         while (pos < text.len) {
-            const end = nextWordPieceEnd(text, pos, skip_ansi);
+            const end = pieceEnd(text, pos);
             try std.testing.expect(end > pos and end <= text.len);
             try std.testing.expect(isValidUtf8Boundary(text, end));
             if (skip_ansi) {

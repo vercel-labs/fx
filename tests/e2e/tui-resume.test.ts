@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { shownFileState } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -51,6 +52,7 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
@@ -195,13 +197,22 @@ function signal(): { fired: Promise<void>; fire: () => void } {
   return { fired, fire };
 }
 
-// `text` without its terminal escape sequences.
+// `text` without its terminal escape sequences: OSC, CSI, and every other
+// ECMA-35 escape, such as ESC 7 or ESC ( B, whose final byte can be below `@`.
 function withoutEscapes(text: string): string {
   return text
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-_]/g, "");
+    .replace(/\x1b[ -/]*[0-~]/g, "");
 }
+
+// From #5696's deep review (FXC-4037): the last pattern took only escapes
+// whose final byte is from `@` to `_`, so ESC 7, ESC 8, ESC =, ESC >, ESC c,
+// and ESC ( B left a byte as text, joined to the word after it.
+test("withoutEscapes leaves no byte of an escape as text", () => {
+  const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
+  for (const escape of escapes) expect(withoutEscapes(`pa01${escape}pa02`), JSON.stringify(escape)).toBe("pa01pa02");
+});
 
 // Which of `texts` fx ever drew, read from the tapes FX_RECORD wrote, one
 // per process: the screen after every write, through fx's own terminal
@@ -1402,7 +1413,9 @@ test.skipIf(!tmuxAvailable())(
 );
 
 function expectAltExitToPreserveNormalViewport(tapePath: string): void {
-  const tape = readFileSync(tapePath);
+  // fx's writes, joined, without the tape's frame headers between them, so a
+  // marker that two writes split reads whole (FXC-4005).
+  const tape = Buffer.from(joinStdout(readTapeFrames(tapePath)).text, "binary");
   const leaveAlternate = Buffer.from("\x1b[?1049l");
   const leaveOffset = tape.lastIndexOf(leaveAlternate);
   expect(leaveOffset).toBeGreaterThanOrEqual(0);
@@ -1415,6 +1428,27 @@ function expectAltExitToPreserveNormalViewport(tapePath: string): void {
     : bytesAfterExit;
   expect(firstNormalFrame.includes(Buffer.from("\x1b[1;1H\x1b[2K"))).toBe(false);
 }
+
+// FXC-4005: the check searched the tape file itself, so a marker that two
+// writes split had a frame header in its middle and was not found.
+test("the normal viewport check after the alternate screen reads markers that two writes split", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-joined-"));
+  try {
+    const exit = "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
+    // A later paint may clear its first row; only the first one may not.
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[1;1H\x1b[2Kmore\x1b[?2026l" };
+    for (let cut = 1; cut < exit.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: exit.slice(0, cut) }, { kind: 1, payload: exit.slice(cut) }, later]));
+      expectAltExitToPreserveNormalViewport(tapePath);
+    }
+    const clearsFirstRow = join(dir, "clears-first-row.fxtape");
+    writeFileSync(clearsFirstRow, tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" }]));
+    expect(() => expectAltExitToPreserveNormalViewport(clearsFirstRow)).toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())(
   "approved-shell command output normalizes controls in Ctrl-O and resume views",
@@ -5596,6 +5630,8 @@ test.skipIf(!tmuxAvailable())(
           PATH: path,
           FX_RECORD: tapePath,
           FX_THEME: "dark",
+          // The resume line's color is checked, so colors stay on.
+          NO_COLOR: undefined,
         },
         stderrPath,
         width: 120,
@@ -5688,7 +5724,8 @@ test.skipIf(!tmuxAvailable())(
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: realpathSync(workspace),
-        env: { ...gatewayEnv(home, gateway), FX_THEME: "dark" },
+        // The resume line's color is checked, so colors stay on.
+        env: { ...gatewayEnv(home, gateway), FX_THEME: "dark", NO_COLOR: undefined },
         stderrPath,
         width: 120,
         height: 32,
@@ -16195,7 +16232,9 @@ async function launchFxRecordingTty(
 // Polls for the file rather than watch its folder: Bun can report a file's
 // creation and no event for a write right after it.
 async function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs);
+  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs).catch((error: Error) => {
+    throw new Error(`${error.message} Its folder holds:\n${shownFileState(dirname(path))}`);
+  });
 }
 
 function singleWrapperChildPid(session: TmuxSession): number {
@@ -16835,7 +16874,7 @@ test.skipIf(!tmuxAvailable())(
       active = second.session;
       const pane = await active.waitForText("QUESTION_RESUMED_6120", TIMEOUT);
       expect(pane).toContain("● Couldn't ask you · fx stopped");
-      expect(pane.split("\n").map((line) => line.trim())).not.toContain("● Failed");
+      expect(pane).not.toContain("● Failed");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();

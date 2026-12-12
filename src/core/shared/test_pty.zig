@@ -71,3 +71,33 @@ const set_window_size: c_int = switch (builtin.target.os.tag) {
 pub fn closeTestFd(fd: std.posix.fd_t) void {
     (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).close(io_mod.getIo());
 }
+
+/// The size the terminal on `fd` has, read with TIOCGWINSZ.
+fn windowSize(fd: std.posix.fd_t) !std.posix.winsize {
+    var size: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
+    const get_window_size: c_int = @intCast(std.c.T.IOCGWINSZ);
+    if (std.c.ioctl(fd, get_window_size, &size) != 0) return error.PtyUnavailable;
+    return size;
+}
+
+test "setSize gives the terminal each size it is asked for, again and at the bounds" {
+    if (comptime !supports_test_pty) return error.SkipZigTest;
+    const pty = TestPty.open() catch |err| switch (err) {
+        error.PtyUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer pty.close();
+    const sizes = [_][2]u16{ .{ 12, 80 }, .{ 12, 100 }, .{ 12, 80 }, .{ 1, 1 }, .{ 0, 0 }, .{ 65535, 65535 } };
+    for (sizes) |want| {
+        try pty.setSize(want[0], want[1]);
+        const got = try windowSize(pty.slave);
+        try std.testing.expectEqual(want[0], got.row);
+        try std.testing.expectEqual(want[1], got.col);
+    }
+}
+
+test "setSize on a descriptor that is no terminal fails with PtyUnavailable" {
+    if (comptime !supports_test_pty) return error.SkipZigTest;
+    const none: TestPty = .{ .master = -1, .slave = -1 };
+    try std.testing.expectError(error.PtyUnavailable, none.setSize(12, 80));
+}

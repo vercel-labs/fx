@@ -9,8 +9,10 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -2352,6 +2354,10 @@ class NameFrontDoorTests(unittest.TestCase):
             'pub const tool_name: // = "toolbox";\n[]const u8 = "other";\n',
             'pub const tool_name: struct {\n    const x = "toolbox";\n} = .{};\n',
             'export const tool_name = "toolbox";\n',
+            # The #5722 deep review: Zig refuses `comptime` at container
+            # level, and the rule took it.
+            'pub const tool_name = comptime "toolbox";\n',
+            'const name = comptime "toolbox";\npub const tool_name = name;\n',
         ):
             with self.subTest(text=text):
                 repo = Repo(self)
@@ -2699,6 +2705,36 @@ class ResolveWalkTests(unittest.TestCase):
         self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the address-space limit is read on Linux")
+class ConstStringsChainTests(unittest.TestCase):
+    """zig_facts reads each constant of a chain once for the whole file
+    (#5722's deep review): reading the chain again for every constant took
+    16.6 s and 2.3 GB for 16,000 constants, in every check."""
+
+    def test_a_long_chain_of_constants_is_read_within_a_memory_bound(self) -> None:
+        count = 20_000
+        text = 'const c0 = "toolbox";\n' + "".join(f"const c{i} = c{i - 1};\n" for i in range(1, count)) + f"pub const tool_name = c{count - 1};\n"
+        program = zig_facts.tool()
+        limit = 1 << 30
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "chain.zig").write_text(text)
+            listing = root / "paths"
+            listing.write_bytes(b"chain.zig\0")
+            output = root / "facts"
+            result = subprocess.run(
+                [str(program), str(root), str(listing), str(output)],
+                capture_output=True,
+                timeout=300,
+                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit)),
+            )
+            self.assertEqual(0, result.returncode, result.stderr[-500:])
+            entry = json.loads(output.read_bytes().splitlines()[0])
+        found = {zig_facts.text(name): (bool(public), zig_facts.text(value)) for _line, public, name, value in entry["const_strings"]}
+        self.assertEqual((True, "toolbox"), found["tool_name"])
+        self.assertEqual(count + 1, len(found))
+
+
 class QuotedNameTests(unittest.TestCase):
     """zig_facts reads a quoted name as the name it spells, as Zig does, so a
     constant declared one way and named the other is the same constant."""
@@ -2791,6 +2827,35 @@ class ResolveEdgeTests(unittest.TestCase):
         repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
         result = repo.check("turn-settings")
         self.assertEqual(0, result.returncode, result.stderr)
+
+
+def peak_kilobytes(command: list[str]) -> int:
+    """The most memory the child `command` held, in KB."""
+    child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _pid, status, usage = os.wait4(child.pid, 0)
+    child.returncode = os.waitstatus_to_exitcode(status)
+    assert child.returncode == 0, command
+    # Linux counts KB, macOS bytes.
+    return usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+
+
+class ResolveMemoryTests(unittest.TestCase):
+    """Source.resolve reuses one visited set and one field list for a file
+    (#5518's review), so a file that names one long chain many times holds
+    about as much memory as one that names it once."""
+
+    def test_a_long_chain_named_many_times_holds_no_more_memory(self) -> None:
+        tool = str(zig_facts.tool())
+        chain = 'const std = @import("std");\nconst p0 = std.process;\n' + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for calls in (1, 1000):
+                path = pathlib.Path(folder) / f"calls_{calls}.zig"
+                path.write_text(chain + "fn f(io: std.Io) !void {\n" + "    _ = try p1999.spawn(io, .{});\n" * calls + "}\n")
+                listing = pathlib.Path(folder) / f"calls_{calls}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"calls_{calls}.out")]))
+        self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
 if __name__ == "__main__":

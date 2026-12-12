@@ -217,7 +217,6 @@ fn nextTurnCall(records: []const types.ModelCallRecord, index: usize) ?types.Mod
     return null;
 }
 
-/// A failure kind's name as words: `rate_limited` reads `rate limited`.
 /// A failure's kind in words: a kind's tag, such as rate_limited, or an
 /// older record's error name, such as ReadFailed (`error_words`).
 fn writeFailureLabel(writer: *std.Io.Writer, kind: []const u8) !void {

@@ -1019,7 +1019,7 @@ fn appendOmissionSummaryNotice(scratch: *SelectionScratch) !void {
 
     var notice: std.Io.Writer.Allocating = .init(scratch.arena);
     defer notice.deinit();
-    try notice.writer.print("fx left out {d} more project instruction files (", .{actionable_count});
+    try notice.writer.print("fx left out {d} more project instruction file{s} (", .{ actionable_count, if (actionable_count == 1) "" else "s" });
     try writeOmissionReasonWordCounts(&notice.writer, scratch.omission_summary.reason_counts);
     try notice.writer.writeAll(")");
     try scratch.addNotice(try notice.toOwnedSlice());
@@ -3171,6 +3171,39 @@ test "project omission consequences stay bounded across many sources" {
             context.notices[context.notices.len - 1],
         );
     }
+}
+
+test "one more project instruction file left out is named in the singular" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/work");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const omissions = try arena.alloc(context_contract.ContextOmissionInput, retained_omission_count + 1);
+    for (omissions, 0..) |*omission, index| {
+        omission.* = .{
+            .source = try arena.print("https://example.test/resource/{d}", .{index}),
+            .reason = .unsafe_target,
+        };
+    }
+    var context = try selectApplicableProjectContext(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+        .omissions = omissions,
+        .context_limits = .{},
+    });
+    defer context.deinit(alloc);
+    try std.testing.expectEqualStrings(
+        "fx left out 1 more project instruction file (not a safe local path: 1)",
+        context.notices[context.notices.len - 1],
+    );
 }
 
 test "project omission notices dedupe and explain selection and emergency size failures" {

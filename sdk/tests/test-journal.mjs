@@ -1142,16 +1142,27 @@ async function steeredTurn(journal) {
 
 const placedBy = (events, id) => events.filter((event) => event.type === "turn_progress" && (event.inputs ?? []).includes(id));
 
+// Settles once `journal` stores an event of `type` for input `id`.
+function storedInput(journal, type, id) {
+  return new Promise((resolveStored) => {
+    const append = journal.append;
+    journal.append = async (batch) => {
+      await append(batch);
+      if (batch.some((event) => event.type === type && event.data?.id === id)) resolveStored();
+    };
+  });
+}
+
 test("a steer is stored before the model request that carries it", async () => {
   const journal = eventJournal();
   const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
   const steered = turn.steer("answer in one word");
   assert.match(steered.id, /^in_[0-9a-f-]+$/);
-  if (sourceBackend === "native") assert.deepEqual(await steered, { id: steered.id });
+  // The turn takes the steer at the boundary after the tool, on both cores.
   releaseTool();
   await drained;
   assert.equal((await turn.result).stopReason, "end_turn");
-  if (sourceBackend !== "native") assert.deepEqual(await steered, { id: steered.id });
+  assert.deepEqual(await steered, { id: steered.id });
   await agent.close();
 
   const accepted = journal.events.findIndex((event) => event.type === "input_accepted" && event.data.id === steered.id);
@@ -1196,13 +1207,18 @@ test("a steer accepted before a crash reaches the model when the turn resumes", 
   if (sourceBackend !== "native") return; // the web core accepts a steer only when it places it
   const journal = eventJournal();
   const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
-  const steered = await turn.steer("mention plums");
+  // The native core stores the acceptance while the tool still runs; the turn
+  // takes the steer, and its promise resolves, only after the tool.
+  const accepted = storedInput(journal, "input_accepted", "steer-plums");
+  const steered = turn.steer("mention plums", "steer-plums");
+  await accepted;
   // The crash: everything after the acceptance is lost.
   const cut = journal.events.findIndex((event) => event.type === "input_accepted" && event.data.id === steered.id);
   const survived = journal.events.slice(0, cut + 1);
   releaseTool();
   await drained;
   await turn.result;
+  assert.deepEqual(await steered, { id: "steer-plums" });
   await agent.close();
 
   const crashed = eventJournal(survived);
@@ -1218,6 +1234,39 @@ test("a steer accepted before a crash reaches the model when the turn resumes", 
   assert.ok(body.includes("mention plums"), "the pending steer goes with the resume");
   assert.equal(placedBy(crashed.events, steered.id).length, 1, "the resumed turn places it once");
   assertContiguous(crashed.events);
+});
+
+// A steer still waiting when its turn is cancelled is handed back on both
+// cores: its promise rejects, no progress places it, and no request carries
+// it. The web core never accepted it; the native core stored its acceptance
+// when it queued it, and its withdrawal before the turn's end, so a durable
+// session runs it next (`tests/tla/sdk/DurableSteer.tla` HandBack).
+test("a steer still waiting when its turn is cancelled is handed back, never placed", async () => {
+  const journal = eventJournal();
+  const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
+  const id = "steer-cancelled";
+  const queued = sourceBackend === "native" ? storedInput(journal, "input_accepted", id) : null;
+  const steered = turn.steer("never placed", id);
+  steered.catch(() => {});
+  await queued;
+  turn.cancel();
+  releaseTool();
+  await drained;
+  assert.equal((await turn.result).stopReason, "cancelled");
+  await assert.rejects(steered, /the turn ended before it took the steer/);
+  await agent.close();
+
+  assert.equal(placedBy(journal.events, id).length, 0, "no progress places it");
+  assert.ok(requests.every((prompt) => !JSON.stringify(prompt).includes("never placed")), "no request carries it");
+  const kinds = journal.events.filter((event) => event.data?.id === id).map((event) => event.type);
+  if (sourceBackend === "native") {
+    assert.deepEqual(kinds, ["input_accepted", "input_withdrawn"]);
+    const withdrawnAt = journal.events.findIndex((event) => event.type === "input_withdrawn" && event.data.id === id);
+    assert.ok(withdrawnAt < journal.events.findLastIndex((event) => event.type === "turn_committed"), "it is withdrawn before the turn's end");
+  } else {
+    assert.deepEqual(kinds, [], "the web core never accepted it");
+  }
+  assertContiguous(journal.events);
 });
 
 const followUpAccepted = (events, id) => events.filter((event) => event.type === "input_accepted" && event.data.id === id && event.data.kind === "follow_up");

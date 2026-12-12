@@ -1685,14 +1685,16 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       async () => {
         // Main runs a command that ignores SIGTERM, so the switch waits for main's turn until it kills the command.
         // Beta has a prompt queued behind its own command, which the test ends once main got SIGTERM: beta's turn
-        // then ends in that wait, and a subagent the switch has not held starts its queued prompt (R3.8). Main's
-        // command would run for 30 s, so it still runs when the command is typed on a slow runner.
+        // then goes on in that wait, and a subagent the switch has not held starts its queued prompt (R3.8). Main's
+        // command would run for 30 s, so it still runs when the command is typed on a slow runner. Beta then calls
+        // `wait`, which must say the held message starts its next turn and must not hand it over.
         const markers = mkdtempSync(join(tmpdir(), "fx-host-switch-wait-"));
         const mainStarted = join(markers, "main-started");
         const mainTerm = join(markers, "main-term");
         const betaStarted = join(markers, "beta-started");
         const betaRelease = join(markers, "beta-release");
         let queuedSent = false;
+        let waitResult: string | undefined;
         const respond = (body: string) => {
           const letter = letterOf(body);
           if (letter === "Q") {
@@ -1700,8 +1702,33 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
             return answerByLetter(body);
           }
           if (letter === "T") {
+            if (body.includes("beta_wait")) {
+              // Only the wait's own result, the request's last message: the tool descriptions hold the same words.
+              const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+              const last = request.prompt?.at(-1);
+              if (last?.role === "tool" && JSON.stringify(last.content).includes("beta_wait")) waitResult ??= JSON.stringify(last.content);
+              return answerByLetter(body);
+            }
             if (body.includes("wait_t")) return answerByLetter(body);
-            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+            // One step, run in order: the command, then `wait` as soon as it ends, with no request between them, so the
+            // wait runs inside the switch's hold.
+            return fakeGatewaySse([
+              {
+                type: "tool-call",
+                toolCallId: "wait_t",
+                toolName: "shell",
+                input: {
+                  request: {
+                    action: "run",
+                    yield_time_ms: 30_000,
+                    timeout_ms: 600_000,
+                    command: `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`,
+                  },
+                },
+              },
+              { type: "tool-call", toolCallId: "beta_wait", toolName: "subagent", input: { request: { action: "wait" } } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
           }
           if (letter === "B") {
             if (body.includes("hold_main")) return answerByLetter(body);
@@ -1738,6 +1765,11 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
             const scrollback = await session.captureFullScrollback();
             expect(scrollback.split(notice).length - 1).toBe(1);
             expect(queuedSent).toBe(false);
+            // Beta's wait ran in the switch's hold: the request after it carries its result, which names the held
+            // message as one for the next turn and does not hold its text.
+            expect(waitResult).toBeDefined();
+            expect(waitResult!).toContain("starts your next turn");
+            expect(waitResult!).not.toContain("HOST_Q queued on beta");
           });
         } finally {
           rmSync(markers, { recursive: true, force: true });
@@ -3598,7 +3630,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           return call("finder_sub", "subagent", { request: { action: "message", agent: "finder", profile: "finder", message: "TREE_FINDER_TASK" } });
         }
         return answerByLetter(body);
-      }, { args: "--tool-placement glob_files=toolbox", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
+      }, { args: "--tool-placement glob_files=on_demand", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
         writeProfile(home, "finder", { description: "Finds files", tools: ["glob_files"] });
         hold = holdChildAnswer(home);
         hold.mark();
@@ -3803,7 +3835,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // The profile is read before the flag places glob_files behind
         // toolbox, so main's tools must be decided again once it is.
         const bodies = await withHost(() => text("answer_placed", "HOST_PLACED_DONE"), {
-          args: "--profile finder --tool-placement glob_files=toolbox",
+          args: "--profile finder --tool-placement glob_files=on_demand",
           reuse: { home, workspace },
         }, async ({ session }) => {
           await session.sendText("HOST_PLACED_USER list the files");

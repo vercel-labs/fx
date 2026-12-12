@@ -32,7 +32,7 @@ pub const Mode = enum {
     hold,
     /// Set `cancel` once the request is read, then hold as `hold` does.
     cancel_then_hold,
-    /// Send `body` as newline-terminated lines, `gap_ms` apart, then close.
+    /// Send `body` as newline-terminated lines, `gap_ms` apart, set `cancel` if given, then close.
     lines_then_close,
     /// Send the lines as `lines_then_close` does, set `cancel` if given, then hold.
     lines_then_hold,
@@ -208,6 +208,7 @@ pub const Server = struct {
             .lines_then_close => {
                 sendLines(zio, stream, reply.body, reply.gap_ms);
                 if (reply.sent) |event| event.set(io_mod.getIo());
+                if (reply.cancel) |flag| flag.store(true, .seq_cst);
                 stream.close(zio);
             },
             .lines_then_hold => {

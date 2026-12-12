@@ -1691,7 +1691,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// What a slow exit shows where the footer was once it gave the terminal back (`render.stopping_line_text`).
+// What a slow exit shows where the footer was once it gave the terminal back (`ui_render.stopping_line_forms`).
 const STOPPING_LINE = "Stopping fx \u00b7 ctrl+c to stop waiting";
 const RESUME_LABEL = "Resume this session with:";
 
@@ -1699,7 +1699,7 @@ type ExitShell = { session: TmuxSession; tracePath: string; stderrPath: string; 
 
 // fx at an interactive shell's prompt with one turn saved, so its exit prints a resume line. With `slow`, a
 // SessionEnd hook sleeps, so the exit runs until its handover, past the stopping line's grace (`wait.wait_grace_ms`).
-async function startExitShell(slow: boolean): Promise<ExitShell> {
+async function startExitShell(slow: boolean, extraEnv: Record<string, string> = {}): Promise<ExitShell> {
   const fixture = makeFixture();
   const tracePath = join(fixture.root, "exit-trace.log");
   const stderrPath = join(fixture.root, "fx-stderr.log");
@@ -1718,6 +1718,7 @@ async function startExitShell(slow: boolean): Promise<ExitShell> {
       ...fxEnv(fixture, gateway, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "shutdown,hooks,app" }),
       PS1: SHELL_PROMPT,
       ENV: undefined,
+      ...extraEnv,
     },
   });
   shell = { session, gateway, fixture };
@@ -1846,6 +1847,56 @@ for (const width of [20, 30, 35]) {
     TEST_TIMEOUT,
   );
 }
+
+test.skipIf(!tmuxAvailable())(
+  "a pane narrowed while the stopping line shows keeps nothing of it after the exit",
+  async () => {
+    const run = await startExitShell(true);
+    await run.session.sendText("/quit");
+    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
+    // tmux rewraps the full line onto two rows of a 20-column pane.
+    await run.session.resizeWindow(20, 40);
+    await expectShellPromptBack(run.session, "after the slow /quit narrowed to 20 columns");
+    await run.session.resizeWindow(120, 40);
+    const scrollback = await scrollbackAfterExit(run, "after the resize back to 120 columns");
+    expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
+    expect(scrollback.split("\n").filter((row) => /Stopping fx|ctrl\+c to|waiting/.test(row))).toEqual([]);
+    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
+    // The transcript above the line keeps its rows.
+    expect(countIn(scrollback, "first answer")).toBe(1);
+  },
+  TEST_TIMEOUT,
+);
+
+// An SGR sequence that sets a foreground or background color; 39 and 49, the default colors, set none.
+const COLOR_SGR = /\x1b\[(?:[0-9;]*;)?(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;[0-9;]*)?m/;
+
+// The text of `escapes` from the start of the row that holds `needle` to it: the styles drawn just before it.
+function stylesBefore(escapes: string, needle: string): string | null {
+  const at = escapes.indexOf(needle);
+  if (at < 0) return null;
+  return escapes.slice(escapes.lastIndexOf("\n", at) + 1, at);
+}
+
+test.skipIf(!tmuxAvailable())(
+  "with NO_COLOR the stopping line and the resume line carry no color",
+  async () => {
+    const run = await startExitShell(true, { NO_COLOR: "1" });
+    await run.session.sendText("/quit");
+    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
+    const shown = await run.session.capturePaneEscapes();
+    await expectShellPromptBack(run.session, "after the slow /quit with NO_COLOR");
+    const after = await run.session.captureFullScrollbackEscapes();
+    const lineStyles = stylesBefore(shown, "Stopping fx");
+    const resumeStyles = stylesBefore(after, RESUME_LABEL);
+    expect(lineStyles).not.toBeNull();
+    expect(resumeStyles).not.toBeNull();
+    expect(lineStyles!).not.toMatch(COLOR_SGR);
+    expect(resumeStyles!).not.toMatch(COLOR_SGR);
+    expect(countIn(after, RESUME_LABEL)).toBe(1);
+  },
+  TEST_TIMEOUT,
+);
 
 for (const cut of ["a third Ctrl+C", "SIGTERM"] as const) {
   test.skipIf(!tmuxAvailable())(
