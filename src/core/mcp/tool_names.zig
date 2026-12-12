@@ -443,14 +443,18 @@ test "a hashed alias whose hex is all digits is no older numbered name, so it fi
     try std.testing.expect(!hasOlderFxAliasShape(hashed));
 }
 
+/// Checks that `name` fits none of a few tools as an older fx's name.
+fn expectNoOlderNameFits(name: []const u8) !void {
+    try std.testing.expect(!olderFxAliasOf(name, "mcp_fixture_echo"));
+    try std.testing.expect(!olderFxAliasOf(name, "mcp_a"));
+    try std.testing.expect(!olderFxAliasOf(name, "mcp_"));
+}
+
 test "a numbered name must keep more than mcp_ before its number" {
     const digits = "mcp_" ++ @as([60]u8, @splat('2'));
-    for ([_][]const u8{ "mcp_fixture_echo", "mcp_a", "mcp_" }) |permission_name| {
-        errdefer std.debug.print("permission name: {s}\n", .{permission_name});
-        try std.testing.expect(!olderFxAliasOf(digits, permission_name));
-        try std.testing.expect(!olderFxAliasOf("mcp__2", permission_name));
-        try std.testing.expect(!olderFxAliasOf("mcp_2", permission_name));
-    }
+    try expectNoOlderNameFits(digits);
+    try expectNoOlderNameFits("mcp__2");
+    try expectNoOlderNameFits("mcp_2");
     // At 64 bytes it could still be a tool's name cut short, so it fits only that tool.
     try std.testing.expect(olderFxAliasOf(digits, digits ++ "_tool"));
     try std.testing.expect(!hasOlderFxAliasShape("mcp__2"));

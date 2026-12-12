@@ -429,42 +429,43 @@ test "a hook that matches either name fires, and its allow stands as the event's
     }
 }
 
-test "a regular expression runs a hook for an older name only when it spells that name as a whole alternative at its top" {
+/// Checks that a PreToolUse hook with `matcher`, written as JSON spells it,
+/// does not run for a call of `mcp_my-fixture_get_item` by its hashed alias.
+fn expectOlderNameHookSkipped(matcher: []const u8) !void {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{
-        // Inside a group, the name is only part of a longer pattern.
-        "(Read|mcp_my-fixture_get_item_2)x",
-        // An escaped `|` is a literal byte, not an alternative (written here as JSON spells it).
-        "a\\\\|mcp_my-fixture_get_item_2",
-        // A name with regular expression syntax is no plain name.
-        "^mcp_my-fixture_get_item_2$",
-        // Another tool's numbered name.
-        "mcp_my-fixture_put_item_2|Read",
-    }) |matcher| {
-        errdefer std.debug.print("matcher: {s}\n", .{matcher});
-        const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 2, .stderr = "no" } } }};
-        const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"]}}]}}]}}}}", .{matcher});
-        defer alloc.free(text);
-        var file = try config.parse(alloc, text, .{ .layer = .profile });
-        defer file.deinit(alloc);
-        const hooks = try loadHooks(alloc, &file);
-        defer alloc.free(hooks);
-        var fake = Fake{ .scripts = &scripts };
-        defer fake.deinit();
-        const runner = Engine{ .host = fake.asHost() };
-        const ev: event.Event = .{
-            .name = .pre_tool_use,
-            .scope = testScope(),
-            .match_value = "mcp_my-fixture_get_item_0123456789abcdef",
-            .alt_match_value = "mcp_my-fixture_get_item",
-            .older_name = olderForTest,
-        };
-        try std.testing.expect(!runner.wantsEvent(hooks, ev));
-        var outcome = try runner.run(alloc, hooks, ev, null);
-        defer outcome.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
-        try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
-    }
+    const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 2, .stderr = "no" } } }};
+    const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"]}}]}}]}}}}", .{matcher});
+    defer alloc.free(text);
+    var file = try config.parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    const hooks = try loadHooks(alloc, &file);
+    defer alloc.free(hooks);
+    var fake = Fake{ .scripts = &scripts };
+    defer fake.deinit();
+    const runner = Engine{ .host = fake.asHost() };
+    const ev: event.Event = .{
+        .name = .pre_tool_use,
+        .scope = testScope(),
+        .match_value = "mcp_my-fixture_get_item_0123456789abcdef",
+        .alt_match_value = "mcp_my-fixture_get_item",
+        .older_name = olderForTest,
+    };
+    try std.testing.expect(!runner.wantsEvent(hooks, ev));
+    var outcome = try runner.run(alloc, hooks, ev, null);
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+}
+
+test "a regular expression runs a hook for an older name only when it spells that name as a whole alternative at its top" {
+    // Inside a group, the name is only part of a longer pattern.
+    try expectOlderNameHookSkipped("(Read|mcp_my-fixture_get_item_2)x");
+    // An escaped `|` is a literal byte, not an alternative.
+    try expectOlderNameHookSkipped("a\\\\|mcp_my-fixture_get_item_2");
+    // A name with regular expression syntax is no plain name.
+    try expectOlderNameHookSkipped("^mcp_my-fixture_get_item_2$");
+    // Another tool's numbered name.
+    try expectOlderNameHookSkipped("mcp_my-fixture_put_item_2|Read");
 }
 
 test "every hook gets the same input and environment" {

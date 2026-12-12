@@ -2800,10 +2800,10 @@ const older_name_hooks_template =
 /// Checks that hooks whose matcher is `matcher`, a name an older fx gave the
 /// MCP tool whose permission name is `permission_name`, run for a call of the
 /// tool by `alias`: PreToolUse denies it, PermissionDenied retries it, and
-/// PostToolUse replaces its output.
+/// PostToolUse replaces its output. Each case is its own call, so a failure's
+/// trace names the case.
 fn expectOlderNameHooksRun(matcher: []const u8, alias: []const u8, permission_name: []const u8) !void {
     const alloc = std.testing.allocator;
-    errdefer std.debug.print("matcher: {s}\n", .{matcher});
     var fixture = try HookFixtures.init(alloc);
     defer fixture.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
