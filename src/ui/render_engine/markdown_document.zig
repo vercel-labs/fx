@@ -292,6 +292,32 @@ test "markdown quote and list rows hold no zero-width characters that start thei
     };
 }
 
+// From #5687's gate (FXC-4024, F2): a tab that starts a quote's or a list
+// item's text drew blank cells, and the mark after it stayed on them. The
+// tab draws no cell of the text's own, so the mark goes with it, and the
+// rows are those of the text without both.
+test "markdown quote and list rows drop a tab and the mark after it that start their text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, without: []const u8 };
+    for ([_]Case{
+        .{ .text = "> > \t\u{301}abc", .without = "> > abc" },
+        .{ .text = "> \t\u{301}abc", .without = "> abc" },
+        .{ .text = "- \t\u{301}abc", .without = "- abc" },
+    }) |case| for (4..21) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
+        const rows = try renderRows(alloc, case.text, cols, .{});
+        defer alloc.free(rows);
+        const want = try renderRows(alloc, case.without, cols, .{});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, rows);
+    };
+    // A space before the mark is the text's own, so the mark stays on it.
+    const kept = try renderRows(alloc, "> > \t \u{301}abc", 20, .{});
+    defer alloc.free(kept);
+    try std.testing.expect(std.mem.endsWith(u8, kept, "\x1b[22m   \u{301}abc"));
+}
+
 test "markdown document rows each close the styles and links they open" {
     const alloc = std.testing.allocator;
     const rows = try renderRows(
