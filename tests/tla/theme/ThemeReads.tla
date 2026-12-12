@@ -341,17 +341,23 @@ FxRead ==
     /\ LET r == Head(toFx) IN
          CASE r.k = "reply" ->
                 /\ bg_reply' = (IF q = "bg" THEN r.m ELSE bg_reply)
-                /\ UNCHANGED <<q, dirty, notif, pending, last_report, stale_settle, guess_due>>
+                /\ UNCHANGED <<q, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read>>
            [] r.k = "fence" /\ q = "fence" ->
                 /\ q' = "ready"
-                /\ UNCHANGED <<bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due>>
+                /\ UNCHANGED <<bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read>>
            [] r.k = "fence" /\ q = "bg" /\ bg_reply # "none" ->
                 /\ q' = "idle" /\ bg_reply' = "none" /\ UNCHANGED last_report
                 /\ IF dirty /\ notif # bg_reply
                      \* A newer report, or a read owed since, wins over the reply.
-                     THEN UNCHANGED <<dirty, notif, pending, stale_settle, guess_due>>
+                     THEN UNCHANGED <<dirty, notif, pending, stale_settle, guess_due, hold_read>>
                      ELSE /\ pending' = bg_reply /\ notif' = "none" /\ guess_due' = FALSE
                           /\ dirty' = (IF Variant = "keep_dirty_after_same" THEN dirty ELSE FALSE)
+                          \* The reply reads the terminal's own background, so it
+                          \* also ends a read a switch during a hold left to the
+                          \* loop (theme_monitor.zig finishResponseFence). A hold
+                          \* starts with nothing on the wire, so here the model
+                          \* never has one.
+                          /\ hold_read' = FALSE
                           /\ stale_settle' = (stale_settle \/ last_report \notin {"none", bg_reply})
            [] r.k = "report" ->
                 /\ last_report' = r.m
@@ -361,10 +367,10 @@ FxRead ==
                      ELSE /\ pending' = (IF pending = r.m THEN pending ELSE "none")
                           /\ notif' = r.m /\ dirty' = TRUE
                           /\ UNCHANGED <<q, bg_reply>>
-                /\ UNCHANGED <<stale_settle, guess_due>>
-           [] OTHER -> UNCHANGED <<q, bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due>>
+                /\ UNCHANGED <<stale_settle, guess_due, hold_read>>
+           [] OTHER -> UNCHANGED <<q, bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read>>
     /\ UNCHANGED <<term_light, notif_on, toTerm, hold, reread, rearm_due, shown, wrote_in_hold,
-                   switches, flips, holds, answers, early, bg_vars, hold_read>>
+                   switches, flips, holds, answers, early, bg_vars>>
 
 ---------------------------------------------------------------------------
 \* The terminal

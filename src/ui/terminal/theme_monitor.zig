@@ -563,6 +563,9 @@ pub const Monitor = struct {
                     return;
                 }
                 self.theme_dirty = false;
+                // The reply reads the terminal's own background, so it also
+                // ends a read a switch during a hold left to the loop.
+                self.read_held = false;
                 self.notification_light = null;
                 self.unanswered_light = null;
                 self.settled_update = update;
@@ -856,6 +859,25 @@ test "a report of the reply's mode that comes before the reply leaves one query 
     try std.testing.expect(monitor.takeQueryRequest(2) == null);
     try std.testing.expect(monitor.query_state == .idle);
     try std.testing.expect(!monitor.theme_dirty);
+}
+
+test "a reply that a report of its mode came before also ends the read a paste left to the loop" {
+    // From #5740's deep review (follow-up 2): a read was out when a switch
+    // during a paste left its read to the loop, and a report of the reply's
+    // mode came first. The reply settled and cleared the mark, but the
+    // switch's read stayed owed, with nothing left to start it.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, false, 1));
+    for (light_response ++ "\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 2);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb != null);
+    try std.testing.expect(monitor.takeQueryRequest(3) == null);
+    try std.testing.expect(monitor.query_state == .idle);
+    try std.testing.expect(!monitor.theme_dirty);
+    try std.testing.expect(!monitor.read_held);
 }
 
 test "a report of the other mode that comes while a read waits wins over the read's reply" {
