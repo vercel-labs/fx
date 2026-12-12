@@ -343,6 +343,7 @@ function startAuthFixtureOnce(
   // The client ID and redirect of each authorization request, and the client ID and secret of each code exchange.
   const authorizations: Array<{ clientId: string | null; redirectUri: string | null }> = [];
   const codeExchanges: Array<{ clientId: string | null; clientSecret: string | null; authorization: string | null }> = [];
+  const refreshClientIds: Array<string | null> = [];
   let protectedToolCalls = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
@@ -530,6 +531,7 @@ function startAuthFixtureOnce(
         expect(form.get("resource")).toBe(new URL(resource).href);
         if (form.get("grant_type") === "refresh_token") {
           refreshes += 1;
+          refreshClientIds.push(form.get("client_id"));
           if (refreshHold) {
             const hold = refreshHold;
             refreshHold = null;
@@ -699,6 +701,7 @@ function startAuthFixtureOnce(
     },
     authorizations,
     codeExchanges,
+    refreshClientIds,
     /** The `scope` of the last authorization request, or null before one. */
     get requestedScope() {
       return requestedScope;
@@ -2046,6 +2049,18 @@ describe("MCP login", () => {
     expectExit0(registered);
     expect(auth.authorizations.map((a) => a.clientId)).toEqual(["https://client.example/fx.json", "fx-mcp-auth-test"]);
     expect(auth.codeExchanges.map((c) => c.clientId)).toEqual(["https://client.example/fx.json", "fx-mcp-auth-test"]);
+    expect(auth.registrations).toBe(0);
+  }, 60_000);
+
+  test("a login saved with a registered client keeps refreshing as that client once its server supports client ID metadata documents", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { clientIdMetadataDocuments: true, registration: true });
+    const root = createRoot(auth, false);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(JSON.parse(show.stdout).status).toBe("ready");
+    expect(auth.refreshClientIds).toEqual(["fx-mcp-auth-test"]);
+    expect(auth.authorizations).toHaveLength(0);
     expect(auth.registrations).toBe(0);
   }, 60_000);
 
