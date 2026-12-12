@@ -297,7 +297,7 @@ pub const keys = [_]Key{
     .{ .name = "statusLine", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .renamed_to = "status_line" }, .description = "Older name of status_line" },
     .{ .name = "status_line", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions }, .description = "What the footer shows" },
     .{ .name = "theme", .where = .profile, .kind = .string, .description = "off for the terminal's own colors, fx for fx's own (the default), light, dark, a theme fx ships (see /theme), or the name of a theme file in ~/.fx/themes or an enabled mod" },
-    .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "direct", "toolbox" } }, .description = "Where each built-in tool is offered: \"direct\" sends it with the tools, \"toolbox\" lists it in the toolbox menu (default: toolbox for install_skill and monitor; direct for the rest)" },
+    .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "always", "on_demand", "direct", "toolbox" } }, .description = "When the agent gets each built-in tool: \"always\" puts the tool in every request, and \"on_demand\" lets the agent find it when it needs it (default: on_demand for install_skill and monitor; always for the rest)" },
     .{ .name = "trusted", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "ultrafast_mode", .where = .profile, .kind = .boolean, .description = "Request the higher-priced Ultrafast tier for an eligible AI Gateway model" },
     .{ .name = "update_channel", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "stable", "dev" } }, .description = "Release channel for updates" },
@@ -832,4 +832,14 @@ test "the gateway_endpoint members publish the parser's patterns and bounds" {
     try std.testing.expectEqual(@as(usize, gateway_endpoint.max_base_url_bytes), gateway_endpoint_fields[0].max_length);
     try std.testing.expectEqualStrings(gateway_endpoint.key_file_pattern, gateway_endpoint_fields[1].pattern);
     try std.testing.expectEqual(@as(usize, gateway_endpoint.max_key_file_name_bytes), gateway_endpoint_fields[1].max_length);
+}
+
+test "tool_placement says always and on_demand in plain words, and lists the older words only as values" {
+    const key = find("tool_placement").?;
+    try std.testing.expect(std.mem.find(u8, key.description, "toolbox") == null);
+    try std.testing.expect(std.mem.find(u8, key.description, "direct") == null);
+    try std.testing.expect(std.mem.find(u8, key.description, "\"always\" puts the tool in every request") != null);
+    try std.testing.expect(std.mem.find(u8, key.description, "\"on_demand\" lets the agent find it when it needs it") != null);
+    try std.testing.expectEqualStrings("always", key.values()[0]);
+    try std.testing.expectEqualStrings("on_demand", key.values()[1]);
 }

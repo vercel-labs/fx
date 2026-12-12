@@ -183,7 +183,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
     if (shortcutKeyOf(key)) |chord_key| return shortcutChange(options, chord_key, problem);
     if (config_runtime.tool_placement.toolOfKey(key)) |tool| {
         if (options.action == .unset) return .{ .patch = .{ .remove = key }, .value = null };
-        const placement = config_runtime.tool_placement.Placement.parse(options.value.?) orelse return invalid(problem, "toolbox or direct");
+        const placement = config_runtime.tool_placement.Placement.parse(options.value.?) orelse return invalid(problem, "always or on_demand");
         return .{
             .patch = .{ .tool_placement = .{ .tool = @tagName(tool), .placement = @tagName(placement) } },
             .value = .{ .string = @tagName(placement) },
@@ -446,7 +446,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"status_line"}, .hint = groupHint("status_line") },
         .{ .keys = &.{"sound"}, .hint = groupHint("sound") },
         .{ .keys = &.{"prompt_history"}, .hint = groupHint("prompt_history") },
-        .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox or direct, for one of " ++ config_runtime.tool_placement.movable_list },
+        .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to always or on_demand, for one of " ++ config_runtime.tool_placement.movable_list },
         .{ .keys = &.{"shortcuts"}, .hint = "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" },
     };
     for (hints) |entry| {
@@ -551,6 +551,16 @@ fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, key, name)) return one_run_sandbox_reason;
     }
     return null;
+}
+
+/// The older word `set` was given for a `tool_placement` key, such as
+/// `toolbox`, which it saves as the new word with a warning.
+pub fn olderWordOf(key: []const u8, value: ?[]const u8) config_runtime.tool_placement.OlderWords {
+    var words: config_runtime.tool_placement.OlderWords = .{};
+    if (config_runtime.tool_placement.toolOfKey(key) == null) return words;
+    const placement = config_runtime.tool_placement.read(value orelse return words) orelse return words;
+    if (placement.older) words.note(placement.placement);
+    return words;
 }
 
 /// Parses one `--config key=value` for `fx ask`, with the keys, values, and
@@ -912,7 +922,7 @@ fn labeled(set: []const settings_entries.Entry, key: []const u8, value: std.json
 
 /// Whether a file's `raw` value is the resolved `value`. Words are compared
 /// after the runtime's own parse, so an older spelling such as `yolo` matches
-/// `full-access`.
+/// `full-access`, and `toolbox` matches `on_demand`.
 fn sameValue(key: []const u8, raw: std.json.Value, value: std.json.Value) bool {
     switch (raw) {
         .string => |text| if (value == .string) {
@@ -924,6 +934,10 @@ fn sameValue(key: []const u8, raw: std.json.Value, value: std.json.Value) bool {
             if (eql(u8, key, "effort")) {
                 const effort = types.ReasoningEffort.parse(text) orelse return false;
                 return eql(u8, effort.label(), value.string);
+            }
+            if (config_runtime.tool_placement.toolOfKey(key) != null) {
+                const placement = config_runtime.tool_placement.Placement.parse(text) orelse return false;
+                return eql(u8, @tagName(placement), value.string);
             }
             return eql(u8, text, value.string);
         },
@@ -1105,6 +1119,34 @@ test "config set turns each value into the patch the save path writes" {
     try std.testing.expect(unset_hook.value == null);
 }
 
+test "tool_placement set saves always or on_demand for the new and the older words, and get shows the new word" {
+    var problem: WriteProblem = .none;
+    const on_demand = try changeForTest(&.{ "set", "tool_placement.web_search", "On_Demand" }, &problem);
+    try std.testing.expectEqualStrings("on_demand", on_demand.patch.tool_placement.?.placement);
+    try std.testing.expectEqualStrings("on_demand", on_demand.value.?.string);
+    try std.testing.expectEqual(@as(usize, 0), olderWordOf("tool_placement.web_search", "On_Demand").count());
+    const older = try changeForTest(&.{ "set", "tool_placement.shell", "direct" }, &problem);
+    try std.testing.expectEqualStrings("always", older.patch.tool_placement.?.placement);
+    try std.testing.expectEqualStrings("always", older.value.?.string);
+    try std.testing.expectEqual(@as(usize, 1), olderWordOf("tool_placement.shell", "direct").count());
+    try std.testing.expectEqual(@as(usize, 0), olderWordOf("theme", "direct").count());
+    try std.testing.expectEqual(@as(usize, 0), olderWordOf("tool_placement.shell", null).count());
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
+    // A file's older word reads as the new one, as the run uses it.
+    state.tool_placement.set(.web_search, config_runtime.tool_placement.read("toolbox").?.placement);
+    for ([_]struct { key: []const u8, shown: []const u8 }{
+        .{ .key = "tool_placement.web_search", .shown = "on_demand" },
+        .{ .key = "tool_placement.monitor", .shown = "on_demand" },
+        .{ .key = "tool_placement.shell", .shown = "always" },
+    }) |case| switch (try effectiveValue(arena_state.allocator(), &state, .gateway, case.key)) {
+        .value => |value| try std.testing.expectEqualStrings(case.shown, value.string),
+        else => return error.TestUnexpectedResult,
+    };
+}
+
 test "rex_resume_rule set writes the profile and get reads the value in use" {
     var problem: WriteProblem = .none;
     const off = try changeForTest(&.{ "set", "rex_resume_rule", "false" }, &problem);
@@ -1174,6 +1216,8 @@ test "config set explains a bad value or a key it doesn't change" {
         .{ .args = &.{ "set", "yolo_acknowledged", "true" }, .err = error.RefusedConfigSetting, .message = "can't change yolo_acknowledged with fx config; fx manages it" },
         .{ .args = &.{ "set", "enableAllProjectMcpServers", "true" }, .err = error.RefusedConfigSetting, .message = "can't change enableAllProjectMcpServers with fx config; use /trust in a session" },
         .{ .args = &.{ "unset", "disabledMcpjsonServers" }, .err = error.RefusedConfigSetting, .message = "can't change disabledMcpjsonServers with fx config; use fx mcp approve or reject" },
+        .{ .args = &.{ "set", "tool_placement.shell", "hidden" }, .err = error.InvalidConfigValue, .message = "invalid value for tool_placement.shell: hidden (use always or on_demand)" },
+        .{ .args = &.{ "set", "tool_placement", "always" }, .err = error.RefusedConfigSetting, .message = "can't change tool_placement with fx config; set tool_placement.<tool> to always or on_demand, for one of " ++ config_runtime.tool_placement.movable_list },
     };
     for (cases) |case| {
         const options = try parseForTest(case.args);
@@ -1510,7 +1554,9 @@ test "effective entries show the value in use and the layer that set it" {
         // An older spelling of the value in use.
         .{ .key = "permission_mode", .value = .{ .string = "yolo" }, .origin = .global },
         .{ .key = "models.codex", .value = .{ .string = "m" }, .origin = .global },
+        .{ .key = "tool_placement.web_search", .value = .{ .string = "Toolbox" }, .origin = .global },
     };
+    state.tool_placement.set(.web_search, .on_demand);
     const all = try effectiveEntries(arena, &state, .gateway, &set);
     // The keys something sets come first, in order.
     try std.testing.expectEqualStrings("max_agent_steps", all[0].key);
@@ -1519,6 +1565,9 @@ test "effective entries show the value in use and the layer that set it" {
     try std.testing.expectEqualStrings("full-access", all[1].value.string);
     try std.testing.expectEqual(settings_entries.Origin.global, all[1].origin);
     try std.testing.expectEqualStrings("m", all[2].value.string);
+    try std.testing.expectEqualStrings("tool_placement.web_search", all[3].key);
+    try std.testing.expectEqualStrings("on_demand", all[3].value.string);
+    try std.testing.expectEqual(settings_entries.Origin.global, all[3].origin);
     var fast_mode: ?settings_entries.Entry = null;
     for (all) |entry| if (std.mem.eql(u8, entry.key, "fast_mode")) {
         fast_mode = entry;
