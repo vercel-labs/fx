@@ -15,6 +15,8 @@ const host_target = @import("../hosts/target.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tool_names = @import("../mcp/tool_names.zig");
+const control_names = @import("../tooling/control_names.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
@@ -3286,6 +3288,10 @@ pub const PermissionsSnapshot = struct {
     /// The names exact allow rules give that are an MCP tool's permission
     /// name and not its alias, so the allow no longer runs it and fx asks.
     mcp_permission_only_names: []const []const u8 = &.{},
+    /// fx's tools, so a rule that names none of them gets a warning
+    /// (`control_names.writeRuleWarning`); null warns only of a name fx no
+    /// longer uses.
+    tools: ?tool_dispatch.Registry = null,
 
     pub const SavedRule = struct {
         /// What `/permissions revoke` takes.
@@ -3311,8 +3317,14 @@ pub const PermissionsSnapshot = struct {
         try w.writeAll(permissions.permissionModeDisplayLabel(self.mode));
         try w.writeByte('\n');
         try writePermissionRulesText(w, self.rules);
-        for (self.rules.rules) |rule| {
-            if (self.namesOlderAlias(rule)) {
+        for (self.rules.rules, 0..) |rule, index| {
+            var named: std.Io.Writer.Allocating = .init(alloc);
+            defer named.deinit();
+            if (try control_names.writeRuleWarning(&named.writer, "the", rule, self.rules.rules[0..index], self.tools)) {
+                try w.writeAll("[permissions] warning: ");
+                try w.writeAll(named.written());
+                try w.writeByte('\n');
+            } else if (self.namesOlderAlias(rule)) {
                 try w.writeAll("[permissions] warning: ");
                 try writeOlderAliasWarning(w, "the", rule);
                 try w.writeByte('\n');
@@ -3357,9 +3369,11 @@ pub const PermissionsSnapshot = struct {
             "{s} {s} → {s}",
             .{ @tagName(rule.action), rule.permission, rule.pattern },
         )) });
-        for (self.rules.rules) |rule| {
+        for (self.rules.rules, 0..) |rule, index| {
             var warning: std.Io.Writer.Allocating = .init(alloc);
-            if (self.namesOlderAlias(rule)) {
+            if (try control_names.writeRuleWarning(&warning.writer, "The", rule, self.rules.rules[0..index], self.tools)) {
+                // Said by `control_names`.
+            } else if (self.namesOlderAlias(rule)) {
                 try writeOlderAliasWarning(&warning.writer, "The", rule);
             } else if (self.allowsByPermissionOnly(rule)) {
                 try writePermissionOnlyAllowWarning(&warning.writer, "The", rule);

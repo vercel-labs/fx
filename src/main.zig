@@ -7917,6 +7917,7 @@ test {
     _ = @import("core/tooling/tool_projection.zig");
     _ = @import("core/tooling/tool_dispatch.zig");
     _ = @import("core/tooling/tool_set.zig");
+    _ = @import("core/tooling/control_names.zig");
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");

@@ -414,6 +414,7 @@ pub fn Commands(comptime App: type) type {
                 .saved_rules = try savedPermissionRules(app, agent, alloc),
                 .mcp_permission_names = mcp_permission_names,
                 .mcp_permission_only_names = mcp_permission_only_names,
+                .tools = if (comptime @hasDecl(App, "baseToolSet")) app.baseToolSet().registry else null,
             };
             const rows = try snapshot.panelRows(alloc);
             return .{ .arena = arena, .rows = rows, .facts = permissionsFacts(app, agent), .inputs = .permissions };

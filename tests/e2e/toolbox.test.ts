@@ -646,6 +646,73 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  // A toolbox search and an open of an MCP server or tool need no rule. A deny or ask written with the names they
+  // were decided as, capability_search and mcp_select_tool, still holds; an allow written with them gives nothing that
+  // is not free, and still undoes an earlier deny of the same open.
+  test("with no rule, a search and opens run in ask mode without a question", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("search_free", "toolbox", { search: "review" }),
+      fakeGatewayToolCall("open_server_free", "toolbox", { open: "fixture", kind: "mcp_server" }),
+      fakeGatewayToolCall("open_tool_free", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayToolCall("open_skill_free", "toolbox", { open: "demo-review" }),
+      fakeGatewayFinalText("FREE_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--no-save", "Look around."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), FX_PERMISSION_MODE: "ask" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(5);
+    expect(toolResultText(body(raws[1]!), "search_free")).toContain("demo-review");
+    expect(toolResultText(body(raws[2]!), "open_server_free")).toContain(MCP_TOOL);
+    expect(toolResultText(body(raws[3]!), "open_tool_free")).toContain("inputSchema");
+    expect(toolResultText(body(raws[4]!), "open_skill_free")).toContain(SKILL_BODY);
+  }, 40_000);
+
+  test("an allow of mcp_select_tool still undoes an earlier deny of every open for its tool, and no other", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_select_tool: { "*": "deny", [MCP_TOOL]: "allow" } } }));
+    const active = start([
+      fakeGatewayToolCall("open_server_denied", "toolbox", { open: "fixture", kind: "mcp_server" }),
+      fakeGatewayToolCall("open_tool_allowed", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayFinalText("UNDO_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Open them."], { cwd: root.workspace, env: env(root, active), timeoutMs: 30_000 });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(toolResultText(body(raws[1]!), "open_server_denied")).toContain("tool_permission_denied");
+    expect(toolResultText(body(raws[2]!), "open_tool_allowed")).toContain("inputSchema");
+  }, 40_000);
+
+  test("fx permissions says what a rule written with capability_search or mcp_select_tool does now, and names a rule for no tool", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({
+      permission: {
+        capability_search: "allow",
+        mcp_select_tool: { "*": "deny", [MCP_TOOL]: "allow", "mcp_files_read_page": "ask" },
+        read_fil: "deny",
+        read_file: "allow",
+        bash: { "git status": "allow" },
+      },
+    }));
+    const shown = await runFx(["permissions"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    const warnings = shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "));
+    expect(warnings).toEqual([
+      "[permissions] warning: the rule allow capability_search does nothing now: fx doesn't ask before a toolbox search. Remove the rule.",
+      "[permissions] warning: the rule deny mcp_select_tool still stops toolbox from opening MCP servers and tools, but fx no longer uses the name mcp_select_tool. To keep MCP tools from the agent, write deny mcp_*: that hides them from search and open and refuses to run them.",
+      `[permissions] warning: the rule allow mcp_select_tool for ${MCP_TOOL} only undoes an earlier rule for toolbox opens: fx doesn't ask before toolbox opens an MCP server or tool, and no longer uses the name mcp_select_tool.`,
+      "[permissions] warning: the rule ask mcp_select_tool for mcp_files_read_page still makes fx ask before toolbox opens it, but fx no longer uses the name mcp_select_tool. To have fx ask before it runs that tool, write ask mcp_files_read_page.",
+      "[permissions] warning: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
+    ]);
+    // The JSON stays as it was: no field holds the warnings.
+    const json = await runFx(["permissions", "--json"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(Object.keys(JSON.parse(json.stdout))).toEqual(["kind", "mode", "grant_count", "grant_scope", "runtime_grants_available", "rules_scope", "rules", "grants"]);
+  }, 40_000);
+
   test("a direct call of an MCP tool fx didn't send points at toolbox run and leaves the tools unchanged", async () => {
     const root = createRoot();
     const active = start([

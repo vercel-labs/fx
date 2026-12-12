@@ -136,6 +136,23 @@ scenario("an exact allow of an MCP permission name that is no tool's alias shows
   );
 });
 
+// A rule written with a name fx no longer uses for toolbox opens, or with a name
+// no tool of fx has, gets a warning under the rules that says what it does now.
+scenario("a rule written with mcp_select_tool or for no tool shows what it does now under the configured rules", async (profile) => {
+  profile.settings({ permission: { mcp_select_tool: { linear: "deny" }, read_fil: "deny", edit: "deny" } });
+  const shell = await profile.launch({ width: 240, env: { FX_PERMISSION_MODE: "auto" } });
+  await shell.permissions();
+  expect(await shell.quit()).toBeNull();
+  expect(shell.stderrText()).toBe("");
+
+  const [report] = shell.reports("Permissions");
+  expectPanel(report!, "auto");
+  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
+  const rows = report!.rows.join(" ").replace(/\s+/g, " ");
+  expect(rows).toContain("The rule deny mcp_select_tool for linear still stops toolbox from opening it, but fx no longer uses the name mcp_select_tool. To keep server linear's tools from the agent, write deny mcp_linear_*, or set enabled to false for linear in mcp.json.");
+  expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe("fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?");
+});
+
 scenario("a remembered rule shows with the id /permissions revoke takes, and is gone once revoked", async (profile) => {
   const shell = await profile.launch({ env: { FX_PERMISSION_MODE: "auto" } });
   const id = shell.current()!;

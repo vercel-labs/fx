@@ -2915,6 +2915,7 @@ fn runNonInteractiveWithDeps(
                 .rules = rules,
                 .runtime_grants_available = false,
                 .mcp_permission_only_names = permission_only_names.items,
+                .tools = cfg.tool_set.registry,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
