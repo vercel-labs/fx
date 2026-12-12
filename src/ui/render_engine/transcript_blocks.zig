@@ -2598,20 +2598,31 @@ const notice_link_underline_off = "\x1b[24m";
 /// text, which goes on, and after it on return. As `link_rows.appendRowText`
 /// does, it leaves out a close while no link is on (FXC-3653) and an opener
 /// after the row's last cell, which would write an empty link (FXC-3845).
-fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8) !void {
+/// `underline` is whether the row has the underline on before the text, from
+/// the styles it opened again. A close that the row leaves out, since it
+/// holds no link, still ends an underline the link's text turned on, as a
+/// close it writes does (FXC-4098).
+fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, underline: bool) !void {
     if (held.* != null) try out.appendSlice(alloc, notice_link_underline);
     const cells_end = link_rows.rowCellsEnd(text);
+    var style: assistant_pacer.SgrState = .{ .underline = underline or held.* != null };
     var copied: usize = 0;
     while (std.mem.findPos(u8, text, copied, notice_osc8_prefix)) |start| {
         const end = display_width.ansiSequenceEnd(text, start);
         if (end <= start or end > text.len) break;
+        _ = trackToolStatusStyle(&style, text[copied..start]);
         const was = held.* != null;
-        const left_out = if (link_rows.linkSequence(text[start..end])) |effect| switch (effect) {
+        const effect = link_rows.linkSequence(text[start..end]);
+        const left_out = if (effect) |link| switch (link) {
             .close => !was,
             .open => start >= cells_end,
         } else false;
         if (left_out) {
             try out.appendSlice(alloc, text[copied..start]);
+            if (effect.? == .close and style.underline) {
+                try out.appendSlice(alloc, notice_link_underline_off);
+                style.underline = false;
+            }
             copied = end;
             continue;
         }
@@ -2620,9 +2631,13 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
             try out.appendSlice(alloc, text[copied..start]);
             try out.appendSlice(alloc, notice_link_underline_off);
             try out.appendSlice(alloc, text[start..end]);
+            style.underline = false;
         } else {
             try out.appendSlice(alloc, text[copied..end]);
-            if (!was and held.* != null) try out.appendSlice(alloc, notice_link_underline);
+            if (!was and held.* != null) {
+                try out.appendSlice(alloc, notice_link_underline);
+                style.underline = true;
+            }
         }
         copied = end;
     }
@@ -3012,7 +3027,7 @@ fn appendNoticeRow(
         // The text goes on in the link only when this row opened it again,
         // so a row that does not, such as a blank line or one that resets
         // and opens another link first, turns no underline on for it.
-        try appendNoticeText(out, alloc, text, &on_row);
+        try appendNoticeText(out, alloc, text, &on_row, carried.underline);
         try out.appendSlice(alloc, noticeReset(styles, styles.system_notice_text_style.len > 0 or carried.isActive() or containsSgr(text)));
     }
     followNoticeTextLink(logical, label_end, start, end, active_hyperlink);
@@ -5188,8 +5203,15 @@ test "a notice's rows after a link's close take back no underline its text turne
         a ++ "\x1b[4maaaa" ++ close ++ " oo oo oo oo oo oo oo oo oo",
         "oo " ++ a ++ "aaaa aa\x1b[1;4maaaa aaaa" ++ close ++ " oooo oooo oooo",
         a ++ "\x1b[4maa" ++ close ++ " oooo " ++ b ++ "bb" ++ close ++ " oooo oooo oooo",
+        // From #5865's gate: the row breaks at the space before the
+        // underline, so the next row starts with it and the link's close,
+        // which that row leaves out, as it holds no link.
+        "oo " ++ a ++ "aaaaa \x1b[4m" ++ close ++ "oooooooo",
+        // The underline on the row before, so the row of the close takes it
+        // back with the styles the text carried.
+        "oo " ++ a ++ "aaaa\x1b[4maaaa " ++ close ++ "oooooooo",
     };
-    for (texts) |text| for (notice_link_test_styles) |styles| for ([_]u16{ 8, 12, 20, 40 }) |cols| {
+    for (texts) |text| for (notice_link_test_styles) |styles| for ([_]u16{ 8, 10, 12, 20, 40 }) |cols| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
         const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = text }, styles, cols);
         defer alloc.free(notice);
