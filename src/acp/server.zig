@@ -368,6 +368,8 @@ const ActivePrompt = struct {
     mode: []const u8,
     permission_mode: types.PermissionMode,
     accepts_steering: bool = true,
+    /// The fx command the prompt runs instead of a turn, if any.
+    command: ?prompt_handler.PromptCommand = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -587,6 +589,9 @@ pub const ServerState = struct {
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
+        // The cancel marker the last session's end stopped ends before the host does, so a libfx host that
+        // destroys its engine keeps none.
+        session_adapter.stopCancelMarker();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -3208,7 +3213,9 @@ fn startPromptWithInputId(
         else => return err,
     };
     const session = if (state.active_session) |*active| active else unreachable;
-    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -3218,6 +3225,7 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
+        .command = command,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -3328,7 +3336,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         active.v2_input_id,
-        !active.accepts_steering,
+        if (active.command) |command| .{ .command = command } else .turn,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,

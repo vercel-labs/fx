@@ -14,6 +14,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 const host = @import("../core/hosts/host.zig");
 const host_target = @import("../core/hosts/target.zig");
 const session_title_generation = @import("../core/session/session_title_generation.zig");
+const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
@@ -1921,49 +1922,85 @@ pub fn handlePrompt(
     return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
-/// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
-/// with non-text content blocks (images, resources, resource links, etc.) or
+/// A prompt that runs one of fx's own commands instead of a turn. ACP
+/// clients list them from `output_contracts.StatusSnapshot.native_acp_commands`.
+pub const PromptCommand = enum { compact, rename };
+
+/// What the server found a prompt to be before its worker started.
+pub const Preclassified = union(enum) {
+    turn,
+    command: PromptCommand,
+};
+
+/// Pure, I/O-free check for a prompt that holds only `/compact`, or
+/// `/rename` with or without a title. Rejects any prompt with non-text
+/// content blocks (images, resources, resource links, etc.) or
 /// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
-/// fast-paths out without JSON parsing when neither `"compact"` nor a `\u`
-/// escape, which could spell it, appears in `params_raw`, so the reader
-/// thread never touches the filesystem or decodes attachments (`RULES.md`
-/// R2.1, R2.4).
+/// fast-paths out without JSON parsing when neither command's name nor a
+/// `\u` escape, which could spell one, appears in `params_raw`, so the
+/// reader thread never touches the filesystem or decodes attachments
+/// (`RULES.md` R2.1, R2.4). A session whose store keeps no title takes
+/// `/rename` as prompt text, and a libfx kernel `/compact`.
+pub fn promptCommand(
+    state: *const server.ServerState,
+    session: *const server.ActiveSessionState,
+    alloc: Allocator,
+    params_raw: ?[]const u8,
+) Allocator.Error!?PromptCommand {
+    if (comptime host_target.is_wasm) return null;
+    const raw = params_raw orelse return null;
+    if (std.mem.find(u8, raw, "compact") == null and
+        std.mem.find(u8, raw, "rename") == null and
+        std.mem.find(u8, raw, "\\u") == null) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
+        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
+        hasRerunMeta(obj)) return null;
+    const prompt_arr = obj.get("prompt") orelse return null;
+    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return null;
+
+    var command: ?PromptCommand = null;
+    for (prompt_arr.array.items) |block| {
+        if (block != .object) return null;
+        const kind = block.object.get("type") orelse return null;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return null;
+        const content = block.object.get("text") orelse return null;
+        if (content != .string) return null;
+        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (command != null) return null;
+        command = commandOfText(trimmed) orelse return null;
+    }
+    const found = command orelse return null;
+    return switch (found) {
+        .compact => if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) null else found,
+        .rename => if (session.sink.keeps(.title)) found else null,
+    };
+}
+
 pub fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
     alloc: Allocator,
     params_raw: ?[]const u8,
 ) Allocator.Error!bool {
-    if (comptime host_target.is_wasm) return false;
-    if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) return false;
-    const raw = params_raw orelse return false;
-    if (std.mem.find(u8, raw, "compact") == null and std.mem.find(u8, raw, "\\u") == null) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const obj = parsed.value.object;
-    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
-        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
-        hasRerunMeta(obj)) return false;
-    const prompt_arr = obj.get("prompt") orelse return false;
-    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
+    return try promptCommand(state, session, alloc, params_raw) == .compact;
+}
 
-    var matched = false;
-    for (prompt_arr.array.items) |block| {
-        if (block != .object) return false;
-        const kind = block.object.get("type") orelse return false;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return false;
-        const content = block.object.get("text") orelse return false;
-        if (content != .string) return false;
-        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        if (matched or !std.mem.eql(u8, trimmed, "/compact")) return false;
-        matched = true;
-    }
-    return matched;
+const rename_command = "/rename";
+
+fn commandOfText(trimmed: []const u8) ?PromptCommand {
+    if (std.mem.eql(u8, trimmed, "/compact")) return .compact;
+    if (!std.mem.startsWith(u8, trimmed, rename_command)) return null;
+    const after = trimmed[rename_command.len..];
+    if (after.len == 0 or after[0] == ' ' or after[0] == '\t') return .rename;
+    return null;
 }
 
 /// Whether the prompt carries `_meta.fx.rerun`. It is a list of call ids on
@@ -2195,6 +2232,145 @@ fn handleManualCompact(
     return noContextToCompactOutcome(session);
 }
 
+/// `/rename <title>` names the session `title`. A bare `/rename` asks the
+/// title model, with the session's sign-in, for a title from the newest
+/// messages, waiting at most `session_title_generation.default_timeout_ms`
+/// or until the client cancels. A title is saved as the person's own and
+/// goes to the client in a `session_info_update`. When the model gives
+/// none, the session keeps its title and a warning note says why.
+fn handleRename(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+    captured_mode: []const u8,
+    captured_permission_mode: PermissionMode,
+    prompt_text: []const u8,
+) !TerminalOutcome {
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = state,
+        .session_id = session.session_id,
+        .user_turn_id = nextPromptTurnId(),
+        .captured_mode = captured_mode,
+        .captured_permission_mode = captured_permission_mode,
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    const command_text = std.mem.trim(u8, prompt_text, " \t\r\n");
+    if (!std.mem.startsWith(u8, command_text, rename_command)) {
+        return .{ .rpc_error = .{ .code = ErrorCode.invalid_params, .message = "usage: /rename [title]" } };
+    }
+    const after_name = command_text[rename_command.len..];
+    var generated: ?[]u8 = null;
+    defer if (generated) |title| alloc.free(title);
+    const raw_title = if (std.mem.trim(u8, after_name, " \t\r\n").len > 0) after_name else named: {
+        switch (try titleFromRecentMessages(state, alloc, session)) {
+            .title => |title| generated = title,
+            .cancelled => return .{ .stop_reason = .cancelled },
+            .kept => |kept| {
+                try sendKeptTitleNote(&ctx, session, kept.why, kept.detail);
+                return .{ .stop_reason = .end_turn };
+            },
+        }
+        break :named generated.?;
+    };
+    const title = session_display_metadata.validateTitle(raw_title) catch |err| {
+        if (generated != null) {
+            try sendKeptTitleNote(&ctx, session, session_title_generation.failureText(.unsanitizable), "");
+            return .{ .stop_reason = .end_turn };
+        }
+        return .{ .rpc_error = .{ .code = ErrorCode.invalid_params, .message = switch (err) {
+            error.EmptyTitle => "usage: /rename [title]",
+            error.TitleTooLong => std.fmt.comptimePrint("Title is too long (at most {d} bytes)", .{session_display_metadata.max_title_bytes}),
+            error.MultilineTitle => "Title must be one line",
+            error.InvalidTitle => "Title must be printable text",
+        } } };
+    };
+    {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        session.sink.rename(title) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            debug_trace.logf("session", "event=title_rename_save_failed surface=acp err={s}", .{@errorName(err)});
+            return .{ .rpc_error = .{
+                .code = ErrorCode.internal_error,
+                .message = sessions.v2StorageFaultMessage("Session title could not be saved", err) orelse "Session title could not be saved",
+            } };
+        };
+    }
+    debug_trace.logf("session", "event=title_rename_apply result=installed surface=acp session={s}", .{session.session_id});
+    try sessions.sendActiveSessionInfoUpdate(state, alloc);
+    const note = try alloc.print("Renamed to \"{s}\".", .{title});
+    defer alloc.free(note);
+    sendRenameNote(&ctx, .info, note);
+    return .{ .stop_reason = .end_turn };
+}
+
+/// `Kept "<title>": <why> (<detail>).`, for a bare `/rename` that gave no title.
+fn sendKeptTitleNote(ctx: *AcpContext, session: *server.ActiveSessionState, why: []const u8, detail: []const u8) !void {
+    const alloc = ctx.alloc;
+    var current = try session_display_metadata.deriveFromHistory(alloc, session.session_rt.agent.history.items);
+    defer current.deinit(alloc);
+    const info = try session.sink.info(alloc);
+    defer if (info) |saved| if (saved.title) |title| alloc.free(title);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    defer note.deinit();
+    const title = if (info) |saved| saved.title orelse current.title else current.title;
+    try note.writer.print("Kept \"{s}\": {s}", .{ title, why });
+    if (detail.len > 0) try note.writer.print(" ({s})", .{detail});
+    try note.writer.writeAll(".");
+    sendRenameNote(ctx, .warning, note.written());
+}
+
+fn sendRenameNote(ctx: *AcpContext, severity: NoticeSeverity, note: []const u8) void {
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(severity, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
+    // The title, saved or kept, is unchanged by a note the client never got.
+    sent catch |err| debug_trace.logf("acp", "dropped the rename note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+}
+
+const RecentTitle = union(enum) {
+    /// Owned by the caller's allocator.
+    title: []u8,
+    cancelled,
+    kept: struct { why: []const u8, detail: []const u8 = "" },
+};
+
+fn titleFromRecentMessages(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+) !RecentTitle {
+    const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
+        return .{ .kept = .{ .why = "nothing to name yet: send a message first" } };
+    defer alloc.free(excerpt);
+    const call = switch (acpTitleCall(state, session)) {
+        .ready => |ready| ready,
+        .unavailable => |why| return .{ .kept = .{ .why = why } },
+    };
+    const outcome = try session_title_generation.run(alloc, .{
+        .stream_provider = call.stream,
+        .model = call.model,
+        .api_key = session.api_key,
+        .credential_source = session.credential_source,
+        .account_id = session.account_id,
+        .gateway_team = state.gateway_team,
+        .session_id = session.sink.id(),
+        .prompt_excerpt = excerpt,
+        .source = .recent_messages,
+        .cancel_flag = &session.cancel_flag,
+        .shared_sign_in = auth_runtime.SharedSignIn.forSource(session.credential_source, session.account_id, state.gateway_team),
+        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
+    });
+    return switch (outcome) {
+        .generated => |title| .{ .title = title },
+        .unavailable => |failure| if (failure.reason == .cancelled)
+            .cancelled
+        else
+            .{ .kept = .{ .why = session_title_generation.failureText(failure.reason), .detail = failure.detail } },
+    };
+}
+
 const PromptExitScope = struct {
     state: *server.ServerState,
     session: *server.ActiveSessionState,
@@ -2266,7 +2442,7 @@ pub fn handlePromptWithInputId(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
     v2_input_id: ?u64,
-    preclassified_manual_compact: ?bool,
+    preclassified: ?Preclassified,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -2375,12 +2551,18 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    const is_manual_compact = preclassified_manual_compact orelse
-        try isManualCompactParams(state, session, alloc, msg.params_raw);
-    if (is_manual_compact) {
-        server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
-        scope.unused_v2_input_id = null;
-        return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
+    const classified: Preclassified = preclassified orelse
+        if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
+    switch (classified) {
+        .turn => {},
+        .command => |command| {
+            server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
+            scope.unused_v2_input_id = null;
+            return switch (command) {
+                .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
+                .rename => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
+            };
+        },
     }
 
     // The prompt's attached files stay out of the instructions: the runtime
@@ -2777,29 +2959,22 @@ fn maybeStartAcpTitleTask(
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = session.sink.id() orelse return;
-    const bundle = state.cfg.provider_set.select(session.provider);
-    const provider_title_model = bundle.title_model orelse return;
-    // A Token Pass session of a team with Token Pass titles itself with a
-    // Token Pass model.
-    const title_model = if (session.provider == .gateway)
-        token_pass_team.modelForSideCall(.title, session.model, provider_title_model)
-    else
-        provider_title_model;
-    const agent_stream = bundle.agent_stream orelse return;
+    const call = switch (acpTitleCall(state, session)) {
+        .ready => |ready| ready,
+        .unavailable => return,
+    };
     const excerpt = session_title_generation.promptExcerpt(prompt_text) orelse return;
-    // A custom connection may need no key; its adapter checks the one it gets.
-    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) return;
     const task = session_title_generation.Task.create(.{
         .observer = observer,
         .session_id = session_id,
-        .model = title_model,
+        .model = call.model,
         .prompt_excerpt = excerpt,
         .api_key = if (session.api_key.len > 0) session.api_key else null,
         .gateway_team = state.gateway_team,
         .account_id = session.account_id,
         .credential_source = session.credential_source,
         .reads_shared_sign_in = true,
-        .stream_provider = agent_stream,
+        .stream_provider = call.stream,
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
     }) catch return;
     task.spawn() catch |err| {
@@ -2808,6 +2983,34 @@ fn maybeStartAcpTitleTask(
         return;
     };
     session.title_task = task;
+}
+
+/// The model and route a title request for the ACP session takes, or why
+/// none can go.
+const AcpTitleCall = union(enum) {
+    ready: struct {
+        model: []const u8,
+        stream: agent_stream_provider.Provider,
+    },
+    unavailable: []const u8,
+};
+
+fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
+    const no_model: AcpTitleCall = .{ .unavailable = "this provider has no title model" };
+    const bundle = state.cfg.provider_set.select(session.provider);
+    const provider_title_model = bundle.title_model orelse return no_model;
+    // A Token Pass session of a team with Token Pass titles itself with a
+    // Token Pass model.
+    const title_model = if (session.provider == .gateway)
+        token_pass_team.modelForSideCall(.title, session.model, provider_title_model)
+    else
+        provider_title_model;
+    const agent_stream = bundle.agent_stream orelse return no_model;
+    // A custom connection may need no key; its adapter checks the one it gets.
+    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
+        return .{ .unavailable = "the title model needs a sign-in that this provider takes" };
+    }
+    return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
 }
 
 /// Gives the title task a short grace after the turn, then installs the

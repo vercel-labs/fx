@@ -5,6 +5,7 @@ const io_mod = @import("../shared/io.zig");
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("../shared/types.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -387,10 +388,7 @@ fn isCapturedCommandCall(
     if (parsed.value != .object) return false;
     const action = parsed.value.object.get("action") orelse return false;
     if (action != .string or !std.mem.eql(u8, action.string, expected_action)) return false;
-    if (std.mem.eql(u8, call.name, "monitor")) {
-        const cmd = parsed.value.object.get("command") orelse return false;
-        return cmd == .string and std.mem.trim(u8, cmd.string, " \t\r\n").len > 0;
-    }
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(parsed.value.object) != null;
     return true;
 }
 

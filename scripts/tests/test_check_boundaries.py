@@ -2358,6 +2358,15 @@ class NameFrontDoorTests(unittest.TestCase):
             # level, and the rule took it.
             'pub const tool_name = comptime "toolbox";\n',
             'const name = comptime "toolbox";\npub const tool_name = name;\n',
+            # The #5746 deep review: names that name each other, and
+            # `comptime` in or around parentheses, give no text.
+            'const a = b;\nconst b = a;\npub const tool_name = a;\n',
+            'pub const tool_name = (comptime "toolbox");\n',
+            'pub const tool_name = comptime ("toolbox");\n',
+            # The #5722 gate: Zig rejects a constant that names a
+            # container-level var, and the rule took it.
+            'var name: []const u8 = "toolbox";\npub const tool_name = name;\n',
+            'var name: []const u8 = "toolbox";\nconst alias = name;\npub const tool_name = alias;\n',
         ):
             with self.subTest(text=text):
                 repo = Repo(self)
@@ -2705,12 +2714,22 @@ class ResolveWalkTests(unittest.TestCase):
         self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "the address-space limit is read on Linux")
 class ConstStringsChainTests(unittest.TestCase):
     """zig_facts reads each constant of a chain once for the whole file
     (#5722's deep review): reading the chain again for every constant took
     16.6 s and 2.3 GB for 16,000 constants, in every check."""
 
+    def test_every_constant_of_a_chain_written_last_first_gets_its_text(self) -> None:
+        # The gate of #5746: the first constant reads the whole chain in one
+        # walk, so a text written back only to the walk's first node left
+        # every other constant of the chain with none.
+        count = 50
+        text = f"pub const tool_name = c{count - 1};\n" + "".join(f"const c{i} = c{i - 1};\n" for i in range(count - 1, 0, -1)) + 'const c0 = "toolbox";\n'
+        found = {name: (public, value) for _line, public, name, value in zig_facts.read_text(text).const_strings}
+        expected = {f"c{i}": (False, "toolbox") for i in range(count)} | {"tool_name": (True, "toolbox")}
+        self.assertEqual(expected, found)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the address-space limit is read on Linux")
     def test_a_long_chain_of_constants_is_read_within_a_memory_bound(self) -> None:
         count = 20_000
         text = 'const c0 = "toolbox";\n' + "".join(f"const c{i} = c{i - 1};\n" for i in range(1, count)) + f"pub const tool_name = c{count - 1};\n"

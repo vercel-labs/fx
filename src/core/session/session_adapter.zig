@@ -2283,6 +2283,13 @@ pub fn wakeCancelMarker() void {
     cancel_marker.wake();
 }
 
+/// For a host's end, once its sessions ended: stops the cancel marker and
+/// awaits every marker task, which the end of a session only asked to stop
+/// (`RULES.md` R3.9). Never on the input loop.
+pub fn stopCancelMarker() void {
+    cancel_marker.stopAndAwait();
+}
+
 /// The cancel marker's scan: writes the mark of every registered open turn
 /// whose host flag says the person cancelled it. Takes no session lock it
 /// would wait for, because a session takes the registry lock while it holds
@@ -2301,6 +2308,7 @@ fn markCancelledTurns() usize {
         // The node is a `Session` field, so the session's alignment holds;
         // on wasm32 the node alone has less.
         const session: *Session = @alignCast(@fieldParentPtr("open_node", current));
+        write_test_controls.holdCancelScan();
         if (session.markCancelled() == .busy) missing += 1;
     }
     return missing;
@@ -13089,6 +13097,153 @@ test "the end of the session that watches a cancel stops the cancel marker it st
     try testing.expect(!cancel_marker.runningForTest());
 }
 
+test "after a session switch, a late cancel of the ended session writes no mark in its log, and the next session's cancel gets its mark (D108)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const old = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const old_id = try testing.allocator.dupe(u8, old.id());
+    defer testing.allocator.free(old_id);
+    var old_cancelled = std.atomic.Value(bool).init(false);
+    old.watchCancel(&old_cancelled);
+    try old.appendProgress(.{ .text = @constCast("old work") }, .{}, .{});
+    // `/new`: the old session ends on the input loop, which only asks its marker to stop, and the next one starts
+    // a marker of its own.
+    old.close();
+    const next = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer next.close();
+    var next_cancelled = std.atomic.Value(bool).init(false);
+    next.watchCancel(&next_cancelled);
+    try next.appendProgress(.{ .text = @constCast("next work") }, .{}, .{});
+
+    // A cancel the old session's host set late, then the person's cancel of the next turn.
+    old_cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    next_cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, next.id(), .turn_cancelling));
+    // The old session left the registry before its end stopped the marker, so no scan reached it, also once every
+    // marker task ended.
+    stopCancelMarker();
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, old_id, .turn_cancelling));
+}
+
+/// Holds a cancel scan where it reached an open turn (`write_test_controls.holdCancelScan`), until the test lets it
+/// go or 10 s passed.
+const ScanHold = struct {
+    var inside: std.atomic.Value(u32) = .init(0);
+    var gate: std.atomic.Value(u32) = .init(0);
+
+    fn reset() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+    }
+
+    fn hold() void {
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + 10_000;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+};
+
+/// Closes a session on its own task, and counts its log's cancel marks the moment the close returned.
+const HeldScanCloser = struct {
+    var done: std.atomic.Value(u32) = .init(0);
+    var marks_at_close: usize = 0;
+
+    fn run(session: *Session, manager: *sm.Manager, id: []const u8) void {
+        session.close();
+        marks_at_close = countKind(manager, id, .turn_cancelling) catch std.math.maxInt(usize);
+        done.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &done.raw, std.math.maxInt(u32));
+    }
+
+    /// Whether the close returned within `ms`.
+    fn doneWithin(ms: i64) bool {
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + ms;
+        while (done.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return false;
+            io.futexWaitTimeout(u32, &done.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+        return true;
+    }
+
+    fn scan() void {
+        _ = markCancelledTurns();
+    }
+};
+
+test "a close waits for a cancel scan that holds the registry, and no mark lands in the closed session's log after the close returns (D108)" {
+    // Since the end of the last watching session no longer awaits the marker, a stopped marker's scan can run
+    // during the next close. The scan holds the registry's lock from the registry walk through each mark it writes,
+    // and the close leaves the registry under that lock, so the close waits for the scan, and no scan reaches a
+    // session that ended.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // No marker runs, so only the held scan sees the cancel.
+    var cancelled = std.atomic.Value(bool).init(true);
+    s.cancel_intent.store(&cancelled, .release);
+    ScanHold.reset();
+    HeldScanCloser.done.store(0, .seq_cst);
+    write_test_controls.test_cancel_scan_hold = ScanHold.hold;
+    defer write_test_controls.test_cancel_scan_hold = null;
+
+    const io = io_mod.getIo();
+    var scan = try io.concurrent(HeldScanCloser.scan, .{});
+    ScanHold.waitInside();
+    var closer = try io.concurrent(HeldScanCloser.run, .{ s, t.store.manager, id });
+    // The scan holds the registry: the close cannot leave it.
+    const closed_while_held = HeldScanCloser.doneWithin(300);
+    ScanHold.letGo();
+    scan.await(io);
+    closer.await(io);
+    try testing.expect(!closed_while_held);
+    // One mark, by the scan or by the close, and nothing in the log after the close returned.
+    try testing.expectEqual(@as(usize, 1), HeldScanCloser.marks_at_close);
+    try testing.expectEqual(HeldScanCloser.marks_at_close, try countKind(t.store.manager, id, .turn_cancelling));
+}
+
 test "a close writes a cancelled turn's mark itself when the marker has not (D108)" {
     var t: TestHome = undefined;
     try t.init();
@@ -18099,6 +18254,114 @@ test "a fork of a fork keeps one fork mark, and a fork before the first prompt i
     try testing.expectEqual(@as(usize, 0), restored.history.len);
     try testing.expectEqualStrings("Plan (fork)", restored.title.?);
     try testing.expectError(error.InvalidForkPoint, s.fork(testing.allocator, .{ .before_turn = 0, .workspace = "/w", .host = .app }));
+}
+
+/// Applies `event` to `rules` and saves the result to `s`, as
+/// `/permissions remember` and `/permissions revoke` do.
+fn savePermissionEvent(s: *Session, rules: *session_permission_state.State, event: session_permission_state.ConfirmedRuleEvent) !void {
+    var result = try session_permission_state.apply(testing.allocator, rules.*, event);
+    var next = result.takeApplied() orelse return error.TestExpectedAppliedState;
+    errdefer next.deinit(testing.allocator);
+    try s.setPermissions(next);
+    rules.deinit(testing.allocator);
+    rules.* = next;
+}
+
+fn rememberCommand(command: []const u8, decision: session_permission_state.Decision) !session_permission_state.ConfirmedRuleEvent {
+    return .{ .set = .{
+        .key = try session_permission_state.RuleKey.init(.command, command),
+        .display_identity = command,
+        .decision = decision,
+        .expected_generation = null,
+    } };
+}
+
+fn revokeRule(rules: session_permission_state.State, display_identity: []const u8) !session_permission_state.ConfirmedRuleEvent {
+    for (rules.rules.items) |rule| {
+        if (std.mem.eql(u8, rule.display_identity, display_identity)) return .{ .revoke = .{ .id = rule.id, .expected_generation = rule.generation } };
+    }
+    return error.TestExpectedRule;
+}
+
+/// Each rule of `expected` is in `got` with its id, exact key, and decision.
+fn expectSameRules(expected: session_permission_state.State, got: session_permission_state.State) !void {
+    try testing.expectEqual(expected.next_generation, got.next_generation);
+    try testing.expectEqual(expected.rules.items.len, got.rules.items.len);
+    for (expected.rules.items, got.rules.items) |want, have| {
+        try testing.expectEqual(want.id, have.id);
+        try testing.expectEqual(want.decision, have.decision);
+        try testing.expectEqual(want.generation, have.generation);
+        try testing.expect(session_permission_state.RuleKey.eql(want.key, have.key));
+        try testing.expectEqualStrings(want.display_identity, have.display_identity);
+    }
+}
+
+test "a fork takes every saved permission rule its source has when it forks, and a revoke in either leaves the other's (D116)" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var source_rules: session_permission_state.State = .{};
+    defer source_rules.deinit(alloc);
+    try commitPrompt(s, "first");
+    try savePermissionEvent(s, &source_rules, try rememberCommand("git status", .allow));
+    try savePermissionEvent(s, &source_rules, try rememberCommand("npm publish", .allow));
+    try commitPrompt(s, "second");
+    // After the fork point: a deny, and the revoke of an allow saved before it.
+    try savePermissionEvent(s, &source_rules, try rememberCommand("touch denied", .deny));
+    try savePermissionEvent(s, &source_rules, try revokeRule(source_rules, "npm publish"));
+    const points = try s.forkPoints(alloc);
+    defer Session.freeForkPoints(alloc, points);
+
+    const copy = try s.fork(alloc, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var fork_rules: session_permission_state.State = blk: {
+        var restored = try copy.restore(alloc);
+        defer restored.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), restored.history.len);
+        try expectSameRules(source_rules, restored.permission_state.?);
+        break :blk try session_permission_state.dupe(alloc, restored.permission_state.?);
+    };
+    defer fork_rules.deinit(alloc);
+
+    // Each session's later rules and revokes stay in it.
+    try savePermissionEvent(copy, &fork_rules, try revokeRule(fork_rules, "touch denied"));
+    try savePermissionEvent(s, &source_rules, try rememberCommand("rm -rf build", .deny));
+    var source_now = try s.restore(alloc);
+    defer source_now.deinit(alloc);
+    try expectSameRules(source_rules, source_now.permission_state.?);
+    try testing.expectEqual(@as(usize, 3), source_rules.rules.items.len);
+    var fork_now = try copy.restore(alloc);
+    defer fork_now.deinit(alloc);
+    try expectSameRules(fork_rules, fork_now.permission_state.?);
+    try testing.expectEqual(@as(usize, 1), fork_rules.rules.items.len);
+    try testing.expectEqualStrings("git status", fork_rules.rules.items[0].display_identity);
+}
+
+test "fx session fork takes the rules its source saved after its last turn (D116)" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var source_rules: session_permission_state.State = .{};
+    defer source_rules.deinit(alloc);
+    try commitPrompt(s, "first");
+    try savePermissionEvent(s, &source_rules, try rememberCommand("git status", .allow));
+    try savePermissionEvent(s, &source_rules, try rememberCommand("touch denied", .deny));
+
+    var forked = try forkSession(&t.store, alloc, s.id());
+    defer forked.deinit(alloc);
+    const copy = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .app);
+    defer copy.close();
+    var restored = try copy.restore(alloc);
+    defer restored.deinit(alloc);
+    try expectSameRules(source_rules, restored.permission_state.?);
 }
 
 test "a session whose first turn never ended takes its first prompt as title at its next turn end (D52)" {

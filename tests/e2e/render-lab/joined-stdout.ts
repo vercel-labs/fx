@@ -42,6 +42,15 @@ export function frameIndexAt(joined: JoinedStdout, offset: number): number {
   return low;
 }
 
+/// Where each `sequence` starts in `joined.text`, in order, without overlaps.
+export function sequenceOffsets(joined: JoinedStdout, sequence: string): number[] {
+  const offsets: number[] = [];
+  for (let at = joined.text.indexOf(sequence); at >= 0; at = joined.text.indexOf(sequence, at + sequence.length)) {
+    offsets.push(at);
+  }
+  return offsets;
+}
+
 /// A tape that holds `frames`, as `readTapeFrames` reads one, for a test that
 /// checks a tape fx did not write. Each payload is one character for each
 /// byte.

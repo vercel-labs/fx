@@ -1449,7 +1449,7 @@ pub fn formatCompactCommandStatus(
     // The row leaves out a close that closes nothing and an opener after its
     // last cell (`link_rows.appendRowText`, #5352's deep review).
     var held: ?[]const u8 = null;
-    if (next == text.len and display_width.visibleWidthIgnoringAnsi(line) <= cols) {
+    if (next == text.len and display_width.fitsWidthIgnoringAnsi(line, cols)) {
         try link_rows.appendRowText(alloc, &out, line, &held);
         if (preserve_trailing_newline) try out.append(alloc, '\n');
         return out.toOwnedSlice(alloc);
@@ -1482,6 +1482,26 @@ test "a compact command status row closes only a link it holds, at every width" 
         errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ cols, case.text, row });
         try link_rows.expectRowsLinkTheirOwnText(row);
     };
+}
+
+// FXC-4044: the footer draws a running command's status row each frame, and
+// it measured the whole line only to see that it fits (R2.1).
+test "a compact command status row reads a long line only up to the columns it has" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    var rows: [2][]u8 = undefined;
+    for ([_]usize{ 60, 600 }, &reads, &rows) |words, *read, *row| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "word ");
+        const before = display_width.unitReadsForTest();
+        row.* = try formatCompactCommandStatus(alloc, text.items, 20);
+        read.* = display_width.unitReadsForTest() - before;
+    }
+    defer for (rows) |row| alloc.free(row);
+    try std.testing.expectEqualStrings(rows[0], rows[1]);
+    try std.testing.expectEqualStrings("word word word word…", rows[0]);
+    try std.testing.expectEqual(reads[0], reads[1]);
 }
 
 fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
@@ -2598,19 +2618,31 @@ const notice_link_underline_off = "\x1b[24m";
 /// text, which goes on, and after it on return. As `link_rows.appendRowText`
 /// does, it leaves out a close while no link is on (FXC-3653) and an opener
 /// after the row's last cell, which would write an empty link (FXC-3845).
-/// `underline` is whether the row has the underline on before the text, from
-/// the styles it opened again. A close that the row leaves out, since it
-/// holds no link, still ends an underline the link's text turned on, as a
-/// close it writes does (FXC-4098).
+/// A style reset in the link's text turns the underline off, so it comes
+/// back right after one (FXC-4036). `underline` is whether the row has the
+/// underline on before the text, from the styles it opened again. A close
+/// that the row leaves out, since it holds no link, still ends an underline
+/// the link's text turned on, as a close it writes does (FXC-4098).
 fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, underline: bool) !void {
     if (held.* != null) try out.appendSlice(alloc, notice_link_underline);
     const cells_end = link_rows.rowCellsEnd(text);
     var style: assistant_pacer.SgrState = .{ .underline = underline or held.* != null };
     var copied: usize = 0;
-    while (std.mem.findPos(u8, text, copied, notice_osc8_prefix)) |start| {
+    var next: usize = 0;
+    while (std.mem.findScalarPos(u8, text, next, 0x1b)) |start| {
         const end = display_width.ansiSequenceEnd(text, start);
         if (end <= start or end > text.len) break;
-        _ = trackToolStatusStyle(&style, text[copied..start]);
+        next = end;
+        if (!std.mem.startsWith(u8, text[start..end], notice_osc8_prefix)) {
+            _ = trackToolStatusStyle(&style, text[start..end]);
+            if (held.* != null and sgrEndsUnderline(text[start..end])) {
+                try out.appendSlice(alloc, text[copied..end]);
+                try out.appendSlice(alloc, notice_link_underline);
+                copied = end;
+                style.underline = true;
+            }
+            continue;
+        }
         const was = held.* != null;
         const effect = link_rows.linkSequence(text[start..end]);
         const left_out = if (effect) |link| switch (link) {
@@ -2642,6 +2674,14 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
         copied = end;
     }
     try out.appendSlice(alloc, text[copied..]);
+}
+
+/// Whether `seq`, a whole escape, is an SGR that turns the underline off,
+/// such as a reset.
+fn sgrEndsUnderline(seq: []const u8) bool {
+    var style: assistant_pacer.SgrState = .{ .underline = true };
+    style.apply(seq);
+    return !style.underline;
 }
 
 /// A bare URL up to this wide shows whole in the compact view; a longer one shows its host.
@@ -4940,6 +4980,35 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
     // Each row a link wraps onto is underlined too, and nothing after it.
     try expectUnderlinedExactlyWhereLinked(&narrow_grid);
     try std.testing.expect(narrow_grid.current_style.eql(.{}));
+}
+
+// From #5725's sweep (FXC-4036): a reset in a notice link's text, such as
+// `\x1b[0m`, turned off the underline fx draws for links, so the cells after
+// it were still linked but not underlined. The underline comes back after it.
+test "a notice link stays underlined after a style reset in its text" {
+    const alloc = std.testing.allocator;
+    const a = link_rows.test_link_a;
+    const close = link_rows.link_close;
+    const texts = [_][]const u8{
+        "oo" ++ a ++ "\x1b[0maaaa" ++ close,
+        "oo" ++ a ++ "aa\x1b[0maa" ++ close ++ " oo",
+        "oo" ++ a ++ "aa\x1b[maa" ++ close,
+        "oo" ++ a ++ "aa\x1b[24maa" ++ close,
+        "oo" ++ a ++ "aa\x1b[0;1maa\x1b[22m" ++ close,
+        "oo" ++ a ++ "aa\x1b[4:0maa" ++ close,
+        // The reset on the row the link wraps onto.
+        "oo " ++ a ++ "aaaaaaaaaaaaaaa aa\x1b[0maaa" ++ close,
+        // A reset right before the close leaves the text after it plain.
+        "oo" ++ a ++ "aaaa\x1b[0m" ++ close ++ " oo",
+    };
+    for (texts) |text| for (notice_link_test_styles) |styles| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
+        const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = text }, styles, 20);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        try link_rows.expectRowsLinkTheirOwnText(notice);
+        try link_rows.expectCellsLinkedAsTheirText(alloc, notice, 20, .{ .underlined = true });
+    };
 }
 
 const bare_notice_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fbudgets%3Fdimension%3Duser&title=AI+Gateway+Budgets+%26+Spend";
