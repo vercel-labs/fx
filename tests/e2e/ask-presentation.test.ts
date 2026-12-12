@@ -523,6 +523,30 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  test("a context limit that cuts the skill list says so in words, with no tag or key=value", async () => {
+    const root = createRoot();
+    for (let index = 0; index < 8; index += 1) {
+      const dir = join(root.home, ".fx", "skills", `demo-${index}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: demo-${index}\ndescription: Skill ${index} does a long job described in many words to fill the list.\n---\n\nBody ${index}.\n`);
+    }
+    const gateway = startFakeGateway([fakeGatewayFinalText("Answered.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["--context-limit", "skill_catalog_bytes=300", "--context-limit", "skill_description_bytes=10", "ask", "--no-save", "--no-color", "Say hello."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    const notices = result.stderr.split("\n").filter((line) => line.startsWith("[notice] "));
+    expect(notices).toEqual([
+      "[notice] 8 skill descriptions were cut to the skill_description_bytes limit set on the command line",
+      "[notice] The list of skills and tools for the model was cut to fit 300 bytes, the skill_catalog_bytes limit set on the command line",
+    ]);
+    for (const code of ["[context]", "effective=", "source=", "toolbox"]) expect(result.stderr).not.toContain(code);
+  }, TIMEOUT);
+
   test("an ignored proxy variable warns on stderr as a warning and the ask still answers", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -1305,6 +1329,47 @@ describe("fx ask presentation", () => {
       // The missing action and the profile and shell conflict, each once.
       expect(pane).toMatch(/^● Couldn't run ls, printf · 2 invalid fields ✗$/m);
       expect(pane).toContain("I could not list the folder.");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "NO_COLOR fx ask on a TTY writes a reply taller than the screen once and exits 0",
+    async () => {
+      // A neutral frame shows fx's cells with no style, so the screen proof
+      // compares the shadow with neutral rows too; a recovery then starts its
+      // append on the screen even when every row is proven.
+      const root = createRoot();
+      const rows = (from: number, count: number) =>
+        Array.from({ length: count }, (_, i) => `plain-row-${String(from + i).padStart(2, "0")}`).join("\n") + "\n";
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "answer_1", delta: rows(1, 25) },
+          { type: "text-delta", id: "answer_1", delta: rows(26, 5) },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+      ]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "say 30 lines"]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: "1" },
+        width: 64,
+        height: 12,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("__FX_EXIT_0__");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      for (let row = 1; row <= 30; row += 1) {
+        const name = `plain-row-${String(row).padStart(2, "0")}`;
+        expect(scrollback.split(name).length - 1, name).toBe(1);
+      }
     },
     TIMEOUT,
   );
@@ -3399,9 +3464,10 @@ describe("fx ask presentation", () => {
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toMatch(
-        /^⚠ permission: fx ask: permission required for tool execution in noninteractive mode\s*$/m,
+        /^⚠ permission: fx ask: this action needs your approval, and fx ask can't ask you\s*$/m,
       );
-      expect(scrollback).toContain("fx ask: rerun with --auto to review this exact action automatically");
+      expect(scrollback).not.toContain("reason=");
+      expect(scrollback).toContain("fx ask: rerun with --auto to let the safety review check this exact action");
     },
     MCP_TIMEOUT,
   );

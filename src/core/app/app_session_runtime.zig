@@ -1356,9 +1356,9 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             background_policy: BackgroundSessionPolicy,
         ) !void {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "holdSessionTransition")) {
-                agent.worker.holdSessionTransition();
-            }
+            // A busy agent's switch waits for its turn, blocked in `prepareLiveSessionTransition` or deferred, and
+            // its subagents wait with it.
+            _ = takeSwitchHolds(app, agent);
             errdefer {
                 agent.session_persistence.pending_live_session_wait = null;
                 releaseLiveSessionTransitionHold(app, agent);
@@ -1749,6 +1749,18 @@ pub fn Runtime(comptime App: type) type {
             return @import("app_agents_runtime.zig").Runtime(App).stopSubagentsForSwitch(app, agent);
         }
 
+        /// Holds the subagents of `agent`'s tree with `agent`'s own switch hold, so none sends a queued prompt
+        /// while the switch waits for `agent`'s turn (R3.8).
+        fn holdSubagentsForSwitch(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            @import("app_agents_runtime.zig").Runtime(App).holdSubagentsForSwitch(app, agent);
+        }
+
+        fn releaseSubagentsForSwitch(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            @import("app_agents_runtime.zig").Runtime(App).releaseSubagentsForSwitch(app, agent);
+        }
+
         /// Says, in the session a switch opened, how many subagent tasks the
         /// switch stopped; the subagents stay in the session it left (D97).
         fn noteStoppedSubagentTasks(app: *App, agent: *AppAgent) !void {
@@ -1808,9 +1820,23 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) {
-                agent.worker.releaseSessionTransitionHold();
-            }
+            releaseSwitchHolds(app, agent);
+        }
+
+        /// Takes `agent`'s session switch hold and holds the subagents of its tree with it. Returns whether this
+        /// call took `agent`'s hold, which was not held before. Every hold a switch takes goes through here and
+        /// every release through `releaseSwitchHolds`, so no path lets go of `agent` and keeps its subagents
+        /// held (R3.8).
+        fn takeSwitchHolds(app: *App, agent: *AppAgent) bool {
+            const took = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
+            holdSubagentsForSwitch(app, agent);
+            return took;
+        }
+
+        /// Lets go of `agent`'s session switch hold and of its subagents' (`takeSwitchHolds`).
+        fn releaseSwitchHolds(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) agent.worker.releaseSessionTransitionHold();
+            releaseSubagentsForSwitch(app, agent);
         }
 
         pub fn finishDeferredSessionInputReplay(app: *App, agent: *AppAgent) void {
@@ -1837,8 +1863,10 @@ pub fn Runtime(comptime App: type) type {
             // No queued prompt starts from the cancel below until the worker is idle, so the count, the ids, and
             // the cleared queue in `beginLiveSessionCancellation` are all of the same prompts. `/new` holds it
             // already; `/resume` and `/fork` take it here.
-            const took_hold = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
-            defer if (took_hold) agent.worker.releaseSessionTransitionHold();
+            // Nor does a subagent's while the wait below holds for this agent's turn; `stopSubagentsForSwitch`
+            // stops them after it.
+            const took_hold = takeSwitchHolds(app, agent);
+            defer if (took_hold) releaseSwitchHolds(app, agent);
             if (preserve_scrollback) {
                 agent.worker.requestCancel();
             } else {
@@ -19044,6 +19072,39 @@ test "a /new that fails after its new session opened leaves the prompts pending 
     try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, old_id));
     try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, fresh_id));
     try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, old_id));
+}
+
+test "a switch that fails after it closed a saved session says its only queued prompt, which had no record, was not saved" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    // A saved session whose one queued prompt has no record, as after a failed write of its accepted input.
+    app.agent().worker.queued_unrecorded = 1;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
+
+    // The switch closed the session and opened none, then failed.
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 queued prompt was not sent. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
 }
 
 test "a switch that fails after it closed the session and opened none leaves the prompts pending there, and says they come back with it" {

@@ -57,6 +57,7 @@ import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { endedLogLines, parseCompleteJsonlLines, rebuildLog } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
+import { withoutShellTermNotice } from "./shell-job-notice";
 
 const TIMEOUT = 30_000;
 const UPGRADE_TIMEOUT = TIMEOUT * 2;
@@ -5399,8 +5400,8 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).not.toContain("└ terminal");
       expect(scrollback).not.toContain("├ read_file");
       expect(scrollback).not.toContain("└ read_file");
-      expect(scrollback).not.toContain("● Failed nested/input.txt");
-      expect(scrollback).not.toContain(`● Failed ${command}`);
+      expect(scrollback).not.toContain("● Couldn't read nested/input.txt");
+      expect(scrollback).not.toContain(`● Couldn't run ${command}`);
       expect(scrollback).toContain("Read input.txt");
       expect(scrollback).toContain(`Ran ${command}`);
       // The failure control's steps show in short form; `exit` drops out.
@@ -16492,6 +16493,114 @@ test.skipIf(!tmuxAvailable())(
       const scrollback = stripAnsi(await active.captureFullScrollback());
       expect(countOccurrences(scrollback, `${RESUME_LABEL}\n${RESUME_COMMAND} ${sessionId}`)).toBe(1);
       expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 2,
+);
+
+// How a test cuts the exit while it holds in the terminal's release: SIGINT,
+// which a third Ctrl+C is once the exit gave the terminal back, SIGTERM, or
+// the closer's own cut at the deadline. The status fx then ends with.
+const EXIT_CUTS = [
+  { how: "SIGINT", signal: "SIGINT" as NodeJS.Signals, status: 130 },
+  { how: "SIGTERM", signal: "SIGTERM" as NodeJS.Signals, status: 143 },
+  { how: "the deadline", signal: null, status: 0 },
+] as const;
+
+/// What fx wrote to stderr, without the line the wrapper's shell writes for a
+/// child that SIGTERM ended.
+function fxStderr(path: string): string {
+  return withoutShellTermNotice(readFileSync(path, "utf8"));
+}
+
+/// Quits with /exit, holds the exit in the terminal's release, cuts it as
+/// `cut` says, and returns the scrollback once fx ended.
+async function cutHeldExit(
+  run: Awaited<ReturnType<typeof launchFxRecordingTty>>,
+  heldPath: string,
+  releasePath: string,
+  cut: (typeof EXIT_CUTS)[number],
+): Promise<string> {
+  await run.session.sendText("/exit");
+  await waitForMarkerFile(heldPath, TIMEOUT);
+  if (cut.signal) process.kill(singleWrapperChildPid(run.session), cut.signal);
+  // With no signal, the hold outlasts the cut time, and the closer cuts the
+  // exit at its deadline.
+  await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
+  writeFileSync(releasePath, "go");
+  expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(cut.status);
+  return stripAnsi(await run.session.captureFullScrollback());
+}
+
+for (const cut of EXIT_CUTS) {
+  test.skipIf(!tmuxAvailable())(
+    `a cut by ${cut.how} of /exit from a second instance prints that instance's resume line once`,
+    async () => {
+      const fixture = resumeFixture("fx-instance-exit-cut-");
+      const gateway = startDynamicFakeGateway(async (body) =>
+        fakeGatewayFinalText(body.includes("Answer on the second instance.") ? "Answered on the second instance." : "Answered on the first instance."));
+      const heldPath = join(fixture.root, "shutdown.held");
+      const releasePath = join(fixture.root, "shutdown.release");
+      let active: TmuxSession | null = null;
+      try {
+        const run = await launchFxRecordingTty(fixture, gateway as unknown as ReturnType<typeof startFakeGateway>, "instance", {
+          extraEnv: { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath },
+        });
+        active = run.session;
+        await active.sendText("Answer on the first instance.");
+        await active.waitForText("Answered on the first instance.", TIMEOUT);
+        const first = sessionIdFromHome(fixture.home);
+        await active.sendText("/launch");
+        await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("Answer on the second instance.");
+        await active.waitForReplyAndTurnEnd("Answered on the second instance.", TIMEOUT);
+        const second = rootSessionIds(fixture.home).find((id) => id !== first);
+        expect(second).toBeDefined();
+        const scrollback = await cutHeldExit(run, heldPath, releasePath, cut);
+        // The exit names the instance the person quit from, as its own close
+        // would have.
+        expect(countOccurrences(scrollback, `${RESUME_LABEL}\n${RESUME_COMMAND} ${second}`)).toBe(1);
+        expect(countOccurrences(scrollback, RESUME_LABEL)).toBe(1);
+        expect(fxStderr(run.stderrPath)).toBe("");
+      } finally {
+        await active?.kill();
+        gateway.stop();
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a cut of /exit from a second instance that saved nothing prints the first instance's resume line once",
+  async () => {
+    const fixture = resumeFixture("fx-unsaved-instance-exit-cut-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("Answered on the first instance.")]);
+    const heldPath = join(fixture.root, "shutdown.held");
+    const releasePath = join(fixture.root, "shutdown.release");
+    let active: TmuxSession | null = null;
+    try {
+      const run = await launchFxRecordingTty(fixture, gateway, "unsaved", {
+        extraEnv: { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath },
+      });
+      active = run.session;
+      await active.sendText("Answer on the first instance.");
+      await active.waitForText("Answered on the first instance.", TIMEOUT);
+      const first = sessionIdFromHome(fixture.home);
+      await active.sendText("/launch");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      const scrollback = await cutHeldExit(run, heldPath, releasePath, EXIT_CUTS[1]);
+      // Resuming any session of the host brings its whole group back, so the
+      // line names the first instance, which saved a turn.
+      expect(countOccurrences(scrollback, `${RESUME_LABEL}\n${RESUME_COMMAND} ${first}`)).toBe(1);
+      expect(fxStderr(run.stderrPath)).toBe("");
     } finally {
       await active?.kill();
       gateway.stop();

@@ -369,12 +369,19 @@ fn writeTableCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, i
     if (std.mem.find(u8, cell, link_rows.osc8_prefix) == null) {
         return if (is_header) writeTableHeaderCell(alloc, out, cell) else out.appendSlice(alloc, cell);
     }
+    var held: ?[]const u8 = null;
+    if (!is_header) {
+        // A body cell is written in place; only the header needs the cell's
+        // text whole, to wrap it in bold.
+        try link_rows.appendRowText(alloc, out, cell, &held);
+        if (held != null) try out.appendSlice(alloc, link_rows.link_close);
+        return;
+    }
     var shown: std.ArrayList(u8) = .empty;
     defer shown.deinit(alloc);
-    var held: ?[]const u8 = null;
     try link_rows.appendRowText(alloc, &shown, cell, &held);
     if (held != null) try shown.appendSlice(alloc, link_rows.link_close);
-    if (is_header) try writeTableHeaderCell(alloc, out, shown.items) else try out.appendSlice(alloc, shown.items);
+    try writeTableHeaderCell(alloc, out, shown.items);
 }
 
 pub fn writeTableHeaderCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
@@ -764,4 +771,28 @@ test "a table payload cell closes the link it opens and drops a lone close and a
         }
         try std.testing.expect(link == null);
     }
+}
+
+test "a table payload's header and aligned body cells keep each link on its own text in the grid" {
+    // From #5677's review: a header cell with an open link, BEL and id=
+    // openers, centered and right-aligned padding, and an opener followed
+    // only by a zero-width character. In the grid, `a` and `b` carry their
+    // links, and no padding space, `o`, or column rule carries one.
+    const alloc = std.testing.allocator;
+    var header = [_][]u8{ @constCast(link_rows.test_link_a ++ "aa"), @constCast("oo") };
+    var first = [_][]u8{ @constCast("\x1b]8;;https://a.example\x07a"), @constCast("\x1b]8;id=x;https://b.example\x1b\\b") };
+    var second = [_][]u8{ @constCast("o"), @constCast(link_rows.test_link_b ++ "\u{200b}") };
+    var rows = [_]payload.TableRow{ .{ .cells = &header }, .{ .cells = &first }, .{ .cells = &second } };
+    var alignments = [_]payload.TableColumnAlign{ .center, .right };
+    const table: payload.TablePayload = .{ .rows = &rows, .alignments = &alignments, .column_count = 2 };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try renderTablePayload(alloc, table, &out);
+    try link_rows.expectRowsLinkTheirOwnText(out.items);
+    try link_rows.expectCellsLinkedAsTheirText(alloc, out.items, 20, .{});
+    // The opener before only a zero-width character opens no link.
+    try std.testing.expect(std.mem.find(u8, out.items, "https://b.example\x1b\\\u{200b}") == null);
+    // The centered and right-aligned cells take their padding outside the link.
+    try std.testing.expect(std.mem.find(u8, out.items, "a" ++ link_rows.link_close ++ " ") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, " \x1b]8;id=x;https://b.example\x1b\\b") != null);
 }
