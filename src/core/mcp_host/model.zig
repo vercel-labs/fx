@@ -143,6 +143,7 @@ pub const Catalog = struct {
         c.gpa.free(c.lists);
         c.servers = servers;
         c.lists = lists;
+        c.publishLiveLocked();
         if (done.dropped) _ = c.generation.fetchAdd(2, .acq_rel);
     }
 
@@ -193,7 +194,7 @@ pub const Catalog = struct {
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
         const ops = Operations(Catalog);
-        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .permission = ops.permission, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
+        return .{ .context = c, .has_tool = ops.hasTool, .alias_owned_by = ops.aliasOwnedBy, .tool_name = ops.toolName, .permission = ops.permission, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
     /// Points a tool context's MCP operations at this catalog. Every surface
@@ -212,6 +213,7 @@ pub const Catalog = struct {
         const ops = Operations(Source);
         tc.mcp_ctx = source;
         tc.mcp_has_tool = ops.hasTool;
+        tc.mcp_alias_owned_by = ops.aliasOwnedBy;
         tc.mcp_tool_name = ops.toolName;
         tc.mcp_permission = ops.permission;
         tc.mcp_access_changed = ops.accessChanged;
@@ -654,6 +656,17 @@ pub const Catalog = struct {
         return only;
     }
 
+    /// Whether `name` is the current alias of a tool of server `server` on a list loaded now: one hash lookup under
+    /// the registry's own lock, never the catalog's, and no list is read or scanned (`tool_names.Registry.liveOwner`,
+    /// kept by `publishLiveLocked`). The hooks of a turn ask it, with the called tool's server, for a name an older
+    /// fx's alias reads like, so a hook written for another tool of that server never changes the call. Ownership
+    /// counts only within the called tool's own server, so a server can narrow only what hooks do to its own tools: a
+    /// live alias of another server, even one that reads like this server's older name, counts for nothing here.
+    pub fn aliasOwnedBy(c: *Catalog, name: []const u8, server: []const u8) bool {
+        const owner = c.names.liveOwner(name) orelse return false;
+        return std.mem.eql(u8, owner, server);
+    }
+
     fn known(c: *Catalog, name: []const u8) bool {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
@@ -890,6 +903,29 @@ pub const Catalog = struct {
         if (l.failure) |old| c.gpa.free(old);
         l.failure = if (failure) |why| c.gpa.dupe(u8, why) catch null else null;
         l.state = state;
+        c.publishLiveLocked();
+    }
+
+    /// Tells the name registry the aliases of the tools on the lists loaded now (`tool_names.Registry.setLive`),
+    /// once per change of the lists, so `aliasOwnedBy` is one lookup that reads no list. Out of memory leaves no
+    /// alias live, so every name reads as no listed tool's, as before fx asked.
+    fn publishLiveLocked(c: *Catalog) void {
+        c.publishLiveOrFailLocked() catch |err| {
+            // An empty set needs no memory, so this cannot fail; it drops the aliases of lists that changed.
+            c.names.setLive(&.{}) catch {};
+            debug_trace.logf("mcp", "no MCP alias counts as listed for hooks: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn publishLiveOrFailLocked(c: *Catalog) Allocator.Error!void {
+        var now: std.ArrayList([]const u8) = .empty;
+        defer now.deinit(c.gpa);
+        for (c.lists) |l| {
+            if (l.state != .loaded) continue;
+            try now.ensureUnusedCapacity(c.gpa, l.tools.len);
+            for (l.tools) |tool| now.appendAssumeCapacity(tool.prefixed_name);
+        }
+        try c.names.setLive(now.items);
     }
 
     /// The tools of one listed server as fx names them, in `a`.
@@ -1251,6 +1287,13 @@ fn Operations(comptime Source: type) type {
             const c = source.acquireCatalog() orelse return false;
             defer source.releaseCatalog(c);
             return c.hasTool(name, access, cancel);
+        }
+
+        fn aliasOwnedBy(raw: *anyopaque, name: []const u8, server: []const u8) bool {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return false;
+            defer source.releaseCatalog(c);
+            return c.aliasOwnedBy(name, server);
         }
 
         fn toolName(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
@@ -2204,6 +2247,33 @@ test "a tool the rules or view of a caller with a limited view hide says nothing
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", in_view)) != null);
         try testing.expect((try c.whyUnavailableLocked(a, "mcp_keyed_list", outside)) == null);
     }
+}
+
+test "an alias counts as listed for hooks only while its list is loaded" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fixture", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try testing.expect(!c.aliasOwnedBy("mcp_fixture_echo", "fixture"));
+    try c.ensure("mcp_fixture_echo", null);
+    try testing.expect(c.aliasOwnedBy("mcp_fixture_echo", "fixture"));
+    // A list that failed or needs a login holds no live alias, so its tool's name reads as no listed tool's.
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    inline for (.{ .failed, .needs_login }) |state| {
+        c.setStateLocked(&c.lists[0], state, null);
+        try testing.expect(!c.aliasOwnedBy("mcp_fixture_echo", "fixture"));
+    }
+    c.setStateLocked(&c.lists[0], .loaded, null);
+    try testing.expect(c.aliasOwnedBy("mcp_fixture_echo", "fixture"));
+    // Owned by `fixture`, so for any other server the name counts as no tool of its own.
+    try testing.expect(!c.aliasOwnedBy("mcp_fixture_echo", "fixturex"));
 }
 
 test "a tool name is blamed on the server it is bound to, or the one server that could own it, and on none when two could" {

@@ -542,7 +542,7 @@ fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []c
     var shown: usize = 0;
     var pos: usize = 0;
     while (pos < cut) {
-        const end = display_width.nextWordPieceEnd(text, pos, false);
+        const end = display_width.nextWordPieceEnd(text, pos);
         if (end <= pos or end > cut) break;
         pos = end;
         const blank_after = text[end - 1] == ' ' or text[end - 1] == '\t';

@@ -15,6 +15,11 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
 
+/// fx's OAuth Client ID Metadata Document, which fx.sh serves. Its URL is the
+/// client ID fx signs in with at an authorization server that supports such
+/// documents, when the config names no client ID and no document of its own.
+const fx_client_metadata_url = "https://fx.sh/oauth/client-metadata.json";
+
 /// Why a configured server is not given to the engine.
 pub const Held = enum {
     /// `"enabled": false`.
@@ -207,6 +212,7 @@ pub fn resolve(
                 auth.resource = try fmt_rt.allocPrint(arena, "{s}/", .{origin(url)});
             };
         }
+        if (s.url != null and auth.client_metadata_url == null) auth.client_metadata_url = fx_client_metadata_url;
         // Where fx keeps logins, it decides each refresh.
         if (s.url != null) auth.refresh_via_host = true;
         // The server's own limits: how long its start may take, and how long a
@@ -461,6 +467,27 @@ test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unles
     // A port the config names wins.
     try testing.expect(r.servers[4].slack_app);
     try testing.expectEqual(@as(?u16, 4242), r.servers[4].callback_port);
+}
+
+test "an HTTP server signs in with fx's client ID metadata document unless its config names one; a stdio server gets none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var inherited: std.process.Environ.Map = .init(testing.allocator);
+    defer inherited.deinit();
+    const configs = [_]McpServerConfig{
+        .{ .name = "plain", .transport = .http, .url = "https://mcp.example.com/mcp" },
+        .{ .name = "scoped", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .scopes = &.{} } },
+        .{ .name = "own", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .client_metadata_url = @constCast("https://client.example/fx.json") } },
+        .{ .name = "registered", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .client_id = @constCast("c1") } },
+        .{ .name = "local", .command = "node" },
+    };
+    const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
+    try testing.expectEqualStrings("https://fx.sh/oauth/client-metadata.json", r.engine[0].auth.client_metadata_url.?);
+    try testing.expectEqualStrings("https://fx.sh/oauth/client-metadata.json", r.engine[1].auth.client_metadata_url.?);
+    try testing.expectEqualStrings("https://client.example/fx.json", r.engine[2].auth.client_metadata_url.?);
+    // The engine signs in as a client ID the config names before any metadata document.
+    try testing.expectEqualStrings("c1", r.engine[3].auth.client_id.?);
+    try testing.expect(r.engine[4].auth.client_metadata_url == null);
 }
 
 test "a stdio server gets only the MCP SDKs' few variables of fx's, then its own env" {

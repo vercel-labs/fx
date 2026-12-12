@@ -92,6 +92,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/render_engine/transcript_blocks.zig", "(?:expectToolStatusRowCells|expectRowsDrawAsMeasured|expectOnlyTableEscapes|noticeLastCells|expectPlainContinuationIndent)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "fuzzSgrEndsStyles", /debug_print/, "tests", "test diagnostics: names the fuzzed bytes and the SGR built from them, called only from a fuzz test"),
   rule("src/ui/render_engine/assistant_wrap.zig", "expectPrefixOfFullWrap", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/transcript/runtime.zig", "expectResetGetsNoAppendBase", /debug_print/, "tests", "test diagnostics: names the reset case that failed, called only from test blocks"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/workspace/capture_store.zig", "(?:gitEnv|expectRestores|printOutcome|expectExcluded)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/session/session_adapter.zig", "expectLines", /debug_print/, "tests", "test diagnostics"),
@@ -123,6 +124,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameCells|expectSameCellsOnRows|expectRestoreDrawsRetint|expectRevealsInTerms)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text, the restore bytes, the first cell that differs, or the reveal that breaks the pacing terms, called only from test blocks"),
   rule("src/core/agent/presentation/block_render.zig", "expectSameCellsOnRows", /debug_print/, "tests", "test diagnostics: names the first cell that differs, called only from test blocks"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectNoticeLinksAtoF", /debug_print/, "tests", "test diagnostics: names the rendered notice rows, called only from test blocks"),
+  rule("src/core/execution/command_runner.zig", "expectDrainStopReasonForTest", /debug_print/, "tests", "test diagnostics: shows the trace that holds no drain stop of the expected reason, called only from test blocks"),
   rule("src/core/tooling/command_output_content.zig", "expectPresentationSafe", /debug_print/, "tests", "test diagnostics: names the record that holds a control byte, called only from test blocks"),
 ];
 

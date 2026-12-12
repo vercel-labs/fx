@@ -32,6 +32,16 @@
 # switch, and one is fx before the clear-first fix, which also clears it only
 # after the return of a prompt that waits for a hook check.
 #
+# SubmitRecord models the session log's record of each prompt the person
+# sends, through the gate, the worker, and a crash (FXC-4084).
+# record-design.cfg must pass. record-current.cfg is fx before the change: the
+# gate's prompts have no record while they wait, so a crash loses them. Each
+# record-mutant-*.cfg plants one bug: the worker records a handed-over prompt
+# again, a Ctrl+C or a drop leaves its record open so a resume gives back a
+# prompt that left, a Ctrl+C withdraws the promoted prompt's record, and a
+# resume sends the prompts it gave back on its own. Every run ends once its
+# prompts and crashes are used up, so these configs pass -deadlock.
+#
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
 # the prompt was not sent", "a prompt sent while another waits for a skill
@@ -79,4 +89,11 @@ SubmitGate mutant-no-clear NoForeignCredential
 SubmitGate mutant-clear-after-hook-return NoForeignCredential
 SubmitGate mutant-clear-only-on-tick NoForeignCredential
 SubmitGate mutant-configured-holds-on-screen NoForeignCredential
+SubmitRecord record-design - -deadlock
+SubmitRecord record-current KeptAcrossCrash -deadlock
+SubmitRecord record-mutant-record-twice OneRecord -deadlock
+SubmitRecord record-mutant-keep-on-cancel LeftNeverRestored -deadlock
+SubmitRecord record-mutant-keep-on-drop LeftNeverRestored -deadlock
+SubmitRecord record-mutant-withdraw-promoted KeptAcrossCrash -deadlock
+SubmitRecord record-mutant-auto-send-restored NoAutoSend -deadlock
 CHECKS

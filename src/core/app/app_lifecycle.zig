@@ -75,8 +75,11 @@ var cut_restore: []const u8 = abnormal_exit_restore;
 var terminal_given_back: std.atomic.Value(bool) = .init(false);
 
 /// The exit's last words, kept as the exit learns them so a cut can write
-/// them from the closer thread or a signal handler: the line that counts the
-/// prompts the exit dropped before they started, then the resume line.
+/// them from the closer thread or a signal handler: the notices no frame
+/// showed (`OwedNotices`), the line that counts the prompts the exit dropped
+/// before they started, then the resume line.
+var cut_owed_notices: [owed_notices_max_bytes]u8 = undefined;
+var cut_owed_notices_len: std.atomic.Value(usize) = .init(0);
 var cut_unsent_line: [96]u8 = undefined;
 var cut_unsent_line_len: std.atomic.Value(usize) = .init(0);
 var cut_resume_line: [512]u8 = undefined;
@@ -268,6 +271,8 @@ fn installAbnormalExitHandlersWithProgress(
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
 pub const ExitLastWords = struct {
+    /// The notices no frame showed yet, one a line (`OwedNotices.take`).
+    owed_notices: []const u8 = "",
     /// How many prompts the exit dropped before they started (R3.8).
     unsent_prompts: usize,
     /// The resume line the exit's close prints, in fx's own theme, or null
@@ -282,6 +287,7 @@ pub const ExitLastWords = struct {
 /// closer can see the exit: a cut at once after it still writes them
 /// (`tests/tla/tui_close/TuiClose.tla` LastWords).
 pub fn beginExit(words: ExitLastWords) void {
+    keepExitOwedNotices(words.owed_notices);
     noteExitUnsentPrompts(words.unsent_prompts);
     if (words.resume_line) |line| keepExitResumeLine(line);
     keepStoppingLines();
@@ -289,6 +295,117 @@ pub fn beginExit(words: ExitLastWords) void {
     // A slow exit says that fx is stopping, not stuck, once it has run as
     // long as the activity row lets any wait run unnamed.
     closer.beginExit(exitCutFinish, .{ .after_ms = @intCast(wait.wait_grace_ms), .show = showStoppingLine });
+}
+
+/// Room for the notices an exit can still owe, with the line that counts the ones left out.
+pub const owed_notices_max_bytes = 2048;
+const owed_left_out_room = 64;
+
+/// The notices written to an agent's transcript that no frame has shown on that transcript, which the person has
+/// not seen, in the order written. Each keeps the screen of the agent whose transcript it went to, and a frame
+/// that paints an agent's transcript clears only that agent's (`painted`): a switch to another agent before a frame
+/// leaves them owed. The exit writes the ones left first among its last words, so an input pass that writes a
+/// notice and then ends fx, such as a second `/close` right after the first, does not lose it (R3.8).
+pub const OwedNotices = struct {
+    const max_entries = 64;
+    /// The closing reset for a body with a style of its own, so none reaches the lines after it.
+    const style_reset = "\x1b[0m";
+
+    /// A notice's bytes in `bytes`, with its newline; `len` 0 for one that did not fit, which the exit counts.
+    const Entry = struct { screen: u64, start: u16, len: u16 };
+
+    bytes: [owed_notices_max_bytes]u8 = undefined,
+    used: usize = 0,
+    entries: [max_entries]Entry = undefined,
+    count: usize = 0,
+    /// Notices past `max_entries`, whose own entries are not kept.
+    untracked: usize = 0,
+    /// The screen every untracked notice went to, or null once they went to more than one: then no paint
+    /// can tell which it showed, so the count stays, and may count one a paint showed, but never drops one.
+    untracked_screen: ?u64 = null,
+
+    /// A notice `body` went to the transcript of the agent on screen `screen`.
+    pub fn note(self: *OwedNotices, screen: u64, body: []const u8) void {
+        if (body.len == 0) return;
+        if (self.count == max_entries) {
+            if (self.untracked == 0) {
+                self.untracked_screen = screen;
+            } else if (self.untracked_screen != screen) {
+                self.untracked_screen = null;
+            }
+            self.untracked += 1;
+            return;
+        }
+        const reset: []const u8 = if (std.mem.findScalar(u8, body, 0x1b) != null) style_reset else "";
+        const size = body.len + reset.len + 1;
+        // Once one did not fit, none after it is written either, so none comes ahead of one left out.
+        const fits = !self.leftOut() and size <= owed_notices_max_bytes - owed_left_out_room - self.used;
+        self.entries[self.count] = .{ .screen = screen, .start = @intCast(self.used), .len = if (fits) @intCast(size) else 0 };
+        self.count += 1;
+        if (!fits) return;
+        const line = self.bytes[self.used..][0..size];
+        @memcpy(line[0..body.len], body);
+        @memcpy(line[body.len..][0..reset.len], reset);
+        line[size - 1] = '\n';
+        self.used += size;
+    }
+
+    /// A frame painted the transcript of the agent on screen `screen`, and that agent's notices with it.
+    pub fn painted(self: *OwedNotices, screen: u64) void {
+        var kept: usize = 0;
+        var used: usize = 0;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.screen == screen) continue;
+            @memmove(self.bytes[used..][0..entry.len], self.bytes[entry.start..][0..entry.len]);
+            self.entries[kept] = .{ .screen = entry.screen, .start = @intCast(used), .len = entry.len };
+            used += entry.len;
+            kept += 1;
+        }
+        self.count = kept;
+        self.used = used;
+        if (self.untracked_screen == screen) {
+            self.untracked = 0;
+            self.untracked_screen = null;
+        }
+    }
+
+    fn leftOut(self: *const OwedNotices) bool {
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.len == 0) return true;
+        }
+        return false;
+    }
+
+    /// The owed notices, one a line in the order written, and a line that counts the ones that did not fit.
+    pub fn take(self: *OwedNotices) []const u8 {
+        var left_out = self.untracked;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.len == 0) left_out += 1;
+        }
+        var end = self.used;
+        if (left_out > 0) {
+            // `note` keeps `owed_left_out_room` free for this line, which every count fits.
+            var count_buf: [owed_left_out_room]u8 = undefined;
+            const line = if (left_out == 1)
+                "1 more notice was not shown.\n"
+            else
+                std.mem.print(&count_buf, "{d} more notices were not shown.\n", .{left_out}) catch "More notices were not shown.\n";
+            @memcpy(self.bytes[end..][0..line.len], line);
+            end += line.len;
+        }
+        return self.bytes[0..end];
+    }
+};
+
+fn keepExitOwedNotices(text: []const u8) void {
+    const len = @min(text.len, cut_owed_notices.len);
+    @memcpy(cut_owed_notices[0..len], text[0..len]);
+    cut_owed_notices_len.store(len, .release);
+}
+
+/// The notices the exit kept (`OwedNotices`), for its own end to write first.
+pub fn keptOwedNotices() []const u8 {
+    return cut_owed_notices[0..cut_owed_notices_len.load(.acquire)];
 }
 
 /// Keeps each form of the stopping line in fx's own theme, while the theme
@@ -414,6 +531,7 @@ fn resetExitLinesForTest() void {
     exit_lines_taken = false;
     stopping_line_shown = false;
     stopping_line_lens = @splat(0);
+    cut_owed_notices_len.store(0, .seq_cst);
     cut_unsent_line_len.store(0, .seq_cst);
     cut_resume_line_len.store(0, .seq_cst);
 }
@@ -425,6 +543,8 @@ fn writeExitLines() void {
     defer hold.release();
     if (!takeExitLinesLocked()) return;
     // Nothing is left to tell when these writes fail.
+    const owed = keptOwedNotices();
+    if (owed.len > 0) _ = writeExitScreen(owed);
     const unsent_len = cut_unsent_line_len.load(.acquire);
     if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
     const resume_len = cut_resume_line_len.load(.acquire);
@@ -2914,7 +3034,7 @@ const CutFinishForTest = struct {
     }
 };
 
-test "a close signal at once after the exit began still writes both of the exit's last words" {
+test "a close signal at once after the exit began still writes the exit's last words, the notices no frame showed first" {
     resetExitLinesForTest();
     closer.resetForTest();
     CutFinishForTest.signal.store(0, .seq_cst);
@@ -2939,7 +3059,11 @@ test "a close signal at once after the exit began still writes both of the exit'
     defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
 
     try std.testing.expect(closer.start(CutFinishForTest.finish));
-    beginExit(.{ .unsent_prompts = 2, .resume_line = "Resume this session with:\nfx --resume session-123\n" });
+    beginExit(.{
+        .owed_notices = "1 queued prompt was not sent.\n",
+        .unsent_prompts = 2,
+        .resume_line = "Resume this session with:\nfx --resume session-123\n",
+    });
     // A third Ctrl+C, before the exit took any other step.
     closer.handler(.INT);
     while (CutFinishForTest.signal.load(.seq_cst) == 0) {
@@ -2956,9 +3080,74 @@ test "a close signal at once after the exit began still writes both of the exit'
         len += @intCast(read);
     }
     try std.testing.expectEqualStrings(
-        "2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
+        "1 queued prompt was not sent.\n2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
         buffer[0..len],
     );
+}
+
+test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "first");
+    owed.painted(0);
+    owed.note(0, "second");
+    owed.note(0, "");
+    owed.note(0, "third");
+    try std.testing.expectEqualStrings("second\nthird\n", owed.take());
+
+    owed.painted(0);
+    try std.testing.expectEqualStrings("", owed.take());
+
+    // A notice too long for the room left is counted, and so is every one after it, so no later notice is
+    // written ahead of one left out.
+    owed.note(0, "kept");
+    const too_long: [owed_notices_max_bytes]u8 = @splat('x');
+    owed.note(0, &too_long);
+    owed.note(0, "after");
+    try std.testing.expectEqualStrings("kept\n2 more notices were not shown.\n", owed.take());
+}
+
+test "a frame of another agent's transcript leaves a notice owed, and the exit writes every owed one in order" {
+    var owed: OwedNotices = .{};
+    // `/close` writes its notice to main's transcript (screen 0), and `/launch` shows a new agent (screen 3)
+    // before a frame: that agent's frame paints only its own transcript.
+    owed.note(0, "1 queued prompt was not sent.");
+    owed.note(3, "launched");
+    owed.note(0, "second on main");
+    owed.painted(3);
+    try std.testing.expectEqualStrings("1 queued prompt was not sent.\nsecond on main\n", owed.take());
+
+    owed.note(3, "on the new agent");
+    owed.painted(0);
+    try std.testing.expectEqualStrings("on the new agent\n", owed.take());
+}
+
+test "past the entry limit, a paint clears the count only of notices that all went to its own screen" {
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+
+    // Every untracked notice went to main's transcript: another agent's paint keeps them, main's clears them.
+    owed.note(0, "past the limit on main");
+    owed.painted(5);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+    owed.painted(0);
+    try std.testing.expectEqualStrings("", owed.take());
+
+    // Untracked notices on two screens: no paint can tell which it showed, so the count stays and may count
+    // one that a paint showed, but never drops one.
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "past the limit on main");
+    owed.note(3, "past the limit on another agent");
+    owed.painted(5);
+    owed.painted(0);
+    owed.painted(3);
+    try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "an owed notice with a style of its own ends with a reset, so the exit's next line has none" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "plain");
+    owed.note(0, "\x1b[1mbold");
+    try std.testing.expectEqualStrings("plain\n\x1b[1mbold\x1b[0m\n", owed.take());
 }
 
 /// Test-only: points stdout at `fd` until `restoreStdoutForTest` with the
