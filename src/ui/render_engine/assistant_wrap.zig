@@ -534,8 +534,13 @@ fn wrapAssistantTextWithBaseGutter(
         }
         i += unit.byte_len;
         // The `?` takes the character's place, and its marks go with it, as
-        // `transcript_blocks.unitOnRow` draws it.
-        if (replace_wide_unit) i = display_width.marksRunEnd(text, i);
+        // `transcript_blocks.unitOnRow` draws it. The bytes it drops count
+        // as work, so a long run of them still polls for input (R2.1).
+        if (replace_wide_unit) {
+            const marks_end = display_width.marksRunEnd(text, i);
+            try build_checkpoint.consume(checkpoint, marks_end - i);
+            i = marks_end;
+        }
     }
 
     if (open_words.heldFrom()) |held| {
@@ -2780,4 +2785,45 @@ test "the retention map starts a row after the zero-width characters that a brea
     const rows = try retentionSourceRows(alloc, "abc \u{200b} def", 5);
     defer alloc.free(rows);
     try std.testing.expectEqualSlices(usize, &.{ 0, 4 + "\u{200b} ".len }, rows);
+}
+
+// From #5540's gate (FXC-3886): the wraps dropped the marks after a `?` in
+// one step with no work counted for them, so a key pressed while they
+// dropped a long run stopped nothing (R2.1), as the Ctrl+O rows count them
+// (FXC-3805).
+test "a pending key stops the reply and tool wraps while they drop the marks after a ?" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More marks than the checkpoint's work between two polls.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "\u{65e5}");
+    for (0..2 * 4096) |_| try text.appendSlice(alloc, "\t\u{301}");
+    try text.append(alloc, 'x');
+    const Wrap = enum { reply, open_reply, tool };
+    for (std.enums.values(Wrap)) |wrap| {
+        errdefer std.debug.print("wrap {t}\n", .{wrap});
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        // Each wrap has one column for text here, so it draws the
+        // character as `?`.
+        const result = switch (wrap) {
+            .reply => wrapTranscriptAssistantTextInterruptible(alloc, text.items, 3, &checkpoint),
+            .open_reply => if (wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text.items, 3, &checkpoint, .open)) |open| open.bytes else |err| err,
+            .tool => wrapLiteralToolOutputInterruptible(alloc, text.items, 1, &checkpoint),
+        };
+        if (result) |out| {
+            alloc.free(out);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
 }
