@@ -2811,7 +2811,7 @@ fn collectWordPieces(alloc: Allocator, text: []const u8) !std.ArrayList([]const 
     errdefer pieces.deinit(alloc);
     var pos: usize = 0;
     while (pos < text.len) {
-        const end = display_width.nextWordPieceEnd(text, pos, false);
+        const end = display_width.nextWordPieceEnd(text, pos);
         try std.testing.expect(end > pos);
         try pieces.append(alloc, text[pos..end]);
         pos = end;
