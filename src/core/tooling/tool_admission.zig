@@ -203,8 +203,7 @@ pub fn callUsesCommandAuthority(
     if (!std.mem.eql(u8, action, expected_action)) return false;
     if (std.mem.eql(u8, call.name, "monitor")) {
         // Reminder starts (`every` + `prompt`) run no shell command.
-        const cmd = tool_args.optionalStringArg(args, "command") orelse return false;
-        return std.mem.trim(u8, cmd, " \t\r\n").len > 0;
+        return tool_args.monitorStartCommand(args) != null;
     }
     return true;
 }
@@ -228,8 +227,7 @@ fn isMonitorReminderStart(arena: Allocator, call: ToolCall) !bool {
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, "start")) return false;
-    const cmd = tool_args.optionalStringArg(args, "command") orelse return true;
-    return std.mem.trim(u8, cmd, " \t\r\n").len == 0;
+    return tool_args.monitorStartCommand(args) == null;
 }
 
 fn permissionNameForCallWithRegistry(
@@ -13984,6 +13982,55 @@ test "monitor reminder start uses monitor permission with no command target, whi
     const admission_key = try permissionStateKeyForCall(input, arena, reminder);
     const helper_key = try monitorReminderStateKey(arena, "/tmp/ws", reminder.arguments_json);
     try std.testing.expect(session_permission_state.RuleKey.eql(admission_key, helper_key));
+}
+
+test "a monitor start whose command is a null placeholder is a reminder, asked and granted by its own prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    // The monitor tool runs each of these as a reminder (`tool_args.isNullPlaceholderText`).
+    const approved: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Check the CI run\"}" };
+    const placeholders = [_][]const u8{
+        "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+        "{\"action\":\"start\",\"command\":\"NULL\",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+        "{\"action\":\"start\",\"command\":\" null \",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+    };
+    const approved_target = try permissionTargetForCall(input, arena, approved);
+    const grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, approved, approved_target, 0);
+    for (placeholders) |arguments_json| {
+        const call: ToolCall = .{ .id = "r2", .name = "monitor", .arguments_json = arguments_json };
+        try std.testing.expect(try isMonitorReminderStart(arena, call));
+        try std.testing.expect(!try callUsesCommandAuthority(registry, arena, call));
+        // So a configured `monitor` rule decides it, not a `bash` rule.
+        try std.testing.expectEqualStrings("monitor", try permissionNameForCallWithRegistry(registry, arena, call));
+        const request = try interactivePermissionRequest(input, arena, call, null);
+        try std.testing.expect(std.mem.startsWith(u8, request.label, "monitor.reminder 1h Push the branch"));
+        // The approval of another prompt covers none of them.
+        const tool_name = try sessionGrantToolNameForCall(registry, arena, call);
+        const target = try permissionTargetForCall(input, arena, call);
+        try std.testing.expect(permissions.sessionGrantMatch(grants, tool_name, target) == null);
+    }
+
+    // A scheduled command at the same cadence and a reminder never share an approval.
+    const scheduled: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"echo hi\",\"every\":\"1h\"}" };
+    const scheduled_target = try permissionTargetForCall(input, arena, scheduled);
+    const scheduled_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, scheduled, scheduled_target, 0);
+    const approved_tool = try sessionGrantToolNameForCall(registry, arena, approved);
+    try std.testing.expect(permissions.sessionGrantMatch(scheduled_grants, approved_tool, approved_target) == null);
+    const scheduled_tool = try sessionGrantToolNameForCall(registry, arena, scheduled);
+    try std.testing.expect(permissions.sessionGrantMatch(grants, scheduled_tool, scheduled_target) == null);
 }
 
 test "an always approval for a reminder covers that reminder's prompt and cadence and nothing else" {
