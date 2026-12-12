@@ -1879,7 +1879,8 @@ fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, no
 /// `const on_wasm = @field(host_target, "is_wasm");`, or
 /// `const logs = !on_wasm;`, until no new name comes. A declaration whose
 /// value only depends on the pick, such as an import that `if` chooses, is
-/// no alias.
+/// no alias, nor is one bound to a builtin call other than `@field`, such
+/// as `@as(type, if (on_wasm) A else B)` or `@TypeOf(on_wasm)`.
 fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, names: *const DecodedNames, picks: *std.ArrayList([]const u8)) !void {
     var added = true;
     while (added) {
@@ -1890,7 +1891,12 @@ fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]
             if (inTest(tree, tests, node)) continue;
             const value = decl.ast.init_node.unwrap() orelse continue;
             switch (tree.nodeTag(value)) {
-                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma, .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
+                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma => {},
+                // `@field(host_target, "is_wasm")` is the pick itself; another
+                // builtin, such as `@as` or `@TypeOf`, only takes it in.
+                .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "@field")) continue;
+                },
                 else => continue,
             }
             const name = tokenName(tree, names, decl.ast.mut_token + 1) orelse continue;
@@ -2029,6 +2035,29 @@ test "a quoted name and a store call named by @field count as Zig reads them" {
         \\}
     , null, &found);
     try std.testing.expectEqualSlices(usize, &.{ 1, 4, 8 }, found.items);
+}
+
+test "a builtin call is a build target alias only when it is an @field call" {
+    const alloc = std.testing.allocator;
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(alloc);
+    try targetPicksBesideStore(alloc,
+        \\const Chosen = @as(type, if (host_target.is_wasm) struct {} else struct {});
+        \\fn useChosen(sink: anytype) !void {
+        \\    _ = Chosen;
+        \\    try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+        \\const PickType = @TypeOf(host_target.is_wasm);
+        \\fn useType(sink: anytype) !void {
+        \\    _ = PickType;
+        \\    try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+        \\const by_field = @field(host_target, "is_wasm");
+        \\fn useField(sink: anytype) !void {
+        \\    if (comptime by_field) try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+    , null, &found);
+    try std.testing.expectEqualSlices(usize, &.{12}, found.items);
 }
 
 const TargetPickCheck = struct {
