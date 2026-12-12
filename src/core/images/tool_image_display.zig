@@ -365,6 +365,8 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
 /// Whether the open folder belongs to this user and only this user can use
 /// it, as `tool_bridge/sweep.zig` asks of its socket folders.
 fn ownPrivateFolder(dir: std.Io.Dir) bool {
+    // A WebAssembly host makes no store, and has no user to ask about.
+    if (comptime builtin.target.os.tag == .wasi) return false;
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
         var buf = std.mem.zeroes(linux.Statx);
