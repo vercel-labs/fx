@@ -2313,6 +2313,8 @@ describe("ACP speed options", () => {
         // FX_ULTRAFAST's effect is not the person's choice: the saved fast stays.
         { name: "saved fast, FX_ULTRAFAST=1, ultrafast off", settings: { fast_mode: true }, create: "ask", loadEnv: { FX_ULTRAFAST: "1" }, change: { configId: "ultrafast", value: "false" }, saved: { fast: true, ultrafast: false }, reloaded: { fast: "true", ultrafast: "false" }, sent: "fast" },
       ];
+      // With no FX_PROVIDER, the session's own provider runs, so a model the
+      // client picks is saved too.
       const results: Record<string, unknown> = {};
       const expected: Record<string, unknown> = {};
       for (const testCase of cases) {
@@ -2326,13 +2328,13 @@ describe("ACP speed options", () => {
           if (testCase.create === "ask") {
             const made = await runFx(["ask", "--auto", "--json", "Make the session."], {
               cwd: root.workspace,
-              env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }),
+              env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_PROVIDER: undefined }),
               timeoutMs: TIMEOUT,
             });
             expect(made.code, made.stderr).toBe(0);
             sessionId = JSON.parse(made.stdout).session_id as string;
           } else {
-            const maker = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }), ["--fast"]);
+            const maker = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_PROVIDER: undefined }), ["--fast"]);
             try {
               await maker.request("initialize", { protocolVersion: 1 }, 1);
               const created = await maker.request("session/new", { mcpServers: [] }, 2);
@@ -2343,7 +2345,7 @@ describe("ACP speed options", () => {
               await maker.close();
             }
           }
-          const loader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.loadEnv }));
+          const loader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_PROVIDER: undefined, ...testCase.loadEnv }));
           let loaded: any;
           try {
             await loader.request("initialize", { protocolVersion: 1 }, 1);
@@ -2355,7 +2357,7 @@ describe("ACP speed options", () => {
             await loader.close();
           }
           const saved = savedPair(root.home, sessionId);
-          const reloader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }));
+          const reloader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_PROVIDER: undefined }));
           try {
             await reloader.request("initialize", { protocolVersion: 1 }, 1);
             const reloaded = await reloader.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2);
