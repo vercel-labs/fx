@@ -57,9 +57,10 @@
 //! string, in source order: the line it starts on, whether it is `pub` (1 or
 //! 0), its name as `decls` holds it, and its text, with escapes and a
 //! multiline string decoded, read through the constants it names as `eql`
-//! reads them. Its type, and any comment between its tokens, do not change
-//! what it holds. A value Zig builds, such as with `++` or a branch, is not
-//! held.
+//! reads them, each constant of a chain once for the whole file. Its type,
+//! and any comment between its tokens, do not change what it holds. A value
+//! Zig builds, such as with `++` or a branch, is not held, nor is a
+//! `comptime` value, which Zig rejects at container level.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -658,15 +659,13 @@ fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIn
 /// Zig reads as a string, as the file's comment says.
 fn writeConstStrings(out: *Writer, source: *const Source) !void {
     const tree = &source.tree;
+    var known: std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const u8) = .empty;
     var written: usize = 0;
     for (tree.rootDecls()) |decl| {
         const var_decl = tree.fullVarDecl(decl) orelse continue;
         if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
         const value = var_decl.ast.init_node.unwrap() orelse continue;
-        const text = switch (try source.resolve(value)) {
-            .str => |text| text,
-            .import, .other => continue,
-        };
+        const text = (try constText(source, &known, value)) orelse continue;
         if (written > 0) try out.writeByte(',');
         written += 1;
         try out.print("[{d},{d},", .{ source.line(tree.firstToken(decl)), @intFromBool(var_decl.visib_token != null) });
@@ -675,6 +674,41 @@ fn writeConstStrings(out: *Writer, source: *const Source) !void {
         try writeHex(out, text);
         try out.writeByte(']');
     }
+}
+
+/// The text a top-level const's value gives as a string, or null: a string
+/// or multiline string, read through the constants it names. `known` holds
+/// each value node read so far in the file and its text, so the constants
+/// of a chain are each read once for the whole file, not once for every
+/// constant that names the chain. A chain that names itself reads as null,
+/// as does a `comptime` value, which Zig rejects at container level, and
+/// any other value, such as a field or an import, which is never a string.
+fn constText(source: *const Source, known: *std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const u8), value: Ast.Node.Index) Allocator.Error!?[]const u8 {
+    const tree = &source.tree;
+    var walked: std.ArrayList(Ast.Node.Index) = .empty;
+    var next = value;
+    const text: ?[]const u8 = while (true) {
+        const node = ungrouped(tree, next);
+        const entry = try known.getOrPut(source.gpa, node);
+        // A node read in an earlier chain, or one this chain already holds.
+        if (entry.found_existing) break entry.value_ptr.*;
+        entry.value_ptr.* = null;
+        try walked.append(source.gpa, node);
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const token = tree.nodeMainToken(node);
+                const decl = source.lookup(try source.name(token), token) orelse break null;
+                next = decl.value.unwrap() orelse break null;
+            },
+            .string_literal, .multiline_string_literal => break switch (try source.resolve(node)) {
+                .str => |found| found,
+                .import, .other => null,
+            },
+            else => break null,
+        }
+    };
+    for (walked.items) |node| try known.put(source.gpa, node, text);
+    return text;
 }
 
 fn isExport(tree: *const Ast, token: ?Ast.TokenIndex) bool {
