@@ -21,6 +21,7 @@ const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 
 pub const PasteCaptureTarget = struct {
     owner: paste_framing.Owner,
@@ -109,6 +110,12 @@ test "pasted image slash removes only a prefix before a captured path" {
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
 /// share it.
 pub const no_text_notice = "this prompt doesn't take pasted text";
+
+/// The notices for clipboard text or an image that ends after a masked key
+/// field opened: it is dropped, never held, so it can neither mix with the
+/// key nor land in the draft after it, and the person pastes again.
+pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
+pub const key_field_image_notice = "image not attached while the key field is open; paste again";
 
 /// The notice for a sign-in paste longer than its entry takes.
 pub fn secretTooLongNotice(owner: paste_framing.Owner) []const u8 {
@@ -206,6 +213,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // The open agent list covers the prompts of the agent it shows
             // (`composer_menu.Surface.agents`), so they take no paste.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            // A turn that does not wait for the sign-in hides its picker, and
+            // the composer takes the paste (`composer_menu.SignInPicker.place`).
+            const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
             const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
             else if (prompt_shows and agent.approval_prompt.isAmending())
@@ -214,12 +224,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .decision_prompt
             else if (forkMenuAsking(agent) or folderQuestionShows(agent))
                 .decision_prompt
-            else if (authCodeEntryActive(app))
+            else if (sign_in_shows and authCodeEntryActive(app))
                 .auth_code
                 // After the code entry: a subagent's card can be lent while it is open.
             else if (prompt_shows and waitCardActive(agent))
                 .decision_prompt
-            else if (authPickerEntryActive(app))
+            else if (sign_in_shows and authPickerEntryActive(app))
                 .auth_picker
             else
                 .composer;
@@ -399,6 +409,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
+            // A composer paste that began before a key field opened would end
+            // in the field's line, which nothing else writes while the field
+            // takes keys (`provider_picker_runtime.keyFieldTakesKeys`).
+            if (app.input_runtime.paste.owner == .composer and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
+                return dropComposerPasteOverKeyField(app);
+            }
             // A sign-in paste with nowhere to go is dropped with one notice,
             // whatever it holds: too long, unsupported, or control bytes.
             if (app.input_runtime.paste.owner == .auth_picker and !captureTakesText(app, .auth_picker)) {
@@ -595,6 +611,21 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .topic = "auth",
                 .tone = .@"error",
                 .body = secretTooLongNotice(owner),
+            }, true);
+        }
+
+        /// Drops a composer paste that ends while a key field takes keys, and
+        /// says so. The paste's bytes are zeroed, as they may hold the key.
+        fn dropComposerPasteOverKeyField(app: *App) !void {
+            const paste = &app.input_runtime.paste;
+            debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
+            paste.beginHandling();
+            paste.finishSecretHandled();
+            app.shell.render_requests.request(.footer);
+            try app.writeDomainNotice(.{
+                .topic = "input",
+                .tone = .neutral,
+                .body = key_field_paste_notice,
             }, true);
         }
 

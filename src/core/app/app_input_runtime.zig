@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
@@ -340,7 +341,11 @@ pub fn Runtime(comptime App: type) type {
         fn readClipboardText(app: *App) !?[]u8 {
             // Test apps supply a fake reader so tests never read the real clipboard.
             if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
-            if (comptime @hasDecl(App, "clipboard")) return app.clipboard().readText(app.alloc);
+            if (comptime @hasDecl(App, "clipboard")) {
+                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn});
+                defer known.end();
+                return app.clipboard().readText(app.alloc);
+            }
             return null;
         }
 
@@ -765,6 +770,13 @@ pub fn Runtime(comptime App: type) type {
                 .skill_tokens = app.input_runtime.entities.skill_tokens.items,
             }, position.row_index, position.content_column) orelse return false;
 
+            // A prompt takes no press, so the press closes no sign-in picker
+            // or `/fork` list under it and moves no cursor behind it, as a
+            // key the prompt drops does.
+            if (modalPromptShows(app, agent) or folderQuestionShows(agent)) {
+                debug_trace.logf("input", "composer press ignored reason=prompt_shows", .{});
+                return false;
+            }
             dismissActiveMenusThenRedraw(app, agent);
             app.input_runtime.vertical_navigation.reset();
             if (app.input_runtime.edit_state.setCursor(point.raw_offset)) {
@@ -1175,12 +1187,17 @@ pub fn Runtime(comptime App: type) type {
         /// goes through, and for a scrollback handoff: a hidden agent's
         /// transcript must not be swapped onto the screen its rows still
         /// own, as `tickChildren` waits (`ClipboardRead.tla`
-        /// NoSwapDuringHandoff).
+        /// NoSwapDuringHandoff). A read that ends while a masked key field
+        /// takes keys is dropped with a notice, never held: held, Ctrl+V
+        /// would read the clipboard text once the field closes, when it may
+        /// hold the key just pasted there (`ClipboardRead.tla`
+        /// KeyFieldUntouched).
         pub fn collectClipboardImageFacts(app: *App) !void {
             if (comptime !@hasField(App, "clipboard_read")) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return dropClipboardOverKeyField(app);
             if (paste_rt.composerBorrowedAsQuery(app)) return;
             if (app.input_runtime.paste.owner != .none) return;
-            if (app.shell.sessionScrollbackHandoffPending()) return;
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             const images = image_commands.Commands(App);
@@ -1188,6 +1205,17 @@ pub fn Runtime(comptime App: type) type {
             if (!try app_agents_runtime.Runtime(App).withAgentDraft(app, requester, &finished, finishClipboardIn)) {
                 try images.dropClipboard(app, &finished.outcome);
             }
+        }
+
+        fn dropClipboardOverKeyField(app: *App) !void {
+            var finished = app.clipboard_read.take() orelse return;
+            defer finished.outcome.deinit(app.alloc);
+            debug_trace.logf("images", "event=clipboard_read_dropped reason=key_field_takes_keys outcome={s}", .{@tagName(finished.outcome)});
+            try app.writeDomainNotice(.{
+                .topic = "images",
+                .tone = .neutral,
+                .body = if (finished.outcome == .image) input_paste_runtime.key_field_image_notice else input_paste_runtime.key_field_paste_notice,
+            }, true);
         }
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
@@ -1270,10 +1298,12 @@ pub fn Runtime(comptime App: type) type {
         /// runs on the composer: the draft takes the composer's place, as an
         /// agent switch moves it, with its own lists in the picker, so the
         /// edit updates them as it would on screen, and the rest of the
-        /// input state the edit touches is scratch. Every paste into a
-        /// hidden draft goes through here. A failed prompt fills only an
-        /// empty one (`composer_stash.State.fillEmpty`), whose lists the
-        /// edit that emptied it already reset.
+        /// input state the edit touches is scratch. The draft's `$` list
+        /// shows in the scratch skills menu, as it would on screen, so the
+        /// edit moves the highlight the draft keeps as it would there. Every
+        /// paste into a hidden draft goes through here. A failed prompt
+        /// fills only an empty one (`composer_stash.State.fillEmpty`), whose
+        /// lists the edit that emptied it already reset.
         fn editHiddenDraft(
             app: *App,
             hidden: *composer_stash.State,
@@ -1284,7 +1314,9 @@ pub fn Runtime(comptime App: type) type {
             scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());
+            showDraftSkillList(app);
             defer {
+                keepSkillHighlightWithDraft(app);
                 hidden.* = composer_stash.State.capture(app.input_runtime.composerStashView());
                 shown.restore(app.alloc, app.input_runtime.composerStashView());
                 // A `$name` pasted into a hidden draft opens its menu in the
@@ -1355,7 +1387,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (!modalPromptShows(app, agent)) {
+                if (authPickerShows(app, agent)) {
                     if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
                 }
             }
@@ -1431,7 +1463,8 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            // A prompt over the sign-in or key picker hides it, so the picker
+            // A prompt over the sign-in or key picker hides it, and so does a
+            // running turn that does not wait for the sign-in, so the picker
             // sees none of its keys. A paste is never the picker's keys: the
             // paste start below captures it whole.
             if (authPickerTakesAction(app, resolved)) return .done;
@@ -1486,8 +1519,8 @@ pub fn Runtime(comptime App: type) type {
                     @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive"))
                 {
                     // A sign-in that takes a code opens its code entry for
-                    // the paste, unless a prompt hides it.
-                    if (!modalPromptShows(app, screen_agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
+                    // the paste, unless a prompt or a turn hides it.
+                    if (authPickerShows(app, screen_agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
@@ -2226,13 +2259,15 @@ pub fn Runtime(comptime App: type) type {
         /// pending images or quitting; Ctrl+X does too before the agent list
         /// sets the draft aside. This covers a Ctrl+P flow, including
         /// its inline stages, and a card's "Change model", whose card comes
-        /// back once the query is gone (`settleModelChoiceTarget`).
+        /// back once the query is gone (`settleModelChoiceTarget`). A worker's
+        /// Gemini key field that still takes keys stays open, and the key goes
+        /// on to it: false then.
         fn exitModelPickerShortcutIfActive(app: *App, agent: *AppAgent, reason: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (app.input_runtime.modelPickerHoldingDraft() == null) return false;
             // The picker's query, or a Ctrl+P stage's, is traced once, and
             // the draft comes back.
-            _ = app_commands.Handlers(App).closeComposerMenus(app, agent, reason, .{});
+            if (!app_commands.Handlers(App).closeComposerMenus(app, agent, reason, .{})) return false;
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -2728,7 +2763,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn dismissAuthPickerForComposerEdit(app: *App, agent: *AppAgent) bool {
             if (comptime !@hasField(App, "auth")) return false;
-            if (!app.auth.pickerView().active) return false;
+            // A picker a turn hides waits unseen for the turn's end
+            // (`composer_menu.SignInPicker.place`): an edit it never saw
+            // does not close it.
+            if (composer_menus.signInPlace(app, agent) == .hidden) return false;
             cancelPromptRetryAfterAuth(app, agent);
             app.auth.closePicker(app.alloc);
             // Now, not at the next tick: Ctrl+X over a prompt that covers the
@@ -2876,11 +2914,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether the sign-in or key picker takes `action` as its key. A
-        /// prompt over the picker hides it, so the picker sees none of its
-        /// keys. A paste marker is never its key (`routeAuthPickerEscapeAction`).
+        /// paste marker is never its key (`routeAuthPickerEscapeAction`).
         fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
-            if (modalPromptShows(app, agents.screenAgentOf(app))) return false;
+            if (!authPickerShows(app, agents.screenAgentOf(app))) return false;
             return app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, action);
+        }
+
+        /// Whether the sign-in or key picker shows on `agent`'s screen, so
+        /// it takes the keys and pastes. A prompt over it hides it, and so
+        /// does a turn that does not wait for it (`composer_menu.SignInPicker.place`);
+        /// the composer takes them then.
+        pub fn authPickerShows(app: *App, agent: *AppAgent) bool {
+            return !modalPromptShows(app, agent) and composer_menus.signInPlace(app, agent) != .hidden;
         }
 
         /// Whether a question, an approval, a wait card, or `/fork`'s
@@ -3174,17 +3219,7 @@ pub fn Runtime(comptime App: type) type {
             // and closing a query menu gives back a draft another model
             // picker set aside.
             closeMenusForModelCatalog(app);
-            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
-            showModelCatalog(app) catch |err| {
-                restoreModelPickerDraft(app);
-                return err;
-            };
-        }
-
-        fn restoreModelPickerDraft(app: *App) void {
-            if (app.input_runtime.giveBackModelPickerDraft(app.alloc)) {
-                app.shell.render_requests.request(.footer);
-            }
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .ctrl_p, showModelCatalog, .{});
         }
 
         /// A model picker lends the composer for its whole flow: Ctrl+P's
@@ -3198,8 +3233,12 @@ pub fn Runtime(comptime App: type) type {
         /// its key column is open, and the column gives it back as it closes
         /// (`provider_picker_runtime.settleKeyColumn`). Runs after every key
         /// and paste, so a draft any menu gave back on the way, here or
-        /// before, shows its `$` list too.
+        /// before, shows its `$` list too, and the draft keeps what its `$`
+        /// list shows after the key (`keepSkillHighlightWithDraft`). A
+        /// bracketed paste that is still arriving changes no list, and its
+        /// end settles again.
         pub fn settleModelPickerDraft(app: *App) void {
+            defer if (!terminalPasteActive(app)) keepSkillHighlightWithDraft(app);
             defer syncSkillListToGivenBackDraft(app);
             settleQueryMenuDraft(app);
             provider_picker_runtime.Runtime(App).settleKeyColumn(app);
@@ -3214,7 +3253,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             traceBorrowedComposerDrop(app, picker);
-            restoreModelPickerDraft(app);
+            _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
         }
 
         fn traceBorrowedComposerDrop(app: *App, picker: core_input_runtime.ModelPicker) void {
@@ -3228,15 +3267,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Gives back the draft a menu that searches with the composer set
-        /// aside (`app_commands.setDraftAsideForQueryMenu`) once no such menu
-        /// is open, such as `/mcp` closed by its own key, outside
+        /// aside (`app_commands.openQueryMenuOverDraft`) once no such menu is
+        /// open, such as `/mcp` closed by its own key, outside
         /// `app_commands.closeComposerMenu`. The query the menu left goes, and
-        /// the footer paints the draft, as `restoreModelPickerDraft` does.
+        /// the footer paints the draft (`app_commands.giveBackQueryMenuDraft`).
         fn settleQueryMenuDraft(app: *App) void {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return;
             if (app.input_runtime.query_menu_draft == null) return;
             if (composer_menus.active(app, agents.screenAgentOf(app)) != null) return;
-            if (app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed")) app.shell.render_requests.request(.footer);
+            _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed");
         }
 
         /// A model picker still holds the composer until its draft comes
@@ -3691,7 +3730,7 @@ pub fn Runtime(comptime App: type) type {
             // fast stages. A Ctrl+P draft stays stashed while those stages
             // borrow the composer; settleModelPickerDraft hands it back once
             // the flow ends, and a failure here hands it back immediately.
-            errdefer restoreModelPickerDraft(app);
+            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
             app.model_cache.closeMenu();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -3960,17 +3999,70 @@ pub fn Runtime(comptime App: type) type {
         /// list open for the text before it closes, because its range is in
         /// that text, and this draft's own `$` word at the cursor opens its
         /// list, unless Esc or a recall hid it for this draft or a menu
-        /// searches with the composer. A `/skills` list is left to its own
-        /// close.
+        /// searches with the composer. The list highlights the skill this
+        /// draft's list highlighted on that word when the skill is still
+        /// among its rows, and its first row otherwise. A `/skills` list is
+        /// left to its own close.
         pub fn syncSkillListToDraft(app: *App) void {
             // This sync covers a draft a menu gave back too.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "takeDraftGivenBack")) _ = app.input_runtime.takeDraftGivenBack();
+            showDraftSkillList(app);
+        }
+
+        /// Shows the `$` list of the draft in the composer, as
+        /// `syncSkillListToDraft` says, and the draft then keeps what it
+        /// shows, which is nothing when no `$` list shows.
+        fn showDraftSkillList(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
+            defer keepSkillHighlightWithDraft(app);
             if (app.skills.menu.active) {
                 if (!app.skills.menu.origin.isMention()) return;
                 app.skills.closeMenu();
             }
-            _ = openSkillMentionFromText(app);
+            if (!openSkillMentionFromText(app)) return;
+            const kept = app.input_runtime.picker.skillHighlight();
+            const target = app.skills.menu.target;
+            if (kept != null and target != null and kept.?.start == target.?.start) {
+                app.skills.highlightMenuSkill(app.input_runtime.edit_state.input.items, kept.?.path, kept.?.window_start);
+            }
+        }
+
+        /// A new skill catalog came in: the open skills menu lists its rows
+        /// for the composer text, and a `$` list goes on highlighting the
+        /// skill its draft keeps while the catalog still lists it, and its
+        /// first row once the catalog drops it, so a catalog that adds or
+        /// removes skills never moves the highlight to a neighbour.
+        pub fn skillCatalogChanged(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            const text = app.input_runtime.edit_state.input.items;
+            app.skills.menuTextChanged(text);
+            if (!app.skills.menu.active or !app.skills.menu.origin.isMention()) return;
+            if (app.input_runtime.picker.skillHighlight()) |kept| app.skills.highlightMenuSkill(text, kept.path, kept.window_start);
+            keepSkillHighlightWithDraft(app);
+        }
+
+        /// The `$` list's highlight belongs to its draft
+        /// (`picker_state.DraftLists.skill_highlight_path`), so it moves with
+        /// the draft wherever the draft goes, as the other lists' do. The
+        /// draft keeps the skill its `$` list highlights, or nothing while no
+        /// `$` list shows. This is the one place that records it, at the end
+        /// of everything that can change the list: each key and paste
+        /// (`settleModelPickerDraft`), a draft that comes into the composer
+        /// (`showDraftSkillList`), a new skill catalog
+        /// (`skillCatalogChanged`), and an edit of a hidden draft
+        /// (`editHiddenDraft`).
+        fn keepSkillHighlightWithDraft(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            const picker = &app.input_runtime.picker;
+            const menu = &app.skills.menu;
+            if (!menu.active or !menu.origin.isMention()) return picker.forgetSkillHighlight();
+            const target = menu.target orelse return picker.forgetSkillHighlight();
+            const skill = app.skills.selectedMenuSkill(app.input_runtime.edit_state.input.items) orelse return picker.forgetSkillHighlight();
+            picker.keepSkillHighlight(app.alloc, .{ .start = target.start, .path = skill.path, .window_start = menu.window_start }) catch {
+                // Without memory for the path, the list shows its first row
+                // when the draft comes back, as for a new `$` word.
+                picker.forgetSkillHighlight();
+            };
         }
 
         /// A menu that set the person's draft aside gave it back
@@ -5981,7 +6073,7 @@ test "every composer menu answers every key and closes" {
             var app = try RoutingFakeApp.init(alloc);
             defer app.deinit();
             try feedRoutingBytes(&app, "keep");
-            app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
+            app.input_runtime.setDraftAsideForQueryMenu();
             try openRoutingComposerMenu(&app, menu);
             const agent = app.agent();
             try std.testing.expectEqual(menu, Menus.active(&app, agent).?);
@@ -6373,7 +6465,7 @@ fn expectRoutingImageDraft(app: *RoutingFakeApp, draft: []const u8) !void {
 /// Sets the draft aside and opens `menu`, as `/settings`, a typed `/skills`,
 /// and `/resume` do, and checks that its query starts empty.
 fn openRoutingQueryMenuOverDraft(app: *RoutingFakeApp, menu: ComposerMenu) !void {
-    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(app);
+    app.input_runtime.setDraftAsideForQueryMenu();
     try openRoutingComposerMenu(app, menu);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
@@ -6433,7 +6525,7 @@ test "a menu that searches with the composer and closes by its own key gives bac
     defer app.deinit();
     defer app.clearPendingImages(app.agent());
     try stageRoutingImageDraft(&app, "[Image #1] ");
-    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
+    app.input_runtime.setDraftAsideForQueryMenu();
     app.mcp.host_menu_active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "filter");
 
@@ -6477,6 +6569,25 @@ test "a skill picked from a typed /skills over a draft goes after the draft" {
         try std.testing.expect(app.input_runtime.query_menu_draft == null);
         try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
     }
+}
+
+test "the model picker's shortcut exit returns false over a worker's Gemini key field that takes keys and leaves the field open" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.auth.closePicker(alloc);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    try provider_picker_runtime.Runtime(RoutingFakeApp).openGoogleApiKeyPrompt(&app);
+    try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).keyFieldTakesKeys(&app));
+    app.shell.render_requests.clearReason(.footer);
+
+    try std.testing.expect(!Runtime(RoutingFakeApp).exitModelPickerShortcutIfActive(&app, (&app).agent(), "ctrl_c"));
+
+    try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).keyFieldTakesKeys(&app));
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .google_api_key);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
 }
 
 test "app_input_runtime session picker uses the expanded responsive window before scrolling" {
@@ -14824,6 +14935,49 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
     }
 }
 
+test "app_input_runtime ctrl+v text pasted into a hidden agent's draft moves its $ list's highlight as the same paste on screen does" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "sk-alpha", .description = "", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-beta", .description = "", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-gamma", .description = "", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_shared },
+    };
+    // `-` keeps every row of the `$sk` list, and `-g` keeps only sk-gamma.
+    const cases = [_]struct { pasted: []const u8, kept: []const u8 }{
+        .{ .pasted = "-", .kept = "/tmp/sk-beta/SKILL.md" },
+        .{ .pasted = "-g", .kept = "/tmp/sk-gamma/SKILL.md" },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |hidden| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.skills.items = @constCast(&skills);
+            app.clipboard_text = case.pasted;
+            // The draft's `$sk` list highlights sk-beta.
+            try feedRoutingBytes(&app, "use $sk\x1b[B");
+            try app.input_runtime.picker.keepSkillHighlight(alloc, .{ .start = "use ".len, .path = "/tmp/sk-beta/SKILL.md", .window_start = 0 });
+
+            var stash: composer_stash.State = .{};
+            defer stash.deinit(alloc);
+            var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+            if (hidden) {
+                // The draft leaves the screen, as an agent switch moves it.
+                stash = composer_stash.State.capture(app.input_runtime.composerStashView());
+                Runtime(RoutingFakeApp).syncSkillListToDraft(&app);
+                try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
+            } else {
+                try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, null);
+            }
+            const lists = if (hidden) &stash.lists else &app.input_runtime.picker.draft;
+            const want = try alloc.print("paste {s} hidden={}: {s}", .{ case.pasted, hidden, case.kept });
+            defer alloc.free(want);
+            const got = try alloc.print("paste {s} hidden={}: {s}", .{ case.pasted, hidden, lists.skill_highlight_path.items });
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+}
+
 test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves the screen's gestures, limit notice, picker, typed scalar, and escape decoder alone" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -15603,6 +15757,146 @@ test "app_input_runtime a long key-field paste whose reads come with no settle b
 
     try std.testing.expect(app.auth.apiKeyEntryActive());
     try std.testing.expectEqual(@as(usize, 6), app.auth.pickerView().api_key_mask_count);
+}
+
+/// The entries of the sign-in picker that take typed text, none of them the
+/// composer's key field, so each hides under a turn that does not wait for
+/// the sign-in (`composer_menu.SignInPicker.place`).
+const HiddenPickerEntry = enum {
+    sign_in_code,
+    team_search,
+    key_entry,
+
+    fn open(entry: HiddenPickerEntry, app: *RoutingFakeApp, alloc: std.mem.Allocator) !void {
+        switch (entry) {
+            .sign_in_code => {
+                try enterPendingTestSignIn(app, alloc, true);
+                try std.testing.expect(app.auth.toggleSignInCodeEntry());
+            },
+            .team_search => {
+                app.auth.picker_active = true;
+                app.auth.picker_stage = .change_team;
+            },
+            .key_entry => app.auth.openApiKeyPicker(alloc),
+        }
+    }
+
+    /// The text the entry holds.
+    fn field(entry: HiddenPickerEntry, app: *const RoutingFakeApp) []const u8 {
+        return switch (entry) {
+            .sign_in_code => app.auth.sign_in_code_input.items,
+            .team_search => app.auth.team_query.items,
+            .key_entry => app.auth.api_key_input.items,
+        };
+    }
+
+    fn stillOpen(entry: HiddenPickerEntry, app: *const RoutingFakeApp) bool {
+        return switch (entry) {
+            .sign_in_code => app.auth.signInCodeEntryActive(),
+            .team_search => app.auth.teamPickerActive(),
+            .key_entry => app.auth.apiKeyEntryActive(),
+        };
+    }
+};
+
+test "app_input_runtime a typed key goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try entry.open(&app, alloc);
+        app.agent().stream.active = true;
+        try std.testing.expectEqual(composer_menu.SignInPicker.Place.hidden, composer_menu.Menus(RoutingFakeApp).signInPlace(&app, app.agent()));
+
+        try feedRoutingBytes(&app, "a");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+
+        app.agent().stream.active = false;
+        try feedRoutingBytes(&app, "b");
+
+        try std.testing.expectEqualStrings("b", entry.field(&app));
+        try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+    }
+    // Ctrl+C and Ctrl+D cancel an entry that shows. A hidden one keeps
+    // them from it: Ctrl+C goes to the turn, and Ctrl+D to the composer.
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        for ([_]u8{ 3, 4 }) |byte| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            if (byte == 4) {
+                try app.input_runtime.edit_state.input.appendSlice(alloc, "xy");
+                app.input_runtime.edit_state.cursor = 0;
+            }
+            try entry.open(&app, alloc);
+            app.agent().stream.active = true;
+
+            try feedRoutingBytes(&app, &.{byte});
+
+            try std.testing.expect(entry.stillOpen(&app));
+            try std.testing.expectEqualStrings("", entry.field(&app));
+            if (byte == 3) {
+                try std.testing.expect(app.agent().worker.cancel_requested);
+            } else {
+                try std.testing.expectEqualStrings("y", app.input_runtime.edit_state.input.items);
+            }
+        }
+    }
+}
+
+test "app_input_runtime a key action goes to the composer while a turn hides the sign-in picker" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "ab");
+        app.input_runtime.edit_state.cursor = 2;
+        try entry.open(&app, alloc);
+        app.agent().stream.active = true;
+
+        // Left arrow, an action the picker would drop as its key.
+        try feedRoutingBytes(&app, "\x1b[D");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.edit_state.cursor);
+    }
+}
+
+test "app_input_runtime a paste goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try entry.open(&app, alloc);
+        app.agent().stream.active = true;
+
+        try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+
+        // The team search takes no paste, even when it shows.
+        if (entry == .team_search) continue;
+        app.agent().stream.active = false;
+        try feedRoutingBytes(&app, "\x1b[200~uvw\x1b[201~");
+
+        try std.testing.expectEqualStrings("uvw", entry.field(&app));
+        try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+    }
+    // A sign-in that takes a code opens no code entry for a paste it does
+    // not see.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingTestSignIn(&app, alloc, true);
+    app.agent().stream.active = true;
+    try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+    try std.testing.expect(!app.auth.signInCodeEntryActive());
+    try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {
@@ -18928,12 +19222,8 @@ test "app_input_runtime keeps in-progress SGR mouse reports past bare escape tim
     try std.testing.expectEqual(@as(usize, 0), app.approval_screen.document_scroll_rows);
 }
 
-test "primary composer pointer press places the caret without starting a drag selection" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    try app.input_runtime.edit_state.setText(alloc, "alpha beta");
-    _ = app.input_runtime.edit_state.selectAll();
+/// Gives the fake footer a committed frame whose composer row is row 22.
+fn setRoutingComposerRow(app: *RoutingFakeApp) void {
     app.shell.footer_viewport.has_frame = true;
     app.shell.footer_viewport.geometry = .{
         .top = 21,
@@ -18944,19 +19234,121 @@ test "primary composer pointer press places the caret without starting a drag se
         .bottom_divider = 23,
         .hint = 24,
     };
+}
 
+/// Sends an SGR primary press and release on the composer row, `cells`
+/// cells into the text: on the `cells`th character.
+fn clickRoutingComposerRow(app: *RoutingFakeApp, cells: u16) !void {
     const prefix_cells: u16 = @intCast(visual_layout.inputPrefix(0).cell_width);
     var report: [48]u8 = undefined;
     const click = try std.mem.print(
         &report,
         "\x1b[<0;{d};22M\x1b[<0;{d};22m",
-        .{ prefix_cells + 4, prefix_cells + 4 },
+        .{ prefix_cells + cells, prefix_cells + cells },
     );
-    try feedRoutingBytes(&app, click);
+    try feedRoutingBytes(app, click);
+}
+
+test "primary composer pointer press places the caret without starting a drag selection" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.edit_state.setText(alloc, "alpha beta");
+    _ = app.input_runtime.edit_state.selectAll();
+    setRoutingComposerRow(&app);
+
+    try clickRoutingComposerRow(&app, 4);
 
     try std.testing.expectEqual(@as(usize, 3), app.input_runtime.edit_state.cursor);
     try std.testing.expect(app.input_runtime.edit_state.selection_anchor == null);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "a press on the composer row under /fork's question changes none of the sign-in picker under it, and ends no prompt that waits for it" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(RoutingSignInStage)) |stage| {
+        errdefer std.log.err("stage={t}", .{stage});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openRoutingSignInStage(&app, stage);
+        try askRoutingForkQuestion(&app);
+        try app.input_runtime.textReplacementState().replace(alloc, "draft words");
+        app.prompt_retry_after_auth = true;
+        const cursor = app.input_runtime.edit_state.cursor;
+        setRoutingComposerRow(&app);
+
+        try clickRoutingComposerRow(&app, 3);
+
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+        try expectRoutingSignInStageKept(&app, stage);
+        try std.testing.expect(app.prompt_retry_after_auth);
+        try std.testing.expectEqualStrings("draft words", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+    }
+}
+
+test "a press on the composer row under the session picker's folder question closes no /fork list under it" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const persistence = &app.agent().session_persistence;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    persistence.fork_menu = .{ .points = points };
+    persistence.session_picker.active = true;
+    persistence.session_picker.load_state = .ready;
+    const open = &persistence.session_picker_open;
+    defer open.cancel("test_done");
+    // The open owns its request and folder, which it frees with the C allocator.
+    open.question = .{
+        .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+        .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+    };
+    try app.input_runtime.textReplacementState().replace(alloc, "search");
+    const cursor = app.input_runtime.edit_state.cursor;
+    setRoutingComposerRow(&app);
+
+    try clickRoutingComposerRow(&app, 2);
+
+    try std.testing.expect(open.question != null);
+    try std.testing.expect(persistence.session_picker.active);
+    try std.testing.expect(persistence.fork_menu.active());
+    try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+}
+
+test "a press on the composer row with no prompt over it closes the /fork list and places the caret" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    app.agent().session_persistence.fork_menu = .{ .points = points };
+    try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+    setRoutingComposerRow(&app);
+
+    try clickRoutingComposerRow(&app, 4);
+
+    try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.edit_state.cursor);
+}
+
+test "the sign-in picker alone takes a press on the composer row, and stays" {
+    const alloc = std.testing.allocator;
+    for ([_]RoutingSignInStage{ .key_field, .sign_in }) |stage| {
+        errdefer std.log.err("stage={t}", .{stage});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openRoutingSignInStage(&app, stage);
+        app.prompt_retry_after_auth = true;
+        setRoutingComposerRow(&app);
+
+        try clickRoutingComposerRow(&app, 1);
+
+        try expectRoutingSignInStageKept(&app, stage);
+        try std.testing.expect(app.prompt_retry_after_auth);
+    }
 }
 
 test "file approval enter waits for the matching committed modal frame" {

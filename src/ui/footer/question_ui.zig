@@ -989,6 +989,75 @@ test "a question panel draws no mark on a blank before an option label or its de
     };
 }
 
+/// The column of the first cell of `row` that draws `codepoint`, at `cols`
+/// columns, or null when none does.
+fn columnOfForTest(alloc: Allocator, row: []const u8, cols: u16, codepoint: u21) !?u16 {
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+    defer grid.deinit();
+    try grid.feed(row);
+    var col: u16 = 1;
+    while (col <= cols) : (col += 1) {
+        if (grid.cellAt(1, col).?.codepoint == codepoint) return col;
+    }
+    return null;
+}
+
+// From #5544's ship gate (FXC-3840): each wrap of the question panel starts
+// a row at `content_start`, past the zero-width characters that a break left
+// alone. Started at the row's own start, the row drew them, or the break
+// space after them as a blank before its text.
+test "each question panel wrap starts a row past the marks that a break left alone" {
+    const alloc = std.testing.allocator;
+    const bold = ui_render.bold_style;
+    const dim = ui_render.dim_style;
+    const reset = ui_render.reset_style;
+    // The question's rows, 10 columns wide at 12.
+    try std.testing.expectEqual(@as(usize, 10), questionTextWidth(12));
+    const question = try composePlainQuestionRows(alloc, "aaaaaaaaaa \u{0301} bbbbbbbbbb", 12);
+    defer alloc.free(question);
+    try std.testing.expectEqualStrings("  " ++ bold ++ "aaaaaaaaaa" ++ reset ++ "\n  " ++ bold ++ "bbbbbbbbbb" ++ reset, question);
+    // A description's rows.
+    const description = try composeDescriptionRows(alloc, "aaaaaaaaaa \u{0301} bbbbbbbbbb", false, 10);
+    defer alloc.free(description);
+    const description_want = try std.mem.concat(alloc, u8, &.{ dim, "aaaaaaaaaa", reset, "\n", dim, "bbbbbbbbbb", reset });
+    defer alloc.free(description_want);
+    try std.testing.expectEqualStrings(description_want, description);
+
+    // An option's label, alone and beside a description column: the row
+    // after the break hangs under the label's first column.
+    const gap = " \u{0301} ";
+    for ([_]u16{ 20, 60 }) |cols| {
+        const has_description = questionDescriptionColumn(cols) > 0;
+        try std.testing.expectEqual(cols == 60, has_description);
+        const widths = questionOptionLabelWidths(0, cols, has_description);
+        const label = try alloc.alloc(u8, widths.first + gap.len + widths.continuation);
+        defer alloc.free(label);
+        @memset(label[0..widths.first], 'x');
+        @memcpy(label[widths.first..][0..gap.len], gap);
+        @memset(label[widths.first + gap.len ..], 'z');
+        const options = [_]types.QuestionOption{
+            .{ .label = label, .description = if (has_description) "gggg" else null },
+            .{ .label = "No" },
+        };
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick", .options = &options }};
+        try prompt.syncFrom(alloc, &entries);
+        var rows = try OptionRows.init(alloc, prompt.projection().?.current_entry.?, cols);
+        defer rows.deinit(alloc);
+        errdefer std.debug.print("cols {d}: {f}\n", .{ cols, std.zig.fmtString(rows.text) });
+        // The first option's rows.
+        try std.testing.expectEqual(@as(usize, 2), rows.starts[1]);
+        var start: usize = 0;
+        const first_row = nextPanelLine(rows.text, &start);
+        const second_row = nextPanelLine(rows.text, &start);
+        const first_column = try columnOfForTest(alloc, first_row, cols, 'x');
+        try std.testing.expect(first_column != null);
+        try std.testing.expectEqual(first_column, try columnOfForTest(alloc, second_row, cols, 'z'));
+    }
+}
+
 test "a question row leaves out raw zero-width controls before its text and keeps everything after it" {
     // From #4788's review: the row filter's own cases.
     const alloc = std.testing.allocator;

@@ -20,6 +20,7 @@
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
+//!      "const_strings": [[LINE, PUB, NAME, TEXT], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "fields": [[LINE, IN_TEST, [NAME, ...]], ...],    each @field call
@@ -35,8 +36,9 @@
 //! constants and variables in scope at that point, as
 //! ["import", PATH, FIELD...], ["str", BYTES], or ["other"]. A name reads
 //! as the value it is declared with: a var given a value later, a value from
-//! a labeled block or a function call, or a chain of more than 64 names
-//! reads as ["other"].
+//! a labeled block or a function call, or a chain of names that names
+//! itself reads as ["other"]; a chain of any other length is read whole,
+//! through parentheses and `comptime`.
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
@@ -50,6 +52,15 @@
 //! declaration's own name, an enum value, and a name after a dot are not
 //! references. A quoted name, such as `@"wait"`, is held as Zig reads it, so
 //! it is the same name as `wait`.
+//!
+//! `const_strings` holds each top-level `const` whose value Zig reads as a
+//! string, in source order: the line it starts on, whether it is `pub` (1 or
+//! 0), its name as `decls` holds it, and its text, with escapes and a
+//! multiline string decoded, read through the constants it names as `eql`
+//! reads them, each constant of a chain once for the whole file. Its type,
+//! and any comment between its tokens, do not change what it holds. A value
+//! Zig builds, such as with `++` or a branch, is not held, nor is a
+//! `comptime` value, which Zig rejects at container level.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -197,6 +208,7 @@ const Source = struct {
     gpa: Allocator,
     tree: Ast,
     line_starts: []const u32,
+    resolving: *ResolveLists,
     /// Each declared name, with every declaration of it.
     decls: std.StringHashMapUnmanaged(std.ArrayList(Decl)) = .empty,
     /// The top-level test blocks.
@@ -262,50 +274,69 @@ const Source = struct {
         return false;
     }
 
-    fn resolve(source: *const Source, written: Ast.Node.Index, depth: u8) Allocator.Error!Value {
-        // A chain of constants this long, or one that names itself, is not
-        // followed further.
-        if (depth > 64) return .other;
+    /// The value `written` names, through parentheses, `comptime`, and the
+    /// constants in scope, with the fields read on the way. It is read in a
+    /// loop, and each node once, so a chain of constants of any length is
+    /// read whole and one that names itself reads as `.other`.
+    fn resolve(source: *const Source, written: Ast.Node.Index) Allocator.Error!Value {
         const tree = &source.tree;
-        const node = ungrouped(tree, written);
-        switch (tree.nodeTag(node)) {
-            .identifier => {
-                const token = tree.nodeMainToken(node);
-                const decl = source.lookup(try source.name(token), token) orelse return .other;
-                const value = decl.value.unwrap() orelse return .other;
-                return source.resolve(value, depth + 1);
-            },
-            .field_access => {
-                const object, const field = tree.nodeData(node).node_and_token;
-                switch (try source.resolve(object, depth + 1)) {
-                    .import => |parts| {
-                        const longer = try source.gpa.alloc([]const u8, parts.len + 1);
-                        @memcpy(longer[0..parts.len], parts);
-                        longer[parts.len] = try source.name(field);
-                        return .{ .import = longer };
-                    },
-                    else => return .other,
-                }
-            },
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
-                // The file's imports were all decoded before any call is read.
-                const path = (importPath(source, node) catch return .other) orelse return .other;
-                const parts = try source.gpa.alloc([]const u8, 1);
-                parts[0] = path;
-                return .{ .import = parts };
-            },
-            .string_literal => {
-                const text = std.zig.string_literal.parseAlloc(source.gpa, tree.tokenSlice(tree.nodeMainToken(node))) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidLiteral => return .other,
-                };
-                return .{ .str = text };
-            },
-            .multiline_string_literal => return .{ .str = try multilineText(source, node) },
-            else => return .other,
-        }
+        const seen = &source.resolving.seen;
+        // The fields read on the way, the last one read first: `a.b.c` is c, b.
+        const fields = &source.resolving.fields;
+        seen.clearRetainingCapacity();
+        fields.clearRetainingCapacity();
+        var next = written;
+        const path = while (true) {
+            const node = withoutComptime(tree, next);
+            if ((try seen.getOrPut(source.gpa, node)).found_existing) return .other;
+            switch (tree.nodeTag(node)) {
+                .identifier => {
+                    const token = tree.nodeMainToken(node);
+                    const decl = source.lookup(try source.name(token), token) orelse return .other;
+                    next = decl.value.unwrap() orelse return .other;
+                },
+                .field_access => {
+                    const object, const field = tree.nodeData(node).node_and_token;
+                    try fields.append(source.gpa, try source.name(field));
+                    next = object;
+                },
+                .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
+                    // The file's imports were all decoded before any call is read.
+                    const import_path = importPath(source, node) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        // writeFacts gave the file an error for these before any name is read.
+                        error.NotOneString, error.BadEscape => return .other,
+                    };
+                    break import_path orelse return .other;
+                },
+                .string_literal => {
+                    if (fields.items.len > 0) return .other;
+                    const text = std.zig.string_literal.parseAlloc(source.gpa, tree.tokenSlice(tree.nodeMainToken(node))) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidLiteral => return .other,
+                    };
+                    return .{ .str = text };
+                },
+                .multiline_string_literal => {
+                    if (fields.items.len > 0) return .other;
+                    return .{ .str = try multilineText(source, node) };
+                },
+                else => return .other,
+            }
+        };
+        const parts = try source.gpa.alloc([]const u8, fields.items.len + 1);
+        parts[0] = path;
+        for (fields.items, 0..) |field, n| parts[parts.len - 1 - n] = field;
+        return .{ .import = parts };
     }
+};
+
+/// The lists `Source.resolve` reads a name with, cleared for each name, so a
+/// file that names many values does not keep one of each.
+const ResolveLists = struct {
+    seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
+    fields: std.ArrayList([]const u8) = .empty,
 };
 
 /// `node` without the parentheses around it: `((x))` is `x`. Every place
@@ -348,15 +379,15 @@ fn multilineText(source: *const Source, node: Ast.Node.Index) Allocator.Error![]
 
 /// Declares each `const` or `var` that the destructuring statement `node`
 /// names, in scope up to token `last`, with the element of the value it
-/// takes: the one at its place in a list `.{ a, b }`, in parentheses or
-/// not, that has one element for each, and none otherwise, which reads as
-/// other.
+/// takes: the one at its place in a list `.{ a, b }`, through parentheses
+/// and `comptime`, that has one element for each, and none otherwise, which
+/// reads as other.
 fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenIndex) Allocator.Error!void {
     const tree = &source.tree;
     const destructure = tree.assignDestructure(node);
     const variables = destructure.ast.variables;
     var buffer: [2]Ast.Node.Index = undefined;
-    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, ungrouped(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
+    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, withoutComptime(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
     for (variables, 0..) |variable, index| {
         const decl = tree.fullVarDecl(variable) orelse continue;
         const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
@@ -383,8 +414,10 @@ fn nodeAt(i: usize) Ast.Node.Index {
 }
 
 fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8, wanted: Wanted) !void {
+    var resolving: ResolveLists = .{};
     var source: Source = .{
         .gpa = gpa,
+        .resolving = &resolving,
         .tree = try Ast.parse(gpa, text, .{ .mode = .zig }),
         .line_starts = try lineStarts(gpa, text),
     };
@@ -522,14 +555,10 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         const node = nodeAt(i);
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        if (!isMemEql(try source.resolve(call.ast.fn_expr, 0))) continue;
+        if (!isMemEql(try source.resolve(call.ast.fn_expr))) continue;
         try calls.append(gpa, .{ source.line(tree.firstToken(node)), node });
     }
-    std.mem.sort(struct { u32, Ast.Node.Index }, calls.items, {}, struct {
-        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
-            return a[0] < b[0];
-        }
-    }.lessThan);
+    sortByLine(calls.items);
     for (calls.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
         const node = entry[1];
@@ -544,7 +573,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             while (at < values.items.len and values.items[at][0] <= high) : (at += 1) {
                 if (written > 0) try out.writeByte(',');
                 written += 1;
-                try writeValue(out, try source.resolve(values.items[at][1], 0));
+                try writeValue(out, try source.resolve(values.items[at][1]));
             }
         }
         try out.writeAll("]]");
@@ -590,6 +619,8 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             if (tree.nodeTag(type_expr) == .identifier) try field_names.put(gpa, type_expr, {});
         }
     }
+    try out.writeAll("],\"const_strings\":[");
+    try writeConstStrings(out, &source);
     try out.writeAll("],\"uses\":[");
     var uses: usize = 0;
     for (0..node_count) |i| {
@@ -634,6 +665,62 @@ fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIn
         .public = proto.visib_token != null or isExport(tree, proto.extern_export_inline_token),
     };
     return .{ .token = null, .public = false };
+}
+
+/// Writes the items of `const_strings`: each top-level `const` whose value
+/// Zig reads as a string, as the file's comment says.
+fn writeConstStrings(out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var known: std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const u8) = .empty;
+    var written: usize = 0;
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) continue;
+        const value = var_decl.ast.init_node.unwrap() orelse continue;
+        const text = (try constText(source, &known, value)) orelse continue;
+        if (written > 0) try out.writeByte(',');
+        written += 1;
+        try out.print("[{d},{d},", .{ source.line(tree.firstToken(decl)), @intFromBool(var_decl.visib_token != null) });
+        try writeHex(out, try source.name(var_decl.ast.mut_token + 1));
+        try out.writeByte(',');
+        try writeHex(out, text);
+        try out.writeByte(']');
+    }
+}
+
+/// The text a top-level const's value gives as a string, or null: a string
+/// or multiline string, read through the constants it names. `known` holds
+/// each value node read so far in the file and its text, so the constants
+/// of a chain are each read once for the whole file, not once for every
+/// constant that names the chain. A chain that names itself reads as null,
+/// as does a `comptime` value, which Zig rejects at container level, and
+/// any other value, such as a field or an import, which is never a string.
+fn constText(source: *const Source, known: *std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const u8), value: Ast.Node.Index) Allocator.Error!?[]const u8 {
+    const tree = &source.tree;
+    var walked: std.ArrayList(Ast.Node.Index) = .empty;
+    var next = value;
+    const text: ?[]const u8 = while (true) {
+        const node = ungrouped(tree, next);
+        const entry = try known.getOrPut(source.gpa, node);
+        // A node read in an earlier chain, or one this chain already holds.
+        if (entry.found_existing) break entry.value_ptr.*;
+        entry.value_ptr.* = null;
+        try walked.append(source.gpa, node);
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const token = tree.nodeMainToken(node);
+                const decl = source.lookup(try source.name(token), token) orelse break null;
+                next = decl.value.unwrap() orelse break null;
+            },
+            .string_literal, .multiline_string_literal => break switch (try source.resolve(node)) {
+                .str => |found| found,
+                .import, .other => null,
+            },
+            else => break null,
+        }
+    };
+    for (walked.items) |node| try known.put(source.gpa, node, text);
+    return text;
 }
 
 fn isExport(tree: *const Ast, token: ?Ast.TokenIndex) bool {
@@ -721,7 +808,7 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         const node = nodeAt(i);
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const parts = switch (try source.resolve(call.ast.fn_expr, 0)) {
+        const parts = switch (try source.resolve(call.ast.fn_expr)) {
             .import => |parts| parts,
             else => continue,
         };
@@ -750,7 +837,7 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         const call = tree.fullCall(&buffer, node).?;
         var testing = false;
         for (call.ast.params) |param| {
-            switch (try source.resolve(param, 0)) {
+            switch (try source.resolve(param)) {
                 .import => |parts| if (parts.len >= 2 and std.mem.eql(u8, parts[0], "std") and std.mem.eql(u8, parts[1], "testing")) {
                     testing = true;
                 },
@@ -920,7 +1007,7 @@ fn fieldLeaves(walk: *FieldWalk, node: Ast.Node.Index, leaves: *std.ArrayList(As
 
 /// The string a leaf of `fieldLeaves` is, if it is one.
 fn leafText(source: *const Source, leaf: Ast.Node.Index) Allocator.Error!?[]const u8 {
-    return switch (try source.resolve(leaf, 0)) {
+    return switch (try source.resolve(leaf)) {
         .str => |text| text,
         else => null,
     };

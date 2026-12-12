@@ -1351,11 +1351,17 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// Keeps a settled call's record with the turn. A record before the
-    /// turn's user message has no turn to show with and is left out.
+    /// turn's user message has no turn to show with and is left out. Its
+    /// place among the turn's steps and steering is where the log holds it,
+    /// as a steering message's is: the counts it was saved with are the
+    /// saving process's, which a continuation's process counts from its own
+    /// view of the turn (D96).
     pub fn appendModelCall(self: *ConversationTurnBuilder, record: types.ModelCallRecord) !void {
         if (self.user == null) return;
-        const owned = try types.dupeModelCallRecord(self.alloc, record);
+        var owned = try types.dupeModelCallRecord(self.alloc, record);
         errdefer types.freeModelCallRecordStrings(self.alloc, owned);
+        owned.after_tool_step_count = self.steps.items.len;
+        owned.after_steering_count = self.steering.items.len;
         try self.model_calls.append(self.alloc, owned);
     }
 
@@ -2711,6 +2717,28 @@ test "legacy import file projection cleans up allocation failures" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+test "a call record takes its place among the steps and steering from where the log holds it" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "request" });
+    // Saved by a process that counted from a later view of the turn.
+    try builder.appendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = 7, .after_steering_count = 3 });
+    for ([_][]const u8{ "call-1", "call-2" }) |id| {
+        try builder.appendToolCall(.{ .call_id = id, .tool_name = "read_file", .arguments_json = "{}" });
+        try builder.appendToolResult(.{ .call_id = id, .tool_name = "read_file", .status = .success, .artifact_ref = "result.txt", .stored_bytes = 0, .completeness = .complete });
+    }
+    try builder.appendSteering("human update");
+    try builder.appendModelCall(.{ .at_ms = 2, .provider = "gateway", .model = "m", .after_tool_step_count = 0, .after_steering_count = 0 });
+    const execution = try builder.takeExecution(&.{}, null);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_steering_count);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls[1].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 1), execution.model_calls[1].after_steering_count);
 }
 
 test "legacy steering prefix records retain their original boundary" {
