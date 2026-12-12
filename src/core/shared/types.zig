@@ -1876,6 +1876,9 @@ pub const ToolResultMemory = struct {
     command_placement: ?CommandPlacement = null,
     /// Plain human-facing output when it differs from the scalar-encoded model text.
     display_output: ?[]const u8 = null,
+    /// Uncut sanitized JSON of an answered `ask_user_question` call; live memory
+    /// only so the safety reviewer applies its own size rule independent of model truncation.
+    user_answer_text: ?[]const u8 = null,
 };
 
 /// A shell command that crossed the quiet limit during a wait: its command
@@ -2366,6 +2369,8 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     errdefer freeOpenedRecord(alloc, opened_record);
     const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
     errdefer if (display_output) |value| alloc.free(value);
+    const user_answer_text = if (memory.user_answer_text) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (user_answer_text) |value| alloc.free(value);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
@@ -2385,6 +2390,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
         .display_output = display_output,
+        .user_answer_text = user_answer_text,
     };
 }
 
@@ -2400,6 +2406,7 @@ pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
     freeOpenedRecord(alloc, memory.opened_record);
     if (memory.display_output) |value| alloc.free(value);
+    if (memory.user_answer_text) |value| alloc.free(value);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -2655,12 +2662,18 @@ pub const ChatMessage = struct {
     /// counts too and fx's note for a cancelled question never does. Never
     /// saved or sent to a provider.
     user_answer: bool = false,
-    /// A question's result that fx stored outside the session behind a
-    /// preview (`ToolResultMemory.output_handle`), so its answers are not in
-    /// `content`. The security review reads them by handle before it takes
-    /// them as the user's words (`isStoredUserAnswer`). Never saved or sent
-    /// to a provider.
-    stored_user_answer: bool = false,
+    /// Authoritative source of an answered `ask_user_question` result for the
+    /// security reviewer (`userAnswerSource`). Never saved or sent to a provider.
+    user_answer_source: ?UserAnswerSource = null,
+};
+
+/// Where the security reviewer reads an `ask_user_question` result's full
+/// bytes, independent of what the model saw (`tests/tla/auto_classifier/ResultViewsTrust.tla`).
+pub const UserAnswerSource = union(enum) {
+    /// Complete uncut canonical JSON in memory (live saved, live `--no-save`, or restored whole).
+    text: []const u8,
+    /// Resumed behind a preview: full copy lives in the session's result store under `handle`.
+    stored: struct { handle: []const u8, bytes: usize },
 };
 
 /// The tool that asks the user questions.
@@ -2699,15 +2712,29 @@ pub fn isUserAnswer(alloc: std.mem.Allocator, ran_tool: []const u8, status: ?Per
     return try answeredQuestions(scratch.allocator(), output) != null;
 }
 
-/// Whether a result is a question's answers that fx stored behind a preview:
-/// the question tool ran (`ran_tool`, as for `isUserAnswer`), it did not
-/// fail, the model saw only a preview (`truncated`), and the whole output has
-/// a stored handle. fx saves a short result under a handle too, but the model
-/// sees all of it, so that result is not one.
-pub fn isStoredUserAnswer(ran_tool: []const u8, status: ?PersistedToolStatus, memory: ?ToolResultMemory) bool {
-    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
-    const stored = memory orelse return false;
-    return stored.truncated and stored.output_handle != null;
+/// Resolves the reviewer's authoritative source for an `ask_user_question`
+/// result without coupling trust to model-view truncation. Borrows `content`
+/// or `memory`.
+pub fn userAnswerSource(
+    alloc: std.mem.Allocator,
+    ran_tool: []const u8,
+    status: ?PersistedToolStatus,
+    content: []const u8,
+    memory: ?ToolResultMemory,
+) std.mem.Allocator.Error!?UserAnswerSource {
+    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return null;
+    if (memory) |info| {
+        if (info.user_answer_text) |raw| return .{ .text = raw };
+    }
+    if (try isUserAnswer(alloc, ran_tool, status, content)) return .{ .text = content };
+    if (memory) |info| {
+        if (info.truncated) {
+            if (info.output_handle) |handle| {
+                return .{ .stored = .{ .handle = handle, .bytes = info.stored_output_bytes } };
+            }
+        }
+    }
+    return null;
 }
 
 test "only a question's listed answers are the user's answer" {
@@ -5224,6 +5251,34 @@ pub fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAt
     alloc.free(attachments);
 }
 
+/// A copy of `grant`. The caller owns both strings.
+pub fn dupePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) std.mem.Allocator.Error!PermissionGrant {
+    const tool_name = try alloc.dupe(u8, grant.tool_name);
+    errdefer alloc.free(tool_name);
+    return .{
+        .tool_name = tool_name,
+        .target_path = try alloc.dupe(u8, grant.target_path),
+        .shell_epoch = grant.shell_epoch,
+    };
+}
+
+test "a grant's copy frees what it copied when an allocation fails" {
+    // From #5767's deep review: the one copy of a grant that every grant
+    // copy uses, with its own sweep.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            const copy = try dupePermissionGrant(alloc, grant);
+            defer {
+                alloc.free(copy.tool_name);
+                alloc.free(copy.target_path);
+            }
+            try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
+            try std.testing.expectEqual(@as(u64, 3), copy.shell_epoch);
+        }
+    }.run, .{});
+}
+
 pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const PermissionGrant) ![]PermissionGrant {
     const copy = try alloc.alloc(PermissionGrant, grants.len);
     errdefer alloc.free(copy);
@@ -5238,15 +5293,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     }
 
     for (grants, 0..) |grant, i| {
-        const tool_name = try alloc.dupe(u8, grant.tool_name);
-        errdefer alloc.free(tool_name);
-
-        const target_path = try alloc.dupe(u8, grant.target_path);
-        copy[i] = .{
-            .tool_name = tool_name,
-            .target_path = target_path,
-            .shell_epoch = grant.shell_epoch,
-        };
+        copy[i] = try dupePermissionGrant(alloc, grant);
         copied += 1;
     }
 

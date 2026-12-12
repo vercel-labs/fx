@@ -5306,6 +5306,71 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT * 3,
   );
 
+  // Fast and ultrafast exclude each other, and ultrafast wins, as a fresh
+  // launch has it (`StartupState.applyLaunchTurnOverrides`). A start model
+  // that moves back to the built-in default must not turn both on, so
+  // `/ultrafast off` then lands on standard speed, not fast.
+  test(
+    "a start model that moves back to the built-in default keeps fast mode off under ultrafast mode, as a fresh launch does",
+    async () => {
+      const builtinDefault = "google/gemini-4-neon";
+      const models = [...tokenPassPickerModels, { id: builtinDefault, type: "language", released: 50, tags: ["tool-use"], context_window: 128_000 }]
+        .map((model) => ({ ...model, fast_options: [{ type: "toggle" }] }));
+      const speedOf = (request: { body: string }) => {
+        const options = JSON.parse(request.body).providerOptions;
+        return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+      };
+      const cases = [
+        { name: "fast_mode with FX_ULTRAFAST=1, has_pass to no_pass", settings: { fast_mode: true }, env: { FX_ULTRAFAST: "1" }, saved: "has_pass" },
+        { name: "fast_mode with ultrafast_mode, has_pass to no_pass", settings: { fast_mode: true, ultrafast_mode: true }, env: {}, saved: "has_pass" },
+        // A fresh launch on the same settings, with no saved answer.
+        { name: "fast_mode with FX_ULTRAFAST=1, fresh launch", settings: { fast_mode: true }, env: { FX_ULTRAFAST: "1" }, saved: null },
+      ] as const;
+      const results: Record<string, string> = {};
+      const expected: Record<string, string> = {};
+      for (const testCase of cases) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-exclusive-speed-key-${cases.indexOf(testCase)}`;
+        const tracePath = join(fixture.home, "trace.log");
+        writeFileSync(fixture.settingsPath, JSON.stringify(testCase.settings));
+        if (testCase.saved) {
+          writeFileSync(join(fixture.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: testCase.saved } }));
+        }
+        gateway = startFakeGateway([fakeGatewayFinalText("EXCLUSIVE_SPEED_REPLY")], {
+          models,
+          usage: tokenPassCredits(() => false),
+          titleResponses: [fakeGatewayFinalText("Exclusive speed title")],
+        });
+        session = await TmuxSession.create({
+          cwd: fixture.workspace,
+          stderrPath: fixture.stderrPath,
+          env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), ...testCase.env },
+          width: 160,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForComposer(10_000);
+        await waitForTokenPassAnswer(tracePath, "no_pass");
+        await session.sendText("/ultrafast off");
+        await session.waitForText("requested off", 10_000);
+        await session.sendText("Which speed?");
+        const pane = await session.waitForPane((text) => text.includes("EXCLUSIVE_SPEED_REPLY") || text.includes("Request failed"), 10_000);
+        const failed = pane.split("\n").find((line) => line.includes("Request failed"));
+        if (!failed) await session.waitForReplyAndTurnEnd("EXCLUSIVE_SPEED_REPLY", 10_000);
+        results[testCase.name] = failed?.trim() ?? gateway.requests.map((request) => `${chatModelOf(request)} ${speedOf(request)}`).join(",");
+        expected[testCase.name] = `${builtinDefault} standard`;
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+        gateway.stop();
+        gateway = null;
+      }
+      expect(results).toEqual(expected);
+    },
+    TEST_TIMEOUT * 3,
+  );
+
   test(
     "a saved Token Pass answer the check says has ended moves the session back without saying Token Pass is active",
     async () => {
@@ -5384,6 +5449,63 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForReplyAndTurnEnd("CONFIRMED_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  // The check picks the start model on its own, which is no choice of the
+  // person's, so a key save that lands after it still makes the key active.
+  test(
+    "a key save that lands after the Token Pass check picked the start model still makes the key active",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-start-model-token-pass-key";
+      const savedKey = "fake-saved-during-check-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const creditsHeld = creditsGate();
+      const saveCheckHeld = creditsGate();
+      let saveCheckStarted = false;
+      // With a credits URL set, the saved key's own check goes there too, so
+      // each key's request waits for its own gate.
+      gateway = startFakeGateway([fakeGatewayFinalText("SAVED_KEY_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: (url, request) => {
+          const saved = request.headers.get("authorization") === `Bearer ${savedKey}`;
+          if (saved && url.pathname === "/coding-agent/v1/credits") saveCheckStarted = true;
+          return tokenPassCredits(() => true, saved ? saveCheckHeld.wait : creditsHeld.wait)(url);
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_DISABLE_KEYCHAIN: "1" },
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/provider vercel api-key new");
+      await session.waitForText("Paste or type a key", 10_000);
+      await session.sendLiteralText(savedKey);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => saveCheckStarted, 10_000);
+
+      // The Token Pass check answers while the key's own check waits.
+      creditsHeld.open();
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText("Token Pass is active, so fx uses deepseek/deepseek-v4.1-flash. Change it with /model.", 10_000);
+      saveCheckHeld.open();
+      await session.waitForText("Saved the API key to profile file", 10_000);
+      await session.sendText("Use the saved key.");
+      await session.waitForReplyAndTurnEnd("SAVED_KEY_REPLY", 10_000);
+      expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${savedKey}`);
+      const output = await session.captureFullScrollback();
+      expect(output).toContain("Saved the API key to profile file and made it active.");
+      expect(output).not.toContain(savedKey);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

@@ -22,6 +22,7 @@ const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_opener = @import("../hosts/url_opener.zig");
@@ -123,6 +124,7 @@ const retire_poll_ms: u32 = 5;
 
 /// Waits until every retired runtime's servers are gone, its store cleanups have ended, and its host is freed.
 pub fn waitRetired() void {
+    if (retired_unfreed.load(.acquire) != 0) input_loop_guard.noteBlockingWork(.mcp_retired_wait);
     while (retired_unfreed.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
@@ -979,9 +981,10 @@ pub const Runtime = struct {
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
         /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
-        /// server had or tried before it. The store may still hold it, and a refresh takes it as no
-        /// newer login; once it is gone, another fx logged out of it, and the refresh signs out
-        /// (`tests/tla/mcp_host/SharedLogins.tla` `seen`, LogoutStays).
+        /// server had or tried before it, or the one an earlier such sign-in replaced. The store
+        /// may still hold it, and a refresh takes it as no newer login; once it is gone, another
+        /// fx logged out of it, and the refresh signs out (`tests/tla/mcp_host/SharedLogins.tla`
+        /// `seen`, LogoutStays).
         replaced: ?[32]u8 = null,
         /// A save failed, and the user heard so.
         not_saved: bool = false,
@@ -1238,6 +1241,7 @@ pub const Runtime = struct {
     pub fn statuses(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
+        if (!r.credentials_restored.isSet()) input_loop_guard.noteBlockingWork(.mcp_credentials_restored);
         r.credentials_restored.waitUncancelable(r.io);
         return r.statusesNow(alloc);
     }
@@ -1454,6 +1458,7 @@ pub const Runtime = struct {
             req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
             return;
         };
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
         const io = r.io;
@@ -3663,7 +3668,9 @@ pub const Runtime = struct {
     /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
     /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
     fn saveSignedIn(r: *Runtime, i: usize) !void {
-        const before = r.flags[i].tried;
+        // After a sign-in whose save failed, `tried` is empty: a second such sign-in keeps the
+        // login the first replaced (`tests/tla/mcp_host/SharedLogins.tla` `seen`).
+        const before = r.flags[i].tried orelse r.flags[i].replaced;
         r.setLoginFlags(i, .{ .signed_in = true });
         try r.saveCredential(i);
         if (r.flags[i].not_saved) r.flags[i].replaced = before;
@@ -3691,11 +3698,11 @@ pub const Runtime = struct {
     /// `signOut` revokes. Returns it, owned, or null when nothing was kept.
     fn keepHeldSignOut(r: *Runtime, i: usize) !?KeptSignOut {
         const s = r.resolved.servers[i];
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The credential holds its tokens and client secret, and the writer
+        // gives back each block it grows out of, so every block is wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         if (!try r.engine.writeSignOutCredential(s.name, &out.writer)) return null;
         return r.keepSignOut(out.written(), s.url.?);
     }
@@ -3704,7 +3711,9 @@ pub const Runtime = struct {
     /// its revocation is sent. Returns it, owned, or null when it revokes
     /// nothing or wasn't kept; the debug trace says why.
     fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?KeptSignOut {
-        var arena: std.heap.ArenaAllocator = .init(r.gpa);
+        // The tokens decode into the arena, so its blocks are wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
         const found = kept_sign_outs.tokensOf(arena.allocator(), saved, url) catch |err| {
             debug_trace.logf("mcp", "MCP sign-out not kept err={s}", .{@errorName(err)});
@@ -4784,8 +4793,9 @@ const always_refusing_server_script =
     \\
 ;
 
-/// Asks for server `fake`'s tools until its status says `want`, for up to thirty seconds: the snapshot follows the engine a moment later,
-/// and a loaded machine can take longer. It stops as soon as the status is right.
+/// Asks for server `fake`'s tools until its status says the tools were refused, when `want_refused`,
+/// or were not, for up to thirty seconds: the snapshot follows the engine a moment later, and a
+/// loaded machine can take longer. It stops as soon as the status is right.
 fn statusAfterListing(r: *Runtime, arena: Allocator, want_refused: bool) !Status {
     var status: Status = undefined;
     for (0..600) |_| {
@@ -6654,6 +6664,56 @@ test "a logout cancelled while it is still queued ends with Cancelled and change
     const a = arena.allocator();
     try testing.expectEqualStrings("{\"access\":\"w1\"}", (try store.lookup(a, key)).?);
     try testing.expectEqual(@as(?[]u8, null), try keptSignOutsRecord(a, f.home));
+}
+
+test "keeping the held sign-out gives back no block that still holds its credential" {
+    const needle = "SECRET_MARK_mcp_held_sign_out";
+    // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    const login = "{\"access\":\"" ++ needle ++ "\",\"refresh\":\"" ++ padding ++ "\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://a.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://a.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "a", .url = "https://a.example.invalid/mcp" }, login);
+    try testing.expect(try r.pickUpLogin(0));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    // No revocation endpoint, so nothing is kept: only the writer and the decode run.
+    try testing.expect(try r.keepHeldSignOut(0) == null);
+    try scan.expectWiped();
+}
+
+test "keeping a sign-out gives back no block of its decode that still holds a token" {
+    const needle = "SECRET_MARK_mcp_kept_sign_out";
+    // `\u0053` is `S`: an escaped token is decoded into the arena, and a plain one is not.
+    const saved = "{\"access\":\"\\u0053" ++ needle[1..] ++ "\",\"refresh\":\"\\u0053" ++ needle[1..] ++ "_refresh\",\"revocation_endpoint\":null,\"client_id\":\"c1\",\"client_secret\":\"\\u0053" ++ needle[1..] ++ "_client\",\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    try testing.expect(r.keepSignOut(saved, "https://a.example.invalid/mcp") == null);
+    try scan.expectWiped();
 }
 
 test "a logout whose revocation wait is cancelled stays signed out, and its revocation stays kept to send again" {

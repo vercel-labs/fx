@@ -2077,6 +2077,79 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     }
     expect(results).toEqual(expected);
   }, 300_000);
+
+  // Fast and ultrafast exclude each other, and ultrafast wins, as a fresh
+  // terminal launch has it. Settings that name both start a new session with
+  // fast mode off, both on a chosen model and on the launch's start model
+  // after a saved Token Pass answer ends, so turning ultrafast off then runs
+  // standard speed, not fast.
+  test("a new session whose settings name fast and ultrafast starts with ultrafast only, and ultrafast off runs standard speed", async () => {
+    const chosenModel = FAKE_GATEWAY_MODEL;
+    const builtinDefault = "google/gemini-4-neon";
+    const apiKey = "fake-acp-file-key";
+    const catalog = (hasPass: boolean) => [...tokenPassCatalog(hasPass), { id: builtinDefault, type: "language", tags: ["tool-use"] }]
+      .map((model) => ({
+        ...model,
+        ...(model.id.startsWith("openai/") ? { owned_by: "openai" } : {}),
+        fast_options: [{ type: "toggle" }],
+        pricing: { fast: { input: "0.1", output: "0.2" }, service_tiers: { ultrafast: { input: "0.1", output: "0.2" } } },
+      }));
+    const speed = (request: { body: string }) => {
+      const options = JSON.parse(request.body).providerOptions;
+      return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+    };
+    const cases = [
+      { name: "chosen model, fast_mode and ultrafast_mode", settings: { fast_mode: true, ultrafast_mode: true }, env: {}, launchModel: chosenModel, saved: false, model: chosenModel },
+      { name: "chosen model, fast_mode and FX_ULTRAFAST=1", settings: { fast_mode: true }, env: { FX_ULTRAFAST: "1" }, launchModel: chosenModel, saved: false, model: chosenModel },
+      { name: "start model, fast_mode and FX_ULTRAFAST=1, has_pass to no_pass", settings: { fast_mode: true }, env: { FX_ULTRAFAST: "1" }, launchModel: null, saved: true, model: builtinDefault },
+    ];
+    const results: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const testCase of cases) {
+      const root = createIsolatedRoot("fx-acp-exclusive-speed-");
+      const gateway = startDynamicFakeGateway(() => finalText("EXCLUSIVE_SPEED_OK"), {
+        models: catalog(false),
+        usage: tokenPassCreditsReply(false),
+        titleResponses: Array.from({ length: 4 }, () => finalText("Exclusive Speed Title")),
+      } as any);
+      try {
+        const workspaces = testCase.launchModel ? { [root.workspace]: { models: { gateway: testCase.launchModel } } } : {};
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...testCase.settings, workspaces }));
+        if (testCase.saved) {
+          // The answer fx saves for this key, under `token_pass.identity`.
+          const identity = createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
+          writeFileSync(join(root.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [identity]: "has_pass" } }));
+        }
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env };
+        const acp = await AcpClient.create({ cwd: root.workspace, env });
+        try {
+          const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+          if (initialized.error) throw new Error(JSON.stringify(initialized));
+          const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
+          if (created.error) throw new Error(JSON.stringify(created));
+          const option = (options: any[], id: string) => options.find((value: any) => value.id === id)?.currentValue;
+          const started = { fast: option(created.result.configOptions, "fast"), ultrafast: option(created.result.configOptions, "ultrafast") };
+          const off = await acp.request("session/set_config_option", { sessionId: created.result.sessionId, configId: "ultrafast", value: "false" }) as any;
+          if (off.error) throw new Error(JSON.stringify(off));
+          const afterOff = { fast: option(off.result.configOptions, "fast"), ultrafast: option(off.result.configOptions, "ultrafast") };
+          const since = gateway.requests.length;
+          const prompted = await acp.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "speed" }] }) as any;
+          if (prompted.error) throw new Error(JSON.stringify(prompted));
+          const sent = gateway.requests.slice(since).map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`);
+          results[testCase.name] = { started, afterOff, sent };
+          // Only a model with the ultrafast tier lists the ultrafast option.
+          const tier = testCase.model.startsWith("openai/");
+          expected[testCase.name] = { started: { fast: "false", ultrafast: tier ? "true" : undefined }, afterOff: { fast: "false", ultrafast: tier ? "false" : undefined }, sent: [`${testCase.model} standard`] };
+          acp.endStdin();
+          await acp.waitForExit();
+        } finally { await acp.close(); }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+    expect(results).toEqual(expected);
+  }, 120_000);
 });
 
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {

@@ -41,6 +41,9 @@
 //   slowKillMs          every kill waits this long before it acts (not once)
 //   stallWait           the next `?wait=true` command GET never answers, even
 //                       after the command ends; the client must cut it
+//   failLogsAtKill      N: the next logs GET waits until a kill of its command
+//                       has acted, then answers 502, and so do the N - 1 logs
+//                       GETs after it, as a proxy that fails once the kill lands
 //   hostileBringBack    the next bring-back exec streams, base64, a tar of
 //                       HOSTILE_BRING_BACK_ENTRIES instead of running
 //
@@ -176,6 +179,8 @@ export type FakeVercelFaults = {
   slowKillMs?: number;
   // The next `?wait=true` command GET never answers, once.
   stallWait?: boolean;
+  // The next logs GET waits for a kill of its command to act, then answers 502, and so do the N - 1 logs GETs after it.
+  failLogsAtKill?: number;
   hostileBringBack?: boolean;
   // The next sandbox list answers 500, once (AC-31).
   listFails?: boolean;
@@ -491,6 +496,9 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
   const bySession = new Map<string, Sandbox>();
   const commands = new Map<string, CommandState>();
   const pendingDrops: Array<(response: Response) => void> = [];
+  // failLogsAtKill: the held logs answers that wait for a kill, by command id, and the 502s still to give after them.
+  const logsHeldForKill = new Map<string, Array<() => void>>();
+  let logsFailuresLeft = 0;
   let sandboxCount = 0;
   let sessionCount = 0;
   let commandCount = 0;
@@ -974,6 +982,20 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         const state = commandFor(params);
         if (!state) return errorAnswer(404, "not_found", "command not found");
         entry.commandId = state.view.id;
+        if (faults.failLogsAtKill) {
+          logsFailuresLeft = faults.failLogsAtKill - 1;
+          faults.failLogsAtKill = undefined;
+          entry.notes.push("fault: logs answer held until a kill");
+          const id = state.view.id;
+          await new Promise<void>((landed) => logsHeldForKill.set(id, [...(logsHeldForKill.get(id) ?? []), landed]));
+          entry.notes.push("fault: logs answer 502 after the kill");
+          return errorAnswer(502, "bad_gateway", "the logs failed");
+        }
+        if (logsFailuresLeft > 0) {
+          logsFailuresLeft -= 1;
+          entry.notes.push("fault: logs answer 502");
+          return errorAnswer(502, "bad_gateway", "the logs failed");
+        }
         return new Response(streamOf(state, entry, false), { headers: { "content-type": "application/x-ndjson" } });
       }
       case "kill": {
@@ -994,6 +1016,8 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
             // The command exited meanwhile.
           }
         }
+        for (const landed of logsHeldForKill.get(state.view.id) ?? []) landed();
+        logsHeldForKill.delete(state.view.id);
         return Response.json({ command: { ...state.view } });
       }
       case "write": {

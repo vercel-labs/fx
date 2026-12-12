@@ -5061,7 +5061,9 @@ test "split utf8 keeps cross-stream first-byte ownership and pure ansi is pruned
 // From #5611's gate (FXC-3895): the compact prefix's memory follows its rows
 // only for text with no carriage return, escape, or control byte but a tab
 // (`assistant_wrap.wrapLiteralCommandOutputPrefix`). The writer makes such
-// records of raw output with long runs of them.
+// records of raw output with long runs of them. From #5723's deep review
+// (FXC-4042): an unfinished escape's C1 control in UTF-8 got into the record
+// as it was, and on to the terminal.
 test "compact command output memory follows its rows for raw carriage return, escape and control runs" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
@@ -5071,7 +5073,7 @@ test "compact command output memory follows its rows for raw carriage return, es
         .dim_style = "",
         .red_style = "",
     };
-    const units = [_][]const u8{ "\r", "50%\r", "\x1b[1m", "\x1b]8;;https://example.com\x1b\\", "\x07" };
+    const units = [_][]const u8{ "\r", "50%\r", "\x1b[1m", "\x1b]8;;https://example.com\x1b\\", "\x07", "\x1b[\xc2\x9b?25\x01", "\x1b[\xc2\x9d0;1234\x01" };
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
     var buffer: [32 * 1024]u8 = undefined;
@@ -5101,9 +5103,14 @@ test "compact command output memory follows its rows for raw carriage return, es
         try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
         const block = runtime.notebook.command_output_blocks.items[0];
-        for (block.lines.items) |line| for (line.text) |byte| {
-            try std.testing.expect(byte == '\t' or (byte >= 0x20 and byte != 0x7f));
-        };
+        for (block.lines.items) |line| {
+            errdefer std.debug.print("{f}: record starts {f}\n", .{ std.zig.fmtString(unit), std.zig.fmtString(line.text[0..@min(line.text.len, 120)]) });
+            try std.testing.expect(std.unicode.utf8ValidateSlice(line.text));
+            var view = std.unicode.Utf8View.initUnchecked(line.text).iterator();
+            while (view.nextCodepoint()) |codepoint| {
+                try std.testing.expect(codepoint == '\t' or (codepoint >= 0x20 and codepoint != 0x7f and (codepoint < 0x80 or codepoint > 0x9f)));
+            }
+        }
         for ([_]u16{ 1, 3, 80 }) |cols| {
             errdefer std.debug.print("{f} at {d} columns\n", .{ std.zig.fmtString(unit), cols });
             var fixed = std.heap.FixedBufferAllocator.init(&buffer);
@@ -6023,6 +6030,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "test_plant_busy_phase",
     "test_plant_kept",
     "test_tty",
+    "test_replays_ending_on_area_bottom",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "frame_presentation",
@@ -6157,6 +6165,10 @@ pub const TranscriptRuntime = struct {
     /// A busy terminal for tests (`transcript_io.TestTty`): the one tty
     /// writer writes to it instead of `stdout_file`.
     test_tty: if (@import("builtin").is_test) ?*transcript_io.TestTty else void = if (@import("builtin").is_test) null else {},
+    /// The reset replays whose flow's last row lands on the transcript area's
+    /// last row, with a line feed of its own after it, where the cursor stays
+    /// on that row (FXC-3766): tests check that their chains reach the case.
+    test_replays_ending_on_area_bottom: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     /// How the frames show the cells fx owns. The frame builder and the
@@ -13610,7 +13622,9 @@ pub const TranscriptRuntime = struct {
             alloc.free(document_append_bytes);
         };
         if (plan.reset_terminal and !self.installedFlowStartsUnwritten()) {
-            const replay_padding_rows = target_layout.terminal_rows -| target.cursor_row;
+            // The replay's last row lands where the frame paints the view's
+            // last row; the cursor may stay on that row (the area's last), so
+            // it does not say how far the replay moves down (FXC-3766).
             const replay = try transcript_painter.prepareResetReplayDocumentWithSkip(
                 self,
                 alloc,
@@ -13618,9 +13632,12 @@ pub const TranscriptRuntime = struct {
                 prepared.sourceVisibleLines(),
                 prepared.sourceVisualRows(),
                 prepared.transcript_ends_with_newline,
-                replay_padding_rows,
+                target_layout.terminal_rows -| target.selection.last_visible_row,
                 target_layout.terminal_rows,
             );
+            if (comptime @import("builtin").is_test) {
+                if (replay.ends_last_line and target.cursor_row == target.selection.last_visible_row) self.test_replays_ending_on_area_bottom += 1;
+            }
             document_append_bytes = replay.bytes;
             document_append = .{
                 .bytes = replay.document(),
@@ -14695,6 +14712,12 @@ pub const TranscriptRuntime = struct {
 
     pub fn hasOwedBytes(self: *const TranscriptRuntime) bool {
         return transcript_io.hasOwedBytes(self);
+    }
+
+    /// Whether a frame may go out now, after what the terminal is owed went
+    /// out (`transcript_io.frameMayGoOut`).
+    pub fn frameMayGoOut(self: *TranscriptRuntime, metrics: *Metrics) !bool {
+        return transcript_io.frameMayGoOut(self, metrics);
     }
 
     pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {

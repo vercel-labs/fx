@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
@@ -466,7 +467,11 @@ pub fn Handlers(comptime App: type) type {
         pub fn collectHookVerbFacts(app: *App) !void {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
-            defer app.hook_job.finish();
+            defer {
+                const finished_wait = input_loop_guard.beginFinishedWait(app.hook_job.finished() != null);
+                app.hook_job.finish();
+                finished_wait.end();
+            }
             // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
             if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
@@ -530,10 +535,11 @@ pub fn Handlers(comptime App: type) type {
 
         fn handleFeedback(app: *App) !void {
             try app.flushBeforeBlockingExternalWork();
-            const opened = if (comptime @hasDecl(App, "urlOpener"))
-                app.urlOpener().open(app.alloc, feedback_runtime.url) catch false
-            else
-                false;
+            const opened = if (comptime @hasDecl(App, "urlOpener")) blk: {
+                const known = input_loop_guard.beginKnownWait(.feedback_browser, &.{.process_run_child});
+                defer known.end();
+                break :blk app.urlOpener().open(app.alloc, feedback_runtime.url) catch false;
+            } else false;
             if (opened) {
                 try app.writeDomainNotice(.{
                     .topic = "",
@@ -579,7 +585,11 @@ pub fn Handlers(comptime App: type) type {
         pub fn collectTraceFacts(app: *App) !void {
             if (comptime !@hasField(App, "trace_job")) return;
             const result = app.trace_job.finished() orelse return;
-            defer app.trace_job.finish();
+            defer {
+                const finished_wait = input_loop_guard.beginFinishedWait(app.trace_job.finished() != null);
+                app.trace_job.finish();
+                finished_wait.end();
+            }
             app.shell.render_requests.request(.footer);
             if (result.outcome == .build_failed) return write_trace_notice(app, .@"error", "Failed to build trace.");
             const disposition = traceDisposition(result.outcome) orelse return;
@@ -1602,7 +1612,7 @@ pub fn Handlers(comptime App: type) type {
         /// (`provider_picker_runtime.closeKeyColumnPastEntry`). False when no
         /// picker gave a draft back.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
-            if (comptime !hasModelPickerDraft()) return false;
+            if (comptime !inputRuntimeHas("model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             if (picker == .google_api_key) return provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app);
             const query_bytes = app.input_runtime.edit_state.input.items.len;
@@ -1621,7 +1631,7 @@ pub fn Handlers(comptime App: type) type {
         /// land in that picker's query box. False when no such draft waits.
         /// Every model picker's draft comes back through here.
         pub fn giveBackModelPickerDraftOf(app: *App, picker: ?core_input_runtime.ModelPicker) bool {
-            if (comptime !hasModelPickerDraft()) return false;
+            if (comptime !inputRuntimeHas("model_picker_draft")) return false;
             const holder = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             if (picker != null and picker.? != holder) return false;
             if (comptime @hasField(App, "model_choice_target")) {
@@ -1643,10 +1653,6 @@ pub fn Handlers(comptime App: type) type {
             app.input_runtime.setDraftAsideForModelPicker(picker);
             errdefer _ = giveBackModelPickerDraftOf(app, picker);
             try @call(.auto, open, .{app} ++ args);
-        }
-
-        fn hasModelPickerDraft() bool {
-            return @hasField(App, "input_runtime") and @hasField(@FieldType(App, "input_runtime"), "model_picker_draft");
         }
 
         fn requestFooterPaint(app: *App) void {
@@ -1721,10 +1727,12 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Closes the menus that hold `agent`'s composer but those that keep
-        /// their own draft (`composer_menu.own_draft_menus`), as the sign-in
-        /// picker opening does.
+        /// their own draft (`composer_menu.own_draft_menus`), and the panels
+        /// a typed command opens, as the sign-in picker opening does: a panel
+        /// left open would draw over the picker and take its Esc.
         pub fn closeComposerMenusOf(app: *App, agent: anytype, reason: []const u8) void {
             _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
+            closePanelsIfPresent(app);
         }
 
         /// Closes what the footer shows for `agent` before it leaves the
@@ -1837,6 +1845,13 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
+        /// Copies one reply for `/copy`. True when the clipboard took it.
+        fn copyReply(app: *App, text: []const u8) bool {
+            const known = input_loop_guard.beginKnownWait(.copy_command_clipboard, &.{.process_spawn});
+            defer known.end();
+            return app.clipboard().copy(text) catch false;
+        }
+
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
@@ -1850,13 +1865,13 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
-                app.clipboard().copy(replies[0]) catch false
+                copyReply(app, replies[0])
             else blk: {
                 const targets = try copy_targets.collect(app.alloc, replies);
                 defer copy_targets.free(app.alloc, targets);
                 for (targets) |candidate| {
                     if (std.mem.eql(u8, candidate.name, target)) {
-                        break :blk app.clipboard().copy(candidate.text) catch false;
+                        break :blk copyReply(app, candidate.text);
                     }
                 }
                 try app.writeDomainNotice(.{

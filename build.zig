@@ -1013,8 +1013,7 @@ fn addFuzzStep(
 /// environment `build_test_env.zig` names: no `TMUX` or `TMUX_PANE`, and
 /// `TMUX_TMPDIR` the build's cache folder, so tmux puts any server a test or
 /// a program it starts reaches there and never finds the server the build
-/// was started in. `src/ui/tmux_command.zig` also gives every test call a
-/// private socket. Every test run goes through here, and
+/// was started in. Every test run goes through here, and
 /// `refuseTestRunsWithTmux` stops the build at a test run that does not.
 fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);

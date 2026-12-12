@@ -16126,3 +16126,266 @@ test "a reset that the terminal takes part of leaves the history at the view onc
 test "a reset that the terminal takes no byte of, then part of, leaves the history at the view once its tail goes out" {
     try expectResetLeavesHistoryAtView(&.{ .none, .part });
 }
+
+/// One step of a random chain. `depth` does nothing; it stays so that a
+/// seed keeps the chain it names.
+const ChainOp = enum { rows, long_row, cut, cut_zero, cut_cleanup_refused, resize, rewrite, footer_grow, footer_clear, busy, idle, depth };
+
+/// A 40x12 terminal with a pinned three-row notice and six rows, then, with
+/// `with_output`, eight lines of command output shown in full: the start of
+/// every chain. The caller owns `h`, `screen`, `input` and `approval`.
+const Chain = struct {
+    h: *Harness,
+    screen: *FillScrollback,
+    input: *InputRuntime,
+    approval: *approval_prompt.ApprovalPrompt,
+    tty: transcript_io.TestTty,
+    busy: ?usize = null,
+    next_row: usize = 0,
+    with_output: bool,
+    notice: u32 = 0,
+    pinned: bool = true,
+    cols: u16 = 40,
+
+    fn start(self: *Chain, rnd: std.Random) !void {
+        const h = self.h;
+        try h.shell.initViewport(&h.metrics, 1);
+        self.notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, h.alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+        for (0..6) |i| {
+            try self.row(rnd, i % 3 == 1);
+            if (i % 2 == 1) try self.frame();
+        }
+        if (self.with_output) {
+            const styles = commandOutputStyles();
+            for (0..8) |i| {
+                var line_buf: [32]u8 = undefined;
+                try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, styles, if (i % 3 == 2) .stderr else .stdout, try std.mem.print(&line_buf, "out line {d}\n", .{i}), true);
+            }
+            try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, styles, true);
+            _ = try h.shell.setTranscriptPresentationDepth(h.alloc, .full);
+            try self.row(rnd, false);
+        }
+        for (0..3) |_| try self.frame();
+    }
+
+    fn frame(self: *Chain) !void {
+        if (self.busy) |budget| {
+            self.tty.budget = budget;
+            self.h.shell.test_tty = &self.tty;
+            try self.h.shell.drainOwedBytes(&self.h.metrics);
+            self.tty.budget = budget;
+        } else self.h.shell.test_tty = null;
+        try fillFrame(self.h, self.screen, self.input, self.approval);
+    }
+
+    /// `row N`, and with `long` and no command output, a long tail.
+    fn row(self: *Chain, rnd: std.Random, long: bool) !void {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("row {d}", .{self.next_row});
+        self.next_row += 1;
+        if (long and !self.with_output) {
+            try w.writeByte(' ');
+            const n = rnd.intRangeAtMost(usize, 30, 110);
+            for (0..n) |i| try w.writeByte(@as(u8, 'a') + @as(u8, @intCast(i % 26)));
+        }
+        try w.writeByte('\n');
+        _ = try self.h.shell.appendRawTranscriptEntryClassified(self.h.alloc, w.buffered(), .unknown_raw);
+    }
+
+    /// Resizes the terminal, which does not reflow, and sends the redraw
+    /// whole: a cut on a resize's redraw ends fx by design.
+    fn resize(self: *Chain, cols: u16, rows: u16) !void {
+        self.cols = cols;
+        try self.screen.grid.resize(cols, rows);
+        try self.h.vt.resize(cols, rows);
+        try shell_runtime.applyResizeWithLayout(&self.h.shell, &self.h.metrics, layoutFor(cols, rows, 4), true);
+        const was = self.busy;
+        self.busy = null;
+        try self.frame();
+        self.busy = was;
+    }
+
+    fn step(self: *Chain, rnd: std.Random, op: ChainOp) !void {
+        const h = self.h;
+        switch (op) {
+            .rows => {
+                for (0..rnd.intRangeAtMost(usize, 1, 4)) |_| try self.row(rnd, false);
+                try self.frame();
+            },
+            .long_row => {
+                try self.row(rnd, true);
+                try self.frame();
+            },
+            .cut, .cut_zero, .cut_cleanup_refused => {
+                // A cut reset frame ends fx by design: a pending reset goes
+                // out whole first.
+                var guard: usize = 0;
+                while ((h.shell.terminal_reset_pending or h.shell.terminal_dimensions_invalid) and guard < 6) : (guard += 1) try self.frame();
+                for (0..rnd.intRangeAtMost(usize, 1, 3)) |_| try self.row(rnd, rnd.boolean());
+                var cut = PartialFrameSink{
+                    .file = h.file,
+                    .accept = if (op == .cut_zero) 0 else rnd.intRangeAtMost(usize, 0, 900),
+                    .shell = &h.shell,
+                    .block_cleanup = op == .cut_cleanup_refused,
+                };
+                h.shell.test_frame_sink = cut.sink();
+                defer h.shell.test_frame_sink = null;
+                try self.frame();
+            },
+            .resize => {
+                const sizes = [_][2]u16{ .{ 30, 12 }, .{ 40, 12 }, .{ 50, 12 }, .{ 40, 10 }, .{ 40, 14 }, .{ 34, 11 }, .{ 46, 13 } };
+                const size = sizes[rnd.uintLessThan(usize, sizes.len)];
+                try self.resize(size[0], size[1]);
+            },
+            // Rows in scrollback cannot change, so a rewrite comes only while
+            // no row is above the screen.
+            .rewrite => if (self.pinned and self.screen.rows.items.len == 0) {
+                const bodies = [_][]const u8{ "a\nb\nc", "longer line one\nlonger line two", "x", "one\ntwo\nthree\nfour\nfive", "a very long notice line that wraps past forty columns for sure\nb" };
+                try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, h.alloc, self.notice, .{ .topic = "t", .tone = .information, .body = bodies[rnd.uintLessThan(usize, bodies.len)] });
+                self.pinned = false;
+                try self.frame();
+            },
+            .footer_grow => {
+                for (0..rnd.intRangeAtMost(usize, 1, 2) * @as(usize, self.cols)) |_| try self.input.insertionState().insertByte(h.alloc, 'k');
+                try self.frame();
+            },
+            .footer_clear => {
+                self.input.inputResetState().clearCurrent(h.alloc);
+                try self.frame();
+            },
+            .busy => {
+                const budgets = [_]usize{ 1, 7, 64, 3000 };
+                self.busy = budgets[rnd.uintLessThan(usize, budgets.len)];
+            },
+            .idle => self.busy = null,
+            .depth => {},
+        }
+    }
+
+    /// An idle terminal, no draft, the notice back, three live rows, then
+    /// frames until every row is written; then scrollback and the screen
+    /// hold the store's rows once, in order, and every named row once.
+    fn settleAndCheck(self: *Chain) !void {
+        const h = self.h;
+        const alloc = h.alloc;
+        self.input.inputResetState().clearCurrent(alloc);
+        self.busy = null;
+        try self.frame();
+        if (self.pinned) {
+            try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, self.notice, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+            self.pinned = false;
+            try self.frame();
+        }
+        for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |live| {
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, live, .unknown_raw);
+            try self.frame();
+        }
+        var frames: usize = 0;
+        while (!try fillWritten(h) or h.shell.hasOwedBytes()) : (frames += 1) {
+            if (frames >= 60) return error.TestLiveRowsNeverWritten;
+            try h.shell.drainOwedBytes(&h.metrics);
+            try self.frame();
+        }
+        try capturePhysicalFrameInto(h, self.screen);
+        if (!self.with_output) return expectFillScrollbackIsStore(h, self.screen, &.{});
+        // The store's raw rows are not what the full transcript shows, so the
+        // check reads the shown rows: every named row once, in order, and as
+        // many rows in all as the flow has. A resize's replay writes every
+        // row again at the new width, so the counts agree.
+        var all = try self.screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+        defer freeFillRows(alloc, &all);
+        var shown = all.items.len;
+        while (shown > 0 and std.mem.trim(u8, all.items[shown - 1], " ").len == 0) shown -= 1;
+        try std.testing.expectEqual(@as(usize, h.shell.transcriptCommitDiagnostic().total_visual_rows), shown);
+        var next: usize = 0;
+        const names = self.next_row + 8 + 3;
+        for (all.items[0..shown]) |r| {
+            const text = std.mem.trim(u8, r, " ");
+            const is_name = std.mem.startsWith(u8, text, "row ") or std.mem.startsWith(u8, text, "out line ") or std.mem.startsWith(u8, text, "live ");
+            if (!is_name) continue;
+            var name_buf: [32]u8 = undefined;
+            const want = if (next >= names)
+                "<no more named rows>"
+            else if (next < 6)
+                try std.mem.print(&name_buf, "row {d}", .{next})
+            else if (next < 6 + 8)
+                try std.mem.print(&name_buf, "out line {d}", .{next - 6})
+            else if (next < self.next_row + 8)
+                try std.mem.print(&name_buf, "row {d}", .{next - 8})
+            else
+                (&[_][]const u8{ "live A", "live B", "live C" })[next - self.next_row - 8];
+            errdefer std.debug.print("named row {d}: shown [{s}], due [{s}]\n", .{ next, text, want });
+            try std.testing.expectEqualStrings(want, text);
+            next += 1;
+        }
+        try std.testing.expectEqual(names, next);
+    }
+};
+
+/// Runs the chain `seed` names: its start, `steps` random steps, then its
+/// settle and check. Returns how many of its reset replays ended on the
+/// transcript area's last row with a line feed of their own (FXC-3766).
+fn expectChainKeepsEveryRowOnce(seed: u64, steps: usize, with_output: bool) !usize {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = with_output };
+    defer h.shell.test_tty = null;
+    errdefer std.debug.print("chain seed {d} output {}\n", .{ seed, with_output });
+    try chain.start(rnd);
+    for (0..steps) |index| {
+        const op = rnd.enumValue(ChainOp);
+        errdefer std.debug.print("step {d} op {t}\n", .{ index, op });
+        try chain.step(rnd, op);
+    }
+    try chain.settleAndCheck();
+    return h.shell.test_replays_ending_on_area_bottom;
+}
+
+test "a resize that replays command output shown in full with its last row on the area's last row writes no row twice" {
+    // At 30x12 the full transcript's area is rows 1 to 10, the view's last
+    // row lands on row 10, and the flow ends with a line feed. The replay
+    // used to move down from the cursor, which stays on row 10, and so
+    // scrolled one row more than the frame counts above the screen; the
+    // next rows then wrote that row again (FXC-3766).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true };
+    try chain.start(prng.random());
+    for (0..2) |_| try chain.row(prng.random(), false);
+    try chain.frame();
+    try chain.resize(30, 12);
+    try std.testing.expectEqual(@as(usize, 1), h.shell.test_replays_ending_on_area_bottom);
+    try std.testing.expectEqual(screen.rows.items.len, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+    for (0..4) |_| try chain.row(prng.random(), false);
+    try chain.frame();
+    try chain.settleAndCheck();
+}
+
+test "random chains over command output shown in full keep every row once across their resize replays" {
+    // 65 of these seeds, 10000 and 10012 among them, doubled a row after a
+    // resize replay that ended on the area's last row (FXC-3766): 10000 at a
+    // step, 10012 only once its chain settled. The 200 chains reach that
+    // replay 215 times; the floor keeps the case from silently going away.
+    var replays: usize = 0;
+    for (0..200) |index| replays += try expectChainKeepsEveryRowOnce(10_000 + index, 16, true);
+    errdefer std.debug.print("replays ending on the area's last row: {d}\n", .{replays});
+    try std.testing.expect(replays >= 20);
+}

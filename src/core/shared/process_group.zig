@@ -64,6 +64,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
+const input_loop_guard = @import("input_loop_guard.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
@@ -84,6 +85,7 @@ pub const Options = struct {
 /// Like `std.process.run`: the caller owns the result's `stdout` and `stderr`.
 /// Fails with `error.Canceled`, and starts no child, once fx is ending.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.RunError!std.process.RunResult {
+    input_loop_guard.noteBlockingWork(.process_run);
     const deadline = options.timeout.toDeadline(io);
     try enter(io);
     defer leave(io);
@@ -92,7 +94,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     // The door holds from a close's save, lists the group, and kills it at
     // once when an ending signal, `stopAll`, or a close came between the
     // spawn and the list (`ProcessGroup.tla` `PromptStop`).
-    const spawned = spawn(io, .{
+    const spawned = spawnUnreported(io, .{
         .argv = options.argv,
         .cwd = options.cwd,
         .environ_map = options.environ_map,
@@ -221,6 +223,12 @@ pub const SpawnError = std.process.SpawnError || error{
 /// after the save, or once a signal's stop began, is stopped at once; its
 /// caller reaps it as any other.
 pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    input_loop_guard.noteBlockingWork(.process_spawn);
+    return spawnUnreported(io, options, how);
+}
+
+/// `spawn` for `run` and `runChild`, which report their own wait once.
+fn spawnUnreported(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
     return if (comptime can_start) spawnListed(io, options, how) else error.OperationUnsupported;
 }
 
@@ -334,6 +342,7 @@ pub const Outlives = enum {
 /// to its pid, and a reaped pid can belong to another process by then, while
 /// an unreaped zombie keeps its pid.
 pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
+    input_loop_guard.noteBlockingWork(.process_spawn_outliving);
     var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer environment_arena.deinit();
     const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
@@ -471,7 +480,8 @@ pub fn outlivingForTest(out: *[max_outliving]std.posix.pid_t) []std.posix.pid_t 
 /// same process group, same pipes, same limits. The caller owns the
 /// result's `stdout` and `stderr`.
 pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOptions) (std.process.RunError || error{TooManyChildren})!std.process.RunResult {
-    const spawned = try spawn(io, .{
+    input_loop_guard.noteBlockingWork(.process_run_child);
+    const spawned = try spawnUnreported(io, .{
         .exe = options.exe,
         .argv = options.argv,
         .cwd = options.cwd,

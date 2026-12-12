@@ -7,6 +7,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const error_words = @import("../shared/error_words.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
@@ -1059,7 +1060,7 @@ pub fn needsSettings(args: []const [:0]const u8, agent_is_fx: bool) bool {
 pub fn run(ctx: Context, args: []const [:0]const u8) u8 {
     return runChecked(ctx, args) catch |err| {
         // The exit code below still says the command failed, so a message that cannot be written is dropped.
-        ctx.err.print("fx hook: {s}\n", .{@errorName(err)}) catch {};
+        ctx.err.print("fx hook: {f}\n", .{error_words.of(err)}) catch {};
         return exit_failure;
     };
 }
@@ -1303,4 +1304,38 @@ test "golden byte-exact hook_verbs usage and error formatting" {
     };
     try std.testing.expectEqual(exit_failure, try writeUnknownHook(alloc, ctx, false, "hook_show", "bad\x1bid"));
     try std.testing.expectEqualStrings("No hook with id \"bad\\x1bid\" for this workspace.\n", err_out.written());
+}
+
+test "a failure fx hook can't recover from says what happened in words, not by its error's name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var closed: [0]u8 = undefined;
+    var out = std.Io.Writer.fixed(&closed);
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
+    const ctx: Context = .{
+        .gpa = alloc,
+        .out = &out,
+        .err = &err.writer,
+        .home = home,
+        .workspace_root = workspace,
+        .hooks_enabled = false,
+        .agent_is_fx = false,
+    };
+    // Output that can't be written, as to a closed pipe.
+    try std.testing.expectEqual(exit_failure, run(ctx, &.{"list"}));
+    try std.testing.expectEqualStrings("fx hook: write failed\n", err.written());
 }
