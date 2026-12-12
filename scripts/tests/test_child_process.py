@@ -314,11 +314,18 @@ class ChildProcessTests(Scratch):
                 self.assertTrue(gone(pid), "the child still runs")
 
     def test_ctrl_c_stops_the_fuzzer_group(self) -> None:
+        # A test run that a shell starts in the background, as `cmd &`,
+        # starts with SIGINT ignored, and so does each script it starts.
+        # Python keeps an ignored signal ignored, and so does child_process,
+        # so the script never took the Ctrl-C and the wait timed out. The
+        # script sets Python's own handler, which it has when started from a
+        # terminal, so the test holds however its run was started.
         fifo = self.fifo()
         script = self.script(
             """
-            import pathlib, sys
+            import pathlib, signal, sys
             from scripts import fuzz_nightly
+            signal.signal(signal.SIGINT, signal.default_int_handler)
             fuzz_nightly.run_process(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], pathlib.Path("."), 60)
             """,
             GRANDCHILD,
