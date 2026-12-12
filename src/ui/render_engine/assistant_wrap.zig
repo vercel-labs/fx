@@ -181,6 +181,10 @@ const RowStarts = struct {
     }
 };
 
+/// How many steps the wrap's loop has taken in tests, so a test can pin how
+/// much work a wrap does without reading a clock (`RULES.md` R7.3).
+threadlocal var test_wrap_steps: usize = 0;
+
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
 /// `row_limit` rows are those of the whole wrap: a wrap changes only the row
@@ -259,6 +263,7 @@ fn wrapAssistantTextWithBaseGutter(
     }
     var i: usize = 0;
     while (i < text.len) {
+        if (builtin.is_test) test_wrap_steps += 1;
         if (row_limit) |limit| if (row_starts.count > limit) break;
         try build_checkpoint.tick(checkpoint);
         if (!row_has_content and !literal_command) {
@@ -342,6 +347,16 @@ fn wrapAssistantTextWithBaseGutter(
             i += 1;
             zero_width_run_bytes = 0;
             open_after_space = true;
+            // At the row's last column each tab after this one writes
+            // nothing, changes nothing, and starts no row, so the wrap steps
+            // over the run at once (FXC-4034). Its bytes still count as work
+            // (R2.1). A source map would record each of them, so a wrap with
+            // one, which only prose has, steps one by one.
+            if (literal_command and source_map == null and col >= cols) {
+                const run_end = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
+                try build_checkpoint.consume(checkpoint, run_end - i);
+                i = run_end;
+            }
             continue;
         }
         if (ch < 32) {
@@ -453,7 +468,14 @@ fn wrapAssistantTextWithBaseGutter(
                 };
                 try closeAssistantRowStyles(alloc, &out, row_sgr, row_hyperlink);
                 i += unit.byte_len;
-                if (!literal_command) i = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
+                if (!literal_command) {
+                    // The run goes in one step, so its bytes count as work.
+                    // A closed line's rest-of-line scan read them already,
+                    // but an open line makes none (R2.1).
+                    const run_end = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
+                    try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i, run_end));
+                    i = run_end;
+                }
                 // The next row opens the link before its first cell, which
                 // can be past a close or another link.
                 col = try openAssistantContinuationRow(
@@ -1178,14 +1200,22 @@ fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
 /// (vercel-labs/fx/115). The bytes a scan reads count as work (R2.1).
 const RestOfLineScans = struct {
     none_until: ?usize = null,
+    /// The end of the bytes that the scans read, which counted as work.
+    counted_until: usize = 0,
 
     fn find(self: *RestOfLineScans, text: []const u8, start: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !?usize {
         if (self.none_until) |until| if (start <= until) return null;
         const scan = scanRestOfLine(text, start);
         try build_checkpoint.consume(checkpoint, scan.end - start);
+        self.counted_until = @max(self.counted_until, scan.end);
         if (scan.zero_width_rest) return scan.end;
         self.none_until = scan.end;
         return null;
+    }
+
+    /// How many of the bytes from `start` to `end` no scan counted as work.
+    fn uncountedLen(self: RestOfLineScans, start: usize, end: usize) usize {
+        return end -| @max(start, self.counted_until);
     }
 };
 
@@ -2870,6 +2900,82 @@ test "a command output prefix stops its wrap at the row after the limit at every
     };
 }
 
+// From FXC-4034's profile: a tab at the row's last column starts no row, so
+// the compact prefix of one long line of tabs read the whole line, one step
+// for each tab, on every projection, and 1 MiB of them took seconds to show.
+test "a literal wrap steps over a run of tabs past the row's end at once" {
+    const alloc = std.testing.allocator;
+    const Wrap = enum { prefix, command, tool };
+    const tails = [_][]const u8{ "", "xyz", "\x1b[1mxyz\x1b[22m", "\nabc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (std.enums.values(Wrap)) |wrap| for (tails) |tail| for ([_]u16{ 1, 2, 3, 4, 10, 20, 80 }) |cols| {
+        // Enough tabs in each run to reach the row's end at every width.
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 100, 100_000 }, 0..) |tab_count, index| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(alloc, "abc");
+            try text.appendNTimes(alloc, '\t', tab_count);
+            try text.appendSlice(alloc, tail);
+            const before = test_wrap_steps;
+            const out = switch (wrap) {
+                .prefix => (try wrapLiteralCommandOutputPrefix(alloc, text.items, cols, 5)).bytes,
+                .command => try wrapLiteralCommandOutput(alloc, text.items, cols),
+                .tool => try wrapLiteralToolOutput(alloc, text.items, cols),
+            };
+            alloc.free(out);
+            steps[index] = test_wrap_steps - before;
+        }
+        errdefer std.debug.print("{t} wrap at {d} columns, tail {f}: {d} steps for 100 tabs, {d} for 100000\n", .{ wrap, cols, std.zig.fmtString(tail), steps[0], steps[1] });
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+test "a command output prefix is the full wrap's first rows after a run of tabs past the row's end" {
+    const alloc = std.testing.allocator;
+    const tails = [_][]const u8{ "", "x", "xyz abc", "\u{65e5}\u{301}", "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\r\tq", "\nabc\t\tdef" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "", "a", "abcdefghijklmnopqrst" }) |lead| for (tails) |tail| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, lead);
+        try text.appendNTimes(alloc, '\t', 300);
+        try text.appendSlice(alloc, tail);
+        for (1..41) |cols| for ([_]usize{ 1, 2, 5 }) |row_limit| {
+            errdefer std.debug.print("lead {f}, tail {f}\n", .{ std.zig.fmtString(lead), std.zig.fmtString(tail) });
+            try expectPrefixOfFullWrap(alloc, text.items, @intCast(cols), row_limit);
+        };
+    };
+}
+
+// The wrap steps over the run at once, but its bytes still count as work, so
+// a key pressed while it reads a long run stops it there (R2.1).
+test "a pending key stops a literal wrap in a long run of tabs past the row's end" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More tabs than the checkpoint's work between two polls.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "abc");
+    try text.appendNTimes(alloc, '\t', 2 * 4096);
+    try text.append(alloc, 'x');
+    var probe = Probe{};
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+    if (wrapLiteralToolOutputInterruptible(alloc, text.items, 10, &checkpoint)) |out| {
+        alloc.free(out);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.InputPending, err);
+    try std.testing.expectEqual(@as(usize, 1), probe.polls);
+}
+
 // From #5531's deep review (FXC-3858): its probe's cases at their own widths.
 test "a command output prefix is the full wrap's first rows in the deep review's cases" {
     const alloc = std.testing.allocator;
@@ -3169,6 +3275,50 @@ test "a pending key stops the reply and tool wraps while they drop the marks aft
         } else |err| try std.testing.expectEqual(error.InputPending, err);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
+}
+
+// From #5705's deep review (FXC-4040): the plain wrap drops the spaces,
+// escapes, and marks after a space that does not fit in one step. On a
+// closed line the rest-of-line scan at that break counts those bytes
+// (vercel-labs/fx/115), but an open line makes no such scan, so a key
+// pressed while a streaming reply dropped a long run stopped nothing (R2.1).
+test "a pending key stops the reply wrap while it drops a long run of spaces and marks at a break" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        pending: bool,
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return self.pending;
+        }
+    };
+    // More bytes in the run than the checkpoint's work between two polls.
+    // At 4 columns `ab` fills the row, so the space after it wraps.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "ab ");
+    for (0..8192) |_| try text.appendSlice(alloc, " \u{301}");
+    try text.append(alloc, 'z');
+    for ([_]LastLine{ .closed, .open }) |last_line| {
+        errdefer std.debug.print("{t} line\n", .{last_line});
+        var probe = Probe{ .pending = true };
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+        if (wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text.items, 4, &checkpoint, last_line)) |wrapped| {
+            alloc.free(wrapped.bytes);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+    // The closed line counts the run's bytes once, in its scan's one step,
+    // which polls once; a second count of them would poll again.
+    var probe = Probe{ .pending = false };
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+    const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, 4, &checkpoint);
+    defer alloc.free(wrapped);
+    try std.testing.expectEqualStrings("  ab\n  z", wrapped);
+    try std.testing.expectEqual(@as(usize, 1), probe.polls);
 }
 
 // FXC-3864, left out by #5572: a tab after the zero-width characters that

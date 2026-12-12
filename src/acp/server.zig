@@ -368,6 +368,8 @@ const ActivePrompt = struct {
     mode: []const u8,
     permission_mode: types.PermissionMode,
     accepts_steering: bool = true,
+    /// The fx command the prompt runs instead of a turn, if any.
+    command: ?prompt_handler.PromptCommand = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -587,6 +589,9 @@ pub const ServerState = struct {
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
+        // The cancel marker the last session's end stopped ends before the host does, so a libfx host that
+        // destroys its engine keeps none.
+        session_adapter.stopCancelMarker();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -3208,7 +3213,9 @@ fn startPromptWithInputId(
         else => return err,
     };
     const session = if (state.active_session) |*active| active else unreachable;
-    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -3218,6 +3225,7 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
+        .command = command,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -3328,7 +3336,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         active.v2_input_id,
-        !active.accepts_steering,
+        if (active.command) |command| .{ .command = command } else .turn,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,
@@ -3778,6 +3786,36 @@ fn speedInputs(state: *const ServerState) session_pair.SpeedInputs {
         .fast_flag = state.cfg.fast_override,
         .ultrafast_flag = state.cfg.ultrafast_override,
     };
+}
+
+/// `speedInputs` without the environment's ultrafast mode: what a new
+/// session's saved speeds come from. A flag still counts, since the person
+/// chose it.
+fn savedSpeedInputs(state: *const ServerState) session_pair.SpeedInputs {
+    var inputs = speedInputs(state);
+    inputs.settings.ultrafast_mode = state.configured_ultrafast_mode;
+    return inputs;
+}
+
+test "savedSpeedInputs leaves out FX_ULTRAFAST and keeps the settings and the flags" {
+    var state = ServerState{
+        .alloc = std.testing.allocator,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+        .configured_fast_mode = true,
+        .configured_ultrafast_mode = false,
+        .process_ultrafast_override = true,
+    };
+    state.cfg.fast_override = null;
+    state.cfg.ultrafast_override = null;
+    // FX_ULTRAFAST=1 runs ultrafast, and the session saves the settings' fast mode.
+    try std.testing.expect(session_pair.runSpeeds(speedInputs(&state), false).ultrafast_mode);
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false } }, savedSpeedInputs(&state));
+    try std.testing.expect(session_pair.runSpeeds(savedSpeedInputs(&state), false).fast_mode);
+    // `--ultrafast` is the person's choice and still counts.
+    state.cfg.fast_override = false;
+    state.cfg.ultrafast_override = true;
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false }, .fast_flag = false, .ultrafast_flag = true }, savedSpeedInputs(&state));
 }
 
 test "speedInputs takes the settings' speeds, the environment's ultrafast mode, and fx acp's speed flags" {
@@ -4904,6 +4942,10 @@ pub const SessionPair = struct {
     provider: model_provider.ProviderId,
     model: []u8,
     speeds: session_pair.Speeds,
+    /// The fast mode a new session saves: the rule over the settings' own
+    /// speeds and the flags, without FX_ULTRAFAST, which a session never
+    /// keeps (`savedSpeedInputs`), as the terminal's sessions save.
+    saved_fast_mode: bool,
     seed_model: ?[]u8,
     flag_provider_model: ?[]u8,
 
@@ -4964,6 +5006,7 @@ pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan)
         .start_model => .start_model,
     };
     const done = session_pair.finish(model, state.cfg.default_model, has_pass, speedInputs(state));
+    const saved = session_pair.finish(model, state.cfg.default_model, has_pass, savedSpeedInputs(state));
     const owned_model = switch (plan.model) {
         .chosen => |chosen| chosen,
         .start_model => try alloc.dupe(u8, done.model),
@@ -4972,6 +5015,7 @@ pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan)
         .provider = plan.provider,
         .model = owned_model,
         .speeds = done.speeds,
+        .saved_fast_mode = saved.speeds.fast_mode,
         .seed_model = plan.seed_model,
         .flag_provider_model = plan.flag_provider_model,
     };

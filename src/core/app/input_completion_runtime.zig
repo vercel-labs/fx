@@ -17,6 +17,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_commands = @import("../session/session_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -452,6 +453,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .effort => try routeEffortMenuMove(app, agent, delta),
                 .usage => try routeUsageMenuMove(app, agent, delta),
                 .mcp => try routeMcpHostMenuMove(app, agent, delta),
+                .monitors => app_monitor_runtime.Runtime(App).moveMenu(app, delta),
                 .skills => try routeSkillsMenuMove(app, agent, delta),
                 .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
                     try routeSessionPickerMove(app, agent, delta)

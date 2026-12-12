@@ -154,6 +154,8 @@ pub const Fact = enum {
     /// places it, so a resume places it once, and the turn's end, which
     /// hands back the ones it never placed (`inputsPlaced`).
     input_placement,
+    /// The session's title, which the person may choose (`rename`).
+    title,
     /// The whole session, as one snapshot that each save writes again whole
     /// (`wholeSessionChanged`). A store that keeps it keeps no other fact
     /// one by one.
@@ -325,12 +327,12 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none => false,
             .v2 => switch (fact) {
-                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs => true,
+                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs, .title => true,
                 .checkpoints, .input_placement, .whole_session => false,
             },
             .journal => switch (fact) {
                 .turns, .turn_pieces, .checkpoints, .inputs, .input_placement => true,
-                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session => false,
+                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session, .title => false,
             },
             .snapshot_store => fact == .whole_session,
         };
@@ -682,6 +684,14 @@ pub const SessionSink = union(enum) {
             .none, .snapshot_store, .journal => false,
             .v2 => |log| try log.installGeneratedTitle(history, title),
         };
+    }
+
+    /// A title the person chose. A generated title never replaces it.
+    pub fn rename(self: SessionSink, title: []const u8) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => return error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.rename(title),
+        }
     }
 
     /// The client's own system prompt for the session.
@@ -1785,19 +1795,49 @@ const target_store_calls = [_][]const u8{
 const target_pick_names = [_][]const u8{ "is_wasm", "isWasm", "wasm32", "wasm64", "durable_sessions" };
 
 /// Whether `token` names a store call: one of `target_store_calls`, or the
-/// `open` of `Store.open`.
-fn namesStoreCall(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) bool {
-    const name = tree.tokenSlice(token);
+/// `open` of `Store.open`, each as Zig reads the name (`tokenName`).
+fn namesStoreCall(tree: *const std.zig.Ast, names: *const DecodedNames, token: std.zig.Ast.TokenIndex) bool {
+    const name = tokenName(tree, names, token) orelse return false;
     if (isOneOf(name, &target_store_calls)) return true;
-    return std.mem.eql(u8, name, "open") and token >= 2 and
-        tree.tokenTag(token - 1) == .period and std.mem.eql(u8, tree.tokenSlice(token - 2), "Store");
+    if (!std.mem.eql(u8, name, "open") or token < 2 or tree.tokenTag(token - 1) != .period) return false;
+    const object = tokenName(tree, names, token - 2) orelse return false;
+    return std.mem.eql(u8, object, "Store");
 }
 
-/// Adds to `tokens` each string token that names one of `target_pick_names`
-/// as the field name of an `@field` call, such as `"is_wasm"` in
+/// The names Zig reads for the tokens whose text is not their name: each
+/// quoted identifier, `@"is_wasm"` read as `is_wasm`, and each string that
+/// is an `@field` call's field name, `"is_wasm"` in
 /// `@field(host_target, "is_wasm")`, its escapes decoded. Another string is
-/// text, not a pick.
-fn addFieldPicks(alloc: Allocator, tree: *const std.zig.Ast, tokens: *std.ArrayList(std.zig.Ast.TokenIndex)) !void {
+/// text, not a name. A quoted name or a string that Zig rejects is left
+/// out, since the build fails on it.
+const DecodedNames = struct {
+    names: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, []const u8) = .empty,
+
+    fn deinit(self: *DecodedNames, alloc: Allocator) void {
+        var values = self.names.valueIterator();
+        while (values.next()) |name| alloc.free(name.*);
+        self.names.deinit(alloc);
+    }
+
+    fn put(self: *DecodedNames, alloc: Allocator, token: std.zig.Ast.TokenIndex, literal: []const u8) !void {
+        const name = std.zig.string_literal.parseAlloc(alloc, literal) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => return,
+        };
+        errdefer alloc.free(name);
+        const entry = try self.names.getOrPut(alloc, token);
+        if (entry.found_existing) alloc.free(entry.value_ptr.*);
+        entry.value_ptr.* = name;
+    }
+};
+
+fn decodeNames(alloc: Allocator, tree: *const std.zig.Ast, names: *DecodedNames) !void {
+    for (0..tree.tokens.len) |index| {
+        const token: std.zig.Ast.TokenIndex = @intCast(index);
+        if (tree.tokenTag(token) != .identifier) continue;
+        const slice = tree.tokenSlice(token);
+        if (slice.len >= 2 and slice[0] == '@') try names.put(alloc, token, slice[1..]);
+    }
     for (0..tree.nodes.len) |index| {
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         switch (tree.nodeTag(node)) {
@@ -1809,23 +1849,22 @@ fn addFieldPicks(alloc: Allocator, tree: *const std.zig.Ast, tokens: *std.ArrayL
         const params = tree.builtinCallParams(&buffer, node) orelse continue;
         if (params.len != 2 or tree.nodeTag(params[1]) != .string_literal) continue;
         const token = tree.nodeMainToken(params[1]);
-        const name = std.zig.string_literal.parseAlloc(alloc, tree.tokenSlice(token)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidLiteral => continue,
-        };
-        defer alloc.free(name);
-        if (isOneOf(name, &target_pick_names)) try tokens.append(alloc, token);
+        try names.put(alloc, token, tree.tokenSlice(token));
     }
 }
 
-/// Whether `token` picks the build target: a name in `picks`, or one of
-/// the `@field` names in `field_picks`.
-fn namesPick(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex, picks: []const []const u8, field_picks: []const std.zig.Ast.TokenIndex) bool {
-    return switch (tree.tokenTag(token)) {
-        .identifier => isOneOf(tree.tokenSlice(token), picks),
-        .string_literal => std.mem.findScalar(std.zig.Ast.TokenIndex, field_picks, token) != null,
-        else => false,
-    };
+/// The name `token` spells as Zig reads it (`DecodedNames`), a plain
+/// identifier's own text, or null for a token that names nothing.
+fn tokenName(tree: *const std.zig.Ast, names: *const DecodedNames, token: std.zig.Ast.TokenIndex) ?[]const u8 {
+    if (names.names.get(token)) |name| return name;
+    return if (tree.tokenTag(token) == .identifier) tree.tokenSlice(token) else null;
+}
+
+/// Whether `token` picks the build target: its name (`tokenName`) is in
+/// `picks`.
+fn namesPick(tree: *const std.zig.Ast, names: *const DecodedNames, token: std.zig.Ast.TokenIndex, picks: []const []const u8) bool {
+    const name = tokenName(tree, names, token) orelse return false;
+    return isOneOf(name, picks);
 }
 
 /// Whether `node` lies in one of `source`'s tests.
@@ -1841,7 +1880,7 @@ fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, no
 /// `const logs = !on_wasm;`, until no new name comes. A declaration whose
 /// value only depends on the pick, such as an import that `if` chooses, is
 /// no alias.
-fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, field_picks: []const std.zig.Ast.TokenIndex, picks: *std.ArrayList([]const u8)) !void {
+fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, names: *const DecodedNames, picks: *std.ArrayList([]const u8)) !void {
     var added = true;
     while (added) {
         added = false;
@@ -1854,11 +1893,11 @@ fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]
                 .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma, .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
                 else => continue,
             }
-            const name = tree.tokenSlice(decl.ast.mut_token + 1);
+            const name = tokenName(tree, names, decl.ast.mut_token + 1) orelse continue;
             if (isOneOf(name, picks.items)) continue;
             var token = tree.firstToken(value);
             while (token <= tree.lastToken(value)) : (token += 1) {
-                if (namesPick(tree, token, picks.items, field_picks)) {
+                if (namesPick(tree, names, token, picks.items)) {
                     try picks.append(alloc, name);
                     added = true;
                     break;
@@ -1872,9 +1911,11 @@ fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]
 /// members too, that pick the build target beside one of
 /// `target_store_calls`, but `allowed_function`'s: each picks the build
 /// target beside store work, which the sink picks once instead. A pick is
-/// one of `target_pick_names`, such a name as an `@field` call's field name
-/// (`addFieldPicks`), or a name a declaration gives one (`addPickAliases`). Zig's own parser reads the file, so a comment or a
-/// string is never counted.
+/// a name in `target_pick_names` or a name that a declaration gives one
+/// (`addPickAliases`). Each name and each store call is read as Zig reads
+/// it (`tokenName`): a quoted name, and an `@field` call's field name, are
+/// decoded. Zig's own parser reads the file, so a comment or another string
+/// is never counted.
 fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_function: ?[]const u8, found: *std.ArrayList(usize)) !void {
     var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
     defer tree.deinit(alloc);
@@ -1884,13 +1925,13 @@ fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_functi
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         if (tree.nodeTag(node) == .test_decl) try tests.append(alloc, .{ tree.firstToken(node), tree.lastToken(node) });
     }
-    var field_picks: std.ArrayList(std.zig.Ast.TokenIndex) = .empty;
-    defer field_picks.deinit(alloc);
-    try addFieldPicks(alloc, &tree, &field_picks);
+    var names: DecodedNames = .{};
+    defer names.deinit(alloc);
+    try decodeNames(alloc, &tree, &names);
     var picks: std.ArrayList([]const u8) = .empty;
     defer picks.deinit(alloc);
     try picks.appendSlice(alloc, &target_pick_names);
-    try addPickAliases(alloc, &tree, tests.items, field_picks.items, &picks);
+    try addPickAliases(alloc, &tree, tests.items, &names, &picks);
     for (0..tree.nodes.len) |index| {
         const decl: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         if (tree.nodeTag(decl) != .fn_decl or inTest(&tree, tests.items, decl)) continue;
@@ -1902,8 +1943,8 @@ fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_functi
         var stores = false;
         var token = tree.firstToken(decl);
         while (token <= tree.lastToken(decl)) : (token += 1) {
-            if (namesPick(&tree, token, picks.items, field_picks.items)) picked = true;
-            if (tree.tokenTag(token) == .identifier and namesStoreCall(&tree, token)) stores = true;
+            if (namesPick(&tree, &names, token, picks.items)) picked = true;
+            if (namesStoreCall(&tree, &names, token)) stores = true;
         }
         if (picked and stores) try found.append(alloc, tree.tokenLocation(0, name_token).line + 1);
     }
@@ -1966,6 +2007,28 @@ test "a build target pick beside store work is found in a function, a member, by
         \\}
     , "dispatch", &found);
     try std.testing.expectEqualSlices(usize, &.{ 1, 19, 25, 28, 39, 43 }, found.items);
+}
+
+test "a quoted name and a store call named by @field count as Zig reads them" {
+    const alloc = std.testing.allocator;
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(alloc);
+    try targetPicksBesideStore(alloc,
+        \\fn quoted(sink: anytype) !void {
+        \\    if (comptime host_target.@"is_wasm") try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+        \\fn byFieldStore(sink: anytype) !void {
+        \\    if (comptime host_target.is_wasm) try @field(sink, "wholeSessionChanged")(undefined, undefined);
+        \\}
+        \\const @"quoted_pick" = host_target.is_wasm;
+        \\fn quotedAlias(sink: anytype) !void {
+        \\    if (comptime quoted_pick) try sink.createSnapshot(undefined, undefined, undefined);
+        \\}
+        \\fn otherField(sink: anytype) void {
+        \\    if (comptime host_target.is_wasm) _ = @field(sink, "name");
+        \\}
+    , null, &found);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 4, 8 }, found.items);
 }
 
 const TargetPickCheck = struct {
