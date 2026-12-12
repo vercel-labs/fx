@@ -4652,7 +4652,7 @@ describe("cli: status", () => {
           mcp_config_error: "McpConfigInvalidJson",
         });
         expect(doctorText.stdout).toContain(
-          "MCP servers\n  \u2717 mcp_config failed to load ~/.fx/mcp.json: McpConfigInvalidJson\n",
+          "MCP servers\n  \u2717 mcp_config failed to load ~/.fx/mcp.json: it is not valid JSON\n",
         );
         const doctorJson = JSON.parse(doctorJsonResult.stdout);
         expect(doctorJson.fail_count).toBe(1);
@@ -4665,7 +4665,7 @@ describe("cli: status", () => {
             name: "mcp_config",
             area: "mcp",
             status: "fail",
-            detail: "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
+            detail: "failed to load ~/.fx/mcp.json: it is not valid JSON",
             fix: "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again",
           },
         ]);
@@ -5052,7 +5052,7 @@ describe("cli: status", () => {
 
         // get reads the settings the runtime resolves, so it gives the same
         // warnings a run does: this .fx.json sets a profile-only key.
-        const projectWarning = "fx: config project: ignored_project_user_only_setting; key=model\n";
+        const projectWarning = "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n";
         const get = await runFx(["config", "get", "fast_mode"], { cwd, env });
         expect([get.code, get.stdout, get.stderr]).toEqual([0, "false\n", projectWarning]);
         const global = await runFx(["config", "get", "fast_mode", "--global"], { cwd, env });
@@ -5259,7 +5259,8 @@ describe("cli: status", () => {
         writeFileSync(settingsPath, JSON.stringify({ status_line: { context: "yes" }, fast_mode: true }) + "\n", { mode: 0o600 });
         const refused = await runFx(["config", "get", "fast_mode"], { cwd, env });
         expect([refused.code, refused.stdout]).toEqual([0, "false\n"]);
-        expect(refused.stderr).toContain("malformed_settings");
+        expect(refused.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+        expect(refused.stderr).not.toContain("malformed_settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -5548,7 +5549,8 @@ describe("cli: status", () => {
       });
       const theme = await config("get", "theme");
       expect([theme.code, theme.stdout.trim()]).toEqual([0, "light"]);
-      expect(theme.stderr).toContain("shortcuts.ctrl+u; /permissions ask is not available from shortcuts");
+      // FX_HOME moves the profile, so the line names the file by it.
+      expect(theme.stderr).toContain("fx: $FX_HOME/settings.json: the shortcuts map is ignored, and other settings still load; shortcuts.ctrl+u: /permissions ask is not available from shortcuts; bind each key");
       expect((await config("get", "shortcuts.alt+m")).code).toBe(1);
       expect((await config("unset", "shortcuts.ctrl+u")).code).toBe(0);
       expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light", shortcuts: { "alt+m": "/model" } });
@@ -6293,7 +6295,8 @@ describe("cli: status", () => {
         const startup = JSON.parse(doctor.stdout.trim()).checks.find(
           (check: { name: string }) => check.name === "startup",
         );
-        expect(startup.detail).toContain("agent_step_limit=3");
+        expect(startup.detail).toContain("and a limit of 3 steps");
+        expect(startup.detail).not.toContain("agent_step_limit=");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -6349,16 +6352,16 @@ describe("cli: status", () => {
         expect(first.permission_mode).toBe("auto");
         expect(first.agent_step_limit).toBe(7);
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=model",
+          "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=permission_mode",
+          "fx: .fx.json: permission_mode is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=permission",
+          "fx: .fx.json: permission is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=status_line",
+          "fx: .fx.json: status_line is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).not.toContain("danger");
 
@@ -6456,7 +6459,7 @@ describe("cli: status", () => {
         expect(Date.now() - userStartedAt).toBeLessThan(3_000);
         expect(user.code).toBe(0);
         expect(JSON.parse(user.stdout)).toMatchObject({ kind: "status" });
-        expect(user.stderr).toContain("fx: config user: durable_path_unsafe");
+        expect(user.stderr).toContain("fx: ~/.fx/settings.json is ignored: it is not a regular file");
 
         rmSync(join(fxDir, "settings.json"));
         expect(spawnSync("mkfifo", [join(workspace, ".fx.json")]).status).toBe(0);
@@ -6469,7 +6472,7 @@ describe("cli: status", () => {
         expect(Date.now() - projectStartedAt).toBeLessThan(3_000);
         expect(project.code).toBe(0);
         expect(JSON.parse(project.stdout)).toMatchObject({ kind: "status" });
-        expect(project.stderr).toContain("fx: config project: durable_path_unsafe");
+        expect(project.stderr).toContain("fx: .fx.json is ignored: it is not a regular file");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -8534,7 +8537,7 @@ describe("cli: missing durable home", () => {
           expect.arrayContaining([
             expect.objectContaining({
               name: "state",
-              detail: expect.stringContaining("HomeNotSet"),
+              detail: "failed to inspect sessions: HOME is not set",
             }),
           ]),
         );

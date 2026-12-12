@@ -5400,8 +5400,8 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).not.toContain("└ terminal");
       expect(scrollback).not.toContain("├ read_file");
       expect(scrollback).not.toContain("└ read_file");
-      expect(scrollback).not.toContain("● Failed nested/input.txt");
-      expect(scrollback).not.toContain(`● Failed ${command}`);
+      expect(scrollback).not.toContain("● Couldn't read nested/input.txt");
+      expect(scrollback).not.toContain(`● Couldn't run ${command}`);
       expect(scrollback).toContain("Read input.txt");
       expect(scrollback).toContain(`Ran ${command}`);
       // The failure control's steps show in short form; `exit` drops out.

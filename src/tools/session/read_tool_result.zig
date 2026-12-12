@@ -9,6 +9,7 @@ const model_context_encoding = @import("../../core/shared/model_context_encoding
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const compactor = @import("../../core/compactor/compactor.zig");
 const read_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
@@ -168,9 +169,11 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
             .failure = try ctx.allocator.dupe(u8, "Nothing is saved: this session has no tool-result store."),
         };
         const queries: []const []const u8 = input.selector.search;
-        const output = compactor.search(ctx.allocator, result_store.compactorStore(capability), queries) catch |err| return .{
-            .failure = try fmt_rt.allocPrint(ctx.allocator, "Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
-        };
+        const output = compactor.search(ctx.allocator, result_store.compactorStore(capability), queries) catch |err| return tool_result_errors.failureForError(
+            ctx,
+            try fmt_rt.allocPrint(ctx.allocator, "Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
+            err,
+        );
         return .{ .success = output };
     }
     if (result_store.isImageHandle(input.handle)) {
@@ -295,14 +298,14 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
 
 fn formatReadFailureResult(ctx: tool_dispatch.DispatchContext, handle: []const u8, err: anyerror) !tool_dispatch.ToolResult {
     const safe_handle = model_context_encoding.scalar(handle);
-    if (err == error.ResultHandleNotFound) {
-        return tool_dispatch.failureWithScalar(
-            ctx,
+    const model_text = if (err == error.ResultHandleNotFound)
+        try ctx.allocator.print(
             "read_tool_result failed for handle {f}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
             .{safe_handle},
-        );
-    }
-    return tool_dispatch.failureWithScalar(ctx, "read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+        )
+    else
+        try ctx.allocator.print("read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+    return tool_result_errors.failureForError(ctx, model_text, err);
 }
 
 fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {

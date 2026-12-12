@@ -6881,11 +6881,11 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     await session.waitForPane((screen) => screen.includes("config: 1 configuration issue (ctrl+o to view)"), TIMEOUT);
     await session.sendHexBytes(CTRL_O);
     await session.waitForPane(
-      (screen) => screen.includes("invalid_shortcuts") && screen.includes("/permissions ask is not available from shortcuts"),
+      (screen) => screen.includes("the shortcuts map is ignored") && screen.includes("/permissions ask is not available from shortcuts"),
       TIMEOUT,
     );
     await session.sendKeys("Escape");
-    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("invalid_shortcuts"), TIMEOUT);
+    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("the shortcuts map is ignored"), TIMEOUT);
 
     // The key does nothing: no command runs, no draft is staged, and the permission mode stays auto.
     await session.sendKeys("Up");

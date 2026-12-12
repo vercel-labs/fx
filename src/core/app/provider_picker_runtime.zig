@@ -28,6 +28,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const app_commands = @import("app_commands.zig");
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
@@ -598,8 +599,16 @@ pub fn Runtime(comptime App: type) type {
             // First: opening the field closes the menus that set a draft
             // aside (`auth.picker_opening`), and so would give this one back.
             app.auth.openGoogleApiKeyPickerInline(app.alloc);
+            // Before anything that can fail, so an error as the prompt opens
+            // closes the key field (`closeKeyColumn`).
             app.input_runtime.picker.key_field_open = true;
-            app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .google_api_key, writeGoogleApiKeyLine, .{});
+        }
+
+        /// Writes the key prompt's `/provider google api-key` line over the
+        /// composer. A line that fails to write closes the key column, which
+        /// gives the draft back (`closeKeyColumn`).
+        fn writeGoogleApiKeyLine(app: *App) !void {
             errdefer _ = closeKeyColumn(app);
             const provider_slug = provider_catalog.find(.google).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
@@ -648,9 +657,7 @@ pub fn Runtime(comptime App: type) type {
                 if (!line_held and borrowed_bytes > 0) {
                     debug_trace.logf("input", "key column closed; discarding borrowed composer bytes={d} picker=google_api_key to restore the draft", .{borrowed_bytes});
                 }
-                if (!app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) return was_open;
-                app.shell.render_requests.request(.footer);
-                return true;
+                return app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .google_api_key) or was_open;
             }
             if (line_held) app.input_runtime.inputResetState().clearCurrent(app.alloc);
             return was_open;
@@ -1158,7 +1165,7 @@ const ColumnTestApp = struct {
     main_agent: TestAgent = .{},
     shell: struct {
         render_requests: struct {
-            fn request(_: *@This(), _: enum { footer }) void {}
+            pub fn request(_: *@This(), _: enum { footer }) void {}
         } = .{},
     } = .{},
 

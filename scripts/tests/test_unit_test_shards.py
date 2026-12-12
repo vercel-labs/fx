@@ -118,6 +118,26 @@ def with_line_commented(ci: str, needle: str) -> str:
     return ci.replace(lines[0], "# " + lines[0])
 
 
+def unit_job_span(ci: str) -> tuple[int, int]:
+    """Where the unit test job, zig_mode, starts and ends in `ci`: from its
+    header up to the next job's header or the end. Other jobs, such as the
+    macOS compile, write the imports file too."""
+    start = re.search(r"(?m)^  zig_mode:\n", ci).start()
+    found = re.search(r"(?m)^  [A-Za-z0-9_-]+:[ \t]*$", ci[start + 1 :])
+    return start, (start + 1 + found.start() if found else len(ci))
+
+
+def with_unit_job_line_commented(ci: str, needle: str) -> str:
+    """`ci` with the one line of the unit test job that holds `needle`
+    commented out."""
+    start, end = unit_job_span(ci)
+    job = ci[start:end]
+    lines = [line for line in job.splitlines(keepends=True) if needle in line]
+    if len(lines) != 1:
+        raise AssertionError(f"expected one line with {needle!r} in zig_mode, found {len(lines)}")
+    return ci[:start] + job.replace(lines[0], "# " + lines[0]) + ci[end:]
+
+
 def without_yaml_comments(ci: str) -> str:
     """`ci` with `#` comments removed, and the spaces they leave at a line's end too."""
     return re.sub(r"[ \t]+$", "", shards._without_comments(ci, shards._YAML_COMMENT), flags=re.M)
@@ -134,7 +154,8 @@ def write_and_build_offsets(ci: str) -> tuple[int, int]:
     """The offsets of the imports write and the shard build in the Test step, with
     `#` comments removed; -1 for one that is missing."""
     ci = without_yaml_comments(ci)
-    test_step = ci[ci.index("  zig_mode:\n") :]
+    start, end = unit_job_span(ci)
+    test_step = ci[start:end]
     test_step = test_step[test_step.index("      - name: Test\n") :]
     build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD), test_step)
     return test_step.find(IMPORTS_WRITE), (build.start() if build else -1)
@@ -509,8 +530,16 @@ class UnitTestShardTests(unittest.TestCase):
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for line in (IMPORTS_WRITE, SHARD_BUILD):
             with self.subTest(line=line):
-                write, build = write_and_build_offsets(with_line_commented(ci, line))
+                write, build = write_and_build_offsets(with_unit_job_line_commented(ci, line))
                 self.assertEqual(-1, write if line == IMPORTS_WRITE else build)
+
+    def test_another_job_that_writes_the_imports_file_does_not_count(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertGreater(ci.count(IMPORTS_WRITE), 1)
+        write, _ = write_and_build_offsets(with_unit_job_line_commented(ci, IMPORTS_WRITE))
+        self.assertEqual(-1, write)
+        later = f"  zig_mode:\n      - name: Test\n        run: {SHARD_BUILD}\n  other:\n        run: {IMPORTS_WRITE}\n"
+        self.assertEqual(-1, write_and_build_offsets(later)[0])
 
     def test_a_longer_name_before_the_shard_build_does_not_count(self) -> None:
         ci = f"  zig_mode:\n      - name: Test\n        run: {IMPORTS_WRITE}\n        run: my{SHARD_BUILD}\n"
