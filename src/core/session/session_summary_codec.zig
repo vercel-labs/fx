@@ -156,6 +156,48 @@ test "a list cursor is only the text formatListCursor writes" {
     for (refused) |text| try std.testing.expectError(error.InvalidListCursor, parseListCursor(text));
 }
 
+/// The longest input the cursor fuzz test reads, in bytes: room for cursors past the longest one that parses.
+const fuzz_cursor_bytes = 2 * list_cursor_max_bytes;
+
+/// Every byte a session id may hold (`session_layout.validateSessionId`).
+const session_id_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+
+fn fuzzListCursor(_: void, smith: *std.testing.Smith) !void {
+    // An ACP client's `cursor` or a `--cursor` argument: refused, or exactly the text the writer gives for the
+    // position it names.
+    var text_buf: [fuzz_cursor_bytes]u8 = undefined;
+    const text = text_buf[0..smith.slice(&text_buf)];
+    var written_buf: [list_cursor_max_bytes]u8 = undefined;
+    if (parseListCursor(text)) |position| {
+        try std.testing.expectEqualStrings(text, try formatListCursor(&written_buf, position));
+    } else |err| switch (err) {
+        error.InvalidListCursor => {},
+    }
+
+    // A position the writer gives, at any time and for any session id, reads back as itself.
+    const time = smith.value(i64);
+    var id_buf: [session_layout.max_session_id_bytes]u8 = undefined;
+    const id = id_buf[0..smith.slice(&id_buf)];
+    for (id) |*byte| byte.* = session_id_alphabet[byte.* % session_id_alphabet.len];
+    session_layout.validateSessionId(id) catch return;
+    const position = try parseListCursor(try formatListCursor(&written_buf, .{ .updated_at_ms = time, .id = id }));
+    try std.testing.expectEqual(time, position.updated_at_ms);
+    try std.testing.expectEqualStrings(id, position.id);
+}
+
+test "a session list cursor parses or is refused on fuzzed bytes, a parsed one writes back the same, and every written one reads back" {
+    try std.testing.fuzz({}, fuzzListCursor, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "v1:1792257545742:cb1PK0RGxCmY",
+        }) ++ @import("fuzz_corpus").session_list_cursor.*),
+    });
+}
+
+test "every saved input of the session_list_cursor fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_list_cursor, fuzz_cursor_bytes);
+}
+
 test "summary clone owns every string" {
     const alloc = std.testing.allocator;
     var clone = try cloneSessionSummary(alloc, .{
