@@ -3308,9 +3308,9 @@ pub fn Runtime(comptime App: type) type {
             stopWorkersThenCommands(set, .cooperative);
             for (set) |entry| {
                 if (entry.agent.worker_thread) |thread| {
-                    const known = input_loop_guard.beginKnownWait(.close_agent_workers);
+                    const known = input_loop_guard.beginKnownWait(.close_agent_workers, &.{.thread_join});
                     defer known.end();
-                    input_loop_guard.noteBlockingWork("thread_join");
+                    input_loop_guard.noteBlockingWork(.thread_join);
                     thread.join();
                 }
                 entry.agent.worker_thread = null;
@@ -5066,9 +5066,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
             agent.managed_executions.shutdown();
             if (agent.worker_thread) |thread| {
-                const known = input_loop_guard.beginKnownWait(.close_instance_worker);
+                const known = input_loop_guard.beginKnownWait(.close_instance_worker, &.{.thread_join});
                 defer known.end();
-                input_loop_guard.noteBlockingWork("thread_join");
+                input_loop_guard.noteBlockingWork(.thread_join);
                 thread.join();
             }
             agent.worker_thread = null;

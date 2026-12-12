@@ -342,7 +342,7 @@ pub fn Runtime(comptime App: type) type {
             // Test apps supply a fake reader so tests never read the real clipboard.
             if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
             if (comptime @hasDecl(App, "clipboard")) {
-                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read);
+                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn});
                 defer known.end();
                 return app.clipboard().readText(app.alloc);
             }

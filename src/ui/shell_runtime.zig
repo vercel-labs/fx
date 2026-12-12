@@ -383,7 +383,7 @@ pub const TerminalState = struct {
             debug_trace.logf("resize", "tmux_clear_screen_failed pane={s} err={s}", .{ pane, @errorName(err) });
             return;
         };
-        const known = input_loop_guard.beginKnownWait(.tmux_reset_clear);
+        const known = input_loop_guard.beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
         defer known.end();
         waitForTmuxScreenClear(alloc, pane);
         clearTmuxHistoryForPane(alloc, pane);

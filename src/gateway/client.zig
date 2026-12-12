@@ -2012,7 +2012,7 @@ pub fn streamGatewayCompletion(
     on_tool_start: ?ToolStartCallback,
     cancel_flag: *std.atomic.Value(bool),
 ) !StreamResult {
-    input_loop_guard.noteBlockingWork("gateway_stream");
+    input_loop_guard.noteBlockingWork(.gateway_stream);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const expected_provider_tool_name = try expectedProviderToolName(alloc, request.payload);
     return streamGatewayCompletionCore(
@@ -2036,7 +2036,7 @@ pub fn streamGatewayCompletionBounded(
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
 ) !StreamResult {
-    input_loop_guard.noteBlockingWork("gateway_stream");
+    input_loop_guard.noteBlockingWork(.gateway_stream);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const expected_provider_tool_name = try expectedProviderToolName(alloc, request.payload);
     var operation = BoundedStreamingGatewayOperation{
@@ -2949,7 +2949,7 @@ noinline fn runBoundedCancelableErased(
     run_fn: *const fn (*anyopaque) anyerror!void,
     deinit_fn: *const fn (*anyopaque, std.mem.Allocator) void,
 ) !void {
-    input_loop_guard.noteBlockingWork("bounded_http");
+    input_loop_guard.noteBlockingWork(.bounded_http);
     if (cancel.ends()) {
         debug_trace.logf("stream", "bounded termination cause=cancellation phase=admission", .{});
         return error.Cancelled;
@@ -3190,7 +3190,7 @@ fn openBoundedPostWith(
     target: PostTarget,
     request_open_override: ?RequestOpenOverride,
 ) !OpenedRequest {
-    input_loop_guard.noteBlockingWork("bounded_http");
+    input_loop_guard.noteBlockingWork(.bounded_http);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     std.debug.assert(deadline.clock == .awake);
     const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);

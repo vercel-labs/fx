@@ -303,7 +303,7 @@ pub const State = struct {
         if (outcome != .cancelled) if (self.host_reload.readStamp()) |stamp| {
             self.host_config_stamp = stamp;
         };
-        const finished_wait = input_loop_guard.beginFinishedWait();
+        const finished_wait = input_loop_guard.beginFinishedWait(self.host_reload.finished() != null);
         self.host_reload.finish();
         finished_wait.end();
         self.applyReload(outcome, .start_servers);
@@ -1062,7 +1062,7 @@ pub const State = struct {
         }
         // Its address and outcome go to the transcript, as a typed login's do.
         sink.markTyped(name);
-        const known = input_loop_guard.beginKnownWait(.mcp_sign_in_after_add);
+        const known = input_loop_guard.beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
         const signed_in = lease.host.runtime.login(name, mcp_verbs.canOpenBrowser());
         known.end();
         signed_in catch |err| {

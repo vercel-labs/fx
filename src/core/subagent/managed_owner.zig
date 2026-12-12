@@ -1160,8 +1160,8 @@ pub const Owner = struct {
 /// Joins the slot's thread, once.
 fn joinSlot(owner: *Owner, slot: *Slot) void {
     const thread = slot.thread orelse return;
-    const known = input_loop_guard.beginKnownWait(.subagent_slots_join);
-    input_loop_guard.noteBlockingWork("thread_join");
+    const known = input_loop_guard.beginKnownWait(.subagent_slots_join, &.{.thread_join});
+    input_loop_guard.noteBlockingWork(.thread_join);
     thread.join();
     known.end();
     owner.mutex.lockUncancelable(io_mod.getIo());

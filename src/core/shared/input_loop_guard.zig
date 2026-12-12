@@ -8,7 +8,8 @@
 //! the condition waits. With `FX_TEST_INPUT_LOOP_NETWORK_GUARD=1`, which the
 //! terminal tests set, the report is a panic, so any test that reaches such
 //! work fails. The waits fx has today are listed in `KnownWait`, each at its
-//! own site, and pass until their fixes remove them.
+//! own site with the kinds of wait it does, and pass until their fixes remove
+//! them.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,21 +21,47 @@ const strict_env = "FX_TEST_INPUT_LOOP_NETWORK_GUARD";
 threadlocal var on_input_loop: bool = false;
 threadlocal var finished_waits: u32 = 0;
 threadlocal var known_wait: ?KnownWait = null;
+threadlocal var known_kinds: WaitKinds = .empty;
 threadlocal var known_wait_waited: bool = false;
 threadlocal var reports_for_test: u32 = 0;
 threadlocal var stale_reports_for_test: u32 = 0;
 // Tests only: every report, seen from any thread.
 var report_count_for_test: std.atomic.Value(u32) = .init(0);
 
+/// The door a wait goes through, which names what it waits for.
+pub const WaitKind = enum {
+    process_run,
+    process_spawn,
+    process_spawn_outliving,
+    process_run_child,
+    request_open,
+    gateway_stream,
+    bounded_http,
+    task_await,
+    task_cancel,
+    group_await,
+    group_cancel,
+    thread_join,
+    condition_wait,
+    mcp_owner_request,
+    mcp_credentials_restored,
+    mcp_retired_wait,
+};
+
+const WaitKinds = std.EnumSet(WaitKind);
+
 /// The waits on the input loop that fx has today, each named by the one site
 /// that wraps it in `beginKnownWait`, with the board bug that tracks its fix.
-/// A wait there passes. A wait anywhere else still panics in the terminal
-/// tests, and so does a listed site that no longer waits, so a fix removes
-/// its entry and its `beginKnownWait`. The list only shrinks: never add to it.
+/// A wait of the kinds its site names passes there. A wait of another kind
+/// there, a wait anywhere else, and a listed site that no longer waits still
+/// panic in the terminal tests, so a fix removes its entry and its
+/// `beginKnownWait`. The list only shrinks: a new wait gets its fix, never an
+/// entry.
 pub const KnownWait = enum {
     /// N902: a terminal reset inside tmux runs `tmux` and waits for it.
     tmux_reset_clear,
-    /// N903: a sign-in runs the browser opener and waits for it.
+    /// N903: every sign-in that opens the browser, from all 11 callers of
+    /// `openSignInBrowser`, runs the browser opener and waits for it.
     sign_in_browser,
     /// N919: `/feedback` runs the browser opener and waits for it.
     feedback_browser,
@@ -63,6 +90,12 @@ pub const KnownWait = enum {
     credits_lookup_cancel,
     /// N908: loading the transcript archive again awaits the cancelled read.
     archive_read_cancel,
+    /// N963, macOS only: a sound cue starts `afplay`.
+    sound_cue_spawn,
+    /// N964, macOS only: a Keychain read, write, or delete runs a `security`
+    /// or osascript child and waits for it, such as for `/logout`. The E2E
+    /// runs turn the Keychain off, so no test reaches it.
+    keychain_child,
 };
 
 /// Marks the calling thread as the input loop until `leave`.
@@ -77,42 +110,60 @@ pub fn leave() void {
 /// Reports work that is about to wait on something outside the calling
 /// thread, such as a server, a child process, or another thread. `kind` names
 /// the door it goes through. Work on any other thread passes silently, and so
-/// does a wait inside `beginFinishedWait`.
-pub fn noteBlockingWork(kind: []const u8) void {
+/// does a wait inside `beginFinishedWait` and a wait of the kinds that the
+/// listed site around it names.
+pub fn noteBlockingWork(kind: WaitKind) void {
     if (!on_input_loop or finished_waits > 0) return;
     if (known_wait) |site| {
-        known_wait_waited = true;
-        debug_trace.logf("input_loop", "listed wait on input loop site={t} kind={s}", .{ site, kind });
-        return;
+        if (known_kinds.contains(kind)) {
+            known_wait_waited = true;
+            debug_trace.logf("input_loop", "listed wait on input loop site={t} kind={t}", .{ site, kind });
+            return;
+        }
+        debug_trace.logf("input_loop", "wait of a kind its listed site does not name site={t} kind={t}", .{ site, kind });
     }
     if (comptime builtin.is_test) {
         reports_for_test += 1;
         _ = report_count_for_test.fetchAdd(1, .release);
     }
-    debug_trace.logf("input_loop", "blocking work on input loop kind={s}", .{kind});
-    if (strict()) std.debug.panic("blocking work on the input loop: {s}", .{kind});
+    debug_trace.logf("input_loop", "blocking work on input loop kind={t}", .{kind});
+    if (strict()) std.debug.panic("blocking work on the input loop: {t}", .{kind});
 }
 
-/// Starts a wait on work that the caller saw finish, such as a task whose
-/// done flag it read. Such a wait returns at once, so it is not reported.
-/// Call `end` right after that one wait.
-pub fn beginFinishedWait() FinishedWait {
+/// Tests only: how many waits the guard reported so far, on any thread.
+pub fn reportCountForTest() u32 {
+    if (comptime !builtin.is_test) @compileError("reportCountForTest is for tests");
+    return report_count_for_test.load(.acquire);
+}
+
+/// Starts a wait on a task that has finished, which returns at once, so it
+/// is not reported. `done` is the task's own flag that it sets as its last
+/// step, read for this call. A wait whose flag is not set yet is reported
+/// like any other: the guard cannot see the task itself, since `std.Io`
+/// tells no caller whether a task has returned. Call `end` right after that
+/// one wait.
+pub fn beginFinishedWait(done: bool) FinishedWait {
+    if (!done) return .{ .counted = false };
     finished_waits += 1;
-    return .{};
+    return .{ .counted = true };
 }
 
 pub const FinishedWait = struct {
-    pub fn end(_: FinishedWait) void {
-        finished_waits -= 1;
+    counted: bool,
+
+    pub fn end(self: FinishedWait) void {
+        if (self.counted) finished_waits -= 1;
     }
 };
 
-/// Starts the listed wait `site` (`KnownWait`) on the input loop. Wrap only
-/// the call that waits, and call `end` right after it.
-pub fn beginKnownWait(site: KnownWait) KnownWaitScope {
-    if (!on_input_loop) return .{ .site = null, .outer = null, .outer_waited = false };
-    const scope: KnownWaitScope = .{ .site = site, .outer = known_wait, .outer_waited = known_wait_waited };
+/// Starts the listed wait `site` (`KnownWait`) on the input loop, for waits
+/// of `kinds` only. Wrap only the call that waits, and call `end` right
+/// after it.
+pub fn beginKnownWait(site: KnownWait, kinds: []const WaitKind) KnownWaitScope {
+    if (!on_input_loop) return .{ .site = null, .outer = null, .outer_kinds = .empty, .outer_waited = false };
+    const scope: KnownWaitScope = .{ .site = site, .outer = known_wait, .outer_kinds = known_kinds, .outer_waited = known_wait_waited };
     known_wait = site;
+    known_kinds = .initMany(kinds);
     known_wait_waited = false;
     return scope;
 }
@@ -120,6 +171,7 @@ pub fn beginKnownWait(site: KnownWait) KnownWaitScope {
 pub const KnownWaitScope = struct {
     site: ?KnownWait,
     outer: ?KnownWait,
+    outer_kinds: WaitKinds,
     outer_waited: bool,
 
     /// Ends the listed wait. A site that did not wait is stale: in the
@@ -128,6 +180,7 @@ pub const KnownWaitScope = struct {
         const site = self.site orelse return;
         const waited = known_wait_waited;
         known_wait = self.outer;
+        known_kinds = self.outer_kinds;
         known_wait_waited = self.outer_waited or waited;
         if (waited) return;
         if (comptime builtin.is_test) stale_reports_for_test += 1;
@@ -163,22 +216,22 @@ pub fn wrap(inner: std.Io) std.Io {
 }
 
 fn awaitTask(userdata: ?*anyopaque, future: *std.Io.AnyFuture, result: []u8, alignment: std.mem.Alignment) void {
-    noteBlockingWork("task_await");
+    noteBlockingWork(.task_await);
     wrapped_inner.?.await(userdata, future, result, alignment);
 }
 
 fn cancelTask(userdata: ?*anyopaque, future: *std.Io.AnyFuture, result: []u8, alignment: std.mem.Alignment) void {
-    noteBlockingWork("task_cancel");
+    noteBlockingWork(.task_cancel);
     wrapped_inner.?.cancel(userdata, future, result, alignment);
 }
 
 fn awaitGroup(userdata: ?*anyopaque, group: *std.Io.Group, token: *anyopaque) std.Io.Cancelable!void {
-    noteBlockingWork("group_await");
+    noteBlockingWork(.group_await);
     return wrapped_inner.?.groupAwait(userdata, group, token);
 }
 
 fn cancelGroup(userdata: ?*anyopaque, group: *std.Io.Group, token: *anyopaque) void {
-    noteBlockingWork("group_cancel");
+    noteBlockingWork(.group_cancel);
     wrapped_inner.?.groupCancel(userdata, group, token);
 }
 
@@ -202,7 +255,7 @@ test "input loop guard marks only the thread that entered" {
 test "input loop guard passes work done off the input loop" {
     try std.testing.expect(!on_input_loop);
     const before = reports_for_test;
-    noteBlockingWork("test");
+    noteBlockingWork(.request_open);
     try std.testing.expectEqual(before, reports_for_test);
 }
 
@@ -210,6 +263,10 @@ test "input loop guard reports each task and group wait on the input loop, but n
     const io = io_mod.getIo();
     const Work = struct {
         fn run() void {}
+
+        fn markDone(done: *std.atomic.Value(bool)) void {
+            done.store(true, .release);
+        }
 
         // A group whose tasks all ended has nothing to wait for, so its
         // await and cancel never reach the vtable. This task ends only once
@@ -241,13 +298,27 @@ test "input loop guard reports each task and group wait on the input loop, but n
     group.cancel(io);
     try std.testing.expectEqual(before + 4, reports_for_test);
 
-    var finished = try io.concurrent(Work.run, .{});
+    var done: std.atomic.Value(bool) = .init(false);
+    var finished = try io.concurrent(Work.markDone, .{&done});
+    var spins: u64 = 0;
+    while (!done.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
     {
-        const wait = beginFinishedWait();
+        const wait = beginFinishedWait(done.load(.acquire));
         defer wait.end();
         finished.await(io);
     }
     try std.testing.expectEqual(before + 4, reports_for_test);
+
+    // A task that has not set its done flag is still running, so a wait on
+    // it under `beginFinishedWait` is reported like any other.
+    const never_done: std.atomic.Value(bool) = .init(false);
+    var running = try io.concurrent(Work.runUntilReported, .{report_count_for_test.load(.acquire)});
+    {
+        const wait = beginFinishedWait(never_done.load(.acquire));
+        defer wait.end();
+        running.await(io);
+    }
+    try std.testing.expectEqual(before + 5, reports_for_test);
 }
 
 test "input loop guard passes task waits off the input loop" {
@@ -261,29 +332,37 @@ test "input loop guard passes task waits off the input loop" {
     try std.testing.expectEqual(before, reports_for_test);
 }
 
-test "input loop guard passes a wait at its listed site and reports a site that did not wait" {
+test "input loop guard passes a wait of its kind at its listed site, and reports a wait of another kind and a site that did not wait" {
     enter();
     defer leave();
     const reports = reports_for_test;
     const stale = stale_reports_for_test;
 
-    const waited = beginKnownWait(.tmux_reset_clear);
-    noteBlockingWork("test");
+    const waited = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+    noteBlockingWork(.process_run_child);
     waited.end();
     try std.testing.expectEqual(reports, reports_for_test);
     try std.testing.expectEqual(stale, stale_reports_for_test);
 
-    const dry = beginKnownWait(.tmux_reset_clear);
-    dry.end();
+    // A wait of a kind the site does not name is reported, and is not the
+    // site's own wait.
+    const other_kind = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+    noteBlockingWork(.request_open);
+    other_kind.end();
+    try std.testing.expectEqual(reports + 1, reports_for_test);
     try std.testing.expectEqual(stale + 1, stale_reports_for_test);
 
-    noteBlockingWork("test");
-    try std.testing.expectEqual(reports + 1, reports_for_test);
+    const dry = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
+    dry.end();
+    try std.testing.expectEqual(stale + 2, stale_reports_for_test);
+
+    noteBlockingWork(.process_run_child);
+    try std.testing.expectEqual(reports + 2, reports_for_test);
 }
 
 test "input loop guard lists nothing off the input loop" {
     const stale = stale_reports_for_test;
-    const dry = beginKnownWait(.tmux_reset_clear);
+    const dry = beginKnownWait(.tmux_reset_clear, &.{.process_run_child});
     dry.end();
     try std.testing.expectEqual(stale, stale_reports_for_test);
 }
@@ -307,7 +386,7 @@ test "every listed input loop wait is named at exactly one site" {
         const source = try src.readFileAlloc(io, entry.path, alloc, .limited(64 << 20));
         defer alloc.free(source);
         inline for (names, 0..) |name, index| {
-            sites[index] += std.mem.count(u8, source, "beginKnownWait(." ++ name ++ ")");
+            sites[index] += std.mem.count(u8, source, "beginKnownWait(." ++ name ++ ", ");
         }
     }
     var wrong: usize = 0;

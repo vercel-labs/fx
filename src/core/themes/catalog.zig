@@ -391,7 +391,7 @@ pub const Live = struct {
         if (!task.done.load(.acquire)) return false;
         self.task = null;
         var changed = false;
-        const finished_wait = input_loop_guard.beginFinishedWait();
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
         const scanned = task.take(gpa);
         finished_wait.end();
         if (scanned) |next| {

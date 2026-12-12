@@ -143,7 +143,7 @@ fn stopLocked(io: std.Io) void {
     running.store(false, .seq_cst);
     stop_asked.store(true, .seq_cst);
     wakes.raise();
-    const known = input_loop_guard.beginKnownWait(.session_close_cancel_marker);
+    const known = input_loop_guard.beginKnownWait(.session_close_cancel_marker, &.{.task_await});
     task.await(io);
     known.end();
     marker = null;

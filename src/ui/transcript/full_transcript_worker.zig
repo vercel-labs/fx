@@ -481,7 +481,7 @@ pub const Load = struct {
         if (!task.done.load(.acquire)) return null;
         self.task = null;
         if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait();
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
             future.await(io_mod.getIo());
             finished_wait.end();
             task.future = null;
@@ -680,7 +680,7 @@ pub const WindowLoad = struct {
         if (!task.done.load(.acquire)) return null;
         self.task = null;
         if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait();
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
             future.await(io_mod.getIo());
             finished_wait.end();
             task.future = null;

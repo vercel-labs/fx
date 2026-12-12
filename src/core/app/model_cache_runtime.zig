@@ -1300,9 +1300,9 @@ pub const Runtime = struct {
         self.thread = null;
         self.mutex.unlock(io_mod.getIo());
         if (thread) |handle| {
-            const known = input_loop_guard.beginKnownWait(.catalog_fetch_cancel_join);
+            const known = input_loop_guard.beginKnownWait(.catalog_fetch_cancel_join, &.{.thread_join});
             defer known.end();
-            input_loop_guard.noteBlockingWork("thread_join");
+            input_loop_guard.noteBlockingWork(.thread_join);
             handle.join();
         }
     }

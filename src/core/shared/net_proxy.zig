@@ -365,7 +365,7 @@ pub fn open(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
-    input_loop_guard.noteBlockingWork("request_open");
+    input_loop_guard.noteBlockingWork(.request_open);
     close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
     const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);

@@ -1940,7 +1940,7 @@ pub const Runtime = struct {
         self.mutex.unlock(zio);
         // Only a stop that has something to wait for is the listed wait.
         const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or self.background.token.load(.acquire) != null)
-            input_loop_guard.beginKnownWait(.command_threads_stop)
+            input_loop_guard.beginKnownWait(.command_threads_stop, &.{ .group_await, .thread_join })
         else
             null;
         defer if (known) |scope| scope.end();
@@ -1955,7 +1955,7 @@ pub const Runtime = struct {
             "background command work awaited at shutdown err={s}",
             .{@errorName(err)},
         );
-        if (live_len > 0) input_loop_guard.noteBlockingWork("thread_join");
+        if (live_len > 0) input_loop_guard.noteBlockingWork(.thread_join);
         for (live[0..live_len]) |entry| {
             self.joinEntry(entry);
             self.releaseEntry(entry);

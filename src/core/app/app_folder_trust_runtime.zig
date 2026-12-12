@@ -197,7 +197,7 @@ fn confirm(app: anytype, state: *State) !void {
 pub fn collect(app: anytype, state: *State) !bool {
     const job = state.finished() orelse return false;
     defer {
-        const finished_wait = input_loop_guard.beginFinishedWait();
+        const finished_wait = input_loop_guard.beginFinishedWait(state.finished() != null);
         state.finish(job);
         finished_wait.end();
     }

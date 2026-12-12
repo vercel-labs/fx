@@ -1018,9 +1018,9 @@ pub const SignInRuntime = struct {
 
         if (comptime !host_target.is_wasm) {
             if (thread) |handle| {
-                const known = input_loop_guard.beginKnownWait(.sign_in_cancel_join);
+                const known = input_loop_guard.beginKnownWait(.sign_in_cancel_join, &.{.thread_join});
                 defer known.end();
-                input_loop_guard.noteBlockingWork("thread_join");
+                input_loop_guard.noteBlockingWork(.thread_join);
                 handle.join();
             }
         }

@@ -1449,7 +1449,7 @@ pub const HookGate = struct {
         const job = self.current orelse return null;
         if (!job.done.load(.acquire)) return null;
         if (job.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait();
+            const finished_wait = input_loop_guard.beginFinishedWait(job.done.load(.acquire));
             future.await(io_mod.getIo());
             finished_wait.end();
         }

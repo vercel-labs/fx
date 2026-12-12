@@ -71,7 +71,7 @@ pub const Lookup = struct {
         const task = self.task orelse return null;
         if (!task.done.isSet()) return null;
         self.task = null;
-        const finished_wait = input_loop_guard.beginFinishedWait();
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.isSet());
         var result = task.finish();
         finished_wait.end();
         result.epoch = self.epoch;
@@ -128,7 +128,7 @@ pub const Lookup = struct {
             debug_trace.logf("credits", "lookup dropped reason=shutdown", .{});
         }
         task.cancel.store(true, .seq_cst);
-        const known = input_loop_guard.beginKnownWait(.credits_lookup_cancel);
+        const known = input_loop_guard.beginKnownWait(.credits_lookup_cancel, &.{.task_await});
         var result = task.finish();
         known.end();
         result.deinit();

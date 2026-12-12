@@ -465,7 +465,7 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer {
-                const finished_wait = input_loop_guard.beginFinishedWait();
+                const finished_wait = input_loop_guard.beginFinishedWait(app.hook_job.finished() != null);
                 app.hook_job.finish();
                 finished_wait.end();
             }
@@ -533,7 +533,7 @@ pub fn Handlers(comptime App: type) type {
         fn handleFeedback(app: *App) !void {
             try app.flushBeforeBlockingExternalWork();
             const opened = if (comptime @hasDecl(App, "urlOpener")) blk: {
-                const known = input_loop_guard.beginKnownWait(.feedback_browser);
+                const known = input_loop_guard.beginKnownWait(.feedback_browser, &.{.process_run_child});
                 defer known.end();
                 break :blk app.urlOpener().open(app.alloc, feedback_runtime.url) catch false;
             } else false;
@@ -583,7 +583,7 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasField(App, "trace_job")) return;
             const result = app.trace_job.finished() orelse return;
             defer {
-                const finished_wait = input_loop_guard.beginFinishedWait();
+                const finished_wait = input_loop_guard.beginFinishedWait(app.trace_job.finished() != null);
                 app.trace_job.finish();
                 finished_wait.end();
             }
@@ -1749,7 +1749,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Copies one reply for `/copy`. True when the clipboard took it.
         fn copyReply(app: *App, text: []const u8) bool {
-            const known = input_loop_guard.beginKnownWait(.copy_command_clipboard);
+            const known = input_loop_guard.beginKnownWait(.copy_command_clipboard, &.{.process_spawn});
             defer known.end();
             return app.clipboard().copy(text) catch false;
         }

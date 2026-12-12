@@ -1202,7 +1202,7 @@ pub const SessionPickerOpen = struct {
         const task = self.task orelse return null;
         if (task.stage == .replay) return null;
         if (!task.done.load(.acquire)) return null;
-        const finished_wait = input_loop_guard.beginFinishedWait();
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
         task.await();
         finished_wait.end();
         return task;
@@ -1850,7 +1850,7 @@ pub const TranscriptArchiveRead = struct {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
         if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait();
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
             future.await(io_mod.getIo());
             finished_wait.end();
         }
@@ -1884,7 +1884,7 @@ pub const TranscriptArchiveRead = struct {
         self.task = null;
         task.cancel_requested.store(true, .release);
         if (task.future) |*future| {
-            const known = input_loop_guard.beginKnownWait(.archive_read_cancel);
+            const known = input_loop_guard.beginKnownWait(.archive_read_cancel, &.{.task_await});
             future.await(io_mod.getIo());
             known.end();
         }
@@ -2073,7 +2073,7 @@ pub const PendingInputRestore = struct {
         };
         if (!task.done.load(.acquire)) return null;
         if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait();
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
             future.await(io_mod.getIo());
             finished_wait.end();
         }
