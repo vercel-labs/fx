@@ -2491,9 +2491,11 @@ test "wrapAssistantText indents pending and completed task list continuations" {
 
 test "wrapAssistantText keeps narrow task list rows within terminal width" {
     const alloc = std.testing.allocator;
+    // The completed marker as the builtin theme draws it, so the row is a
+    // task row (`taskMarkerWidth`), not plain text (FXC-4028).
     const task_rows = [_][]const u8{
         "\x1b[2m\xe2\x98\x90 \x1b[22malphabet",
-        "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m alphabet",
+        shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m alphabet",
     };
 
     for (task_rows) |task_row| {
@@ -2502,8 +2504,14 @@ test "wrapAssistantText keeps narrow task list rows within terminal width" {
             const out = try wrapAssistantText(alloc, task_row, cols);
             defer alloc.free(out);
             var lines = std.mem.splitScalar(u8, out, '\n');
+            var first = true;
             while (lines.next()) |line| {
                 try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+                // From three columns on, the row wraps as a task: each
+                // continuation starts under the text, after the marker's
+                // two cells.
+                if (!first and cols >= 3) try std.testing.expect(std.mem.startsWith(u8, line, "  "));
+                first = false;
             }
         }
     }

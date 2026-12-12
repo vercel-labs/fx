@@ -344,7 +344,7 @@ fn sgrLen(rest: []const u8) ?usize {
 }
 
 /// The escape `escape` maps to, or null when the map does not rewrite it.
-pub fn mapped(escape: []const u8, map: []const Token) ?[]const u8 {
+fn mapped(escape: []const u8, map: []const Token) ?[]const u8 {
     for (map) |token| {
         if (std.mem.eql(u8, token.from, escape)) return token.to;
     }
