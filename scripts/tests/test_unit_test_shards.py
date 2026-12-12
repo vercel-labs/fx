@@ -262,9 +262,9 @@ class UnitTestShardTests(unittest.TestCase):
         even = sum(totals) / 3
         largest = max(cost([g]) for g in sizes)
         self.assertLess(max(totals), max(largest, even) * 1.15, totals)
-        # No shard runs two groups of a minute or more while another runs none.
-        slow = [sum(1 for g in shard if run_seconds.get(g, 0.0) >= 60) for shard in plan]
-        self.assertLessEqual(max(slow) - min(slow), 1, slow)
+        # By count alone, one shard costs far more than that.
+        by_count = [cost(shard) for shard in shards.plan(files, 3)]
+        self.assertGreater(max(by_count), max(totals) * 1.15, (by_count, totals))
 
     def test_a_slow_group_takes_a_shard_of_its_own_and_the_rest_share_by_count(self) -> None:
         files = {f"core/x/g{i}/file": 100 for i in range(6)}

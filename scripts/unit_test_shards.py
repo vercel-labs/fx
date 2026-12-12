@@ -45,7 +45,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 
-from scripts import zig_facts, zig_text
+from scripts import child_process, zig_facts, zig_text
 from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -63,10 +63,9 @@ IMPORTS_FILE = "unit_test_files.zig"
 # starts.
 WEIGHTS = REPO_ROOT / "scripts" / "unit_test_weights.json"
 
-# The compile time each test adds to its shard, in seconds: a shard's test
-# binary with 6426 tests compiled in 766 seconds and three with 7336 in 760 to
-# 816, on 8 CPUs, so most of a compile is the same for every shard.
-COMPILE_SECONDS_PER_TEST = 0.03
+# The compile time each test adds to its shard, in seconds: on CI's 4 CPUs,
+# shards of 3499, 7486, and 11240 tests compiled in 6, 11, and 14 minutes.
+COMPILE_SECONDS_PER_TEST = 0.06
 # The weights file lists a group whose tests ran this many seconds or more.
 MIN_LISTED_RUN_SECONDS = 5.0
 
@@ -391,21 +390,28 @@ def weights_text(totals: Mapping[str, float]) -> str:
     return json.dumps({"run_seconds": listed}, indent=2) + "\n"
 
 
+# The longest one shard's test binary may run; the slowest ran about 14
+# minutes on 8 CPUs.
+TIME_LIMIT_SECONDS = 3600
+
+
 def time_binary(binary: str) -> dict[str, float]:
     """Runs one test binary as the build runner would, without TMUX and with
     TMUX_TMPDIR in the cache folder (build_test_env.zig), and gives each
-    test's run seconds. A binary that fails gives no times."""
+    test's run seconds. A binary that fails or runs past TIME_LIMIT_SECONDS
+    gives no times."""
     environment = {name: value for name, value in os.environ.items() if name not in ("TMUX", "TMUX_PANE")}
     environment["TMUX_TMPDIR"] = ".zig-cache"
-    started = time.monotonic()
-    chunks = []
-    with subprocess.Popen([binary], cwd=REPO_ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
-        assert child.stdout is not None
-        while chunk := os.read(child.stdout.fileno(), 65536):
-            chunks.append((time.monotonic() - started, chunk))
-    if child.returncode != 0:
-        raise RuntimeError(f"{binary} failed with exit status {child.returncode}, so its times are not written")
-    return test_seconds(chunks, time.monotonic() - started)
+    chunks: list[tuple[float, bytes]] = []
+    with child_process.started([binary], cwd=REPO_ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        began = time.monotonic()
+        child.read("stdout", lambda chunk: chunks.append((time.monotonic() - began, bytes(chunk))))
+        ended = child.wait(TIME_LIMIT_SECONDS)
+        child.finish()
+        status = child.process.returncode
+    if not ended or status != 0:
+        raise RuntimeError(f"{binary} {'ran past its time limit' if not ended else f'failed with exit status {status}'}, so its times are not written")
+    return test_seconds(chunks, time.monotonic() - began)
 
 
 def problems(
@@ -674,7 +680,11 @@ def run(argv: list[str]) -> int:
         files = test_files()
         seconds: dict[str, float] = {}
         for binary in argv[2:]:
-            seconds.update(time_binary(binary))
+            try:
+                seconds.update(time_binary(binary))
+            except (OSError, RuntimeError) as error:
+                show_error("error", error)
+                return 1
         WEIGHTS.write_text(weights_text(group_seconds(seconds, files)), encoding="utf-8")
         return 0
     print(__doc__, file=sys.stderr)
