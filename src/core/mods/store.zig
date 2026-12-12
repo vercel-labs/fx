@@ -286,8 +286,12 @@ pub fn collectUninstalled(alloc: std.mem.Allocator, store: Store) !void {
     }
 
     for (candidates.items) |mod_name| {
-        // Best-effort sweep: a concurrent reader or lock holder keeps the folder.
-        _ = collect(store, mod_name) catch {};
+        _ = collect(store, mod_name) catch |err| switch (err) {
+            // A cancel of the sweep's task ends it; the next sweep collects the rest.
+            error.Canceled => return error.Canceled,
+            // Best-effort sweep: a concurrent reader or lock holder keeps the folder.
+            else => {},
+        };
     }
 }
 
@@ -672,8 +676,12 @@ fn runChange(
         // so two mod locks are never held at once.
         var sweep_store = store;
         sweep_store.ops.lock_deadline_ms = 0;
-        // The change is done; leftovers a failed sweep leaves go with the next one.
-        collectUninstalled(alloc, sweep_store) catch {};
+        // The change is done; leftovers a failed sweep leaves go with the next one, and a cancel of it stays
+        // requested for the caller.
+        collectUninstalled(alloc, sweep_store) catch |err| switch (err) {
+            error.Canceled => store.ops.io.recancel(),
+            else => {},
+        };
     }
     return outcome;
 }

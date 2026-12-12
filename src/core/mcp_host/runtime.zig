@@ -138,6 +138,35 @@ pub fn retiredGoneWithin(limit_ms: u32) bool {
     return true;
 }
 
+/// Test only: how many cancels a `teardown` caught while it waited for a caller to leave the runtime.
+var teardown_cancels: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteTeardownCancel() void {
+    _ = teardown_cancels.fetchAdd(1, .acq_rel);
+    io_mod.getIo().futexWake(u32, &teardown_cancels.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many cancels a `teardown` caught while it waited for a caller, for `teardownCanceledSince`.
+pub fn teardownCancels() u32 {
+    if (!builtin.is_test) @compileError("teardownCancels is for tests");
+    return teardown_cancels.load(.acquire);
+}
+
+/// Test only: waits until a `teardown` caught a cancel while it waited for a caller after `teardownCancels` was
+/// `count`, at most `limit_ms`; whether one did.
+pub fn teardownCanceledSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("teardownCanceledSince is for tests");
+    const deadline = io_mod.milliTimestamp() + limit_ms;
+    while (true) {
+        const now = teardown_cancels.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        io_mod.getIo().futexWaitTimeout(u32, &teardown_cancels.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
+}
+
 pub const State = enum {
     idle,
     connecting,
@@ -935,8 +964,11 @@ pub const Runtime = struct {
         /// Waits until every store cleanup `sweepUnused` started has ended. Each waits on another fx's store
         /// lock at most `mods.default_lock_deadline_ms` for each mod it collects.
         fn awaitCleanups(pt: *@This(), io: std.Io) void {
-            // A cancel of the caller still waits for every task (`std.Io.Group.await`), so none runs after this.
-            pt.cleanups.await(io) catch {};
+            // A cancel of the caller still waits for every task (`std.Io.Group.await`), so none runs after this, and
+            // stays requested for the caller.
+            pt.cleanups.await(io) catch |err| switch (err) {
+                error.Canceled => io.recancel(),
+            };
         }
     };
 
@@ -1153,8 +1185,18 @@ pub const Runtime = struct {
         // The no-thread path is for tests only: one started with `startOwner(…, false)` ends its owner's steps here.
         // It is compiled only into tests, so other builds, such as the terminal wasm, never reach the owner's loop.
         if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
-        // The owner ended every request; let their callers leave first.
-        while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
+        // The owner ended every request; let their callers leave first. A cancel does not end this short wait: it
+        // ends the cleanup wait below, and then stays requested for the caller.
+        var canceled = false;
+        while (r.active.load(.acquire) != 0) {
+            std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteTeardownCancel();
+                },
+            };
+        }
+        if (canceled) r.io.recancel();
         // The owner stopped the servers and has ended: other runtimes may start theirs now, while the store cleanups
         // the owner started still run (`tests/tla/mcp_host/HostSwap.tla` `NoServerBesideRetired`).
         const was_retired = r.retired.load(.acquire);
