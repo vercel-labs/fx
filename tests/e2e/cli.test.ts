@@ -1268,9 +1268,10 @@ describe("cli: closed terminal", () => {
    * refuses its key with a 401, as the real gateway refuses a key it does not
    * know, but only once the terminal has closed. So fx learns of the refusal,
    * if it asked at all, after its terminal is gone. The terminal closes at
-   * fx's startup probe, or once fx sends its model request.
+   * fx's startup probe, or once fx sends its model request. `flags` go before
+   * the prompt, such as `--json`.
    */
-  async function askRefusedAfterHangUp(closeAt: "startup_probe" | "model_request"): Promise<{ status: number; stderr: string }> {
+  async function askRefusedAfterHangUp(closeAt: "startup_probe" | "model_request", flags: string[] = []): Promise<{ status: number; stderr: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-pty-refused-")));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
@@ -1287,7 +1288,7 @@ describe("cli: closed terminal", () => {
     try {
       return await runInPty({
         mode: "wait_needle",
-        argv: ["ask", "--auto", "Say hi."],
+        argv: ["ask", "--auto", ...flags, "Say hi."],
         cwd: workspace,
         needle: closeAt === "startup_probe" ? "\x1b[6n" : "NEVER-PRINTED",
         closeWhen: closeAt === "model_request" ? asked.promise : undefined,
@@ -1327,6 +1328,91 @@ describe("cli: closed terminal", () => {
     "fx ask whose terminal closes while its model request waits exits 129 with empty stderr when the key is then refused",
     async () => {
       expect(await askRefusedAfterHangUp("model_request")).toEqual({ status: 129, stderr: "" });
+    },
+    TIMEOUT,
+  );
+
+  // These modes draw nothing on stdout, the terminal, so no write finds the
+  // hang-up before the refusal comes back; fx asks stdout itself. stderr is a file.
+  for (const flag of ["--json", "--stream-events", "--quiet"]) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx ask ${flag} whose terminal closes while its model request waits exits 129 with empty stderr when the key is then refused`,
+      async () => {
+        expect(await askRefusedAfterHangUp("model_request", [flag])).toEqual({ status: 129, stderr: "" });
+      },
+      TIMEOUT,
+    );
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx ask whose terminal closes while a subagent runs stops the subagent and sends no request after the key is refused",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-pty-refused-tree-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      // Every model request in order: main's and the writer's.
+      const requests: string[] = [];
+      const mainWaits = settleable();
+      const writerWaits = settleable();
+      const closed = settleable();
+      const refused = settleable();
+      const gateway = startDynamicFakeGateway(async (body: string) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Refused tree");
+        if (body.includes("You are the subagent")) {
+          requests.push(`child#${requests.filter((name) => name.startsWith("child#")).length + 1}`);
+          writerWaits.settle();
+          // The writer reports once main's refusal is on its way, so a report could wake main again.
+          await refused.promise;
+          return fakeGatewayFinalText("WRITER_DONE");
+        }
+        const main = requests.filter((name) => name.startsWith("main#")).length + 1;
+        requests.push(`main#${main}`);
+        if (main === 1) {
+          return fakeGatewayToolCall("hangup_tree_call", "subagent", { request: { action: "message", agent: "writer", message: "Write the note." } });
+        }
+        if (main === 2) {
+          mainWaits.settle();
+          await closed.promise;
+          refused.settle();
+          return Response.json({ error: { message: "Invalid API key", type: "authentication_error" } }, { status: 401 });
+        }
+        return fakeGatewayFinalText("MAIN_AFTER_HANGUP");
+      });
+      try {
+        const result = await runInPty({
+          mode: "wait_needle",
+          argv: ["ask", "--auto", "Start the writer."],
+          cwd: workspace,
+          needle: "NEVER-PRINTED",
+          // The terminal closes while main's second request and the writer's request both wait.
+          closeWhen: Promise.all([mainWaits.promise, writerWaits.promise]),
+          onPtyClosed: () => closed.settle(),
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            AI_GATEWAY_API_KEY: "pty-tree-key",
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+        });
+        // main#2 and child#1 may arrive in either order, so the requests are compared sorted.
+        expect({ result, requests: [...requests].sort() }).toEqual({ result: { status: 129, stderr: "" }, requests: ["child#1", "main#1", "main#2"] });
+      } finally {
+        closed.settle();
+        refused.settle();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
