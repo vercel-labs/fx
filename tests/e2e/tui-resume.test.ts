@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { shownFileState } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -16194,7 +16195,9 @@ async function launchFxRecordingTty(
 // Polls for the file rather than watch its folder: Bun can report a file's
 // creation and no event for a write right after it.
 async function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs);
+  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs).catch((error: Error) => {
+    throw new Error(`${error.message} Its folder holds:\n${shownFileState(dirname(path))}`);
+  });
 }
 
 function singleWrapperChildPid(session: TmuxSession): number {
