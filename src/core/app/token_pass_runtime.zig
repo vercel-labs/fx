@@ -222,10 +222,10 @@ pub fn Runtime(comptime App: type) type {
             if (token_pass.isTokenPassProvider(served_by)) record(app, .has_pass, "served_by");
         }
 
-        /// An error the user sees: AI Gateway's denial for a team without an
-        /// active Token Pass.
-        pub fn observeErrorText(app: *App, text: []const u8) void {
-            if (token_pass.deniedCause(text) == .no_active_pass) record(app, .no_pass, "denied");
+        /// AI Gateway's 403 for a team without an active Token Pass, as the
+        /// reply's own error says (`SemanticNotice.gateway_no_active_token_pass`).
+        pub fn observeNoActivePass(app: *App) void {
+            record(app, .no_pass, "denied");
         }
 
         /// For the first prompt of a session: waits while the check that

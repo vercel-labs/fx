@@ -2078,12 +2078,13 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// A warning or error that AI Gateway's Token Pass denial produced
-        /// tells the model cache the team has no active Token Pass.
+        /// A notice of AI Gateway's 403 for a team without an active Token
+        /// Pass tells the model cache so. Only the typed flag counts, never
+        /// the notice's text, which can quote a profile, hook, or MCP name.
         fn observeTokenPassDenial(app: *App, notice: types.SemanticNotice) void {
             if (comptime !@hasField(App, "model_cache")) return;
-            if (notice.tone != .warning and notice.tone != .@"error") return;
-            token_pass_runtime.Runtime(App).observeErrorText(app, notice.body);
+            if (!notice.gateway_no_active_token_pass) return;
+            token_pass_runtime.Runtime(App).observeNoActivePass(app);
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
@@ -2162,6 +2163,34 @@ fn formatWebFetchProgress(alloc: std.mem.Allocator, progress: types.WebFetchProg
             .{ shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&url_buf, url, 120) },
         ),
     };
+}
+
+test "core.app_worker_runtime the Token Pass answer comes only from AI Gateway's typed denial, never a notice's text" {
+    const token_pass = @import("../gateway/token_pass.zig");
+    const TokenPassApp = struct {
+        model_cache: struct {
+            answers: usize = 0,
+            last: ?token_pass.Answer = null,
+
+            pub fn observeTokenPassAnswer(self: *@This(), answer: token_pass.Answer, _: []const u8) void {
+                self.answers += 1;
+                self.last = answer;
+            }
+        } = .{},
+    };
+    var app: TokenPassApp = .{};
+    const quoted = "Profile worker lists requires an active Vercel Token Pass, which is not a tool fx has, so fx ignores it.";
+    // A local warning or error that quotes AI Gateway's words records nothing.
+    for ([_]types.NoticeTone{ .warning, .@"error" }) |tone| {
+        Runtime(TokenPassApp).observeTokenPassDenial(&app, .{ .topic = "profile", .tone = tone, .body = quoted });
+    }
+    try std.testing.expectEqual(@as(usize, 0), app.model_cache.answers);
+
+    // AI Gateway's own 403, which the request's code marks, records that the
+    // team has no active pass, whatever the body says.
+    Runtime(TokenPassApp).observeTokenPassDenial(&app, .{ .topic = "", .tone = .warning, .body = "API access denied", .gateway_no_active_token_pass = true });
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.answers);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, app.model_cache.last.?);
 }
 
 test "core.app_worker_runtime web progress labels keep the non-bold status style" {

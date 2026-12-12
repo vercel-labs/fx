@@ -13352,6 +13352,47 @@ test "processQueuedPrompt keeps ending a rejected request at once when the host 
     try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
 }
 
+const token_pass_denial_body =
+    \\{"error":{"message":"This request requires an active Vercel Token Pass.","type":"no_providers_available"}}
+;
+
+/// Runs a request that `provider` refuses with AI Gateway's Token Pass 403 on
+/// a host that shows the reason and presses Enter at the wait, and returns
+/// the notice of that reason.
+fn tokenPassDenialNotice(hooks: *FakeAgentRuntimeDeps, provider: model_provider.ProviderId) !types.SemanticNotice {
+    var gateway = FakeGateway.init(hooks.alloc, &.{
+        .{ .status = .forbidden, .err_body = token_pass_denial_body },
+        .{ .content = "AFTER_DENIAL" },
+    });
+    defer gateway.deinit();
+    hooks.enable_interactive_notices = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    defer hooks.continue_on_need_user = null;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.provider = provider;
+    try runFakePrompt(&gateway, hooks, config, job);
+    for (hooks.interactive_notices.items) |notice| {
+        if (std.mem.find(u8, notice.body, "requires an active Vercel Token Pass") != null) return notice;
+    }
+    return error.TestExpectedNotice;
+}
+
+test "processQueuedPrompt marks only AI Gateway's own Token Pass 403 as a denial for the team" {
+    var gateway_hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer gateway_hooks.deinit();
+    try std.testing.expect((try tokenPassDenialNotice(&gateway_hooks, .gateway)).gateway_no_active_token_pass);
+
+    // Another provider's reply with the same words says nothing of the AI
+    // Gateway team's pass.
+    var other_hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer other_hooks.deinit();
+    try std.testing.expect(!(try tokenPassDenialNotice(&other_hooks, .codex)).gateway_no_active_token_pass);
+}
+
 const no_plan_message = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx.";
 
 /// Runs a request whose provider answers that the account must change, on a
