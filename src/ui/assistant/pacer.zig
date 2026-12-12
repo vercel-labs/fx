@@ -1624,6 +1624,8 @@ pub const AssistantPacer = struct {
             );
         }
 
+        // The replacement replaces the screen's tail, as committed text does.
+        self.tail_words_shown = 0;
         self.clearPending();
         self.sgr = .{};
         self.restore_log.clear();
@@ -2045,6 +2047,26 @@ test "committed text whose words the tail showed shows at once when no step foll
     try pacer.enqueue(alloc, line ++ "\n");
     try pacer.tick(alloc, end_ns, cap.callbacks());
     try std.testing.expect(std.mem.startsWith(u8, cap.emitted.items, line));
+}
+
+test "a neutralized incomplete tail leaves no words shown for the next chunk" {
+    // From #5614's deep review: the replacement character that stands in for
+    // an incomplete sequence replaces the screen's tail, as committed text
+    // does, but the pacer still counted the tail's words as shown.
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    const tail_words = 3;
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = tail_words });
+    const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+    try pacer.enqueue(alloc, "\xe2\x82");
+    try pacer.flushPresentationAtBoundary(alloc, end_ns, cap.callbacks());
+    try std.testing.expect(std.mem.endsWith(u8, cap.emitted.items, "\xef\xbf\xbd\x1b[0m"));
+    try pacer.setTailAt(alloc, 2, 0, .{ .words = tail_words });
+    try std.testing.expectEqual(@as(usize, tail_words), pacer.tail_slots.items.len);
 }
 
 test "a tail of 8 KB or more shows whole in one step" {
