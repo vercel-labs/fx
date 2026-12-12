@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
 const app_session_runtime = @import("../app/app_session_runtime.zig");
+const app_commands = @import("../app/app_commands.zig");
 const app_agent_runtime = @import("../app/app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("../app/app_hook_gate_runtime.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
@@ -16,6 +17,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -38,6 +40,11 @@ const info_panel = @import("../input/info_panel.zig");
 const freeStringList = collections.freeStringList;
 const containsIgnoreCase = text_utils.containsIgnoreCase;
 const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
+
+/// The Gateway endpoint's address for `/status` while the setting is on.
+fn gatewayEndpointBase(provider: model_provider.ProviderId) ?[]const u8 {
+    return if (provider == .gateway) gateway_endpoint.shownBaseUrl() else null;
+}
 
 pub fn reportUserSettingsCommit(
     app: anytype,
@@ -345,9 +352,9 @@ pub fn Commands(comptime App: type) type {
                 .model = provider_runtime.modelOf(app, agent),
                 .provider = provider,
                 .provider_endpoint = if (comptime @hasField(App, "provider_selection"))
-                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else null
+                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else gatewayEndpointBase(provider)
                 else
-                    null,
+                    gatewayEndpointBase(provider),
                 .update_channel = update_channel_label(app),
                 .build_channel = if (@hasDecl(App, "build_update_channel")) App.build_update_channel.label() else "stable",
                 .build_revision = if (@hasDecl(App, "build_revision")) App.build_revision else "",
@@ -1419,7 +1426,7 @@ pub fn Commands(comptime App: type) type {
         fn endPickerOnSubmit(app: *App) void {
             clearModelChoiceTarget(app);
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
+            _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while

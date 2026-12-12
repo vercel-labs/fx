@@ -498,7 +498,8 @@ pub const Parser = struct {
         const kind_raw = self.bytes[self.pos + 4];
         const payload_len = std.mem.readInt(u32, self.bytes[self.pos + 5 ..][0..4], .little);
         const start = self.pos + 9;
-        const end = start + payload_len;
+        // On a 32-bit target, a length near 4 GiB passes the end of `usize`.
+        const end = std.math.add(usize, start, payload_len) catch return error.TruncatedFramePayload;
         if (end > self.bytes.len) return error.TruncatedFramePayload;
 
         self.pos = end;
@@ -738,6 +739,24 @@ test "Parser.next returns TruncatedFramePayload for non-overflowing truncated pa
     std.mem.writeInt(i32, frame_header[0..4], 0, .little);
     frame_header[4] = @backingInt(Kind.stdout);
     std.mem.writeInt(u32, frame_header[5..9], 5, .little);
+    try bytes.appendSlice(testing.allocator, &frame_header);
+    try bytes.appendSlice(testing.allocator, "ab");
+
+    var parser = try Parser.init(bytes.items);
+    try testing.expectError(error.TruncatedFramePayload, parser.next());
+}
+
+test "Parser.next returns TruncatedFramePayload for a payload length past the end of the address space" {
+    // From #5509's review (FXC-3983): on a 32-bit target, the frame's start
+    // plus a payload length near 4 GiB wrapped past the end of `usize`.
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+
+    try appendHeader(&bytes, testing.allocator, 80, 24, 123, "");
+    var frame_header: [9]u8 = undefined;
+    std.mem.writeInt(i32, frame_header[0..4], 0, .little);
+    frame_header[4] = @backingInt(Kind.stdout);
+    std.mem.writeInt(u32, frame_header[5..9], std.math.maxInt(u32), .little);
     try bytes.appendSlice(testing.allocator, &frame_header);
     try bytes.appendSlice(testing.allocator, "ab");
 

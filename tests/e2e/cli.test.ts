@@ -963,6 +963,13 @@ describe("cli: closed output pipe", () => {
 });
 
 describe("cli: closed terminal", () => {
+  // How long the helper waits for fx to exit once it closed fx's terminal,
+  // before it kills fx. fx exits within milliseconds of a hang-up, so only fx
+  // that never ends reaches this, not a runner that stalls fx for a few
+  // seconds, as the old 2 s could (FXC-3792). It is what is left of the test's
+  // 15 s TIMEOUT after the helper's 8 s needle deadline, less 2 s to start and
+  // clean up, so a real hang fails here with fx killed and its wait printed.
+  const CHILD_EXIT_BOUND_S = 5;
   const PTY_HELPER = [
     "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "flags = sys.argv[1].split('+')[1:]",
@@ -1074,9 +1081,12 @@ describe("cli: closed terminal", () => {
     "                break",
     "    else:",
     "        os.close(master)",
+    "closed_at = time.monotonic()",
+    "killed = False",
     "try:",
-    "    rc = proc.wait(timeout=2.0)",
+    `    rc = proc.wait(timeout=${CHILD_EXIT_BOUND_S})`,
     "except subprocess.TimeoutExpired:",
+    "    killed = True",
     "    try:",
     "        os.killpg(proc.pid, signal.SIGKILL)",
     "    except (ProcessLookupError, PermissionError):",
@@ -1085,6 +1095,7 @@ describe("cli: closed terminal", () => {
     "        except ProcessLookupError:",
     "            pass",
     "    rc = proc.wait(timeout=2.0)",
+    "wait_ms = round((time.monotonic() - closed_at) * 1000)",
     "if err_master is not None:",
     "    stderr_txt = (bytes(buf) + drain(err_master)).decode('utf-8', 'replace')",
     "    os.close(err_master)",
@@ -1094,7 +1105,7 @@ describe("cli: closed terminal", () => {
     "else:",
     "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
     "if ctty and rc < 0: rc = 128 - rc  # killed by a signal: the shell's 128 + signal",
-    "result = {'status': rc, 'stderr': stderr_txt}",
+    "result = {'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms, 'killed': killed}",
     "if stdout_file: result['stdout'] = open(stdout_path, encoding='utf-8', errors='replace').read()",
     "print(json.dumps(result))",
   ].join("\n");
@@ -1171,7 +1182,12 @@ describe("cli: closed terminal", () => {
       const exitCode = await proc.exited;
       const helperErr = await new Response(proc.stderr).text();
       if (exitCode !== 0) throw new Error(`pty helper failed (${exitCode}): ${helperErr}`);
-      return JSON.parse(lines[lines.length - 1]!);
+      const { wait_ms: waitMs, killed: wasKilled, ...observed } = JSON.parse(lines[lines.length - 1]!);
+      // The helper says when it killed fx: with a controlling terminal it reports a signal as 128 plus its
+      // number, and a wait can also hold time before the bound started.
+      const killed = wasKilled ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
+      console.log(`cli: closed terminal: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
+      return observed;
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -4652,7 +4668,7 @@ describe("cli: status", () => {
           mcp_config_error: "McpConfigInvalidJson",
         });
         expect(doctorText.stdout).toContain(
-          "MCP servers\n  \u2717 mcp_config failed to load ~/.fx/mcp.json: McpConfigInvalidJson\n",
+          "MCP servers\n  \u2717 mcp_config failed to load ~/.fx/mcp.json: it is not valid JSON\n",
         );
         const doctorJson = JSON.parse(doctorJsonResult.stdout);
         expect(doctorJson.fail_count).toBe(1);
@@ -4665,7 +4681,7 @@ describe("cli: status", () => {
             name: "mcp_config",
             area: "mcp",
             status: "fail",
-            detail: "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
+            detail: "failed to load ~/.fx/mcp.json: it is not valid JSON",
             fix: "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again",
           },
         ]);
@@ -5052,7 +5068,7 @@ describe("cli: status", () => {
 
         // get reads the settings the runtime resolves, so it gives the same
         // warnings a run does: this .fx.json sets a profile-only key.
-        const projectWarning = "fx: config project: ignored_project_user_only_setting; key=model\n";
+        const projectWarning = "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n";
         const get = await runFx(["config", "get", "fast_mode"], { cwd, env });
         expect([get.code, get.stdout, get.stderr]).toEqual([0, "false\n", projectWarning]);
         const global = await runFx(["config", "get", "fast_mode", "--global"], { cwd, env });
@@ -5259,7 +5275,8 @@ describe("cli: status", () => {
         writeFileSync(settingsPath, JSON.stringify({ status_line: { context: "yes" }, fast_mode: true }) + "\n", { mode: 0o600 });
         const refused = await runFx(["config", "get", "fast_mode"], { cwd, env });
         expect([refused.code, refused.stdout]).toEqual([0, "false\n"]);
-        expect(refused.stderr).toContain("malformed_settings");
+        expect(refused.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+        expect(refused.stderr).not.toContain("malformed_settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -5548,7 +5565,8 @@ describe("cli: status", () => {
       });
       const theme = await config("get", "theme");
       expect([theme.code, theme.stdout.trim()]).toEqual([0, "light"]);
-      expect(theme.stderr).toContain("shortcuts.ctrl+u; /permissions ask is not available from shortcuts");
+      // FX_HOME moves the profile, so the line names the file by it.
+      expect(theme.stderr).toContain("fx: $FX_HOME/settings.json: the shortcuts map is ignored, and other settings still load; shortcuts.ctrl+u: /permissions ask is not available from shortcuts; bind each key");
       expect((await config("get", "shortcuts.alt+m")).code).toBe(1);
       expect((await config("unset", "shortcuts.ctrl+u")).code).toBe(0);
       expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light", shortcuts: { "alt+m": "/model" } });
@@ -6293,7 +6311,8 @@ describe("cli: status", () => {
         const startup = JSON.parse(doctor.stdout.trim()).checks.find(
           (check: { name: string }) => check.name === "startup",
         );
-        expect(startup.detail).toContain("agent_step_limit=3");
+        expect(startup.detail).toContain("and a limit of 3 steps");
+        expect(startup.detail).not.toContain("agent_step_limit=");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -6349,16 +6368,16 @@ describe("cli: status", () => {
         expect(first.permission_mode).toBe("auto");
         expect(first.agent_step_limit).toBe(7);
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=model",
+          "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=permission_mode",
+          "fx: .fx.json: permission_mode is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=permission",
+          "fx: .fx.json: permission is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).toContain(
-          "fx: config project: ignored_project_user_only_setting; key=status_line",
+          "fx: .fx.json: status_line is ignored, since only ~/.fx/settings.json can set it",
         );
         expect(status.stderr).not.toContain("danger");
 
@@ -6456,7 +6475,7 @@ describe("cli: status", () => {
         expect(Date.now() - userStartedAt).toBeLessThan(3_000);
         expect(user.code).toBe(0);
         expect(JSON.parse(user.stdout)).toMatchObject({ kind: "status" });
-        expect(user.stderr).toContain("fx: config user: durable_path_unsafe");
+        expect(user.stderr).toContain("fx: ~/.fx/settings.json is ignored: it is not a regular file");
 
         rmSync(join(fxDir, "settings.json"));
         expect(spawnSync("mkfifo", [join(workspace, ".fx.json")]).status).toBe(0);
@@ -6469,7 +6488,7 @@ describe("cli: status", () => {
         expect(Date.now() - projectStartedAt).toBeLessThan(3_000);
         expect(project.code).toBe(0);
         expect(JSON.parse(project.stdout)).toMatchObject({ kind: "status" });
-        expect(project.stderr).toContain("fx: config project: durable_path_unsafe");
+        expect(project.stderr).toContain("fx: .fx.json is ignored: it is not a regular file");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -8534,7 +8553,7 @@ describe("cli: missing durable home", () => {
           expect.arrayContaining([
             expect.objectContaining({
               name: "state",
-              detail: expect.stringContaining("HomeNotSet"),
+              detail: "failed to inspect sessions: HOME is not set",
             }),
           ]),
         );

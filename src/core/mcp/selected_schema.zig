@@ -6,6 +6,7 @@ const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const McpTool = @import("catalog_state.zig").McpTool;
+const tool_words = @import("tool_words.zig");
 const Allocator = std.mem.Allocator;
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const encodeScalarAlloc = model_context_encoding.scalarAlloc;
@@ -72,10 +73,11 @@ pub const AlwaysLoaded = struct {
 
     /// Hands the tools over, with a notice when the budget left any out.
     pub fn finish(b: *AlwaysLoaded, alloc: Allocator) !AlwaysLoadedTools {
+        const one = b.omitted == 1;
         const notice = if (b.omitted > 0) try fmt_rt.allocPrint(
             alloc,
-            "[context] {d} always-loaded MCP tool{s} exceeded the mcp_selected_schema_bytes budget and stay available through toolbox",
-            .{ b.omitted, if (b.omitted == 1) "" else "s" },
+            "{d} MCP tool{s} that load{s} at start didn't fit the mcp_selected_schema_bytes limit; the model can still find and use {s}",
+            .{ b.omitted, if (one) "" else "s", if (one) "s" else "", if (one) "it" else "them" },
         ) else null;
         errdefer if (notice) |value| alloc.free(value);
         return .{ .tools = try b.selected.toOwnedSlice(alloc), .notice = notice };
@@ -102,9 +104,9 @@ pub fn project(alloc: Allocator, tool: McpTool, server_instructions: ?[]const u8
         try fmt_rt.print(&out.writer, ",\"action\":\"rejected\",\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":\"{s}\",\"override\":\"--context-limit mcp_selected_schema_bytes=BYTES|off\"}}}}", .{ schema_bytes, limit.effectiveBytes(), limit.source.label() });
         const output = try out.toOwnedSlice();
         errdefer alloc.free(output);
-        return .{ .rejected = .{ .model_output = output, .notice = try renderSchemaNotice(alloc, tool.prefixed_name, "rejected", schema_bytes, limit, "mcp_selected_schema_bytes") } };
+        return .{ .rejected = .{ .model_output = output, .notice = try renderSchemaNotice(alloc, tool.prefixed_name, .schema_rejected, schema_bytes, limit) } };
     }
-    return .{ .selected = .{ .model_output = schema, .notice = if (truncated) try renderSchemaNotice(alloc, tool.prefixed_name, "instructions truncated", observed, instruction_limit, "mcp_server_instructions_bytes") else null } };
+    return .{ .selected = .{ .model_output = schema, .notice = if (truncated) try renderSchemaNotice(alloc, tool.prefixed_name, .instructions_cut, observed, instruction_limit) else null } };
 }
 
 fn buildToolSchemaJsonWithLimitMarker(
@@ -142,23 +144,40 @@ fn buildToolSchemaJsonWithLimitMarker(
     );
 }
 
+/// What a limit did to an MCP tool's schema.
+const SchemaCut = enum {
+    /// The whole schema was over `mcp_selected_schema_bytes`, so the tool was left out.
+    schema_rejected,
+    /// The server's instructions were over `mcp_server_instructions_bytes` and were cut.
+    instructions_cut,
+};
+
 fn renderSchemaNotice(
     alloc: Allocator,
     tool_name: []const u8,
-    action: []const u8,
+    cut: SchemaCut,
     observed_bytes: usize,
     limit: context_limits.Resolved,
-    limit_name: []const u8,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("[context] MCP schema \"");
-    try model_context_encoding.writeScalar(&out.writer, tool_name);
-    try fmt_rt.print(
-        &out.writer,
-        "\" {s}: observed={d} bytes effective={d} bytes source={s}; override with --context-limit {s}=BYTES|off",
-        .{ action, observed_bytes, limit.effectiveBytes(), limit.source.label(), limit_name },
-    );
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    try out.writer.writeAll(switch (cut) {
+        .schema_rejected => "",
+        .instructions_cut => "The server instructions for ",
+    });
+    try out.writer.writeAll(try tool_words.words(scratch_state.allocator(), tool_name, null, ""));
+    const limit_name: context_limits.Name = switch (cut) {
+        .schema_rejected => .mcp_selected_schema_bytes,
+        .instructions_cut => .mcp_server_instructions_bytes,
+    };
+    switch (cut) {
+        .schema_rejected => try fmt_rt.print(&out.writer, " was left out: its schema is {d} bytes, over ", .{observed_bytes}),
+        .instructions_cut => try fmt_rt.print(&out.writer, " were cut: they are {d} bytes, over ", .{observed_bytes}),
+    }
+    try context_limits.writeLimit(&out.writer, limit_name, limit.effectiveBytes(), "bytes", limit.source);
+    try context_limits.writeChangeHint(&out.writer, limit_name);
     return try out.toOwnedSlice();
 }
 
@@ -203,4 +222,47 @@ test "a description's trailing whitespace stays out of its join with the server'
 
 test "always-loaded tools are freed whole when memory runs out partway" {
     try testing.checkAllAllocationFailures(testing_allocator.no_resize, loadFour, .{});
+}
+
+test "schema limit notices say what was left out in words, with no tag or key=value" {
+    const alloc = testing.allocator;
+    var name = "mcp_srv_read".*;
+    var description = "Reads a file.".*;
+    var schema = "{\"type\":\"object\"}".*;
+    const tool: McpTool = .{ .original_name = name[4..], .prefixed_name = &name, .description = &description, .input_schema_json = &schema, .tags = &.{} };
+
+    var limits = context_limits.Values{};
+    limits.mcp_selected_schema_bytes = .{ .value = .{ .bytes = 10 }, .source = .command_line };
+    var rejected = try project(alloc, tool, null, limits);
+    defer rejected.deinit(alloc);
+    try testing.expect(rejected == .rejected);
+    const rejected_notice = rejected.rejected.notice.?;
+    try testing.expect(std.mem.startsWith(u8, rejected_notice, "Srv to read was left out: its schema is "));
+    try testing.expect(std.mem.endsWith(u8, rejected_notice, " bytes, over 10 bytes, the mcp_selected_schema_bytes limit set on the command line; change it with --context-limit mcp_selected_schema_bytes=BYTES|off"));
+
+    var instruction_limits = context_limits.Values{};
+    instruction_limits.mcp_server_instructions_bytes = .{ .value = .{ .bytes = 4 }, .source = .compiled_default };
+    var cut = try project(alloc, tool, "be kind to files", instruction_limits);
+    defer cut.deinit(alloc);
+    try testing.expectEqualStrings(
+        "The server instructions for Srv to read were cut: they are 16 bytes, over 4 bytes, the mcp_server_instructions_bytes limit set by default; change it with --context-limit mcp_server_instructions_bytes=BYTES|off",
+        cut.selected.notice.?,
+    );
+
+    // The budget holds one copy of the tool's schema, so a second copy is left out.
+    var whole = try project(alloc, tool, null, .{});
+    defer whole.deinit(alloc);
+    var one_schema = context_limits.Values{};
+    one_schema.mcp_selected_schema_bytes = .{ .value = .{ .bytes = whole.selected.model_output.len }, .source = .command_line };
+    var loaded: AlwaysLoaded = .init(one_schema);
+    for (0..2) |_| loaded.add(alloc, tool, null, .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 }, one_schema) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
+    var tools = try loaded.finish(alloc);
+    defer tools.deinit(alloc);
+    try testing.expectEqualStrings(
+        "1 MCP tool that loads at start didn't fit the mcp_selected_schema_bytes limit; the model can still find and use it",
+        tools.notice.?,
+    );
 }

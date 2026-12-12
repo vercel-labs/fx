@@ -1368,11 +1368,14 @@ pub fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []con
 
 /// `text`, each line of it a row, with the secrets that `maskSecretsCutShort`
 /// masks and the pieces of `values` that `maskSecretPieces` finds both
-/// masked, each run of masked bytes as one `[redacted]`. Both are found in
-/// `text` itself, so a piece's mask never takes away the start a secret's
-/// rule reads, as a value `mysql` would take away the client that makes a
-/// line's `-p` a password. Each secret value it masks is put in `collect`
-/// when one is given. Comparisons are charged to `budget`, as in
+/// masked, each run of masked bytes as one `[redacted]`. The secrets are
+/// found in the whole text, where a password can run on past a line break,
+/// and in each line as a text of its own, which a JSON line after a line of
+/// prose is read as. All of them and the pieces are found in `text` itself,
+/// so a piece's mask never takes away the start a secret's rule reads, as a
+/// value `mysql` would take away the client that makes a line's `-p` a
+/// password. Each secret value it masks is put in `collect` when one is
+/// given. Comparisons are charged to `budget`, as in
 /// `maskSecretPieces`, and `error.SecretPieceBudgetSpent` masks nothing.
 /// Returns `text` itself when nothing is masked; otherwise the result is
 /// allocated in `arena`.
@@ -1389,16 +1392,14 @@ pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: 
             line_start = line_end + 1;
         }
     }
-    var spans: SecretSpans = .{ .text = text };
-    while (spans.next()) |span| {
-        if (collect) |collected| try collected.putSpan(arena, text, span);
-        const found = marks orelse blk: {
-            const fresh = try arena.alloc(bool, text.len);
-            @memset(fresh, false);
-            marks = fresh;
-            break :blk fresh;
-        };
-        @memset(found[span.prefix_end..][0..span.value_len], true);
+    try markSecretSpans(arena, text, 0, text.len, &marks, collect);
+    if (std.mem.findScalar(u8, text, '\n') != null) {
+        var line_start: usize = 0;
+        while (line_start <= text.len) {
+            const line_end = std.mem.findScalarPos(u8, text, line_start, '\n') orelse text.len;
+            try markSecretSpans(arena, text, line_start, line_end, &marks, collect);
+            line_start = line_end + 1;
+        }
     }
     const masked = marks orelse return maskCutShortMarkers(arena, text);
     var out: std.ArrayList(u8) = .empty;
@@ -1411,6 +1412,18 @@ pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: 
         index = end;
     }
     return maskCutShortMarkers(arena, out.items);
+}
+
+/// Marks in `marks`, which covers `text`, each secret span that masking finds
+/// in `text[from..to]` read as a text of its own, and puts its value in
+/// `collect` when one is given.
+fn markSecretSpans(arena: std.mem.Allocator, text: []const u8, from: usize, to: usize, marks: *?[]bool, collect: ?*SecretValues) !void {
+    const part = text[from..to];
+    var spans: SecretSpans = .{ .text = part };
+    while (spans.next()) |span| {
+        if (collect) |collected| try collected.putSpan(arena, part, span);
+        try markRange(arena, text.len, marks, from + span.prefix_end, from + span.prefix_end + span.value_len);
+    }
 }
 
 /// Whether `byte` ends a segment for `maskSecretPieces`. A byte that is not

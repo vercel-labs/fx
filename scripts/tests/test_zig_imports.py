@@ -135,7 +135,7 @@ class ShellScriptTests(unittest.TestCase):
             for rules in check_boundaries.RULES.values():
                 for rule in rules:
                     if hasattr(rule, "constant"):
-                        (repo / rule.module).write_text(f'pub const {rule.constant} = "";\n')
+                        (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
             git(repo, "add", "-A")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
