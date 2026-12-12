@@ -2232,6 +2232,10 @@ pub fn Runtime(comptime App: type) type {
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
+                .tool_image_display = if (comptime @hasField(App, "tool_image_display"))
+                    if (app.tool_image_display) |*display| display else null
+                else
+                    null,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
                 .origin = if (parent_run != null) .subagent else .root,
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
