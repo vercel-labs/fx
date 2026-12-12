@@ -2321,7 +2321,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "Would you like to run the following command?",
         TIMEOUT,
       );
-      expect(pane).toContain("# shell.run profile=user shell=");
+      expect(pane).toContain("# runs in your shell (");
+      expect(pane).not.toContain("shell.run profile");
       expect(pane).toContain("touch generic-preview-accepted.txt");
       expectApprovalSelection(pane, 1, COMMAND_YES_CHOICE);
 

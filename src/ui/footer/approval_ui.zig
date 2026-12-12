@@ -2,6 +2,7 @@ const std = @import("std");
 const diff_mod = @import("../../core/output/diff.zig");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
+const command_environment = @import("../../core/execution/command_environment.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -261,6 +262,16 @@ pub fn projectCommandText(
     return .{ .bytes = try out.toOwnedSlice() };
 }
 
+/// An approval's command as a person reads it (`command_environment.writeApprovalDisplay`),
+/// terminal-safe. The request keeps the command's own text, which grants and
+/// hashes read.
+pub fn projectApprovalCommand(alloc: Allocator, command: []const u8) !ProjectedCommandText {
+    var shown: std.Io.Writer.Allocating = .init(alloc);
+    defer shown.deinit();
+    try command_environment.writeApprovalDisplay(&shown.writer, command);
+    return projectCommandText(alloc, shown.written());
+}
+
 fn projectInlineCommand(
     alloc: Allocator,
     label: []const u8,
@@ -268,7 +279,7 @@ fn projectInlineCommand(
     width: u16,
 ) !?InlineCommandProjection {
     const target = commandTargetForApproval(label, command) orelse return null;
-    var encoded = try projectCommandText(alloc, target);
+    var encoded = try projectApprovalCommand(alloc, target);
     errdefer encoded.deinit(alloc);
     return .{
         .encoded = encoded,
@@ -2851,6 +2862,20 @@ test "inline command panel preserves hard newlines from the raw command" {
         (try inlineCommandSegment(projection.encoded.bytes, 120, 2)).?,
     );
     try std.testing.expect(std.mem.find(u8, projection.encoded.bytes, "\\x0a") == null);
+}
+
+test "inline command panel says the command's shell in words, not its environment line" {
+    const alloc = std.testing.allocator;
+    var projection = (try projectInlineCommand(
+        alloc,
+        "shell.run touch x",
+        "# shell.run profile=user shell=/bin/bash\ntouch x",
+        120,
+    )).?;
+    defer projection.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 2), projection.rows);
+    try std.testing.expectEqualStrings("# runs in your shell (/bin/bash)", (try inlineCommandSegment(projection.encoded.bytes, 120, 0)).?);
+    try std.testing.expectEqualStrings("touch x", (try inlineCommandSegment(projection.encoded.bytes, 120, 1)).?);
 }
 
 test "approval command projection keeps literal escapes and encodes controls" {
