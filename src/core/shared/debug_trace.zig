@@ -1214,6 +1214,36 @@ test "trace logger writes configured file" {
     try std.testing.expect(std.mem.find(u8, trace, "[test] hello 42") != null);
 }
 
+test "a trace line that a caller wrote with a raw secret is written masked" {
+    // The caller masks nothing: the line's own write is the door (`TraceLine.end`).
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+    logf("test", "fetch url={s} env={s} input_tokens={d}", .{
+        "https://tok_test_user:tok_test_pass@example.com/path",
+        "GITHUB_TOKEN=tok_test_github_value",
+        120,
+    });
+    eventf("test", "sent", .{}, "header={s}", .{"Authorization: Bearer tok_test_bearer_value"});
+
+    const trace = try readFileForTest(alloc, path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "[test] fetch url=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "[test] event=sent header=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "tok_test_") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "GITHUB_TOKEN=[redacted]") != null);
+    // A count is no secret, so it stays.
+    try std.testing.expect(std.mem.find(u8, trace, "input_tokens=120") != null);
+}
+
 test "trace logger filters scopes and writes structured events" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

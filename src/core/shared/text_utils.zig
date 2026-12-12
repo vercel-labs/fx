@@ -951,11 +951,10 @@ fn writeMaskedSecrets(
         modified = true;
         const value = text[span.prefix_end..][0..span.value_len];
         try writer.writeAll(text[written..span.prefix_end]);
+        // A URL is kept whole, as `SecretValues.collect` keeps it.
+        if (values) |collected| try collected.putSpan(arena, text, span);
         switch (span.shows) {
-            .marker => {
-                if (values) |collected| try collected.putSpan(arena, text, span);
-                try writer.writeAll(redaction_marker);
-            },
+            .marker => try writer.writeAll(redaction_marker),
             .url_display => try url_reader.writeDisplay(writer, value),
             .url_hidden => try writer.writeAll(url_reader.unreadable_text),
         }
@@ -1534,22 +1533,33 @@ const UrlSpans = struct {
 /// `[docs](https://example.com)`. A `)`, `]` or `}` stays when the URL opens
 /// one, as in `https://en.wikipedia.org/wiki/Zig_(language)`, and a run of
 /// dots stays, since it marks a cut (`maskSecretsCutShort`). The bytes it
-/// leaves out are text again, and the text rules read them.
+/// leaves out are text again, and the text rules read them. The brackets
+/// are counted once and the count follows each cut, so a URL that a run of
+/// closing brackets ends costs one pass, not one for each bracket.
 fn proseUrlEnd(text: []const u8, start: usize, end: usize) usize {
+    const pairs = [_][2]u8{ .{ '(', ')' }, .{ '[', ']' }, .{ '{', '}' } };
+    var opens: [pairs.len]usize = @splat(0);
+    var closes: [pairs.len]usize = @splat(0);
+    for (text[start..end]) |byte| {
+        for (pairs, &opens, &closes) |pair, *open_count, *close_count| {
+            if (byte == pair[0]) open_count.* += 1;
+            if (byte == pair[1]) close_count.* += 1;
+        }
+    }
     var cut = end;
     while (cut > start) {
         const byte = text[cut - 1];
         if (byte == '.' and cut - start >= 2 and text[cut - 2] == '.') break;
-        const open: ?u8 = switch (byte) {
-            ')' => '(',
-            ']' => '[',
-            '}' => '{',
+        const pair: ?usize = switch (byte) {
+            ')' => 0,
+            ']' => 1,
+            '}' => 2,
             '.', ',', ';', ':', '!', '?' => null,
             else => break,
         };
-        if (open) |opener| {
-            const span = text[start..cut];
-            if (std.mem.count(u8, span, &.{opener}) >= std.mem.count(u8, span, &.{byte})) break;
+        if (pair) |index| {
+            if (opens[index] >= closes[index]) break;
+            closes[index] -= 1;
         }
         cut -= 1;
     }
@@ -1561,6 +1571,25 @@ fn proseUrlEnd(text: []const u8, start: usize, end: usize) usize {
 fn isBareScheme(url: []const u8) bool {
     const at = std.mem.find(u8, url, "://") orelse return false;
     return at + "://".len == url.len;
+}
+
+test "maskSecrets trims a URL that a long run of closing brackets ends in one pass" {
+    // A file a command prints can end a URL with any run of brackets; each
+    // cut must not count the URL's brackets again (`proseUrlEnd`).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const url = "https://user:tok_test_secret@example.com/p";
+    const run_bytes = 256 * 1024;
+    for ([_]u8{ ')', ']', '}' }) |closer| {
+        const text = try arena.alloc(u8, url.len + run_bytes);
+        @memcpy(text[0..url.len], url);
+        @memset(text[url.len..], closer);
+        const masked = try maskSecrets(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, "tok_test_") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "example.com/p") != null);
+        try std.testing.expect(std.mem.endsWith(u8, masked, text[text.len - 64 ..]));
+    }
 }
 
 test "maskSecrets leaves prose punctuation around a URL out of it, and a bare scheme as a word" {
@@ -1687,12 +1716,14 @@ pub const SecretValues = struct {
     /// Puts every secret value that `maskSecretsWith` would mask in `text`, and
     /// masks nothing. A caller uses it for text it shows in pieces, where the
     /// masked copy would be thrown away. Like `put`, the values are slices of
-    /// `text`.
+    /// `text`. A URL that door 1 hides any part of is kept whole, as
+    /// `markSecretSpans` keeps it: a wrap can leave its user info with no URL
+    /// around it, which only a piece of the whole URL matches
+    /// (`trace command output entry masks the pieces of a basic-auth URL that
+    /// a wrap splits`).
     pub fn collect(self: *SecretValues, arena: std.mem.Allocator, text: []const u8) !void {
         var spans: DoorSpans = .init(text);
-        while (spans.next()) |span| {
-            if (span.shows == .marker) try self.putSpan(arena, text, span);
-        }
+        while (spans.next()) |span| try self.putSpan(arena, text, span);
     }
 };
 
@@ -3822,6 +3853,7 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
     if (!isSecretKey(key)) return null;
 
     const value_start = eq + 1;
+    if (isTokenCount(key, text, value_start)) return null;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
         return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
     }
@@ -5126,6 +5158,52 @@ pub fn isSecretKey(key: []const u8) bool {
 const secret_key_names = [_][]const u8{ "passwd", "database_url" };
 const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
 
+/// The most digits a count of tokens has: a 64-bit count has 20.
+const max_token_count_digits = 20;
+
+/// Whether `key` and the value at `value_start` in `text` hold a count, as
+/// fx's trace lines write (`image_tokens=0`, `prior_input_tokens=null`): the
+/// key names a secret only by the word `token`, and the value is `null` or a
+/// decimal number of at most `max_token_count_digits` digits. Any other value,
+/// such as a word or a longer number, may be a credential and stays masked.
+fn isTokenCount(key: []const u8, text: []const u8, value_start: usize) bool {
+    if (!namesSecretOnlyByToken(key)) return false;
+    var end = value_start;
+    while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
+    const value = text[value_start..end];
+    return std.mem.eql(u8, value, "null") or isDecimalCount(value);
+}
+
+fn namesSecretOnlyByToken(key: []const u8) bool {
+    for (secret_key_names) |name| {
+        if (eqlIgnoreCase(key, name)) return false;
+    }
+    var by_token = false;
+    for (secret_key_parts) |part| {
+        if (!containsIgnoreCase(key, part)) continue;
+        if (!std.mem.eql(u8, part, "token")) return false;
+        by_token = true;
+    }
+    return by_token;
+}
+
+/// Digits, with at most one `.` between digits, as `120` or `79.92906`.
+fn isDecimalCount(value: []const u8) bool {
+    if (value.len == 0) return false;
+    var digits: usize = 0;
+    var seen_dot = false;
+    for (value, 0..) |c, index| {
+        if (std.ascii.isDigit(c)) {
+            digits += 1;
+        } else if (c == '.' and !seen_dot and index > 0 and index + 1 < value.len) {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    return digits <= max_token_count_digits;
+}
+
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
     var index = start;
     while (index < text.len) : (index += 1) {
@@ -5220,6 +5298,40 @@ test "maskSecrets masks env-style secrets" {
     defer if (masked.ptr != input.ptr) alloc.free(masked);
 
     try std.testing.expectEqualStrings("AI_GATEWAY_API_KEY=[redacted] end", masked);
+}
+
+test "maskSecrets keeps a token count and masks a token secret" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Counts that fx's own trace lines write: a number or null after a key that names tokens.
+    const kept = [_][]const u8{
+        "[effort_menu] event=closed image_tokens=0 skill_tokens=0 draft_restored=true",
+        "[context_compaction] event=decision max_output_tokens=7000 estimated_tokens=15000",
+        "prior_input_tokens=null fixed_tokens=888 measured_tokens=777",
+        "tokens=120, input_tokens=99999999999999999999)",
+        "token_pass_remaining=79.92906",
+        "token=null",
+    };
+    for (kept) |text| {
+        errdefer std.debug.print("kept case: {s}\n", .{text});
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+    const masked = [_]struct { []const u8, []const u8 }{
+        .{ "GITHUB_TOKEN=ghp_examplefaketoken1234567890 end", "GITHUB_TOKEN=[redacted] end" },
+        .{ "access_token=abc123def456 end", "access_token=[redacted] end" },
+        .{ "tokens=tok_test_abcdef123456 end", "tokens=[redacted] end" },
+        // Longer than any count, so it may be a credential.
+        .{ "refresh_token=123456789012345678901 end", "refresh_token=[redacted] end" },
+        .{ "input_tokens=120ms end", "input_tokens=[redacted] end" },
+        // A number is still a secret under a key that names one by another word.
+        .{ "password=123456 end", "password=[redacted] end" },
+        .{ "api_key_tokens=42 end", "api_key_tokens=[redacted] end" },
+    };
+    for (masked) |case| {
+        errdefer std.debug.print("masked case: {s}\n", .{case[1]});
+        try std.testing.expectEqualStrings(case[1], try maskSecrets(arena, case[0]));
+    }
 }
 
 test "maskSecrets masks quoted sensitive assignments" {

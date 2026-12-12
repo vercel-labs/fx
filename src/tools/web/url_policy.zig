@@ -1322,18 +1322,11 @@ fn expectFreeTextLaws(alloc: Allocator, line: []const u8, url_text: []const u8) 
     const arena = arena_state.allocator();
     const masked = try text_utils.maskSecrets(arena, line);
     try url_reader_oracle.expectMarkersHidden(alloc, url_text, masked);
-    const again = try text_utils.maskSecrets(arena, masked);
-    if (!std.mem.eql(u8, masked, again)) {
-        std.debug.print("masking again changes the line:\n  {s}\n  {s}\n  from: {s}\n", .{ masked, again, line });
-        return error.TestUnexpectedResult;
-    }
+    // Each law fails without printing the line, which can hold a secret.
+    try std.testing.expect(std.mem.eql(u8, masked, try text_utils.maskSecrets(arena, masked)));
     var buffer: [256]u8 = undefined;
     for ([_]usize{ 0, 1, 17, 64, 255 }) |size| {
-        const got = text_utils.maskSecretsInto(buffer[0..size], line);
-        if (!std.mem.startsWith(u8, masked, got)) {
-            std.debug.print("maskSecretsInto({d}) is no prefix of maskSecrets:\n  {s}\n  {s}\n  from: \"{f}\"\n", .{ size, got, masked, std.zig.fmtString(line) });
-            return error.TestUnexpectedResult;
-        }
+        try std.testing.expect(std.mem.startsWith(u8, masked, text_utils.maskSecretsInto(buffer[0..size], line)));
     }
     // `/trace` masks a tool's text with `maskToolSecrets`, which shows no
     // marker either. A line that is a JSON document stays one through both,
@@ -1342,10 +1335,7 @@ fn expectFreeTextLaws(alloc: Allocator, line: []const u8, url_text: []const u8) 
     try url_reader_oracle.expectMarkersHidden(alloc, url_text, tool_text);
     if (!try std.json.validate(arena, line)) return;
     for ([_][]const u8{ masked, tool_text }) |out| {
-        if (!try std.json.validate(arena, out)) {
-            std.debug.print("the masked JSON document is not JSON:\n  {s}\n  from: \"{f}\"\n", .{ out, std.zig.fmtString(line) });
-            return error.TestUnexpectedResult;
-        }
+        try std.testing.expect(try std.json.validate(arena, out));
     }
 }
 

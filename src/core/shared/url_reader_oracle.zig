@@ -196,11 +196,10 @@ pub fn expectMarkersHidden(alloc: std.mem.Allocator, text: []const u8, shown: []
         from = end;
         const marker = text[start..end];
         if (!showsMarker(shown, marker)) continue;
-        for (models, ranges) |model, list| {
+        // The failure names no bytes: the shown text holds the marker a reader takes as secret.
+        for (ranges) |list| {
             for (list.items) |range| {
-                if (range.start >= end or range.end <= start) continue;
-                std.debug.print("shows \"{s}\", which the {t} reader takes as secret: {s}\n  from: {s}\n", .{ marker, model, shown, text });
-                return error.TestUnexpectedResult;
+                try std.testing.expect(range.start >= end or range.end <= start);
             }
         }
     }
@@ -231,15 +230,8 @@ pub fn expectShownHost(text: []const u8, shown: []const u8) !void {
         .unreadable => return,
     };
     if (std.mem.eql(u8, shown, url_reader.unreadable_text)) return;
-    const shown_url = switch (url_reader.read(shown)) {
-        .url => |shown_url| shown_url,
-        .unreadable => {
-            std.debug.print("the display does not read as a URL: {s}\n  from: {s}\n", .{ shown, text });
-            return error.TestUnexpectedResult;
-        },
-    };
-    if (!std.mem.eql(u8, url.host, shown_url.host)) {
-        std.debug.print("the display shows host \"{s}\", not \"{s}\": {s}\n  from: {s}\n", .{ shown_url.host, url.host, shown, text });
-        return error.TestUnexpectedResult;
-    }
+    // The display reads as a URL, on the host that fx reads. The failures name no bytes, which can hold a secret.
+    const shown_read = url_reader.read(shown);
+    try std.testing.expect(shown_read == .url);
+    try std.testing.expect(std.mem.eql(u8, url.host, shown_read.url.host));
 }

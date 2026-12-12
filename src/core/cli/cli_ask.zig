@@ -3047,8 +3047,10 @@ fn writeShellRunNotice(ctx: *AskContext, memory: types.ToolResultMemory) void {
 }
 
 fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
-    // A write that fails sets the output flags this result reports.
+    // A write that fails sets the output flags this result reports, so the
+    // error itself is dropped here.
     flushCommandOutput(ctx) catch {};
+    // The same holds for the answer's held last line (`writeStdoutNow`).
     ctx.flushAnswer() catch {};
     writeShellSnapshotNotice(ctx);
     const assistant_output = try alloc.dupe(u8, ctx.assistant_output.items);

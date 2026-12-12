@@ -5663,6 +5663,39 @@ test "trace command output entry keeps its rows and masks the pieces of a wrappe
     try std.testing.expectEqualStrings(token, secrets.values.items[0]);
 }
 
+test "trace command output entry masks the pieces of a basic-auth URL that a wrap splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const line = "curl https://user:tok_test_trace_pw@example.com/x";
+    // A wrap right after the scheme leaves the user info with no URL around
+    // it; a wrap inside the password leaves its tail.
+    const wraps = [_]struct { rows: []const u8, piece: []const u8 }{
+        .{ .rows = "│ curl https://\n│ user:tok_test_trace_pw@example.com/x done", .piece = "trace_pw" },
+        .{ .rows = "│ curl https://user:tok_test_tr\n│ ace_pw@example.com/x done", .piece = "ace_pw" },
+    };
+    for (wraps) |wrap| {
+        var command_lines: CommandLines = .empty;
+        try putCommandLine(arena_state.allocator(), &command_lines, 7, line);
+        var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+            .id = 7,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = wrap.rows,
+            .class = .command_output,
+        } }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        var secrets: text_utils.SecretValues = .{};
+        var masking: PieceMasking = .{};
+        try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+        var trace = try w.trace();
+        defer trace.deinit();
+        const text = try testString(try trace.one("transcript_entry"), "text");
+        try std.testing.expect(std.mem.find(u8, text, "tok_test_") == null);
+        try std.testing.expect(std.mem.find(u8, text, wrap.piece) == null);
+        try std.testing.expect(std.mem.endsWith(u8, text, " done"));
+    }
+}
+
 test "trace command output entry with rows and no kept line is written as redacted" {
     var command_lines: CommandLines = .empty;
     // The rows may hold a piece of a secret, and no block keeps the whole line.

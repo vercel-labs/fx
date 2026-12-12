@@ -3607,7 +3607,11 @@ test "a history page keeps each turn's replay frames only while it makes that tu
         var page_live: testing_allocator.LiveBytes = .{ .child = alloc };
         var page_arena = std.heap.ArenaAllocator.init(page_live.allocator());
         defer page_arena.deinit();
-        var scratch_live: testing_allocator.LiveBytes = .{ .child = alloc };
+        // A scratch arena that keeps its capacity between turns grows its
+        // kept buffer in place on some resets and copies it on others, which
+        // moves its peak by up to three times one turn's frames from run to
+        // run; `no_resize` makes every reset copy, so the peak is the same.
+        var scratch_live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
         var scratch = std.heap.ArenaAllocator.init(scratch_live.allocator());
         defer scratch.deinit();
         const pa = page_arena.allocator();
