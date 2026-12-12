@@ -3752,17 +3752,21 @@ fn resolveLiveToolAuthority(
     target_override: ?[]const u8,
 ) !LiveToolAuthorityResolution {
     const provider = deps.live_tool_authority orelse unreachable;
-    const target = target_override orelse
-        deps.permission_target_for_call(
-            deps.ctx,
-            arena,
-            call,
-            advertised_dynamic_tool_names,
-        ) catch |err| {
+    // An open of an MCP tool reads the tool's names first, as the main
+    // agent's admission does, so the live check finds the tool even when its
+    // server's list was not loaded yet; the open's target stays its alias.
+    const reads_names = target_override == null or opensMcpTool(call);
+    const resolved_target: ?[]const u8 = if (reads_names) deps.permission_target_for_call(
+        deps.ctx,
+        arena,
+        call,
+        advertised_dynamic_tool_names,
+    ) catch |err| {
         const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
-    };
+    } else null;
+    const target = target_override orelse resolved_target.?;
     const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
@@ -3775,6 +3779,11 @@ fn resolveLiveToolAuthority(
         target,
         target_kind,
     ) };
+}
+
+fn opensMcpTool(call: ToolCall) bool {
+    const lookup = call.toolbox_lookup orelse return false;
+    return std.mem.eql(u8, lookup.permission, "mcp_select_tool") and types.isMcpToolName(lookup.target);
 }
 
 fn liveAuthorityRejectsExecution(
@@ -15917,15 +15926,24 @@ fn processQueuedPromptLoop(
             else
                 null;
             var live_target_failure: ?LiveTargetFailure = null;
+            // A cancel while the live check reads the tool's names ends the
+            // call as cancelled, in the same place as a cancelled permission
+            // check below, and never runs it.
+            var live_cancelled = false;
             var live_authority = if (deps.live_tool_authority != null) live: {
-                const resolved = switch (try resolveLiveToolAuthority(
+                const resolution = resolveLiveToolAuthority(
                     deps,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target orelse if (tool_call.toolbox_lookup) |lookup| lookup.target else null,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    live_cancelled = true;
+                    break :live null;
+                };
+                const resolved = switch (resolution) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         live_target_failure = failure;
@@ -16065,7 +16083,9 @@ fn processQueuedPromptLoop(
             if (live_target_failure == null and preserved_denial == null) {
                 if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
             }
-            const maybe_permission: ?command_admission.PermissionOutcome = if (live_target_failure) |failure|
+            const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
+                null
+            else if (live_target_failure) |failure|
                 .{ .tool_failure = failure.model, .display_output = failure.display }
             else if (effective_preserved_denial) |outcome|
                 outcome
@@ -16149,14 +16169,44 @@ fn processQueuedPromptLoop(
                 !permission_result.decision.isDenied() and
                 deps.live_tool_authority != null)
             {
-                const refreshed = switch (try resolveLiveToolAuthority(
+                const refreshed = switch (resolveLiveToolAuthority(
                     deps,
                     arena,
                     tool_call,
                     config.workspace_root,
                     advertised_dynamic_tool_names,
                     live_authority_target,
-                )) {
+                ) catch |err| {
+                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    // Cancelled while the check read the tool's names again:
+                    // the same end as a cancelled check of the call below.
+                    runtime_telemetry.traceCancelObserved(step_ctx, true);
+                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
+                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
+                            deps,
+                            call_allocator,
+                            turn_id,
+                            null,
+                            execution_call,
+                            tool_display_target,
+                            advertised_dynamic_tool_names,
+                        );
+                    }
+                    try runtime_tool_presentation.finishDeniedToolStatus(
+                        deps,
+                        call_allocator,
+                        turn_id,
+                        execution_call,
+                        status_started,
+                        tool_display_target,
+                        "Cancelled",
+                        advertised_dynamic_tool_names,
+                    );
+                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                    finish_trace.finish("interrupted");
+                    return;
+                }) {
                     .resolved => |value| value,
                     .tool_failure => |failure| {
                         permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };

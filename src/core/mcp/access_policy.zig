@@ -148,6 +148,8 @@ fn checkViewCloneAllocationFailures(alloc: Allocator) !void {
     source.tools[0] = .{
         .name = try std.testing.allocator.dupe(u8, "mcp_server_tool"),
         .server_name = try std.testing.allocator.dupe(u8, "server"),
+        .permission_name = try std.testing.allocator.dupe(u8, "mcp_server_tool"),
+        .identity = try std.testing.allocator.dupe(u8, "6:servertool"),
     };
     defer source.deinit(std.testing.allocator);
     var cloned = try source.clone(alloc);

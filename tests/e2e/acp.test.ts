@@ -2557,6 +2557,47 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   }
 }, 45000);
 
+test("ACP session/cancel stops a direct MCP call while its check that the tool exists waits on a tools/list that never answers", async () => {
+  const root = createIsolatedRoot("fx-acp-direct-stall-");
+  const wire = join(root.root, "wire.jsonl");
+  const gateway = startFakeGateway([fakeGatewayToolCall("direct_stalled", "mcp_fixture_echo", { text: "hi" }), finalText("Next prompt answered.")]);
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", {
+      cwd: root.workspace,
+      mcpServers: [{
+        name: "fixture",
+        command: process.execPath,
+        args: [join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+        env: [{ name: "FX_MCP_WIRE_LOG", value: wire }, { name: "FX_MCP_MODE", value: "stall_list" }, { name: "FX_MCP_PID_PATH", value: join(root.root, "mcp.pid") }],
+        // The list is read only when the model calls the tool, so the call's own check waits on it.
+        _meta: { fx: { alwaysLoaded: false } },
+      }],
+    }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    sendPrompt(client, 4, "Use the fixture tool.");
+    await waitForCondition("the call's tools/list sent", () => existsSync(wire) && readFileSync(wire, "utf8").includes("\"tools/list\""), 15_000);
+    await waitForCondition("the model asked", () => gateway.requests.length === 1, 15_000);
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+    // A bound, not a wait for an event: the prompt must end this soon after the cancel, where it waited for the
+    // server's operation timeout before.
+    const CANCEL_ANSWER_BOUND_MS = 5_000;
+    const { responses } = await readUntilResponses(client, [4], CANCEL_ANSWER_BOUND_MS);
+    expect(responses.get(4)?.result?.stopReason).toBe("cancelled");
+    expect(gateway.requests).toHaveLength(1);
+    sendPrompt(client, 5, "Are you there?");
+    const next = await readUntilResponses(client, [5]);
+    expect(next.responses.get(5)?.result?.stopReason).toBe("end_turn");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
 test("ACP finishes tool calls that a cancel stopped before they ran", async () => {
   const root = createIsolatedRoot("fx-acp-cancel-cards-");
   const gateway = startFakeGateway([
