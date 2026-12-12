@@ -282,6 +282,7 @@ fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispat
     defer arena_state.deinit();
     const described = runner.describe(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Cancelled => return error.Cancelled,
         else => null,
     };
     const description = described orelse return null;
@@ -987,6 +988,37 @@ test "a failed toolbox open says why and what to do next, by the name it was giv
                 return error.TestExpectedEqual;
             }
         }
+    }
+}
+
+test "a cancel during a toolbox open's lookup ends the open as cancelled, not as no tool" {
+    const Cancelling = struct {
+        fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
+            return .{ .model = "" };
+        }
+        fn describeCancelled(_: *anyopaque, _: Allocator, _: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
+            return error.Cancelled;
+        }
+        fn searchNothing(_: *anyopaque, _: Allocator, _: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
+            return &.{};
+        }
+    };
+    var unused: u8 = 0;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .toolbox_run = .{ .context = &unused, .explain_texts_fn = Cancelling.explainNothing, .describe_fn = Cancelling.describeCancelled, .search_fn = Cancelling.searchNothing },
+    };
+    for ([_][]const u8{ "{\"open\":\"mcp_files_read_page\",\"kind\":\"tool\"}", "{\"open\":\"mcp_files_read_page\"}" }) |args| {
+        const decoded = try decodeForTest(args);
+        const input = switch (decoded) {
+            .input => |value| value,
+            .failure => |reason| {
+                std.testing.allocator.free(reason);
+                return error.TestUnexpectedFailure;
+            },
+        };
+        defer input.deinit(std.testing.allocator);
+        try std.testing.expectError(error.Cancelled, open(ctx, input.as(Input)));
     }
 }
 

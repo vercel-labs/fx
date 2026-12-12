@@ -64,7 +64,7 @@ const ActivityLabelPreview = struct {
 
 fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const row = activityRowLabel(label);
-    if (display_width.visibleWidthIgnoringAnsi(row) <= cols) {
+    if (fitsColumns(row, cols)) {
         if (!link_rows.rowTextLeavesOut(row)) return .{ .bytes = row };
         // A close with no link open closes nothing, and a link that opens
         // after the row's last cell, such as right before the line break
@@ -143,11 +143,20 @@ fn widestUnitWidth(text: []const u8) usize {
 
 /// Whether `width` columns of `cols` leave room for the widest character of
 /// `row`, at least one column. That character's width decides it only when
-/// exactly one column is left, so it reads `row` only then.
+/// fewer columns are left than the widest any can be, so it reads `row`
+/// only then.
 fn leavesRoomForWidest(row: []const u8, width: usize, cols: usize) bool {
     if (width + display_width.max_cell_width <= cols) return true;
     if (width + 1 > cols) return false;
-    return widestUnitWidth(row) < display_width.max_cell_width;
+    return width + widestUnitWidth(row) <= cols;
+}
+
+/// Whether `row` fits in `cols` columns. It reads `row` only up to its first
+/// character past `cols` columns, so a long label costs a frame no more than
+/// a short one (FXC-3984). At no columns, only a row that draws no cell fits.
+fn fitsColumns(row: []const u8, cols: u16) bool {
+    if (cols == 0) return firstUnitWidth(row) == 0;
+    return display_width.prefixByWidthIgnoringAnsi(row, cols).len == row.len;
 }
 
 /// The columns of the first character of `text` that draws a cell, after
@@ -269,7 +278,7 @@ const StaticLabelRows = struct {
     /// Whether `row` is wider than `cols`, so it wraps, or is cut in one row.
     /// It reads `row` only up to its first character past `cols` columns.
     fn wraps(row: []const u8, cols: u16) bool {
-        return cols > 0 and display_width.prefixByWidthIgnoringAnsi(row, cols).len < row.len;
+        return cols > 0 and !fitsColumns(row, cols);
     }
 
     fn init(row: []const u8, cols: u16, max_rows: u16) StaticLabelRows {
@@ -279,17 +288,29 @@ const StaticLabelRows = struct {
         // wraps as plain text, with no indent once even one column would
         // leave no room.
         var prefix_end = display_width.statusPrefixEnd(row);
-        if (!leavesRoomForWidest(row, display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]), cols)) prefix_end = 0;
-        const prefix_width = display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]);
-        const indent_width = @max(prefix_width, 1);
+        var prefix_width = display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]);
+        if (!leavesRoomForWidest(row, prefix_width, cols)) {
+            prefix_end = 0;
+            prefix_width = 0;
+        }
+        // The indent under a kept marker takes the marker's columns, which
+        // the check above found room beside, so only a one-column indent
+        // needs a check of its own (FXC-3984).
+        const continuation_indent_width: usize = if (prefix_width > 0)
+            prefix_width
+        else if (leavesRoomForWidest(row, 1, cols)) 1 else 0;
+        // Rows of only zero-width characters at the label's start, such as a
+        // combining mark before a break, go with the break after them
+        // (`display_width.zeroWidthRowsLen`).
+        const label = row[prefix_end..];
         return .{
             .row = row,
             .prefix = row[0..prefix_end],
             .prefix_width = prefix_width,
-            .continuation_indent_width = if (leavesRoomForWidest(row, indent_width, cols)) indent_width else 0,
+            .continuation_indent_width = continuation_indent_width,
             .cols = cols,
             .max_rows = max_rows,
-            .remaining = row[prefix_end..],
+            .remaining = label[display_width.zeroWidthRowsLen(label, cols - prefix_width, true)..],
         };
     }
 
@@ -320,6 +341,10 @@ const StaticLabelRows = struct {
             chunk = remaining[0 .. first_cell + more.len];
         }
         var after = display_width.trimBreakWhitespace(remaining[chunk.len..]);
+        // Rows of only zero-width characters after the break, such as a
+        // combining mark between two spaces, go with it, so the next row
+        // starts at a character that draws.
+        after = after[display_width.zeroWidthRowsLen(after, self.cols - self.continuation_indent_width, false)..];
         var rest: []const u8 = "";
         if (after.len > 0 and link_rows.rowFirstCell(after, 0, after.len) == after.len) {
             // What the label holds after the break draws no cell, so it
@@ -1077,6 +1102,40 @@ test "a wrapped activity label at 1 column writes no row that draws nothing" {
     };
 }
 
+// From #5639's deep review (FXC-4027): a combining mark between two spaces,
+// which a break leaves alone, drew a blank row, or started the next row with
+// the space after it, which split the word after that space.
+test "a wrapped activity label draws no row for a zero-width character that a break leaves alone" {
+    const alloc = std.testing.allocator;
+    const Case = struct { label: []const u8, cols: u16, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .label = "\u{2022} a \u{301} b", .cols = 3, .drawn = "\u{2022} a\n  b" },
+        .{ .label = "\u{2022} a \u{301}\u{302}  \u{200b} b", .cols = 3, .drawn = "\u{2022} a\n  b" },
+        .{ .label = "\u{2022} aaaaaaaaaa \u{301} bbbbbbbbbb", .cols = 12, .drawn = "\u{2022} aaaaaaaaaa\n  bbbbbbbbbb" },
+        // At the label's start, after its marker or with none.
+        .{ .label = "\u{2022} \u{301} bbbbbb", .cols = 5, .drawn = "\u{2022} bbb\n  bbb" },
+        .{ .label = "\u{301} abc def", .cols = 3, .drawn = "abc\n de\n f" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |keep_end| {
+        const wrapped = try wrappedStaticActivityLabel(alloc, case.label, case.cols, 4, keep_end);
+        defer wrapped.deinit(alloc);
+        errdefer std.debug.print("label {f} at {d} columns, keep_end={}: {f}\n", .{ std.zig.fmtString(case.label), case.cols, keep_end, std.zig.fmtString(wrapped.bytes) });
+        try std.testing.expectEqualStrings(case.drawn, wrapped.bytes);
+        try std.testing.expectEqual(std.mem.count(u8, case.drawn, "\n") + 1, staticActivityLabelRows(case.label, case.cols, 4));
+    };
+    // At every width each row draws a character of the label.
+    for (cases) |case| for (1..41) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        const wrapped = try wrappedStaticActivityLabel(alloc, case.label, cols, 16, false);
+        defer wrapped.deinit(alloc);
+        errdefer std.debug.print("label {f} at {d} columns: {f}\n", .{ std.zig.fmtString(case.label), cols, std.zig.fmtString(wrapped.bytes) });
+        var rows = std.mem.splitScalar(u8, wrapped.bytes, '\n');
+        while (rows.next()) |row| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(std.mem.trim(u8, row, " ")) > 0);
+        }
+    };
+}
+
 // From #5471's deep review (FXC-3797): the activity band took its height
 // from a copy of the painter's wrap that had drifted from it, so the band
 // held a row that the label left empty, or too few rows for the label.
@@ -1103,6 +1162,11 @@ test "the activity band holds as many rows as a static status label paints, at e
         "\u{26a0} Error  ",
         "\u{26a0} Error \u{0301}",
         "\u{26a0} aaaa bbbbb  ",
+        // Zero-width characters that a break leaves alone (FXC-4027).
+        "\u{2022} a \u{301} b",
+        "\u{2022} aaaaaaaaaa \u{301} bbbbbbbbbb",
+        "\u{2022} \u{301} bbbbbb",
+        "\u{301} abc def",
     };
     const max_rows = render_input.max_static_status_activity_rows;
     for (labels) |label| for ([_]bool{ false, true }) |keeps_end| for (1..41) |cols_usize| {
@@ -1130,17 +1194,72 @@ test "the activity band holds as many rows as a static status label paints, at e
 // took about 3 times as long to count as before #5520.
 test "the activity band count of a long label reads only the rows the band holds" {
     const alloc = std.testing.allocator;
+    const Case = struct { lead: []const u8, cols: []const u16 };
+    for ([_]Case{
+        .{ .lead = "", .cols = &.{ 20, 40 } },
+        // From #5559's gate (FXC-3863): with one column left after the
+        // marker, the label's widest character decides whether the marker
+        // hangs, so the count reads the label up to its first character as
+        // wide as any can be, here the one right after the marker.
+        .{ .lead = "\u{65e5} ", .cols = &.{3} },
+    }) |case| {
+        var reads: [2]usize = undefined;
+        for ([_]usize{ 60, 600 }, 0..) |words, index| {
+            var label: std.ArrayList(u8) = .empty;
+            defer label.deinit(alloc);
+            try label.appendSlice(alloc, "\u{26a0} ");
+            try label.appendSlice(alloc, case.lead);
+            for (0..words) |_| try label.appendSlice(alloc, "word ");
+            const before = display_width.unitReadsForTest();
+            for (case.cols) |cols| try std.testing.expectEqual(@as(u16, 3), staticActivityLabelRows(label.items, cols, 3));
+            reads[index] = display_width.unitReadsForTest() - before;
+        }
+        errdefer std.debug.print("columns {any}: {d} reads for 60 words, {d} for 600\n", .{ case.cols, reads[0], reads[1] });
+        try std.testing.expectEqual(reads[0], reads[1]);
+    }
+}
+
+// From #5559's deep review (FXC-3984): a one-row activity label measured its
+// whole text on every frame to learn whether it fits, so a long label took
+// longer to draw than a short one.
+test "a one-row activity label reads its text only up to the columns of its row" {
+    const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
     for ([_]usize{ 60, 600 }, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{2022} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const before = display_width.unitReadsForTest();
+        const preview = try previewActivityRowLabel(alloc, label.items, 40);
+        defer preview.deinit(alloc);
+        reads[index] = display_width.unitReadsForTest() - before;
+        try std.testing.expect(std.mem.endsWith(u8, preview.bytes, omissionMarker(40)));
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    try std.testing.expectEqual(reads[0], reads[1]);
+}
+
+// From #5559's deep review (FXC-3984): with one column left after the marker,
+// the wrap read the label for its widest character to keep the marker, and
+// then read it again to keep the indent under it, which takes the same room.
+test "a static label with one column left after its marker reads the label once for its widest character" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    const counts = [_]usize{ 60, 600 };
+    for (counts, 0..) |words, index| {
         var label: std.ArrayList(u8) = .empty;
         defer label.deinit(alloc);
         try label.appendSlice(alloc, "\u{26a0} ");
         for (0..words) |_| try label.appendSlice(alloc, "word ");
         const before = display_width.unitReadsForTest();
-        for ([_]u16{ 20, 40 }) |cols| try std.testing.expectEqual(@as(u16, 3), staticActivityLabelRows(label.items, cols, 3));
+        const rows = StaticLabelRows.init(label.items, 3, 3);
         reads[index] = display_width.unitReadsForTest() - before;
+        try std.testing.expectEqual(@as(usize, 2), rows.continuation_indent_width);
     }
-    try std.testing.expectEqual(reads[0], reads[1]);
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    // No character of the label is wide, so the check reads each one: once.
+    try std.testing.expectEqual("word ".len * (counts[1] - counts[0]), reads[1] - reads[0]);
 }
 
 const LeftOn = enum { link, link_and_styles };

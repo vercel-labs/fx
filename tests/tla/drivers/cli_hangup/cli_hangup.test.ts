@@ -796,7 +796,7 @@ describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", ()
         proc.exited,
       ]);
       expect(status).toBe(1);
-      expect(stderr).toContain("fx ask: permission required for tool execution in noninteractive mode");
+      expect(stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
       expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
     });
   }, 30_000);

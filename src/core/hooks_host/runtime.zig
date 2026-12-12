@@ -286,9 +286,16 @@ pub const Runtime = struct {
 
     /// Whether any builtin or runnable hook listens for this event.
     pub fn wants(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8, trust_required: bool) bool {
-        if (!self.enabled) return builtinWants(self.builtins, name);
+        return self.wantsEvent(.{ .name = name, .scope = match_only_scope, .match_value = match_value }, trust_required);
+    }
 
-        const shared = self.acquire() orelse return builtinWants(self.builtins, name);
+    /// Whether any builtin or runnable hook listens for `ev`, by the engine's
+    /// own check before a run (`Engine.wantsEvent`): each of its names, and a
+    /// name an older fx gave its tool.
+    pub fn wantsEvent(self: *Runtime, ev: hooks.Event, trust_required: bool) bool {
+        if (!self.enabled) return builtinWants(self.builtins, ev.name);
+
+        const shared = self.acquire() orelse return builtinWants(self.builtins, ev.name);
         defer self.release(shared);
 
         const runnable = shared.snapshot.runnable(self.alloc, trust_required) catch {
@@ -298,7 +305,7 @@ pub const Runtime = struct {
         defer self.alloc.free(runnable);
 
         var engine = hooks.Engine{ .host = self.native.host(), .builtins = self.builtins };
-        return engine.wants(runnable, name, match_value);
+        return engine.wantsEvent(runnable, ev);
     }
 
     /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so a run would
@@ -1157,6 +1164,10 @@ fn freeSession(alloc: std.mem.Allocator, entry: SessionEntry) void {
     alloc.free(entry.info.permission_mode);
     if (entry.context) |text| alloc.free(text);
 }
+
+/// The scope of an event built only to ask which hooks listen: matching reads
+/// an event's name and match values, never its scope.
+const match_only_scope: hooks.Scope = .{ .surface = .ask, .cwd = "", .project_dir = "", .permission_mode = "" };
 
 fn builtinWants(builtins: []const hooks.Builtin, name: hooks.EventName) bool {
     for (builtins) |builtin| {

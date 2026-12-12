@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
+import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,8 +25,9 @@ import {
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
+import { withoutShellTermNotice } from "./shell-job-notice";
 import { showsStatusPanel } from "./info-panel";
 
 // Switching between main and its subagents through the agent list, in one fx
@@ -1268,6 +1270,111 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     },
     TIMEOUT,
   );
+
+  // A cut of the exit, by a close signal or at its deadline, writes the last
+  // words the exit kept when it began (`app_lifecycle.beginExit`,
+  // `tests/tla/tui_close/TuiClose.tla` LastWords). Quitting on a subagent's
+  // screen asks to resume the instance whose tree holds it: main here.
+  for (const cut of [
+    { how: "SIGINT", signal: "SIGINT" as NodeJS.Signals, status: 130 },
+    { how: "SIGTERM", signal: "SIGTERM" as NodeJS.Signals, status: 143 },
+    { how: "the deadline", signal: null, status: 0 },
+  ]) {
+    test(
+      `a cut by ${cut.how} of /exit from a subagent's screen prints main's resume line once`,
+      async () => {
+        let mainCalls = 0;
+        const gateway = startDynamicFakeGateway((body) => {
+          if (!isMainRequest(body)) return text("child_answer", "SWITCH_CHILD_ANSWER");
+          mainCalls += 1;
+          if (mainCalls === 1) {
+            return toolCall("main_sub", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "SWITCH_TASK look for nothing" },
+            });
+          }
+          return text("main_final", "SWITCH_MAIN_FINAL");
+        });
+        const home = createIsolatedTestHome();
+        const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-cut-")));
+        let session: TmuxSession | null = null;
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+          const heldPath = join(workspace, "shutdown.held");
+          const releasePath = join(workspace, "shutdown.release");
+          const statusPath = join(workspace, "status.txt");
+          const stderrPath = join(workspace, "stderr.log");
+          const wrapper = join(workspace, "wrapper.sh");
+          const ended = "fx-cut-recorded";
+          writeFileSync(stderrPath, "");
+          writeFileSync(wrapper, [
+            "#!/bin/sh",
+            shellQuote(FX_BIN),
+            "status=$?",
+            `printf '%s\\n' "$status" > ${shellQuote(`${statusPath}.tmp`)}`,
+            `/bin/mv ${shellQuote(`${statusPath}.tmp`)} ${shellQuote(statusPath)}`,
+            `echo ${ended}`,
+            "",
+          ].join("\n"));
+          switchTrace = join(home, "fx-trace.log");
+          session = await TmuxSession.create({
+            cmd: `/bin/sh ${shellQuote(wrapper)}`,
+            cwd: workspace,
+            stderrPath,
+            env: {
+              HOME: home,
+              AI_GATEWAY_API_KEY: "fake-switch-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "auto",
+              FX_AUTO_UPGRADE: "0",
+              FX_SOUND: "0",
+              NO_COLOR: "1",
+              FX_TRACE_LOG: switchTrace,
+              FX_TRACE_SCOPES: "input",
+              FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath,
+              FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath,
+            },
+            width: 120,
+            height: 40,
+            remainOnExit: true,
+          });
+          await session.waitForComposer(30_000);
+          await session.sendText("SWITCH_USER");
+          await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+          const roots = rootSessionIds(home);
+          expect(roots.length).toBe(1);
+          const mainId = roots[0]!;
+          await showAgent(session, "reviewer");
+          await session.waitForPane((pane) => pane.includes("reviewer \u00b7 "), 15_000);
+          await session.sendText("/exit");
+          await until("the exit's hold", () => existsSync(heldPath));
+          if (cut.signal) {
+            const fxPid = Number(execFileSync("pgrep", ["-P", String(session.processPid())], { encoding: "utf8", timeout: 10_000 }).trim());
+            process.kill(fxPid, cut.signal);
+          }
+          // With no signal, the hold outlasts the cut time, and the closer cuts
+          // the exit at its deadline.
+          await session.waitForText(ended, 30_000);
+          writeFileSync(releasePath, "go");
+          expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(cut.status);
+          const scrollback = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(scrollback.split(`Resume this session with:\nfx --resume ${mainId}`).length - 1).toBe(1);
+          expect(scrollback.split("Resume this session with:").length - 1).toBe(1);
+          // The wrapper's shell says when SIGTERM ended its child.
+          expect(withoutShellTermNotice(readFileSync(stderrPath, "utf8"))).toBe("");
+        } finally {
+          await session?.kill();
+          gateway.stop();
+          rmSync(workspace, { recursive: true, force: true });
+          cleanupIsolatedTestHome(home);
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "Esc on a subagent's screen drops the message main sent it while it worked, and its report counts it",

@@ -4,6 +4,8 @@ import pathlib
 import re
 import unittest
 
+from scripts.tests.test_ci_modules import ci_runs_module
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -137,8 +139,7 @@ class PgsoConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(groups), len(PGSO_WORKFLOWS))
 
     def test_ci_runs_this_test(self) -> None:
-        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
-        self.assertTrue("scripts.tests.test_pgso_concurrency" in ci, "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_pgso_concurrency"), "ci.yml must run this test")
 
 
 if __name__ == "__main__":
