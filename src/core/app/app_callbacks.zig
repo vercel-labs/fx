@@ -394,7 +394,7 @@ pub fn Bindings(comptime App: type) type {
                 .subagent_status_renderer = subagentStatusRenderer(agent),
                 .permission_target_for_call = agentPermissionTargetForCall,
                 .mcp_permission_for_call = if (comptime @hasDecl(App, "mcpPermissionForCallWithAdvertised")) agentMcpPermissionForCall else null,
-                .mcp_alias_listed = agentMcpAliasListed,
+                .mcp_alias_owned_by = agentMcpAliasOwnedBy,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
                 .propagate_history_turn = agentPropagateHistoryTurn,
@@ -1162,10 +1162,10 @@ pub fn Bindings(comptime App: type) type {
             return app.mcpPermissionForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names);
         }
 
-        fn agentMcpAliasListed(ctx: *anyopaque, _: Allocator, name: []const u8) bool {
+        fn agentMcpAliasOwnedBy(ctx: *anyopaque, _: Allocator, name: []const u8, server: []const u8) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "aliasListed")) return app.mcp.aliasListed(name);
+            if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "aliasOwnedBy")) return app.mcp.aliasOwnedBy(name, server);
             return false;
         }
 

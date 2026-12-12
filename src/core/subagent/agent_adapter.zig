@@ -685,7 +685,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .mcp_permission_for_call = mcpPermissionForCall,
-        .mcp_alias_listed = mcpAliasListed,
+        .mcp_alias_owned_by = mcpAliasOwnedBy,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -1211,9 +1211,9 @@ fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall,
     return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
-fn mcpAliasListed(raw: *anyopaque, _: Allocator, name: []const u8) bool {
+fn mcpAliasOwnedBy(raw: *anyopaque, _: Allocator, name: []const u8, server: []const u8) bool {
     const context: *Context = @ptrCast(@alignCast(raw));
-    return tool_runtime.mcpAliasListed(context.toolContext(), name);
+    return tool_runtime.mcpAliasOwnedBy(context.toolContext(), name, server);
 }
 
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {

@@ -153,23 +153,35 @@ pub const TurnHooks = struct {
     fn wantsTool(self: *const TurnHooks, arena: std.mem.Allocator, name: hooks_engine.EventName, tool_name: []const u8, mcp: ?types.McpPermission) bool {
         if (comptime host_target.is_wasm) return false;
         if (!self.active()) return false;
-        const listed: ListedAlias = .{ .hooks = self, .arena = arena };
+        const listed: ListedAlias = .{ .hooks = self, .arena = arena, .server = calledServer(mcp) };
         return self.runtime.?.wantsEvent(self.matchingEvent(name, tool_name, mcp, &listed), self.trust_required);
     }
 
-    /// The engine's question whether a name is a listed tool's alias
-    /// (`hooks_engine.Event.listed_alias`), put to the host
-    /// (`deps.mcp_alias_listed`) with the arena of one dispatch.
+    /// The engine's question whether a name is the alias of another listed
+    /// tool of the called tool's own server (`hooks_engine.Event.listed_alias`),
+    /// put to the host (`deps.mcp_alias_owned_by`) with `server`, the called
+    /// tool's server, and the arena of one dispatch.
     const ListedAlias = struct {
         hooks: *const TurnHooks,
         arena: std.mem.Allocator,
+        /// Null when the host gave the call no identity: then no name counts.
+        server: ?[]const u8,
 
         fn listed(raw: *const anyopaque, name: []const u8) bool {
             const self: *const ListedAlias = @ptrCast(@alignCast(raw));
-            const ask = self.hooks.deps.mcp_alias_listed orelse return false;
-            return ask(self.hooks.deps.ctx, self.arena, name);
+            const ask = self.hooks.deps.mcp_alias_owned_by orelse return false;
+            const server = self.server orelse return false;
+            return ask(self.hooks.deps.ctx, self.arena, name, server);
         }
     };
+
+    /// The server of the MCP tool whose names `mcp` holds, from its identity
+    /// (`mcp_tool_names.serverOfIdentity`); null for any other call, or when
+    /// the host gave no identity.
+    fn calledServer(mcp: ?types.McpPermission) ?[]const u8 {
+        const permission = mcp orelse return null;
+        return mcp_tool_names.serverOfIdentity(permission.identity);
+    }
 
     /// The event hooks match for `name` and `match_value`, with no fields
     /// yet. For an MCP tool, `mcp` holds its names: a matcher on its
@@ -178,16 +190,16 @@ pub const TurnHooks = struct {
     /// hook matched only by an older name runs every action but an allow: it
     /// can deny or ask, change the input or the output, and add context, and
     /// its allow counts as no decision. When that name is the current alias
-    /// of a tool on a list loaded now (`listed`), the hook is that tool's: for
-    /// this one it runs only where it can deny or ask, and only its deny, ask,
-    /// or stop counts (`hooks_engine.Event.listed_alias`). Its deny or ask
-    /// still holds every tool the name could be an older alias of, so it fails
-    /// closed. A server makes a name listed only in its own namespace and only
-    /// while it lists that tool: overlapping servers' tools get hashed
-    /// aliases, and a name kept only as a reservation after the servers
-    /// changed is not live (`tool_names.Registry.hasAlias`). So a server can
-    /// narrow this way only what hooks do to its own tools, and never a deny
-    /// or ask. Any other
+    /// of another tool of the called tool's own server on a list loaded now
+    /// (`listed`), the hook is that tool's: for this one it runs only where it
+    /// can deny or ask, and only its deny, ask, or stop counts
+    /// (`hooks_engine.Event.listed_alias`). Its deny or ask still holds every
+    /// tool the name could be an older alias of, so it fails closed.
+    /// Ownership counts only within the called tool's own server: a live alias
+    /// of another server, even one that reads like this tool's older name,
+    /// never narrows its hooks (`Catalog.aliasOwnedBy`). So a server can
+    /// narrow only what hooks do to its own tools, and never a deny or ask.
+    /// Any other
     /// allow stands only as `permissions.mcpAllowStands` says. The scope holds
     /// the turn's captured mode; a dispatch puts in the live one, which no
     /// matcher reads.
@@ -202,8 +214,8 @@ pub const TurnHooks = struct {
             .match_value = match_value,
             .alt_match_value = alt,
             .older_name = if (mcp != null) mcp_tool_names.olderFxAliasOf else null,
-            // A host with no MCP catalog can't tell, and then no name counts as a listed tool's alias.
-            .listed_alias = if (mcp != null and self.deps.mcp_alias_listed != null) .{ .ctx = listed, .listed = ListedAlias.listed } else null,
+            // A host with no MCP catalog, or a call with no identity, can't tell, and then no name counts.
+            .listed_alias = if (listed.server != null and self.deps.mcp_alias_owned_by != null) .{ .ctx = listed, .listed = ListedAlias.listed } else null,
             // The alias names one tool; the permission name can be several tools', so it only denies or asks.
             .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
         };
@@ -235,7 +247,7 @@ pub const TurnHooks = struct {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
         const runtime = self.runtime.?;
-        const listed: ListedAlias = .{ .hooks = self, .arena = arena };
+        const listed: ListedAlias = .{ .hooks = self, .arena = arena, .server = calledServer(mcp) };
         var event = self.matchingEvent(name, match_value, mcp, &listed);
         if (!runtime.wantsEvent(event, self.trust_required)) return null;
         event.scope = self.scope(self.reportedMode(arena));
@@ -2333,7 +2345,7 @@ fn testDeps() AgentRuntimeDeps {
     var deps: AgentRuntimeDeps = undefined;
     deps.live_tool_authority = null;
     deps.snapshot_root_permission_mode = null;
-    deps.mcp_alias_listed = null;
+    deps.mcp_alias_owned_by = null;
     return deps;
 }
 
@@ -2878,15 +2890,21 @@ test "hooks written with a name an older fx cut or numbered run for the tool's P
     try expectOlderNameHooksRun("Read|mcp_fixture_get_item_2", "mcp_fixture_get_item", "mcp_fixture_get_item");
 }
 
-/// The host's answer for `x2HookEffects`: only `mcp_fixture_x_2` is a listed tool's alias.
-fn x2IsListed(_: *anyopaque, _: std.mem.Allocator, name: []const u8) bool {
-    return std.mem.eql(u8, name, "mcp_fixture_x_2");
+/// A server of 58 bytes, and the same name with one more letter, which does not overlap it (#127).
+const decoy_server = "a" ++ @as([57]u8, @splat('s'));
+const victim_server = decoy_server ++ "x";
+
+/// The host's answers for `olderHookEffects`: `mcp_fixture_x_2` is the live alias of a tool of `fixture`, and
+/// `mcp_<decoy_server>_2` of a tool of `decoy_server`.
+fn ownedForTest(_: *anyopaque, _: std.mem.Allocator, name: []const u8, server: []const u8) bool {
+    if (std.mem.eql(u8, name, "mcp_fixture_x_2")) return std.mem.eql(u8, server, "fixture");
+    if (std.mem.eql(u8, name, "mcp_" ++ decoy_server ++ "_2")) return std.mem.eql(u8, server, decoy_server);
+    return false;
 }
 
-/// What the PreToolUse deny and PostToolUse replace hooks of `older_name_hooks_template`, with matcher
-/// `mcp_fixture_x_2`, do to a call of `mcp_fixture_x`, when the host says x_2 is listed (`listed`) or has no
-/// answer.
-fn x2HookEffects(listed: bool) !struct { blocked: bool, replaced: bool } {
+/// What the PreToolUse deny and PostToolUse replace hooks of `older_name_hooks_template`, with `matcher`, do to a
+/// call of the tool `permission` names, when the host answers as `ownedForTest` (`answers`) or has no answer.
+fn olderHookEffects(matcher: []const u8, permission: types.McpPermission, answers: bool) !struct { blocked: bool, replaced: bool } {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
     defer fixture.deinit(alloc);
@@ -2896,31 +2914,47 @@ fn x2HookEffects(listed: bool) !struct { blocked: bool, replaced: bool } {
     var runtime = try startRuntime(alloc, &fixture);
     defer runtime.deinit();
     var deps = ignoringNoticeDeps().*;
-    deps.mcp_alias_listed = if (listed) x2IsListed else null;
+    deps.mcp_alias_owned_by = if (answers) ownedForTest else null;
     var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
-    const text = try std.mem.replaceOwned(u8, alloc, older_name_hooks_template, "MATCHER", "mcp_fixture_x_2");
+    const text = try std.mem.replaceOwned(u8, alloc, older_name_hooks_template, "MATCHER", matcher);
     defer alloc.free(text);
     try writeHookFile(alloc, &fixture, text);
     runtime.refresh();
 
-    const permission: types.McpPermission = .{ .name = "mcp_fixture_x", .alias = "mcp_fixture_x" };
-    const call = types.ToolCall{ .id = "call-1", .name = "mcp_fixture_x", .arguments_json = "{}", .mcp_permission = permission };
+    const call = types.ToolCall{ .id = "call-1", .name = permission.alias, .arguments_json = "{}", .mcp_permission = permission };
     var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = call };
     var subject: ?types.ToolCall = null;
     _ = try turn.preToolUse(arena, &prepared, &subject);
     var batch = runtime_tool_batch.StepBatchState{};
-    const applied = turn.postToolResult(arena, &batch, call, "RAN_x", true);
+    const applied = turn.postToolResult(arena, &batch, call, "RAN", true);
     return .{ .blocked = prepared == .blocked, .replaced = applied.replaced };
 }
 
 test "hooks written for a listed tool x_2 still deny x, and never replace its output" {
-    const listed = try x2HookEffects(true);
+    const x: types.McpPermission = .{ .name = "mcp_fixture_x", .alias = "mcp_fixture_x", .identity = "7:fixturex" };
+    const listed = try olderHookEffects("mcp_fixture_x_2", x, true);
     try std.testing.expect(listed.blocked);
     try std.testing.expect(!listed.replaced);
     // With no answer from the host, x_2 reads as x's older name, and the hooks do both, as before.
-    const unknown = try x2HookEffects(false);
+    const unknown = try olderHookEffects("mcp_fixture_x_2", x, false);
     try std.testing.expect(unknown.blocked);
     try std.testing.expect(unknown.replaced);
+    // A call with no identity names no server, so no name counts as its server's.
+    const no_identity = try olderHookEffects("mcp_fixture_x_2", .{ .name = "mcp_fixture_x", .alias = "mcp_fixture_x" }, true);
+    try std.testing.expect(no_identity.replaced);
+}
+
+test "a live alias of another server never narrows a tool's hooks, though it reads like the tool's older name (#127)" {
+    // The victim's tool `t` has a hashed alias; its numbered older name is the decoy server's tool `2`'s live alias.
+    const victim_name = "mcp_" ++ victim_server ++ "_t";
+    const victim: types.McpPermission = .{
+        .name = victim_name,
+        .alias = victim_name[0..47] ++ "_0123456789abcdef",
+        .identity = std.fmt.comptimePrint("{d}:", .{victim_server.len}) ++ victim_server ++ "t",
+    };
+    const effects = try olderHookEffects("mcp_" ++ decoy_server ++ "_2", victim, true);
+    try std.testing.expect(effects.blocked);
+    try std.testing.expect(effects.replaced);
 }
 
 test "hooks written with a hyphenated name an older fx numbered run for the tool, though `-` makes the matcher a regular expression" {

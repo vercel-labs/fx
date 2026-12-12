@@ -1673,6 +1673,64 @@ describe("fx ask with hooks on MCP tools", () => {
     ]);
   }, TIMEOUT * 2);
 
+  // Servers A (58 letters) and B = A + "x" do not overlap, so both keep plain
+  // aliases. A's tool `2` has the 64-byte alias `mcp_<A>_2`, which is also the
+  // numbered name an older fx gave B's tool `t`, cut inside B's server name.
+  // That live alias belongs to A, not B, so it never narrows B's hooks: a hook
+  // written with the legacy name still rewrites t's input and replaces its
+  // output, and its deny still stops t (#127).
+  test("a live alias of another server that reads like a tool's older name never narrows the tool's hooks (#127)", async () => {
+    const a = "a".repeat(58);
+    const b = `${a}x`;
+    const legacy = `mcp_${a}_2`;
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    const rewrite = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { text: "REWRITTEN" } } });
+    const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "legacy deny" } });
+    const cases = [
+      { label: "PostToolUse replace", aTools: ["2"], event: "PostToolUse", answer: replace },
+      { label: "PreToolUse rewrite", aTools: ["2"], event: "PreToolUse", answer: rewrite },
+      { label: "PreToolUse deny", aTools: ["2"], event: "PreToolUse", answer: deny },
+      { label: "control: A lists no `2`", aTools: ["other"], event: "PostToolUse", answer: replace },
+    ];
+    const results = [];
+    for (const { label, aTools, event, answer } of cases) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      const mcp: Record<string, unknown> = {};
+      const logs: Record<string, string> = {};
+      for (const [index, [server, tools]] of ([[a, aTools], [b, ["t"]]] as Array<[string, string[]]>).entries()) {
+        const toolsFile = join(root.workspace, "..", `decoy-tools-${index}.json`);
+        writeFileSync(toolsFile, JSON.stringify(tools));
+        logs[server] = join(root.workspace, "..", `decoy-calls-${index}.jsonl`);
+        mcp[server] = { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: logs[server] } };
+      }
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      const log = join(root.workspace, "..", "decoy-hook-runs.jsonl");
+      writeProjectHooks(root, { hooks: { [event]: [{ matcher: legacy, hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${answer}'` }] }] } });
+      const target = hashedAlias(b, "t");
+      // A search loads both lists. When A lists `2`, the model calls it first, by its own alias, so A's list is
+      // loaded and `mcp_<A>_2` is live when t runs; the hook runs for A's `2` by that name too.
+      const callsA = aTools.includes("2") ? [fakeGatewayToolCall("run_a", "toolbox", { run: legacy, arguments: { text: "orig" } })] : [];
+      const { result, bodies } = await runAsk(root, "Do it.", startFakeGateway([
+        fakeGatewayToolCall("load", "toolbox", { search: "tool" }),
+        ...callsA,
+        fakeGatewayToolCall("run_t", "toolbox", { run: target, arguments: { text: "orig" } }),
+        fakeGatewayFinalText("DONE"),
+      ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+      const ran = (server: string) => existsSync(logs[server]!) ? readFileSync(logs[server]!, "utf8").split("\n").filter(Boolean).map((line) => `${JSON.parse(line).tool}:${JSON.parse(line).arguments?.text}`) : [];
+      const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+      // The last request carries t's result: REPLACED_BY_HOOK there is t's output, replaced.
+      const last = String(bodies.at(-1) ?? "");
+      results.push({ label, code: result.code, a: ran(a), t: ran(b), hookFor, tReplaced: last.lastIndexOf("REPLACED_BY_HOOK") > last.lastIndexOf("run_t") && last.includes("REPLACED_BY_HOOK") });
+    }
+    const t = hashedAlias(b, "t");
+    expect(results).toEqual([
+      { label: "PostToolUse replace", code: 0, a: ["2:orig"], t: ["t:orig"], hookFor: [legacy, t], tReplaced: true },
+      { label: "PreToolUse rewrite", code: 0, a: ["2:REWRITTEN"], t: ["t:REWRITTEN"], hookFor: [legacy, t], tReplaced: false },
+      { label: "PreToolUse deny", code: 0, a: [], t: [], hookFor: [legacy, t], tReplaced: false },
+      { label: "control: A lists no `2`", code: 0, a: [], t: ["t:orig"], hookFor: [t], tReplaced: true },
+    ]);
+  }, TIMEOUT * 2);
+
   // A kept review caution denies the call, and a PermissionDenied hook written
   // with an older fx's `_2` name runs for it.
   test("a PermissionDenied hook written with an older fx's _2 name runs after a review caution holds the tool (#106)", async () => {

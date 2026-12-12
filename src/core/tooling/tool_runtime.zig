@@ -237,7 +237,7 @@ pub const Context = struct {
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
-    mcp_alias_listed: ?tool_mcp_runtime.AliasListedFn = null,
+    mcp_alias_owned_by: ?tool_mcp_runtime.AliasOwnedByFn = null,
     mcp_tool_name: ?tool_mcp_runtime.ToolNameFn = null,
     mcp_permission: ?tool_mcp_runtime.PermissionFn = null,
     mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
@@ -2844,17 +2844,18 @@ fn semanticFailureTexts(texts: model_context_encoding.ModelAndDisplay) ToolExecu
     return .{ .status = .failure, .model_output = texts.model, .display_output = texts.display };
 }
 
-/// Whether `name` is the current alias of a tool on a list this context's catalog has loaded now
-/// (`tool_mcp_runtime.aliasListed`), for the hooks of a turn.
-pub fn mcpAliasListed(ctx: Context, name: []const u8) bool {
-    return tool_mcp_runtime.aliasListed(mcpRuntimeCapabilities(ctx), name);
+/// Whether `name` is the current alias of a tool of `server` on a list this
+/// context's catalog has loaded now (`tool_mcp_runtime.aliasOwnedBy`), for
+/// the hooks of a turn.
+pub fn mcpAliasOwnedBy(ctx: Context, name: []const u8, server: []const u8) bool {
+    return tool_mcp_runtime.aliasOwnedBy(mcpRuntimeCapabilities(ctx), name, server);
 }
 
 fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
     return .{
         .context = ctx.mcp_ctx,
         .has_tool = ctx.mcp_has_tool,
-        .alias_listed = ctx.mcp_alias_listed,
+        .alias_owned_by = ctx.mcp_alias_owned_by,
         .tool_name = ctx.mcp_tool_name,
         .permission = ctx.mcp_permission,
         .validate_tool = ctx.mcp_validate_tool,
