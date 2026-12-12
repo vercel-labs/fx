@@ -2,15 +2,20 @@
 moves, or skips a check without saying so.
 
 scripts/ci_check_inventory.json lists each step with a `run` command: its job,
-its name, the command, the job's and the step's `if`, and the required checks
-whose jobs need its job, directly or through other jobs they need. A required
-check passes only when every job it needs succeeds, and a job whose need fails
-or is skipped does not succeed, so a failing step fails its required checks.
-The file also lists the events that start the workflow. `check` fails when
-ci.yml and the file differ in any of these, or when a listed step runs in no
-job or in more than one. Deleting a step, moving it to a job that no required
-check needs, or adding an `if` that skips it is therefore an edit of the file,
-which a review sees.
+its name, the command, the job's and the step's `if` and `continue-on-error`,
+the step's `working-directory` and `shell`, and the required checks whose jobs
+need its job, directly or through other jobs they need. A required check
+passes only when every job it needs succeeds, and a job whose need fails or is
+skipped does not succeed, so a failing step fails its required checks. A step
+whose own `continue-on-error`, or its job's, can be true fails no job, so it
+counts for no required check: it is listed as informational. The file also
+lists the events that start the workflow. `check` fails when ci.yml and the
+file differ in any of these, or when a listed step runs in no job or in more
+than one. Deleting a step, moving it to a job that no required check needs,
+adding an `if` that skips it, or letting it fail without failing its job is
+therefore an edit of the file, which a review sees. A key may be written bare
+or quoted. The job's and the workflow's `defaults`, `env`, and
+`timeout-minutes` are not pinned.
 
 Usage:
   python3 -m scripts.ci_check_inventory check
@@ -31,14 +36,20 @@ from scripts.zig_imports import display
 
 CI = WORKFLOWS / "ci.yml"
 INVENTORY = pathlib.Path(__file__).resolve().parent / "ci_check_inventory.json"
-FIELDS = ("job", "step", "job_if", "if", "required_by", "run")
+FIELDS = ("job", "step", "job_if", "if", "job_continue_on_error", "continue_on_error", "working_directory", "shell", "required_by", "run")
 
 _STEP_START = re.compile(r"(?m)^      - ")
 _RUN_BLOCK_INDENT = " " * 10
 
 
+def _key(key: str) -> str:
+    """A pattern for `key` written bare, or in single or double quotes."""
+    bare = re.escape(key)
+    return rf"(?:{bare}|'{bare}'|\"{bare}\")"
+
+
 def _job_key(job: str, key: str) -> str:
-    found = re.search(rf"(?m)^    {re.escape(key)}:[ \t]*(.*?)[ \t]*$", job)
+    found = re.search(rf"(?m)^    {_key(key)}:[ \t]*(.*?)[ \t]*$", job)
     return "" if found is None else found.group(1)
 
 
@@ -51,7 +62,7 @@ def _needs(job: str) -> list[str]:
 
 def _step_key(step: str, key: str) -> str:
     """The value of `key` on the step's first line or at eight spaces."""
-    found = re.search(rf"(?m)^(?:        )?{re.escape(key)}:[ \t]*(.*?)[ \t]*$", step)
+    found = re.search(rf"(?m)^(?:        )?{_key(key)}:[ \t]*(.*?)[ \t]*$", step)
     return "" if found is None else found.group(1)
 
 
@@ -60,7 +71,7 @@ def _run(step: str) -> str | None:
     block without their indent. None for a step that runs no command."""
     lines = step.split("\n")
     for index, line in enumerate(lines):
-        found = re.match(r"^(?:        )?run:[ \t]*(.*?)[ \t]*$", line)
+        found = re.match(rf"^(?:        )?{_key('run')}:[ \t]*(.*?)[ \t]*$", line)
         if not found:
             continue
         if found.group(1) not in ("|", "|-"):
@@ -96,21 +107,34 @@ def required_by(workflow: str) -> dict[str, list[str]]:
     return {job: sorted(checks) for job, checks in covered.items()}
 
 
+def may_continue(value: str) -> bool:
+    """Whether a `continue-on-error` value can be true: anything but unset or
+    false, an expression included."""
+    return value not in ("", "false", "False")
+
+
 def inventory(workflow: str) -> dict:
     """What ci.yml runs, in the inventory file's shape."""
     covered = required_by(workflow)
     steps = []
     for job, body in workflow_jobs(workflow).items():
+        job_continue = _job_key(body, "continue-on-error")
         for step in _STEP_START.split(body)[1:]:
             command = _run(step)
             if command is not None:
+                step_continue = _step_key(step, "continue-on-error")
+                informational = may_continue(job_continue) or may_continue(step_continue)
                 steps.append(
                     {
                         "job": job,
                         "step": _step_key(step, "name"),
                         "job_if": _job_key(body, "if"),
                         "if": _step_key(step, "if"),
-                        "required_by": covered[job],
+                        "job_continue_on_error": job_continue,
+                        "continue_on_error": step_continue,
+                        "working_directory": _step_key(step, "working-directory"),
+                        "shell": _step_key(step, "shell"),
+                        "required_by": [] if informational else covered[job],
                         "run": command,
                     }
                 )

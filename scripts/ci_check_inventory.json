@@ -12,6 +12,10 @@
       "step": "Check formatting",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -22,6 +26,10 @@
       "step": "Install zsh",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -32,6 +40,10 @@
       "step": "Test",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -42,6 +54,10 @@
       "step": "Compile fx and its unit tests",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -52,6 +68,10 @@
       "step": "Validate PGSO corpus classification",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -62,6 +82,10 @@
       "step": "Audit public surface",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -72,6 +96,10 @@
       "step": "Test the public surface audit",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -82,6 +110,10 @@
       "step": "Check compactor boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -92,6 +124,10 @@
       "step": "Check indexer boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -102,6 +138,10 @@
       "step": "Check agents boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -112,6 +152,10 @@
       "step": "Check image fit boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -122,6 +166,10 @@
       "step": "Check recovery boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -132,6 +180,10 @@
       "step": "Check continuation boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -142,6 +194,10 @@
       "step": "Check child environment boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -152,6 +208,10 @@
       "step": "Check team readiness boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -162,6 +222,10 @@
       "step": "Check toolbox name boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -172,6 +236,10 @@
       "step": "Check tool bridge boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -182,6 +250,10 @@
       "step": "Check hooks boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -192,6 +264,10 @@
       "step": "Check request door boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -202,6 +278,10 @@
       "step": "Check session log writer boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -212,6 +292,10 @@
       "step": "Check session store boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -222,6 +306,10 @@
       "step": "Check gateway routing boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -232,6 +320,10 @@
       "step": "Check process door boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -242,6 +334,10 @@
       "step": "Check thread start boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -252,6 +348,10 @@
       "step": "Check tmux door boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -262,6 +362,10 @@
       "step": "Check transcript write boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -272,6 +376,10 @@
       "step": "Check transcript derived state boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -282,6 +390,10 @@
       "step": "Check turn settings boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -292,6 +404,10 @@
       "step": "Check worker wait boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -302,6 +418,10 @@
       "step": "Check capability resolver boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -312,6 +432,10 @@
       "step": "Check libfx boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -322,6 +446,10 @@
       "step": "Test the libfx boundary check",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -332,6 +460,10 @@
       "step": "Check mod store boundary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -342,6 +474,10 @@
       "step": "Check for unused imports",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -352,6 +488,10 @@
       "step": "Test the unused import check",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -362,6 +502,10 @@
       "step": "Check CLI shape",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -372,6 +516,10 @@
       "step": "Check that every unit test is in exactly one shard",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -382,6 +530,10 @@
       "step": "Check that Zig tests sleep no more than before",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -392,6 +544,10 @@
       "step": "Check that every required check runs in the merge queue",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -402,6 +558,10 @@
       "step": "Test CI and release scripts",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -412,6 +572,10 @@
       "step": "Test the verified download script",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -422,6 +586,10 @@
       "step": "Test the PGSO driver",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -432,6 +600,10 @@
       "step": "Test benchmark scripts",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -442,6 +614,10 @@
       "step": "Test the zig skill's scripts and examples",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -452,6 +628,10 @@
       "step": "Check fx for deprecated Zig declarations",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -462,6 +642,10 @@
       "step": "Model-check request recovery",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -472,6 +656,10 @@
       "step": "Download TLC",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -482,6 +670,10 @@
       "step": "Walk the recovery module along its model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -492,6 +684,10 @@
       "step": "Download TLC",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -502,6 +698,10 @@
       "step": "Model-check the empty-reply nudge",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -512,6 +712,10 @@
       "step": "Model-check the connection open hand-off",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -522,6 +726,10 @@
       "step": "Model-check session titles and the model list under a shared sign-in",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -532,6 +740,10 @@
       "step": "Model-check the compaction row's number",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -542,6 +754,10 @@
       "step": "Model-check one turn with user hooks and its planted bugs",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -552,6 +768,10 @@
       "step": "Model-check ACP EOF outbound requests",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -562,6 +782,10 @@
       "step": "Model-check web_fetch DNS cancellation",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -572,6 +796,10 @@
       "step": "Model-check terminal hang-up",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -582,6 +810,10 @@
       "step": "Model-check how the TUI ends on an outside signal",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -592,6 +824,10 @@
       "step": "Model-check CLI hang-up",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -602,6 +838,10 @@
       "step": "Model-check the terminal lifecycle",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -612,6 +852,10 @@
       "step": "Walk the connection open hand-off along its model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -622,6 +866,10 @@
       "step": "Walk the compaction row's number along its model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -632,6 +880,10 @@
       "step": "Restore executable mode",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -642,6 +894,10 @@
       "step": "Download TLC",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -652,6 +908,10 @@
       "step": "Walk fx ask turns along the empty-reply model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -662,6 +922,10 @@
       "step": "Walk fx ask turns along the malformed tool call model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -672,6 +936,10 @@
       "step": "Walk fx ask turns along the response language model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -682,6 +950,10 @@
       "step": "Walk fx ask turns along the output limit model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -692,6 +964,10 @@
       "step": "Walk fx acp along the ACP EOF model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -702,6 +978,10 @@
       "step": "Walk fx along the web_fetch DNS model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -712,6 +992,10 @@
       "step": "Walk fx along the terminal hang-up model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -722,6 +1006,10 @@
       "step": "Install tmux",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -732,6 +1020,10 @@
       "step": "Walk the TUI's close paths along their model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -742,6 +1034,10 @@
       "step": "Walk the TUI's paced reveal along its trace model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -752,6 +1048,10 @@
       "step": "Walk fx along the CLI hang-up model",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -762,6 +1062,10 @@
       "step": "Require unit tests and every SDK job",
       "job_if": "${{ always() && !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -772,6 +1076,10 @@
       "step": "Build",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test",
         "E2E (deterministic)"
@@ -783,6 +1091,10 @@
       "step": "Smoke test fresh binary",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test",
         "E2E (deterministic)"
@@ -794,6 +1106,10 @@
       "step": "Decide which model checks this change needs",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -804,6 +1120,10 @@
       "step": "Build WASM surfaces (ReleaseSmall)",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -814,6 +1134,10 @@
       "step": "Shrink WASM surfaces with wasm-opt",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -824,6 +1148,10 @@
       "step": "Build fx-core.wasm with function names",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -834,6 +1162,10 @@
       "step": "Build N-API addon",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -844,6 +1176,10 @@
       "step": "Build the addon with function names",
       "job_if": "",
       "if": "matrix.platform == 'linux-x64'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -854,6 +1190,10 @@
       "step": "Train and build the addon",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -864,6 +1204,10 @@
       "step": "Test the addon",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -874,6 +1218,10 @@
       "step": "Hold the addon within 10% of the ReleaseSafe build's speed",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -884,6 +1232,10 @@
       "step": "Name the addon for package discovery",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -894,6 +1246,10 @@
       "step": "Install terminal test dependencies",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -904,6 +1260,10 @@
       "step": "Install the durable Worlds",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -914,6 +1274,10 @@
       "step": "Test Node + WASM",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -924,6 +1288,10 @@
       "step": "Test libfx Wasm integrations",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -934,6 +1302,10 @@
       "step": "Test durable sessions on Wasm",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -944,6 +1316,10 @@
       "step": "Type-check the TypeScript declarations",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -954,6 +1330,10 @@
       "step": "Install the addon",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -964,6 +1344,10 @@
       "step": "Test Node + N-API",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -974,6 +1358,10 @@
       "step": "Test minimal native integrations",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -984,6 +1372,10 @@
       "step": "Install the durable Worlds",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -994,6 +1386,10 @@
       "step": "Test durable sessions on N-API",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1004,6 +1400,10 @@
       "step": "Install the Linux addon",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1014,6 +1414,10 @@
       "step": "Install terminal test dependencies",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1024,6 +1428,10 @@
       "step": "Install the durable Worlds",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1034,6 +1442,10 @@
       "step": "Test Bun + N-API",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1044,6 +1456,10 @@
       "step": "Test Bun + WASM",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1054,6 +1470,10 @@
       "step": "Test Bun benchmark path",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1064,6 +1484,10 @@
       "step": "Test durable sessions on Bun",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1074,6 +1498,10 @@
       "step": "Test libfx on a World",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1084,6 +1512,10 @@
       "step": "Test Bun cross-backend integrations",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1094,6 +1526,10 @@
       "step": "Check Linux addon compatibility",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1104,6 +1540,10 @@
       "step": "Test Node package and backend diagnostics",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1114,6 +1554,10 @@
       "step": "Test package recovery and lifecycle boundaries",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1124,6 +1568,10 @@
       "step": "Install Next fixture package manager",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1134,6 +1582,10 @@
       "step": "Test installed package through Next",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1144,6 +1596,10 @@
       "step": "Install the Linux addon",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.libfx == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1154,6 +1610,10 @@
       "step": "Install terminal test dependencies",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.libfx == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1164,6 +1624,10 @@
       "step": "Install the durable Worlds",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.libfx == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1174,6 +1638,10 @@
       "step": "Model-check durable sessions and drive the code along the model",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.libfx == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1184,6 +1652,10 @@
       "step": "Install the durable Worlds and the package test tools",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1194,6 +1666,10 @@
       "step": "Package libfx and its platform packages",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1204,6 +1680,10 @@
       "step": "Check what Node.js loads from libfx",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1214,6 +1694,10 @@
       "step": "Check browser bundles",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1224,6 +1708,10 @@
       "step": "Test the package size rules",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1234,6 +1722,10 @@
       "step": "Find the base package sizes",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "github.event_name == 'pull_request' || github.event_name == 'merge_group'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1244,6 +1736,10 @@
       "step": "Check package sizes",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1254,6 +1750,10 @@
       "step": "Test the code size report",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1264,6 +1764,10 @@
       "step": "Test the left-out code check",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1274,6 +1778,10 @@
       "step": "Check that the addon leaves out code libfx never runs",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1284,9 +1792,11 @@
       "step": "Report code size per area",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "job_continue_on_error": "",
+      "continue_on_error": "true",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [],
       "run": "node sdk/scripts/report-namespace-sizes.mjs size-report/fx-core.wasm size-report/libfx.node"
     },
     {
@@ -1294,6 +1804,10 @@
       "step": "Lint the package and its types",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1304,6 +1818,10 @@
       "step": "Test Browser + WASM",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1314,6 +1832,10 @@
       "step": "Install tmux",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.mcp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1324,6 +1846,10 @@
       "step": "Model-check the MCP engine, and drive src/mcp/ along the models",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.mcp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1334,6 +1860,10 @@
       "step": "Model-check the MCP host",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.mcp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1344,6 +1874,10 @@
       "step": "Restore executable mode",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.mcp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1354,6 +1888,10 @@
       "step": "Install tmux",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.mcp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1364,6 +1902,10 @@
       "step": "Drive fx along the MCP host models",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.mcp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1374,6 +1916,10 @@
       "step": "Model-check the transcript window and drive its core along the model",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.transcript_window == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1384,6 +1930,10 @@
       "step": "Model-check subagent messages, session writes, live sessions, and accepted input",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1394,6 +1944,10 @@
       "step": "Restore executable mode",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1404,6 +1958,10 @@
       "step": "Install tmux",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1414,6 +1972,10 @@
       "step": "Drive fx along the subagent and session models",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1424,6 +1986,10 @@
       "step": "Restore executable mode",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.managed_execution == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1434,6 +2000,10 @@
       "step": "Model-check shell quiet waits and drive quiet_notice and fx along the model",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.managed_execution == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1444,6 +2014,10 @@
       "step": "Restore executable mode",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.acp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1454,6 +2028,10 @@
       "step": "Model-check ACP and drive fx acp along the models",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.acp == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Build & Test"
       ],
@@ -1464,6 +2042,10 @@
       "step": "Restore executable mode",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1474,6 +2056,10 @@
       "step": "Install E2E system dependencies",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1484,6 +2070,10 @@
       "step": "Install E2E dependencies",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1494,6 +2084,10 @@
       "step": "Run deterministic E2E shard",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1504,6 +2098,10 @@
       "step": "Run deterministic eval helper and A/B harness tests",
       "job_if": "",
       "if": "matrix.shard.index == 0",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/evals",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1514,6 +2112,10 @@
       "step": "Restore executable mode",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1524,6 +2126,10 @@
       "step": "Install E2E dependencies",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1534,6 +2140,10 @@
       "step": "Install isolated MCP conformance package",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e/conformance",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1544,6 +2154,10 @@
       "step": "Run isolated MCP conformance baseline",
       "job_if": "",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e/conformance",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1554,6 +2168,10 @@
       "step": "Require every shard and the conformance baseline",
       "job_if": "${{ always() }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "E2E (deterministic)"
       ],
@@ -1564,6 +2182,10 @@
       "step": "Shellcheck Fx scripts",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [
         "Shellcheck"
       ],
@@ -1574,6 +2196,10 @@
       "step": "Build",
       "job_if": "${{ !inputs.dev_gate && github.event_name == 'workflow_dispatch' && inputs.acp_live }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
       "required_by": [],
       "run": "zig build -Doptimize=ReleaseSafe"
     },
@@ -1582,6 +2208,10 @@
       "step": "Install e2e deps",
       "job_if": "${{ !inputs.dev_gate && github.event_name == 'workflow_dispatch' && inputs.acp_live }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e",
+      "shell": "",
       "required_by": [],
       "run": "bun install"
     },
@@ -1590,6 +2220,10 @@
       "step": "Run full ACP tests",
       "job_if": "${{ !inputs.dev_gate && github.event_name == 'workflow_dispatch' && inputs.acp_live }}",
       "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e",
+      "shell": "",
       "required_by": [],
       "run": "bun test acp.test.ts"
     }
