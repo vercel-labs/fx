@@ -765,6 +765,57 @@ describe("tui: direct-write audit", () => {
     expect(failedFixtures(fixtures)).toEqual([]);
   });
 
+  // zig fmt refuses these one-line layouts, but the audit does not rely on zig fmt.
+  test("reads every fn on a line, and names each part of the line after the function open over it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a method of a one-line struct at the top level",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `const Holder = struct { pub fn helper() void { const s = std.Io.File.stdout(); _ = s; } };`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a method of a method's inline struct type, all on one line",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "inner",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() struct { fn helper() struct { fn inner() void { const s = std.Io.File.stdout(); _ = s; } } { return .{}; } } { return .{}; }`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+
+    // A write before a one-line method and a write after it, on the method's line, belong to the function around it.
+    const result = runFixture({
+      name: "stdio before, in, and after a one-line method of a local struct",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      source: [
+        `const std = @import("std");`,
+        `fn rogue() void {`,
+        `    const a = std.Io.File.stdout(); const Local = struct { fn helper() void { const b = std.Io.File.stderr(); _ = b; } }; const c = std.Io.File.stderr(); _ = .{ a, c }; _ = Local;`,
+        `}`,
+      ].join("\n"),
+    });
+    const unclassified = String(result.stderr)
+      .split("\n")
+      .flatMap((line) => /^unclassified_direct_write (\S+) (function=\S+) primitive=/.exec(line)?.slice(1, 3).join(" ") ?? []);
+    expect({ failed: result.status !== 0, unclassified }).toEqual({
+      failed: true,
+      unclassified: [
+        "src/ui/transcript/runtime.zig:3 function=rogue",
+        "src/ui/transcript/runtime.zig:3 function=helper",
+        "src/ui/transcript/runtime.zig:3 function=rogue",
+      ],
+    });
+  });
+
   test("requires exactly one normal interactive frame commit", () => {
     for (const writes of [0, 2]) {
       const root = mkdtempSync(join(tmpdir(), "fx-direct-write-audit-"));
