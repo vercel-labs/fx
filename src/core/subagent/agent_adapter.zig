@@ -668,6 +668,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .take_steering_boundary = takeChildSteeringBoundary,
         .admit_model_request = admitChildModelRequest,
         .deliver_model_request = deliverChildModelRequest,
+        .withdraw_model_request = withdrawChildModelRequest,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
@@ -891,6 +892,11 @@ fn admitChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
 fn deliverChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
     const context: *Context = @ptrCast(@alignCast(raw));
     return context.turn.workerRuntime().deliverModelRequest(turn_id);
+}
+
+fn withdrawChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().withdrawModelRequest(turn_id);
 }
 
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {

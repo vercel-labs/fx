@@ -152,6 +152,13 @@ pub const DeliveryCertainty = struct {
         return true;
     }
 
+    /// The client judged that the attempt `beginDelivery` let go never reached the provider, and sends the
+    /// request again: tells the gate. The state stays `possibly_sent`, which a resend keeps.
+    pub fn withdrawDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.withdraw_fn) |withdraw| withdraw(gate.context);
+    }
+
     pub fn load(self: *const DeliveryCertainty) State {
         return self.state.load(.seq_cst);
     }
@@ -161,6 +168,7 @@ pub const DeliveryCertainty = struct {
 pub const DeliveryGate = struct {
     context: *anyopaque,
     may_send_fn: *const fn (context: *anyopaque) bool,
+    withdraw_fn: ?*const fn (context: *anyopaque) void = null,
 };
 
 /// Selects the layer that owns retries for a provider request.

@@ -8000,6 +8000,13 @@ const ProviderAdmission = struct {
         self.cancel_flag.store(true, .seq_cst);
         return false;
     }
+
+    /// The client judged that the attempt never reached the provider and sends it again
+    /// (`DeliveryCertainty.withdrawDelivery`).
+    fn withdraw(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.withdraw_model_request) |withdraw_request| withdraw_request(self.deps.ctx, self.turn_id);
+    }
 };
 
 fn pushTerminalProviderFailureStatus(
@@ -12329,7 +12336,7 @@ fn processQueuedPromptLoop(
                 .turn_id = turn_id,
                 .cancel_flag = config.cancel_flag,
             };
-            gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver };
+            gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
                 .starts_user_turn = step == 0 and config.origin == .root,

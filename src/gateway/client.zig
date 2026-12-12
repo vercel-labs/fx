@@ -2486,6 +2486,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 stale_retry_used = true;
                 attempt_limit += 1;
                 delivery_ambiguous = true;
+                if (request.delivery) |delivery| delivery.withdrawDelivery();
                 prepareFreshConnectionRetry(request, request_url, trace_ctx, attempt, evidence);
                 continue;
             }
@@ -2532,6 +2533,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 stale_retry_used = true;
                 attempt_limit += 1;
                 delivery_ambiguous = true;
+                if (request.delivery) |delivery| delivery.withdrawDelivery();
                 prepareFreshConnectionRetry(request, request_url, trace_ctx, attempt, evidence);
                 continue;
             }
@@ -11437,6 +11439,68 @@ test "a pooled connection the server closed while idle is resent once on a fresh
     try std.testing.expectEqual(@as(usize, 2), harness.fixture.requests_served.load(.seq_cst));
     harness.fixture.deinit();
     if (harness.fixture.failure) |err| return err;
+}
+
+test "an attempt on a pooled connection the server closed while idle is withdrawn before its resend" {
+    var harness = try ConnectionSetupHarness.init(.keep_alive_close_after_response, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    var first = try pooledLoopbackCall(&pool, harness.url);
+    defer first.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+    // The server goes away: the pooled connection is dead, and the resend cannot connect.
+    harness.fixture.deinit();
+
+    const Gate = struct {
+        delivered: usize = 0,
+        withdrawn: usize = 0,
+        fn maySend(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.delivered += 1;
+            return true;
+        }
+        fn withdraw(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.withdrawn += 1;
+        }
+    };
+    var gate: Gate = .{};
+    var delivery: DeliveryCertainty = .{ .gate = .{ .context = &gate, .may_send_fn = Gate.maySend, .withdraw_fn = Gate.withdraw } };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const result = streamGatewayCompletionCoreWithOptions(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = harness.url,
+            .payload = "{}",
+            .shared_pool = &pool,
+            .delivery = &delivery,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        false,
+        .{},
+    );
+    if (result) |ok| {
+        var owned = ok;
+        owned.deinit(std.testing.allocator);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    // The attempt on the dead connection sent its first byte, and the client judged that it never arrived; the
+    // resend never got as far as its first byte.
+    try std.testing.expectEqual(@as(usize, 1), gate.delivered);
+    try std.testing.expectEqual(@as(usize, 1), gate.withdrawn);
 }
 
 test "a deadline on a reused connection ends the request without a resend" {

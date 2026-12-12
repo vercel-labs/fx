@@ -1130,6 +1130,10 @@ pub const WorkerRuntime = struct {
     /// of any turn, carries it. The exit counts them with the queue, and `deliverModelRequest` clears them as a
     /// request's first byte is about to leave, from when it may reach the provider. Guarded by `worker_mutex`.
     steering_unsent: PendingUserPrompts = .{},
+    /// The steering that the latest attempt to send a model request took from `steering_unsent` at its first
+    /// byte. `withdrawModelRequest` gives it back when the client judges that the attempt never reached the
+    /// provider and sends the request again. Guarded by `worker_mutex`.
+    steering_in_flight: PendingUserPrompts = .{},
     /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
     test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
     /// Set once by a host that applies each `finish_prompt` this worker
@@ -2868,8 +2872,22 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.refusedForExitLocked(turn_id, "delivery")) return false;
+        self.steering_in_flight = self.steering_unsent;
         self.steering_unsent = .{};
         return true;
+    }
+
+    /// The client judged that turn `turn_id`'s latest attempt never reached the provider, as on a pooled
+    /// connection the server had closed, and sends the request again. The steering that attempt took at its
+    /// first byte is unsent again: the resend's own first byte drops it, or the exit counts it (R3.8).
+    pub fn withdrawModelRequest(self: *WorkerRuntime, turn_id: u64) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const back = self.steering_in_flight;
+        self.steering_in_flight = .{};
+        self.steering_unsent.recorded += back.recorded;
+        self.steering_unsent.unrecorded += back.unrecorded;
+        if (back.total() > 0) debug_trace.eventf("worker", "model_request_withdrawn", .{ .turn_id = turn_id }, "steering_unsent={d}", .{self.steering_unsent.total()});
     }
 
     fn refusedForExitLocked(self: *const WorkerRuntime, turn_id: u64, stage: []const u8) bool {
@@ -7916,6 +7934,36 @@ test "a steer stays counted until a request's first byte, so a cancel after its 
     // The second Ctrl+C exits: nothing carried the steer, so the exit counts it, and no request with it leaves.
     try std.testing.expectEqual(@as(usize, 1), runtime.closeQueueForExit().unrecorded);
     try std.testing.expect(!runtime.deliverModelRequest(41));
+}
+
+test "a steer whose attempt the client judged never arrived is counted again until the resend's first byte" {
+    const alloc = std.testing.allocator;
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+
+    // The attempt goes out on a pooled connection the server had closed, and the resend cannot connect: the exit
+    // counts the steer, and the resend never carries it.
+    var stale = WorkerRuntime{};
+    defer stale.deinit(alloc);
+    try std.testing.expect(stale.beginDirectProcessing(41));
+    try std.testing.expect(try stale.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    _ = try stale.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(stale.admitModelRequest(41));
+    try std.testing.expect(stale.deliverModelRequest(41));
+    stale.withdrawModelRequest(41);
+    try std.testing.expectEqual(@as(usize, 1), stale.closeQueueForExit().unrecorded);
+    try std.testing.expect(!stale.deliverModelRequest(41));
+
+    // The resend sends its first byte before the exit: it may reach the provider, so the exit counts nothing.
+    var resent = WorkerRuntime{};
+    defer resent.deinit(alloc);
+    try std.testing.expect(resent.beginDirectProcessing(41));
+    try std.testing.expect(try resent.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    _ = try resent.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(resent.deliverModelRequest(41));
+    resent.withdrawModelRequest(41);
+    try std.testing.expect(resent.deliverModelRequest(41));
+    try std.testing.expectEqual(@as(usize, 0), resent.closeQueueForExit().total());
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
