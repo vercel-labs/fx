@@ -587,6 +587,9 @@ pub const ServerState = struct {
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
+        // The cancel marker the last session's end stopped ends before the host does, so a libfx host that
+        // destroys its engine keeps none.
+        session_adapter.stopCancelMarker();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
