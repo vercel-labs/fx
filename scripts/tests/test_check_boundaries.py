@@ -2686,5 +2686,35 @@ class QuotedNameTests(unittest.TestCase):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
 
 
+class DestructureTests(unittest.TestCase):
+    """zig_facts reads a destructured value through `comptime`, as it reads
+    a constant's (#5518's review): `const a, const b = comptime .{ x, y };`
+    binds a to x and b to y."""
+
+    def test_a_field_name_and_a_process_start_through_a_comptime_destructure_are_found(self) -> None:
+        text = (
+            'const std = @import("std");\n'
+            "fn f(w: anytype, io: std.Io) !void {\n"
+            '    const p, const k = comptime .{ std.process, "agent_turn_settings" };\n'
+            "    _ = @field(w, k);\n"
+            '    _ = try p.spawn(io, .{ .argv = &.{"x"} });\n'
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": WORKER_RUNTIME,
+                "src/core/session/speed.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        fields = repo.check("turn-settings")
+        self.assertEqual(1, fields.returncode, fields.stderr)
+        self.assertIn(b"src/core/session/speed.zig:4: ", fields.stderr)
+        starts = repo.check("process-door")
+        self.assertEqual(1, starts.returncode, starts.stderr)
+        self.assertIn(b'src/core/session/speed.zig:5: _ = try p.spawn(io, .{ .argv = &.{"x"} });', starts.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
