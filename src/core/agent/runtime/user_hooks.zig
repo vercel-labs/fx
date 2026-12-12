@@ -11,6 +11,7 @@ const runtime_lifecycle = @import("lifecycle.zig");
 const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
 const permissions = @import("../../permissions/permissions.zig");
+const mcp_tool_names = @import("../../mcp/tool_names.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
@@ -29,7 +30,7 @@ const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
 
 /// How many PermissionDenied retries a turn can take from its hooks. The cap bounds
 /// how often a hook can make the model try a denied call again.
-pub const max_denied_retries: u8 = 3;
+const max_denied_retries: u8 = 3;
 
 /// What the user's PreCompact hooks decided about one compaction.
 pub const PreCompactApplied = struct {
@@ -184,7 +185,9 @@ pub const TurnHooks = struct {
             if (match_value != null and std.mem.eql(u8, permission.name, match_value.?)) null else permission.name
         else
             null;
-        if (!runtime.wants(name, match_value, self.trust_required) and
+        // An MCP tool's hook can also name an alias an older fx gave it; the engine
+        // decides that (`older_name`), so only a call of another tool returns early.
+        if (mcp == null and !runtime.wants(name, match_value, self.trust_required) and
             !(alt != null and runtime.wants(name, alt, self.trust_required))) return null;
 
         const event = hooks_engine.Event{
@@ -192,6 +195,8 @@ pub const TurnHooks = struct {
             .scope = self.scope(self.reportedMode(arena)),
             .match_value = match_value,
             .alt_match_value = alt,
+            // A hook written for the alias an older fx cut short or numbered still runs, to deny or ask.
+            .older_name = if (mcp != null) mcp_tool_names.olderFxAliasOf else null,
             // The alias names one tool; the permission name can be several tools', so it only denies or asks.
             .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
             .fields = fields,
@@ -1241,7 +1246,7 @@ fn modelSwitchEvent(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_e
 
 /// What a ChangeDecision is about: a refusal names it, and the fallback text uses it when the reason cannot be written.
 /// `observed` is an observe-only event (PostModelSwitch): it never refuses, so its refusal texts are never shown.
-pub const ChangeKind = enum {
+const ChangeKind = enum {
     setting,
     model,
     observed,
@@ -1303,7 +1308,7 @@ fn decideChange(
 /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so the change must
 /// wait for its answer. It picks up an edited hook file first, as the synchronous paths do. False means no such hook
 /// runs: the change applies at once.
-pub fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
+fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
     if (comptime host_target.is_wasm) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     runtime.refresh();
@@ -1427,7 +1432,7 @@ pub const HookGate = struct {
 
     /// Starts the decision as an `std.Io` task. `runtime` must outlive the gate: `take` or `deinit` must run before the runtime
     /// is freed. Returns error.HookGateBusy while another gate is open.
-    pub fn start(self: *HookGate, runtime: *runtime_lifecycle.UserHooksRuntime, kind: ChangeKind, event: hooks_engine.Event, trust_required: bool) !void {
+    fn start(self: *HookGate, runtime: *runtime_lifecycle.UserHooksRuntime, kind: ChangeKind, event: hooks_engine.Event, trust_required: bool) !void {
         if (self.current != null) return error.HookGateBusy;
         const job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(job);

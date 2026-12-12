@@ -2042,7 +2042,37 @@ fn acquireTimedAdvisoryLockFile(
         };
         if (locked) return .{ .file = file };
         if (ops.now_ms(ops.ctx) >= deadline) return error.LockBusy;
+        if (builtin.is_test) noteLockSleep();
         ops.sleep_ms(ops.ctx, @min(@as(u64, 10), deadline_ms));
+    }
+}
+
+/// Test only: how many times a timed lock wait went to sleep because another holder had the lock.
+var lock_sleeps: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteLockSleep() void {
+    _ = lock_sleeps.fetchAdd(1, .acq_rel);
+    getIo().futexWake(u32, &lock_sleeps.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many times a timed lock wait went to sleep, for `lockSleptSince`.
+pub fn lockSleeps() u32 {
+    if (!builtin.is_test) @compileError("lockSleeps is for tests");
+    return lock_sleeps.load(.acquire);
+}
+
+/// Test only: waits until a timed lock wait went to sleep after `lockSleeps` was `count`, at most `limit_ms`; whether
+/// one did.
+pub fn lockSleptSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("lockSleptSince is for tests");
+    const deadline = milliTimestamp() + limit_ms;
+    while (true) {
+        const now = lock_sleeps.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        getIo().futexWaitTimeout(u32, &lock_sleeps.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
     }
 }
 

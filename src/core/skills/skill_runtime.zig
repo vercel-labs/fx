@@ -1730,11 +1730,15 @@ pub const SkillMenu = struct {
         self.clamp(items, text);
     }
 
+    /// Every open is a new query, also one that replaces an open list, as a
+    /// new `$` word does, so it starts on the first row.
     fn beginOpen(self: *SkillMenu, origin: SkillMenuOrigin, target: ?SkillMenuTarget) void {
         self.active = true;
         self.source_filter = .all;
         self.origin = origin;
         self.target = target;
+        self.selected_index = 0;
+        self.window_start = 0;
     }
 
     pub fn openFocused(self: *SkillMenu, items: []const Skill, text: []const u8, filter: SkillMenuSourceFilter, index: usize) void {
