@@ -4720,11 +4720,6 @@ const App = struct {
         InputAppRuntime.syncSkillListToGivenBackDraft(self);
     }
 
-    /// The draft keeps the skill its `$` list highlights.
-    pub fn keepSkillHighlightWithDraft(self: *App) void {
-        InputAppRuntime.keepSkillHighlightWithDraft(self);
-    }
-
     /// The auth picker takes the footer and Enter on the instance on screen,
     /// whichever request or command opened it.
     fn closeComposerMenusForAuthPicker(context: *anyopaque) void {
@@ -6053,9 +6048,7 @@ test "the /new scrollback handoff keeps the terminal's background while a switch
     // The handoff runs only in a terminal of the frame's size.
     const pty = try test_pty.TestPty.open();
     defer pty.close();
-    var size: std.posix.winsize = .{ .row = 12, .col = 80, .xpixel = 0, .ypixel = 0 };
-    const set_size: c_int = @intCast(std.c.T.IOCSWINSZ);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    try pty.setSize(12, 80);
     var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
     defer written_file.close(io);
     var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
@@ -11252,6 +11245,104 @@ test "a $ list whose highlighted skill leaves the catalog highlights its first r
         };
     }
     try std.testing.expectEqualStrings("", failed.items);
+}
+
+test "a $ list's source tab moves the highlight its draft keeps" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const child = try addTestChildAgent(&app, "child-1");
+    // fx's own skill comes first in the list of every source.
+    const two_sources = [_]skill_runtime.Skill{
+        sk_skills[0],
+        sk_skills[1],
+        .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .global_fx },
+    };
+    app.skills.items = @constCast(&two_sources);
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed("moved", "highlight", "sk-beta", shownSkillHighlight(&app));
+    // Tab lists only fx's own skills.
+    try sendTerminalBytes(&app, "\t");
+    try expectTextNamed("tab", "highlight", "sk-gamma", shownSkillHighlight(&app));
+    try App.AgentsAppRuntime.show(&app, child);
+    try App.AgentsAppRuntime.show(&app, null);
+    try expectTextNamed("back", "highlight", "sk-gamma", shownSkillHighlight(&app));
+}
+
+/// How a `$` list leaves the draft: Esc hides it, Enter takes its row, or a
+/// prompt fx puts back replaces the text while the list shows.
+const SkillListGone = enum { escape, enter, text_replaced };
+
+/// Main's `$` list highlights sk-gamma, and `gone` takes the list away. Then
+/// a prompt with a `$` word at the same place fills the composer, as a
+/// failed, forked, or launch prompt does: its list starts on its first row.
+fn expectGoneSkillListKeepsNothing(gone: SkillListGone) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    const label = @tagName(gone);
+    const input = &app.input_runtime;
+    app.skills.items = @constCast(&sk_skills);
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed(label, "moved", "sk-gamma", shownSkillHighlight(&app));
+    switch (gone) {
+        .escape => try sendTerminalBytes(&app, "\x1b[27u"),
+        .enter => try sendTerminalBytes(&app, "\r"),
+        .text_replaced => {},
+    }
+    if (gone != .text_replaced) try expectFactNamed(label, "no list shows, so the draft keeps nothing", input.picker.skillHighlight() == null);
+    try input.textReplacementState().replace(alloc, "use $sk");
+    try expectFactNamed(label, "the new text keeps nothing", input.picker.skillHighlight() == null);
+    app.syncSkillListToDraft();
+    try expectTextNamed(label, "the new text's list", "sk-alpha", shownSkillHighlight(&app));
+}
+
+test "a $ list that Esc, Enter, or a new text took away leaves its draft no highlight" {
+    const alloc = std.testing.allocator;
+    // Every way runs, and the check names each one that kept the highlight.
+    var failed: std.ArrayList(u8) = .empty;
+    defer failed.deinit(alloc);
+    for (std.enums.values(SkillListGone)) |gone| {
+        expectGoneSkillListKeepsNothing(gone) catch |err| {
+            if (err != error.TestExpectedEqual) return err;
+            try failed.print(alloc, "{t} ", .{gone});
+        };
+    }
+    try std.testing.expectEqualStrings("", failed.items);
+}
+
+test "a $ word opened while another $ list shows starts its list on its first row" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    app.skills.items = @constCast(&sk_skills);
+    try sendTerminalBytes(&app, "$sk\x1b[B\x1b[B");
+    try expectTextNamed("moved", "highlight", "sk-gamma", shownSkillHighlight(&app));
+    // A `$` right after the name starts another `$` word, with no query yet.
+    try sendTerminalBytes(&app, "$");
+    try expectTextNamed("new $ word", "highlight", "sk-alpha", shownSkillHighlight(&app));
+    const kept = if (app.input_runtime.picker.skillHighlight()) |highlight| highlight.path else "";
+    try expectTextNamed("new $ word", "kept", "/tmp/sk-alpha/SKILL.md", kept);
 }
 
 test "a /copy list whose agent got a new reply while another agent was on screen says its targets changed" {
@@ -19461,6 +19552,159 @@ test "prompts a resume restores while a key field takes keys wait for the field 
         const want = if (field.draftAfter().len > 0) "keep my draft\n\nrestored prompt" else "restored prompt";
         try std.testing.expectEqualStrings(want, app.input_runtime.edit_state.input.items);
     }
+}
+
+/// A shell with a width, so a notice wraps and lands in the transcript.
+fn keyFieldClipboardTestShellLayout() @FieldType(@FieldType(App, "shell"), "layout") {
+    return .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+}
+
+/// A clipboard read that ended while `field` took keys went nowhere: the key
+/// line holds only the field's own text, the field stays open and masked,
+/// keys typed after it go to the field, and `notice` says to paste again.
+/// Esc gives back only the draft the field set aside, without the clipboard.
+fn expectKeyFieldKeptOverClipboard(app: *App, field: OpenKeyField, notice: []const u8) !void {
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+    try sendTerminalBytes(app, "more");
+    try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("sk-testmore", app.auth.api_key_input.items);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) != null);
+
+    try sendTerminalBytes(app, "\x1b[27u");
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+}
+
+test "a clipboard image read that ends while a key field takes keys is dropped with a notice and leaves the field and its key alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        app.clipboard_read.loader = .{ .load = loadClipboardPngForTest };
+        defer app.clipboard_read.deinit(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+
+        // `/paste` started the read before the field opened.
+        try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &app.main_agent, .notice));
+        try waitClipboardReadDoneForTest(&app.clipboard_read);
+        try openTestKeyField(&app, field, worker);
+
+        try App.InputAppRuntime.collectClipboardImageFacts(&app);
+
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+    }
+}
+
+test "a terminal clipboard image that arrives while a key field takes keys is dropped with a notice and leaves the field and its key alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var write_buf: [512]u8 = undefined;
+        var write_sink: std.Io.Writer = .fixed(&write_buf);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+        app.terminal.test_write_sink = &write_sink;
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+
+        // Ctrl+V over SSH asked the terminal for the image before the field opened.
+        try App.TerminalClipboardAppRuntime.request(&app);
+        try openTestKeyField(&app, field, worker);
+        deliverTestClipboardPacket(&app, "type=read:status=OK");
+        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+        try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+    }
+}
+
+test "a terminal paste event's text that arrives while a key field takes keys is dropped with a notice and leaves the field and its key alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var write_buf: [512]u8 = undefined;
+        var write_sink: std.Io.Writer = .fixed(&write_buf);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+        app.terminal.test_write_sink = &write_sink;
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+
+        // The paste event came while the composer took text, so fx asked
+        // for the text for the composer; the field opened before it came.
+        deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+        try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try openTestKeyField(&app, field, worker);
+        deliverTestClipboardPacket(&app, "type=read:status=OK");
+        // "clip text"
+        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcCB0ZXh0");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+        try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while the key field is open; paste again");
+    }
+}
+
+test "a bracketed paste into the composer that ends after a worker's Gemini key prompt opened is dropped with a notice and leaves the field alone" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.auth.closePicker(alloc);
+    const worker = try addTestChildAgent(&app, "worker-id");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+
+    // The paste began in the composer; the worker's prompt opened before
+    // its end marker came, in a later read.
+    try sendTerminalBytes(&app, "\x1b[200~clip text");
+    try std.testing.expect(app.input_runtime.paste.owner == .composer);
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&worker.agent);
+    try handlers.open_google_api_key_picker(handlers.ctx);
+    try sendTerminalBytes(&app, "\x1b[201~");
+    try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
+    try std.testing.expect(app.input_runtime.paste.owner == .none);
+
+    try sendTerminalBytes(&app, "sk-test");
+    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while the key field is open; paste again");
 }
 
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {

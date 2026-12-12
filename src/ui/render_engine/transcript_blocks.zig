@@ -21,7 +21,7 @@ const code_highlight = @import("../../core/agent/presentation/code_highlight.zig
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
 const table_layout = @import("table_layout.zig");
-const link_rows = @import("link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -2340,7 +2340,7 @@ fn skipTableCellBreak(text: []const u8, style: *assistant_pacer.SgrState, hyperl
 
 /// Returns whether `text` sets SGR state. Lines that do are reset before the
 /// border even when the tracker cannot restore the style they set.
-fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: *?[]const u8) bool {
+fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: ?*?[]const u8) bool {
     var styled = false;
     var index: usize = 0;
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
@@ -2348,7 +2348,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
         const sequence = text[start..end];
         if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
         style.apply(sequence);
-        link_rows.updateLink(sequence, hyperlink);
+        if (hyperlink) |link| link_rows.updateLink(sequence, link);
         index = end;
     }
     return styled;
@@ -2502,8 +2502,7 @@ fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, wi
     // only open a link or a style for the closes below.
     const prefix = display_width.cutPrefixIgnoringAnsi(text, width);
     var style: assistant_pacer.SgrState = .{};
-    var hyperlink: ?[]const u8 = null;
-    const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
+    const styled = trackTableCellEscapes(prefix, &style, null);
     // The line leaves out each close that closes nothing and each opener
     // after its last cell, so it closes only a link it holds (`link_rows`).
     var held: ?[]const u8 = null;
@@ -4978,7 +4977,9 @@ test "a notice row that breaks at a space leaves an opener before it to the next
 /// The plain notice styles and the TUI's, which each notice-link test renders its notice in.
 const notice_link_test_styles = [_]Styles{
     .{},
-    .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
+    // A label style of its own, as the TUI's (`shellStyles`), so a style the
+    // label writes where it should not shows.
+    .{ .system_notice_text_style = "\x1b[38;5;250m", .notice_information_style = "\x1b[36m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
 };
 
 /// Renders a warning notice of `body` in `styles` at 20 columns and checks
@@ -6810,6 +6811,7 @@ test "a notice keeps a style that opens right before a line break for the text a
         var grid = try vt_emulator.Grid.init(alloc, cols, 12);
         defer grid.deinit();
         try grid.feed(fed);
+        _ = try expectPlainContinuationIndent(rendered, &grid);
 
         var drawn: std.ArrayList(vt_emulator.Cell) = .empty;
         defer drawn.deinit(alloc);
@@ -6861,6 +6863,7 @@ test "a notice row opens again the styles its text carries in" {
         var grid = try vt_emulator.Grid.init(alloc, case.cols, 6);
         defer grid.deinit();
         try grid.feed(fed);
+        _ = try expectPlainContinuationIndent(rendered, &grid);
 
         // `after` is the text the last row draws.
         var drawn: std.ArrayList(vt_emulator.Cell) = .empty;

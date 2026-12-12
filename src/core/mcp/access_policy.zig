@@ -10,11 +10,15 @@ pub const ToolIdentity = struct {
     /// (`src/core/mcp/tool_names.zig` `permissionNameOf`); null when the
     /// host that made the view did not say, and then `name` stands for it.
     permission_name: ?[]u8 = null,
+    /// `{server byte length}:{server}{tool}`, the exact identity an MCP
+    /// session grant names; null when the host that made the view did not say.
+    identity: ?[]u8 = null,
 
     pub fn deinit(self: *ToolIdentity, alloc: Allocator) void {
         alloc.free(self.name);
         alloc.free(self.server_name);
         if (self.permission_name) |permission| alloc.free(permission);
+        if (self.identity) |identity| alloc.free(identity);
         self.* = undefined;
     }
 
@@ -23,10 +27,13 @@ pub const ToolIdentity = struct {
         errdefer alloc.free(name);
         const server_name = try alloc.dupe(u8, self.server_name);
         errdefer alloc.free(server_name);
+        const permission_name = if (self.permission_name) |permission| try alloc.dupe(u8, permission) else null;
+        errdefer if (permission_name) |permission| alloc.free(permission);
         return .{
             .name = name,
             .server_name = server_name,
-            .permission_name = if (self.permission_name) |permission| try alloc.dupe(u8, permission) else null,
+            .permission_name = permission_name,
+            .identity = if (self.identity) |identity| try alloc.dupe(u8, identity) else null,
         };
     }
 
