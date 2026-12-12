@@ -1344,10 +1344,10 @@ test "a host that draws images gets a view of each tool image, saved session or 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    var display: tool_image_display.Store = .{ .alloc = alloc, .dir_path = try alloc.print("{s}/images", .{root}) };
+    var display: tool_image_display.Store = .{ .alloc = alloc, .dir_path = try alloc.print("{s}/images", .{root}), .terminal_draws = .init(true) };
     defer display.deinit();
 
-    const images = [_]types.ToolImage{try testPngHeaderToolImage(arena, 1200, 675)};
+    const images = [_]types.ToolImage{try testEncodedToolImage(arena, try tool_image_display.testPng(arena, 1200, 675, 16), "image/png")};
     const call = toolCall("call_preview", "mcp_design_preview", "{}");
 
     var plain = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };

@@ -2232,8 +2232,10 @@ pub fn Runtime(comptime App: type) type {
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
+                // A subagent's screen draws no image, so its images take no
+                // file of the main transcript's store.
                 .tool_image_display = if (comptime @hasField(App, "tool_image_display"))
-                    if (app.tool_image_display) |*display| display else null
+                    if (parent_run != null) null else if (app.tool_image_display) |*display| display else null
                 else
                     null,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},

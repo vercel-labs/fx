@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("clipboard_protocol.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const image_protocol = @import("image_protocol.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const mode_rearm = @import("mode_rearm.zig");
 const theme_protocol = @import("theme_protocol.zig");
@@ -52,6 +53,9 @@ pub const FeedResult = union(enum) {
     clipboard_packet,
     /// The terminal answered the clipboard protocol's mode query.
     clipboard_mode: clipboard_protocol.ModeSupport,
+    /// The terminal answered the image query (`image_protocol.query`):
+    /// true when it draws images.
+    image_support: bool,
 };
 
 pub const QueryRequest = enum {
@@ -111,6 +115,10 @@ pub const Monitor = struct {
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
     clipboard_reply_expected: bool = false,
+    /// The image query waits for its answer (`expectImageReply`). A
+    /// terminal that does not draw images never answers, so this can stay
+    /// set; it only makes Alt+_ wait out the reply's idle timeout.
+    image_reply_expected: bool = false,
     /// The candidate is a clipboard reply start that `poll` drops, not types,
     /// when it stalls.
     candidate_holds_clipboard: bool = false,
@@ -303,6 +311,12 @@ pub const Monitor = struct {
         };
     }
 
+    /// The image query went out (`image_protocol.query`): its answer is
+    /// taken until it comes.
+    pub fn expectImageReply(self: *Monitor) void {
+        self.image_reply_expected = true;
+    }
+
     pub fn expectClipboardReply(self: *Monitor, expected: bool) void {
         self.clipboard_reply_expected = expected;
     }
@@ -363,6 +377,24 @@ pub const Monitor = struct {
                 },
             }
         }
+
+        // While the image query waits for its answer, a graphics reply is
+        // the terminal's, never a key. Otherwise Alt+_ stays a key at once.
+        if (self.image_reply_expected) switch (image_protocol.classifyReply(candidate)) {
+            .none => {},
+            .pending => return .pending,
+            .other => {
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+                return .consumed;
+            },
+            .supported, .unsupported => |reply| {
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+                self.image_reply_expected = false;
+                return .{ .image_support = reply == .supported };
+            },
+        };
 
         switch (theme_protocol.classifyPrimaryDeviceAttributes(candidate)) {
             .pending => return .pending,
@@ -1294,7 +1326,7 @@ test "theme monitor settles the notification after a background query timeout" {
     for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
         try std.testing.expect(switch (monitor.feed(byte, background_response_timeout_ms + 1)) {
             .pending, .consumed => true,
-            .forward, .clipboard_packet, .clipboard_mode => false,
+            .forward, .clipboard_packet, .clipboard_mode, .image_support => false,
         });
     }
     try std.testing.expect(monitor.takeSettledUpdate() == null);
@@ -1329,7 +1361,7 @@ test "theme monitor consumes OSC 11 long after query timeout without forwarding"
     for ("\x1b]11;rgb:0000/0000/0000\x07") |byte| {
         try std.testing.expect(switch (monitor.feed(byte, late_ms)) {
             .pending, .consumed => true,
-            .forward, .clipboard_packet, .clipboard_mode => false,
+            .forward, .clipboard_packet, .clipboard_mode, .image_support => false,
         });
     }
     try std.testing.expect(monitor.takeSettledUpdate() == null);
@@ -1379,7 +1411,7 @@ test "theme monitor forwards malformed primary device attributes" {
             forwarded_len += bytes.len;
         },
         .pending => {},
-        .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
 
     try std.testing.expectEqualStrings("\x1b[?;c", forwarded[0..forwarded_len]);
@@ -1494,13 +1526,13 @@ test "theme monitor forwards a full malformed OSC candidate without dropping its
     for (candidate) |byte| {
         try std.testing.expect(switch (monitor.feed(byte, 1)) {
             .pending => true,
-            .consumed, .forward, .clipboard_packet, .clipboard_mode => false,
+            .consumed, .forward, .clipboard_packet, .clipboard_mode, .image_support => false,
         });
     }
 
     const forwarded = switch (monitor.feed('y', 1)) {
         .forward => |bytes| bytes,
-        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqual(@as(usize, max_candidate_bytes + 1), forwarded.slice().len);
     try std.testing.expectEqual(@as(u8, 'y'), forwarded.slice()[max_candidate_bytes]);
@@ -1564,6 +1596,43 @@ test "theme monitor settles a rearm answer for an unchanged theme" {
     try std.testing.expect(monitor.takeQueryRequest(6) == null);
 }
 
+test "theme monitor takes the terminal's image reply, so none of it is typed" {
+    var monitor = Monitor{};
+    monitor.start();
+    // Before the query, Alt+_ is a key at once.
+    try std.testing.expect(monitor.feed(0x1b, 0) == .pending);
+    switch (monitor.feed('_', 0)) {
+        .forward => |forwarded| try std.testing.expectEqualStrings("\x1b_", forwarded.slice()),
+        else => return error.TestExpectedForward,
+    }
+    monitor.expectImageReply();
+
+    const ok = "\x1b_Gi=31;OK\x1b\\";
+    for (ok[0 .. ok.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    try std.testing.expectEqual(FeedResult{ .image_support = true }, monitor.feed(ok[ok.len - 1], 0));
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    // The answer came: Alt+_ is a key at once again.
+    try std.testing.expect(monitor.feed(0x1b, 1) == .pending);
+    try std.testing.expect(monitor.feed('_', 1) == .forward);
+
+    // While a query waits, an error answer and a reply to something else
+    // are taken too, and Alt+_ followed by a key is still typed.
+    monitor.expectImageReply();
+    const other = "\x1b_Gi=9;OK\x1b\\";
+    for (other[0 .. other.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 2) == .pending);
+    try std.testing.expect(monitor.feed(other[other.len - 1], 2) == .consumed);
+    try std.testing.expect(monitor.feed(0x1b, 3) == .pending);
+    try std.testing.expect(monitor.feed('_', 3) == .pending);
+    switch (monitor.feed('x', 3)) {
+        .forward => |forwarded| try std.testing.expectEqualStrings("\x1b_x", forwarded.slice()),
+        else => return error.TestExpectedForward,
+    }
+    const refused = "\x1b_Gi=31;ENOTSUPPORTED:no\x1b\\";
+    for (refused[0 .. refused.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 4) == .pending);
+    try std.testing.expectEqual(FeedResult{ .image_support = false }, monitor.feed(refused[refused.len - 1], 4));
+}
+
 test "theme monitor hands clipboard replies to the clipboard reader" {
     var monitor = Monitor{};
     monitor.start();
@@ -1605,7 +1674,7 @@ test "theme monitor keeps forwarding OSC 52 and fencing beside clipboard replies
             forwarded_len += bytes.len;
         },
         .pending => {},
-        .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqualStrings(osc52, forwarded[0..forwarded_len]);
 }
@@ -1641,7 +1710,7 @@ test "theme monitor drops a broken clipboard reply start and reads the next byte
     for ("\x1b]55") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
     const forwarded = switch (monitor.feed('a', 1)) {
         .forward => |bytes| bytes,
-        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqualStrings("a", forwarded.slice());
     try std.testing.expect(!monitor.hasPendingInput());
@@ -1676,7 +1745,7 @@ test "theme monitor passes an Escape key right before a clipboard reply on once"
     // key, and the other starts the reply.
     const forwarded = switch (monitor.feed(0x1b, 10)) {
         .forward => |bytes| bytes,
-        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqualStrings("\x1b", forwarded.slice());
     for ("]5522") |byte| try std.testing.expect(monitor.feed(byte, 10) == .pending);

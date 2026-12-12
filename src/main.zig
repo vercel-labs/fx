@@ -968,8 +968,11 @@ const App = struct {
         app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
         if (experiments.on(.inline_tool_images) and ui_inline_images.supported()) {
-            // Turns on other threads write through it.
+            // Turns on other threads write through it. It writes nothing
+            // until the terminal answers the image query that bootstrap
+            // sends, and from then on every close removes its folder.
             app.tool_image_display = try .init(std.heap.c_allocator);
+            closer.setRemoveFiles(tool_image_display.removeFolderForClose);
         }
         errdefer if (app.tool_image_display) |*display| display.deinit();
         try BootstrapAppRuntime.bootstrap(
@@ -1586,10 +1589,9 @@ const App = struct {
         // is left (`closer.stopEveryChild`).
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
-        // The terminal is given back, so nothing reads the images again.
-        if (self.tool_image_display) |*display| display.removeFolder();
         // The `/mods` jobs' commands and every other child stop here by how
-        // each stops (`process_group.stopEvery`).
+        // each stops (`process_group.stopEvery`), and the tool images the
+        // terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -5063,6 +5065,10 @@ const App = struct {
             },
             .clipboard_mode => |support| if (comptime !host_target.is_wasm) {
                 self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
+            },
+            .image_support => |draws| {
+                debug_trace.logf("terminal", "image query answered draws={}", .{draws});
+                if (self.tool_image_display) |*display| display.noteTerminalDraws(draws);
             },
             .forward => |forwarded| {
                 const batch = forwarded.slice();

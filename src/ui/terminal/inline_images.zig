@@ -10,7 +10,8 @@
 //!
 //! The terminal reads the file itself, so the images show only where the
 //! terminal runs on fx's machine: not over ssh, and not inside a multiplexer,
-//! which takes the escape for itself.
+//! which takes the escape for itself. They show only once the terminal
+//! answered the image query (`image_protocol.zig`).
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -31,7 +32,10 @@ pub const Environment = struct {
     ssh_tty: ?[]const u8 = null,
 };
 
-/// Whether the terminal fx runs in draws images from placeholder cells.
+/// Whether the terminal fx runs in names itself kitty or Ghostty, so fx
+/// asks it whether it draws images. The name can be inherited from the
+/// terminal that started this one, so only the terminal's answer turns
+/// images on (`image_protocol.zig`).
 pub fn supported() bool {
     if (comptime builtin.target.cpu.arch.isWasm()) return false;
     return supportedFor(.{
