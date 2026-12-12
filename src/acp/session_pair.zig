@@ -179,6 +179,8 @@ const Row = struct {
 const fast: Speeds = .{ .fast_mode = true, .ultrafast_mode = false };
 const ultrafast: Speeds = .{ .fast_mode = false, .ultrafast_mode = true };
 const standard: Speeds = .{ .fast_mode = false, .ultrafast_mode = false };
+/// Settings that name both speeds, such as `fast_mode` with FX_ULTRAFAST.
+const both: Speeds = .{ .fast_mode = true, .ultrafast_mode = true };
 
 /// A speed flag of `fx acp`, as its parser sets the two flags
 /// (`cli_surface.zig`): `--fast` also sets `--no-ultrafast`, and
@@ -306,6 +308,10 @@ test "the session pair rule, row by row" {
         speedRow("S28 no flag, no Token Pass, launch start model", .none, false, .launch_start, fast),
         speedRow("S29 no flag, no Token Pass, other workspace's own model", .none, false, .other_own, fast),
         speedRow("S30 no flag, no Token Pass, other workspace's start model", .none, false, .other_start, fast),
+        // Fast and ultrafast never run together: ultrafast wins.
+        .{ .name = "S32 fast and ultrafast in the settings, chosen model", .profile = both, .models = &.{.{ .gateway, "openai/own" }}, .expect = .{ .pair = .{ .provider = .gateway, .model = "openai/own", .seed = "openai/own", .speeds = ultrafast } } },
+        .{ .name = "S33 fast and ultrafast in the settings, start model, no Token Pass", .profile = both, .expect = .{ .pair = .{ .provider = .gateway, .model = test_builtin, .seed = test_builtin, .speeds = ultrafast } } },
+        .{ .name = "S34 fast and ultrafast in the settings, start model, Token Pass", .profile = both, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
         .{ .name = "S31 ultrafast in the settings, Token Pass, start model", .profile = ultrafast, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
     };
     for (rows) |row| {
