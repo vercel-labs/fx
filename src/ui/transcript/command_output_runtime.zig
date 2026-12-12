@@ -1651,6 +1651,9 @@ pub fn coalesceCommandOutputPrunedRanges(
 const CompactLinePlan = struct {
     visible_rows: usize = 0,
     hidden: bool = false,
+    /// The line's first `visible_rows` rows, from the wrap that counted them,
+    /// so the projection draws them without a second wrap. Owned by the plan.
+    rows: []u8 = &.{},
 };
 
 /// Builds the block-wide compact command projection for the active width.
@@ -1682,8 +1685,11 @@ pub fn renderCompactCommandOutputWithProcessPresentation(
     errdefer projection.deinit(alloc);
 
     const plans = try alloc.alloc(CompactLinePlan, block.lines.items.len);
-    defer alloc.free(plans);
     @memset(plans, .{});
+    defer {
+        for (plans) |plan| alloc.free(plan.rows);
+        alloc.free(plans);
+    }
 
     var remaining_rows: usize = if (cols == 0)
         0
@@ -1700,13 +1706,13 @@ pub fn renderCompactCommandOutputWithProcessPresentation(
                 hidden_records += 1;
                 continue;
             }
-            var prefix = try assistant_wrap.wrapLiteralCommandOutputPrefix(
+            const prefix = try assistant_wrap.wrapLiteralCommandOutputPrefix(
                 alloc,
                 line.text,
                 cols,
                 remaining_rows,
             );
-            defer prefix.deinit(alloc);
+            plans[index].rows = prefix.bytes;
             const row_count = hardLineCount(prefix.bytes);
             plans[index].visible_rows = row_count;
             remaining_rows -|= plans[index].visible_rows;
@@ -1722,7 +1728,7 @@ pub fn renderCompactCommandOutputWithProcessPresentation(
     const terminal_hidden_records = if (projection_enabled) hidden_records else 0;
     const terminal_process = if (projection_enabled) process_presentation else null;
 
-    for (block.lines.items, 0..) |line, index| {
+    for (block.lines.items, 0..) |_, index| {
         const entry_id = commandOutputLineEntryId(block, index) orelse continue;
         const final_line = if (final_position) |position|
             position == .line and position.line == index
@@ -1736,18 +1742,11 @@ pub fn renderCompactCommandOutputWithProcessPresentation(
         const byte_start = projection.bytes.items.len;
 
         if (plans[index].visible_rows > 0) {
-            var prefix = try assistant_wrap.wrapLiteralCommandOutputPrefix(
-                alloc,
-                line.text,
-                cols,
-                plans[index].visible_rows,
-            );
-            defer prefix.deinit(alloc);
             try appendDimmedCommandRows(
                 &projection.bytes,
                 alloc,
                 policy.styles,
-                prefix.bytes,
+                plans[index].rows,
             );
         }
         if (final_line) {
@@ -2124,6 +2123,46 @@ test "compact command output stays bounded at one and two columns" {
             );
         }
     }
+}
+
+// From FXC-4034's profile: the projection wrapped each line twice, once to
+// count its rows and once to draw them, and a line that ends no row, such as
+// a long run of tabs, costs a whole wrap each time.
+test "compact command output wraps each line once" {
+    const alloc = std.testing.allocator;
+    const text_utils = @import("../../core/shared/text_utils.zig");
+    const styles = Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // Each line fits in the rows the projection shows, so it draws no hint,
+    // whose text it measures too.
+    const texts = [_][]const u8{
+        text_utils.repeat("abcdefghij", 12),
+        text_utils.repeat("abcdefghij", 3) ++ text_utils.repeat("\t", 4000),
+    };
+    for (texts) |text| for ([_]u16{ 40, 80 }) |cols| {
+        errdefer std.debug.print("{d} bytes at {d} columns\n", .{ text.len, cols });
+        var block: CommandOutputBlock = .{ .total_lines = 1 };
+        defer block.deinit(alloc);
+        try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, text), .entry_id = 10 });
+
+        const wrap_start = display_width.unitReadsForTest();
+        var prefix = try assistant_wrap.wrapLiteralCommandOutputPrefix(alloc, text, cols, compact_output_row_limit);
+        try std.testing.expect(!prefix.has_more);
+        prefix.deinit(alloc);
+        const one_wrap = display_width.unitReadsForTest() - wrap_start;
+
+        const projection_start = display_width.unitReadsForTest();
+        var compact = try renderCompactCommandOutput(alloc, block, .{ .styles = styles }, cols);
+        defer compact.deinit(alloc);
+        const projection_reads = display_width.unitReadsForTest() - projection_start;
+        try std.testing.expect(std.mem.find(u8, compact.bytes.items, "…") == null);
+        try std.testing.expectEqual(one_wrap, projection_reads);
+    };
 }
 
 test "compact zero width prefix matches the first five full rows" {
