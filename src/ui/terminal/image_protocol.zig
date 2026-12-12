@@ -37,8 +37,13 @@ pub fn classifyReply(candidate: []const u8) Reply {
         return if (std.mem.startsWith(u8, reply_prefix, candidate)) .pending else .none;
     }
     if (!std.mem.startsWith(u8, candidate, reply_prefix)) return .none;
-    if (candidate.len < reply_prefix.len + reply_end.len or !std.mem.endsWith(u8, candidate, reply_end)) return .pending;
-    const body = candidate[reply_prefix.len .. candidate.len - reply_end.len];
+    // The first ESC after the prefix must start the reply's end, and the
+    // end must close the bytes: any other ESC means these are not a reply.
+    const rest = candidate[reply_prefix.len..];
+    const escape = std.mem.findScalar(u8, rest, 0x1b) orelse return .pending;
+    if (escape == rest.len - 1) return .pending;
+    if (rest[escape + 1] != reply_end[1] or escape + reply_end.len != rest.len) return .none;
+    const body = rest[0..escape];
     const split = std.mem.findScalar(u8, body, ';') orelse return .other;
     if (!namesQuery(body[0..split])) return .other;
     return if (std.mem.eql(u8, body[split + 1 ..], "OK")) .supported else .unsupported;
@@ -68,6 +73,9 @@ test "a graphics reply is told apart by its bytes, also one byte at a time" {
     try std.testing.expectEqual(Reply.none, classifyReply("\x1b["));
     try std.testing.expectEqual(Reply.none, classifyReply("\x1b_X"));
     try std.testing.expectEqual(Reply.none, classifyReply("\x1b]11;"));
+    // An ESC inside is no part of a reply.
+    try std.testing.expectEqual(Reply.none, classifyReply("\x1b_Gi=31;OK\x1b\x1b"));
+    try std.testing.expectEqual(Reply.none, classifyReply("\x1b_Gi=31;OK\x1b["));
 }
 
 test "the query is one a kitty or Ghostty answers with its id" {

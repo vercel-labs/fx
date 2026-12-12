@@ -1633,6 +1633,85 @@ test "theme monitor takes the terminal's image reply, so none of it is typed" {
     try std.testing.expectEqual(FeedResult{ .image_support = false }, monitor.feed(refused[refused.len - 1], 4));
 }
 
+test "the theme monitor takes an image answer only whole, and holds no byte past a pause, on fuzzed terminal input" {
+    try std.testing.fuzz({}, fuzzImageReplies, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b_Gi=31;OK\x1b\\hello",
+            "\x1b_Gi=31;EINVAL:bad\x1b\\",
+            "\x1b_Gi=9;OK\x1b\\\x1b_Gi=31;OK\x1b\\",
+            "\x1b_\x00x\x1b_Gi=3\x001;OK\x1b\\",
+            "\x1b_Gi=31;OK\x1b\x1b\\\x1b[?62;22c\x1b]11;rgb:0000/0000/0000\x1b\\",
+            "abc\x1b_Gi=31,p=1;OK\x1b\\def",
+        }) ++ @import("fuzz_corpus").terminal_image_reply.*),
+    });
+}
+
+test "every saved input of the terminal_image_reply fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_image_reply, terminal_image_reply_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzImageReplies` reads.
+const terminal_image_reply_buffer_bytes = 1024;
+
+/// Terminal input while the image query waits for its answer, routed as the
+/// input loop routes it: each byte the monitor defers is handed on before
+/// the next. A NUL stands for a pause past every reply's idle timeout.
+fn fuzzImageReplies(_: void, smith: *std.testing.Smith) !void {
+    var input: [terminal_image_reply_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.expectImageReply();
+    var handed: [terminal_image_reply_buffer_bytes + max_candidate_bytes + 1]u8 = undefined;
+    var handed_len: usize = 0;
+    var fed: [terminal_image_reply_buffer_bytes]u8 = undefined;
+    var fed_len: usize = 0;
+    var now_ms: i64 = 0;
+    for (input[0..len]) |byte| {
+        if (byte == 0) {
+            now_ms += response_idle_timeout_ms + 1;
+            monitor.poll(now_ms);
+            while (monitor.takeDeferredByte()) |deferred| {
+                _ = monitor.consumeDeferredInputDispatch();
+                handed[handed_len] = deferred;
+                handed_len += 1;
+            }
+            continue;
+        }
+        now_ms += 1;
+        fed[fed_len] = byte;
+        fed_len += 1;
+        switch (monitor.feed(byte, now_ms)) {
+            .forward => |forwarded| {
+                @memcpy(handed[handed_len..][0..forwarded.len], forwarded.slice());
+                handed_len += forwarded.len;
+            },
+            // An answer comes only at the end of a whole graphics reply.
+            .image_support => {
+                const so_far = fed[0..fed_len];
+                try std.testing.expect(std.mem.endsWith(u8, so_far, "\x1b\\"));
+                const start = std.mem.findLast(u8, so_far[0 .. so_far.len - 2], "\x1b_G").?;
+                try std.testing.expect(std.mem.find(u8, so_far[start + 3 .. so_far.len - 2], "\x1b") == null);
+            },
+            .pending, .consumed, .clipboard_packet, .clipboard_mode => {},
+        }
+    }
+    // A long pause leaves no byte held.
+    now_ms += background_response_timeout_ms + response_idle_timeout_ms + 1;
+    monitor.poll(now_ms);
+    while (monitor.takeDeferredByte()) |deferred| {
+        _ = monitor.consumeDeferredInputDispatch();
+        handed[handed_len] = deferred;
+        handed_len += 1;
+    }
+    try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+    // Text with no escape is typed as it came.
+    if (std.mem.findScalar(u8, fed[0..fed_len], 0x1b) == null) {
+        try std.testing.expectEqualSlices(u8, fed[0..fed_len], handed[0..handed_len]);
+    }
+}
+
 test "theme monitor hands clipboard replies to the clipboard reader" {
     var monitor = Monitor{};
     monitor.start();
