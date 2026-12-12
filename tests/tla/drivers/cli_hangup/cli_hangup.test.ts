@@ -68,9 +68,15 @@ const UNREACHED_STATES: Record<string, string> = {
 // real hang fails here with fx killed and its wait printed.
 const CHILD_EXIT_BOUND_S = 15;
 
+// How long the driver waits for fx to show a case's needle, on its terminal
+// or in its stderr file, before it gives up: fx shows each needle here within
+// about a second, so only fx that never reaches the state the case hangs up
+// in reaches this, and the case then fails with fx killed.
+const NEEDLE_BOUND_S = 8;
+
 const PTY_DRIVER = [
   "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
-  "mode, fx_bin, cwd, stderr_path, needle_s, input_s, *argv = sys.argv[1:]",
+  "mode, fx_bin, cwd, stderr_path, needle_s, input_s, end_file, *argv = sys.argv[1:]",
   "needle = needle_s.encode('latin1')",
   "master, slave = pty.openpty()",
   "fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))",
@@ -118,6 +124,8 @@ const PTY_DRIVER = [
   "            chunks.append(d)",
   "        except OSError: break",
   "    return b''.join(chunks)",
+  "needle_ms = needle_in = None",
+  "needle_missing = needle_timed_out = False",
   "if mode.startswith('immediate'):",
   "    pass",
   "elif mode == 'open':",
@@ -138,38 +146,60 @@ const PTY_DRIVER = [
   "    os.close(master)",
   "else:",
   "    watch_fd = err_master if err_master is not None else master",
+  "    # Here fx's stderr goes to a file unless it has a terminal of its own, so a needle fx writes there is read from that file.",
+  "    err_file = open(stderr_path, 'rb') if err_master is None else None",
   "    buf = bytearray()",
+  "    err_buf = bytearray()",
   "    sent_11 = False",
   "    sent_6n = False",
-  "    deadline = time.monotonic() + 8.0",
+  "    started_at = time.monotonic()",
+  `    deadline = started_at + ${NEEDLE_BOUND_S}`,
   "    while time.monotonic() < deadline:",
   "        r, _, _ = select.select([watch_fd], [], [], 0.1)",
+  "        ended = False",
   "        if r:",
   "            try: chunk = os.read(watch_fd, 4096)",
-  "            except OSError: break",
-  "            if not chunk: break",
-  "            buf.extend(chunk)",
-  "            if mode == 'ask_stream':",
-  "                if not sent_11 and b'\\x1b]11;?' in buf:",
-  "                    sent_11 = True",
-  "                    os.write(master, b'\\x1b]11;rgb:0000/0000/0000\\x1b\\\\\\x1b[?1;2c')",
-  "                if not sent_6n and b'\\x1b[6n' in buf:",
-  "                    sent_6n = True",
-  "                    os.write(master, b'\\x1b[1;1R')",
-  "            if needle:",
-  "                if needle in buf:",
-  "                    os.close(master)",
-  "                    if mode in ('ask_stream', 'wait_needle'):",
-  "                        sys.stdout.write('PTY_CLOSED\\n')",
-  "                        sys.stdout.flush()",
-  "                    break",
-  "            elif len(buf) > 0:",
+  "            except OSError: chunk = b''",
+  "            if chunk:",
+  "                buf.extend(chunk)",
+  "                if mode == 'ask_stream':",
+  "                    if not sent_11 and b'\\x1b]11;?' in buf:",
+  "                        sent_11 = True",
+  "                        os.write(master, b'\\x1b]11;rgb:0000/0000/0000\\x1b\\\\\\x1b[?1;2c')",
+  "                    if not sent_6n and b'\\x1b[6n' in buf:",
+  "                        sent_6n = True",
+  "                        os.write(master, b'\\x1b[1;1R')",
+  "            else: ended = True",
+  "        if err_file is not None: err_buf.extend(err_file.read())",
+  "        if needle:",
+  "            needle_in = 'on its terminal' if needle in buf else 'in its stderr file' if needle in err_buf else None",
+  "            if needle_in:",
+  "                needle_ms = round((time.monotonic() - started_at) * 1000)",
   "                os.close(master)",
+  "                if mode in ('ask_stream', 'wait_needle'):",
+  "                    sys.stdout.write('PTY_CLOSED\\n')",
+  "                    sys.stdout.flush()",
   "                break",
+  "        elif len(buf) > 0:",
+  "            os.close(master)",
+  "            break",
+  "        if ended: break",
   "    else:",
+  "        needle_timed_out = bool(needle)",
   "        os.close(master)",
+  "    if err_file is not None: err_file.close()",
+  "    needle_missing = bool(needle) and needle_ms is None",
   "closed_at = time.monotonic()",
-  `try: rc = proc.wait(timeout=${CHILD_EXIT_BOUND_S})`,
+  "ended_at_file = False",
+  "if end_file:",
+  "    # fx keeps running in such a case, so it is ended once the file that shows the case's check exists.",
+  `    end_by = closed_at + ${CHILD_EXIT_BOUND_S}`,
+  "    while proc.poll() is None and not os.path.exists(end_file) and time.monotonic() < end_by:",
+  "        time.sleep(0.05)",
+  "    ended_at_file = proc.poll() is None and os.path.exists(end_file)",
+  "# fx that never showed its needle by the bound has failed the case already, and fx that",
+  "# keeps running has been waited for already: either is killed at once.",
+  `try: rc = proc.wait(timeout=0 if needle_timed_out or end_file else ${CHILD_EXIT_BOUND_S})`,
   "except subprocess.TimeoutExpired:",
   "    try: os.killpg(proc.pid, signal.SIGKILL)",
   "    except (ProcessLookupError, PermissionError):",
@@ -182,7 +212,7 @@ const PTY_DRIVER = [
   "    os.close(err_master)",
   "else:",
   "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
-  "print(json.dumps({'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms}))",
+  "print(json.dumps({'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms, 'needle_ms': needle_ms, 'needle_in': needle_in, 'needle_missing': needle_missing, 'needle_timed_out': needle_timed_out, 'ended_at_file': ended_at_file}))",
 ].join("\n");
 
 async function loadGraphKeys(): Promise<Set<string>> {
@@ -235,11 +265,14 @@ async function runPty(opts: {
   input?: string;
   onPtyClosed?: () => void;
   captureStdout?: boolean;
+  /** For fx that keeps running in the case: the file that shows the case's check, such as a browser launch. fx is ended once it exists. */
+  endWhenFile?: string;
 }): Promise<{ status: number; stderr: string; stdout?: string }> {
+  const startedAt = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-")));
   const stderrPath = join(root, "stderr.log");
   const proc = Bun.spawn(
-    ["python3", "-c", PTY_DRIVER, opts.mode, binary, opts.cwd, stderrPath, opts.needle ?? "", opts.input ?? "", ...opts.argv],
+    ["python3", "-c", PTY_DRIVER, opts.mode, binary, opts.cwd, stderrPath, opts.needle ?? "", opts.input ?? "", opts.endWhenFile ?? "", ...opts.argv],
     { cwd: opts.cwd, env: testEnvironment(opts.env), stdout: "pipe", stderr: "pipe" },
   );
   const lines: string[] = [];
@@ -263,9 +296,31 @@ async function runPty(opts: {
     const exitCode = await proc.exited;
     const helperErr = await new Response(proc.stderr).text();
     if (exitCode !== 0) throw new Error(`pty driver failed (${exitCode}): ${helperErr}`);
-    const { wait_ms: waitMs, ...observed } = JSON.parse(lines[lines.length - 1]!);
-    const killed = observed.status === -9 ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
-    console.log(`cli_hangup: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
+    const {
+      wait_ms: waitMs,
+      needle_ms: needleMs,
+      needle_in: needleIn,
+      needle_missing: needleMissing,
+      needle_timed_out: needleTimedOut,
+      ended_at_file: endedAtFile,
+      ...observed
+    } = JSON.parse(lines[lines.length - 1]!);
+    const command = `fx ${opts.argv.join(" ")} (${opts.mode})`;
+    if (needleMs !== null) console.log(`cli_hangup: ${command} showed ${JSON.stringify(opts.needle)} ${needleIn} after ${needleMs} ms`);
+    if (needleMissing) {
+      const why = needleTimedOut ? `within ${NEEDLE_BOUND_S} s, and was killed` : `before it ended ${observed.status}`;
+      throw new Error(
+        `${command} never showed ${JSON.stringify(opts.needle)} on its terminal or in its stderr file ${why}, ` +
+          `so it never reached the state this case hangs up in. Its stderr: ${JSON.stringify(observed.stderr.slice(-400))}`,
+      );
+    }
+    const killed = endedAtFile
+      ? ", ended by the driver once its check's file existed"
+      : observed.status === -9
+        ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s`
+        : "";
+    const totalMs = Math.round(performance.now() - startedAt);
+    console.log(`cli_hangup: ${command} ended ${observed.status} ${waitMs} ms after its terminal closed, ${totalMs} ms in all${killed}`);
     if (opts.captureStdout) observed.stdout = existsSync(`${stderrPath}.stdout`) ? readFileSync(`${stderrPath}.stdout`, "utf8") : "";
     return observed;
   } finally {
@@ -452,8 +507,9 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     }
 
     // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
-    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr before
-    // the wait, so this case pins only the exit; slack-install.test.ts pins the lines.
+    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr, a file
+    // here, before the wait, so the driver reads the needle from that file, and this
+    // case pins only the exit; slack-install.test.ts pins the lines.
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-")));
       const home = join(root, "home");
@@ -1102,6 +1158,7 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
         argv: ["slack", "install"],
         cwd: root,
         env: browserFlowEnv(home, browser.dir, { FX_TEST_SLACK_ORIGIN: origin.origin }),
+        endWhenFile: browser.opened,
       });
       expect(existsSync(browser.opened)).toBe(true);
       expect(observed.status).not.toBe(129);
@@ -1186,7 +1243,7 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
     writeMcpConfig(home, server.url);
     const env = browserFlowEnv(home, browser.dir, { DISPLAY: ":0" });
     try {
-      const observed = await runPty({ mode: "immediate_closed_pipe_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
+      const observed = await runPty({ mode: "immediate_closed_pipe_in", argv: ["mcp", "login", "fixture"], cwd: root, env, endWhenFile: browser.opened });
       expect(existsSync(browser.opened)).toBe(true);
       expect(observed.status).not.toBe(129);
     } finally {
