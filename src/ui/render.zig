@@ -974,6 +974,48 @@ pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 
     );
 }
 
+/// What a slow exit shows where the footer was once it gave the terminal
+/// back, longest first: the exit writes the first form narrower than the
+/// terminal, so the line never wraps and one erase of its row always clears
+/// it. Another Ctrl+C cuts the exit's waits (`closer.signal_cut_waits_ms`).
+pub const stopping_line_forms = [_][]const u8{ "Stopping fx · ctrl+c to stop waiting", "Stopping fx" };
+
+/// The index of the stopping line's form for a terminal `columns` wide, or
+/// null when even the shortest does not fit, or the width is unknown. A form
+/// fits when it leaves the last column free, so the cursor never waits to
+/// wrap at the edge.
+pub fn stoppingLineForm(columns: ?usize) ?usize {
+    const width = columns orelse return null;
+    inline for (stopping_line_forms, 0..) |form, index| {
+        if (stoppingLineColumns(form) < width) return index;
+    }
+    return null;
+}
+
+/// Every character of the stopping line's forms is one column wide.
+fn stoppingLineColumns(comptime form: []const u8) usize {
+    return comptime std.unicode.utf8CountCodepoints(form) catch unreachable;
+}
+
+/// The stopping line's form `index` in fx's own theme, with no newline, so
+/// the exit erases it before its last words.
+pub fn formatOwnStoppingLine(buffer: []u8, index: usize) ![]const u8 {
+    return std.mem.print(buffer, "{s}{s}{s}", .{ shared_theme.builtin(is_light).dim_style, stopping_line_forms[index], reset_style });
+}
+
+test "the stopping line takes the longest form that leaves the last column free" {
+    try std.testing.expectEqual(@as(usize, 36), stoppingLineColumns(stopping_line_forms[0]));
+    try std.testing.expectEqual(@as(usize, 11), stoppingLineColumns(stopping_line_forms[1]));
+    try std.testing.expectEqual(@as(?usize, null), stoppingLineForm(null));
+    try std.testing.expectEqual(@as(?usize, null), stoppingLineForm(0));
+    try std.testing.expectEqual(@as(?usize, null), stoppingLineForm(11));
+    try std.testing.expectEqual(@as(?usize, 1), stoppingLineForm(12));
+    try std.testing.expectEqual(@as(?usize, 1), stoppingLineForm(20));
+    try std.testing.expectEqual(@as(?usize, 1), stoppingLineForm(36));
+    try std.testing.expectEqual(@as(?usize, 0), stoppingLineForm(37));
+    try std.testing.expectEqual(@as(?usize, 0), stoppingLineForm(500));
+}
+
 test "diff markers are monochrome by default and colored for selected themes" {
     const saved_truecolor = truecolorIsEnabled();
     defer {
