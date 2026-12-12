@@ -1,5 +1,5 @@
 //! The exec of one remote command (V6, V7), the reattach after a quiet close (V8), the stop
-//! on SIGTERM (V10), and the session extension while a command streams (V12). The run thread
+//! on a stop signal (V10), and the session extension while a command streams (V12). The run thread
 //! reads the stream. A watch thread keeps the timers, the stop's kill steps, and the extension,
 //! and it never allocates from the run's arena.
 
@@ -170,7 +170,7 @@ const Seen = struct {
 /// The state the run thread and the watch thread share. The run thread writes the id, and
 /// the watch thread reads it after the acquire load of `id_len`.
 const Shared = struct {
-    /// The stop flag: the runner's cancel, set by SIGTERM (V10).
+    /// The stop flag: the runner's cancel, set by a stop signal (V10).
     stop: *std.atomic.Value(bool),
     /// Cancels the exec, reattach and send reads. The watch sets it; the run thread reads.
     stream_cancel: std.atomic.Value(bool) = .init(false),
