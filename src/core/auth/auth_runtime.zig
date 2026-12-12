@@ -926,6 +926,9 @@ pub const ApiKeySaveResult = union(enum) {
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
+    /// The key is stored, and the gateway endpoint's key stays in use until
+    /// the setting is removed.
+    saved_while_endpoint_set,
     gemini_saved: SavedApiKey,
     gemini_store_unsupported_for_keychain,
     gemini_store_failed,
@@ -960,6 +963,7 @@ pub const ApiKeySaveOutcome = union(enum) {
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
+    saved_while_endpoint_set,
     loaded: credentials.Credential,
     gemini_store_unsupported_for_keychain,
     gemini_store_failed,
@@ -1005,9 +1009,13 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
             };
             const credential = loaded orelse return .reload_failed;
             if (credential.source != .stored_key) {
+                // While the gateway endpoint is set, every Gateway source
+                // loads as its key, so the saved key waits until the setting
+                // is removed.
+                const endpoint_in_use = credential.source == credentials.gateway_endpoint_source and gateway_endpoint.isSet();
                 var wrong = credential;
                 wrong.deinit(alloc);
-                return .reload_failed;
+                return if (endpoint_in_use) .saved_while_endpoint_set else .reload_failed;
             }
             return .{ .loaded = credential };
         },
@@ -4274,6 +4282,7 @@ pub const Runtime = struct {
             .store_unsupported_for_keychain => .store_unsupported_for_keychain,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
+            .saved_while_endpoint_set => .saved_while_endpoint_set,
             .gemini_store_unsupported_for_keychain => .gemini_store_unsupported_for_keychain,
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
@@ -4885,6 +4894,15 @@ pub const Runtime = struct {
         self.dropSelectedCredential(alloc);
 
         try self.refreshSourceInventoryWithProbe(alloc, ctx, probe);
+        // While the gateway endpoint is set, its key is the one Gateway
+        // credential, whichever other sources are there.
+        if (gateway_endpoint.isSet()) {
+            if (try self.selectSourceWithLoader(alloc, credentials.gateway_endpoint_source, ctx, loader) != null) {
+                return self.credentialSource() != previous;
+            }
+            self.onboarding_skipped = false;
+            return previous != null;
+        }
         for (credential_source_order) |source| {
             if (!isGatewayCredentialSource(source)) continue;
             if (!self.source_inventory.contains(source)) continue;
@@ -6937,6 +6955,55 @@ test "clearing a remembered choice re-resolves even when no login was active" {
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, runtime.credentialSource().?);
 }
 
+/// Loads every Gateway source as the gateway endpoint's key, as
+/// `credentials.loadSource` does while the setting is there, and finds no
+/// source present: no `AI_GATEWAY_API_KEY`, login, or stored key.
+const EndpointLoadFixture = struct {
+    fn probe(_: ?*anyopaque, _: Allocator, _: credentials.Source) !bool {
+        return false;
+    }
+
+    fn load(_: ?*anyopaque, alloc: Allocator, source: credentials.Source) !?credentials.Credential {
+        if (!credentials.isGatewaySource(source)) return null;
+        return try makeTestCredential(alloc, "endpoint-key", credentials.gateway_endpoint_source, null, null);
+    }
+};
+
+test "Automatic keeps the gateway endpoint's key while the setting is there" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var endpoint_key = try makeTestCredential(alloc, "endpoint-key", credentials.gateway_endpoint_source, null, null);
+    defer endpoint_key.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &endpoint_key);
+
+    const changed = try runtime.reselectByPrecedenceWithDeps(alloc, null, EndpointLoadFixture.probe, EndpointLoadFixture.load);
+
+    try std.testing.expect(!changed);
+    try std.testing.expectEqual(@as(?credentials.Source, credentials.gateway_endpoint_source), runtime.credentialSource());
+    try std.testing.expectEqualStrings("endpoint-key", runtime.selected_credential.?.token);
+}
+
+test "an API key saved while the gateway endpoint is set is kept for when the setting is removed" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var fixture: ApiKeySaveFixture = .{};
+
+    var outcome = performApiKeySave(alloc, "vck_saved_for_later", .{
+        .ctx = @ptrCast(&fixture),
+        .validator = fixture.validator(),
+        .store = ApiKeySaveFixture.store,
+        .loader = EndpointLoadFixture.load,
+    });
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+    try std.testing.expectEqualStrings("saved_while_endpoint_set", @tagName(outcome));
+}
+
 test "switch credential stage includes the active source and pops to its root action" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
@@ -8176,6 +8243,7 @@ fn apiKeySaveResultForTest(outcome: ApiKeySaveOutcome) ApiKeySaveResult {
         .store_unsupported_for_keychain => .store_unsupported_for_keychain,
         .store_failed => .store_failed,
         .reload_failed => .reload_failed,
+        .saved_while_endpoint_set => .saved_while_endpoint_set,
         .gemini_loaded => .{ .gemini_saved = .{ .changed = true } },
         .gemini_store_unsupported_for_keychain => .gemini_store_unsupported_for_keychain,
         .gemini_store_failed => .gemini_store_failed,

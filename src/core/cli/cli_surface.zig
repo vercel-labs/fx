@@ -1529,7 +1529,6 @@ const CliTeamValidationContext = struct {
     }
 };
 
-/// Whether AI Gateway is the saved provider with a model for it.
 /// Says why the gateway endpoint setting cannot be used, when the Gateway
 /// credential failed to load for that reason; it has no stand-in, so the
 /// command ends there. True when it wrote.
@@ -1560,6 +1559,22 @@ fn writeNoteLine(deps: RunDeps, note: ?[]const u8) !void {
     try writeStdout(deps, "\n");
 }
 
+/// Saves the fx login as the credential choice after `fx teams` changed the
+/// team. False, after it says so, when the save failed.
+fn saveTeamsLoginChoice(alloc: Allocator, deps: RunDeps) !bool {
+    var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
+    defer attempt.deinit(alloc);
+    switch (attempt) {
+        .failure => |failure| {
+            debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
+            try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
+            return false;
+        },
+        .outcome => return true,
+    }
+}
+
+/// Whether AI Gateway is the saved provider with a model for it.
 fn gatewayReadyForTeams(alloc: Allocator, cfg: Config) bool {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return false;
     defer alloc.free(workspace_root);
@@ -1575,6 +1590,9 @@ fn validateCliTeamCredential(
     candidate: credentials.Credential,
 ) std.mem.Allocator.Error!login_flow.TeamValidationResult {
     const context: *CliTeamValidationContext = @ptrCast(@alignCast(raw.?));
+    // While the gateway endpoint is set, the login goes to no Gateway
+    // address, so the team is kept unchecked for when the setting is removed.
+    if (credentials.gatewayEndpointRefuses(candidate.source)) return .accepted;
     const access = credentials.catalogAccessAt(candidate, io_mod.milliTimestamp());
     if (access.authorizationCredential() == null) return .rejected;
     const provider = context.cfg.provider_set.gateway.model_catalog orelse return .rejected;
@@ -2723,7 +2741,11 @@ fn runNonInteractiveWithDeps(
                 .hangup_watch = &hangup_watch,
             };
             defer validation_context.deinit();
-            const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
+            // While the gateway endpoint is set, the login goes to no Gateway
+            // address, so no team is checked.
+            const team_check: ?auth_runtime.GatewayTeamCheck = if (credentials.gatewayEndpointRefuses(.fx_login))
+                null
+            else if (cfg.provider_set.gateway.model_catalog) |provider|
                 .{ .catalog_provider = provider, .models_path = cfg.models_path }
             else
                 null;
@@ -2767,20 +2789,18 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, message);
                 return .handled_failure;
             };
+            // While the gateway endpoint is set, the team and its login apply
+            // once the setting is removed: the provider stays as it is.
+            if (gateway_endpoint.isSet()) {
+                if (!try saveTeamsLoginChoice(alloc, deps)) return .handled_failure;
+                try writeNoteLine(deps, gateway_endpoint.inUseNote());
+                return .handled_success;
+            }
             // AI Gateway did not answer for the team, but it is already the
             // provider with a model: keep both, use the login, and warn. Its
             // model list is not needed until the next prompt.
             if (validation_context.unanswered) |unanswered| {
-                var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
-                defer attempt.deinit(alloc);
-                switch (attempt) {
-                    .failure => |failure| {
-                        debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
-                        try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
-                        return .handled_failure;
-                    },
-                    .outcome => {},
-                }
+                if (!try saveTeamsLoginChoice(alloc, deps)) return .handled_failure;
                 const reason = try login_flow.teamUnansweredText(alloc, unanswered.slug, unanswered.status);
                 defer alloc.free(reason);
                 const warning = try alloc.print("{s}\n", .{reason});
@@ -3325,6 +3345,7 @@ fn runNonInteractiveWithDeps(
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the usage.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
+            if (try writeGatewayEndpointFailure(alloc, deps, "usage", opts.format, &startup)) return .handled_failure;
 
             var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
             defer dashboard.deinit();

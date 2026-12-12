@@ -1770,6 +1770,13 @@ pub fn Runtime(comptime App: type) type {
                         .body = body,
                     }, true);
                 },
+                .saved_while_endpoint_set => {
+                    rememberCredentialSource(app, .stored_key);
+                    const body = try app.alloc.print("Saved the API key to {s}.", .{credentials.storedKeyBackendLabel()});
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = body }, true);
+                    try writeGatewayEndpointNote(app, gateway_endpoint.inUseNote());
+                },
                 .gemini_saved => |saved| {
                     if (!saved.adopted) return writeKeyStoredOnlyNotice(app, "Saved the Gemini API key to {s}.", gemini_api_key.backendLabel());
                     try app.writeDomainNotice(.{
@@ -1872,6 +1879,8 @@ pub fn Runtime(comptime App: type) type {
 
             if (!try selectCredentialSource(app, source)) {
                 const endpoint_note = if (credentials.isGatewaySource(source)) gateway_endpoint.inUseNote() else null;
+                // The choice applies once the gateway endpoint setting is removed.
+                if (endpoint_note != null) rememberCredentialSource(app, source);
                 try app.writeDomainNotice(if (endpoint_note) |note| .{
                     .topic = "auth",
                     .tone = .neutral,
@@ -2709,6 +2718,9 @@ pub fn Runtime(comptime App: type) type {
         /// The AI Gateway request that checks each team when the list loads.
         fn teamCheckFor(app: *App) ?auth_runtime.GatewayTeamCheck {
             if (comptime !@hasDecl(App, "providerCatalog") or !@hasField(App, "model_cache")) return null;
+            // While the gateway endpoint is set, the login goes to no Gateway
+            // address, so no team is checked.
+            if (credentials.gatewayEndpointRefuses(.fx_login)) return null;
             const provider = app.providerCatalog(.gateway) orelse return null;
             return .{ .catalog_provider = provider, .models_path = app.model_cache.models_path };
         }
@@ -2936,6 +2948,12 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_changed", .{});
                 return false;
             }
+            // While the gateway endpoint is set, the login went to no Gateway
+            // address, so the team is kept unchecked for when the setting is
+            // removed, and the provider stays as it is.
+            if (task.failure) |err| if (err == error.GatewayEndpointInUse) {
+                return finishTeamChoice(app, agent, request.index, .{ .accepted = .{} }, null, false);
+            };
             // No catalog means the request never ended with an answer.
             var validation: TeamCatalogValidation = if (task.catalog) |catalog| try validateTeamCatalog(app, catalog) else .{ .accepted = .{ .unanswered_status = 0 } };
             defer validation.deinit(app.alloc);
@@ -3057,6 +3075,8 @@ pub fn Runtime(comptime App: type) type {
             if (!try selectCredentialSource(app, .fx_login)) {
                 cancelPromptRetryAfterAuth(app, agent);
                 app.auth.closePicker(app.alloc);
+                // The team's login applies once the gateway endpoint setting is removed.
+                if (gateway_endpoint.isSet()) rememberCredentialSource(app, .fx_login);
                 try app.writeDomainNotice(if (gateway_endpoint.inUseNote()) |note| .{
                     .topic = "auth",
                     .tone = .neutral,
@@ -5351,6 +5371,22 @@ test "VT-4 unavailable picker source preserves active source and reports unavail
         "That credential is no longer available. The current source is unchanged.\n",
         app.transcript.items,
     );
+}
+
+test "a Gateway sign-in chosen while the gateway endpoint is set is kept for when the setting is removed" {
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var app: TestApp = .{};
+    defer app.deinit();
+    // Every Gateway source loads as the endpoint's key, so the choice cannot become active.
+    app.auth.select_result = null;
+
+    try std.testing.expectEqual(Runtime(TestApp).SourceChoice.unavailable, try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+    try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
+    try std.testing.expectEqual(credentials.Source.stored_key, app.last_preference_source.?);
+    try std.testing.expectEqualStrings(gateway_endpoint.inUseNote().?, std.mem.trimEnd(u8, app.transcript.items, "\n"));
 }
 
 test "a source choice and /auth Automatic wait while a prompt that passed its credential check waits to start" {
