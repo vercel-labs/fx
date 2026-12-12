@@ -14,6 +14,7 @@ from unittest import mock
 
 from scripts import unit_test_shards as shards
 from scripts import zig_facts, zig_text
+from scripts.tests.test_ci_modules import LIST, runs_module
 from scripts.tests.workflow_text import workflow_files
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -161,13 +162,14 @@ def write_and_build_offsets(ci: str) -> tuple[int, int]:
     return test_step.find(IMPORTS_WRITE), (build.start() if build else -1)
 
 
-def shard_run_problems(ci: str) -> list[str]:
-    """What the CI workflow lacks to run every unit shard and the check, with `#`
-    comments removed. An empty list means it has all of them."""
-    ci = without_yaml_comments(ci)
+def shard_run_problems(ci: str, listed: str) -> list[str]:
+    """What the CI workflow `ci` lacks to run every unit shard and the check,
+    with `#` comments removed, when it runs the test modules in the list
+    `listed`. An empty list means it has all of them."""
     found = []
-    if "scripts.tests.test_unit_test_shards" not in ci:
+    if not runs_module(ci, listed, "scripts.tests.test_unit_test_shards"):
         found.append("does not run scripts.tests.test_unit_test_shards")
+    ci = without_yaml_comments(ci)
     if SHARD_CHECK not in ci:
         found.append(f"does not run {SHARD_CHECK!r}")
     count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
@@ -650,17 +652,21 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_ci_runs_each_shard_and_the_check(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], shard_run_problems(ci))
+        self.assertEqual([], shard_run_problems(ci, LIST.read_text(encoding="utf-8")))
 
     def test_a_commented_out_ci_line_does_not_run_the_shards_or_the_check(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for needle in ("scripts.tests.test_unit_test_shards", SHARD_CHECK, "- shard: 1"):
+        listed = LIST.read_text(encoding="utf-8")
+        for needle in ("< scripts/tests/ci_modules.txt", SHARD_CHECK, "- shard: 1"):
             with self.subTest(needle=needle):
-                self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle)))
+                self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle), listed))
+        # This module's line in the list, commented out.
+        self.assertNotEqual([], shard_run_problems(ci, with_line_commented(listed, "scripts.tests.test_unit_test_shards")))
 
     def test_a_trailing_comment_on_a_shard_line_still_counts(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1)))
+        listed = LIST.read_text(encoding="utf-8")
+        self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1), listed))
 
     def test_macos_runs_the_unit_shards_by_the_linux_rules(self) -> None:
         self.assertEqual([], macos_unit_problems(MACOS_YML.read_text(encoding="utf-8")))
