@@ -1527,6 +1527,31 @@ describe("MCP tool names", () => {
     }
   }, 120_000);
 
+  // A hashed alias whose hex has no letter ends like `_` and a number, the
+  // ending an older fx gave a tool whose name another tool had. It is still
+  // fx's own name for one tool, so a deny of it must not stop a sibling.
+  test("a deny of a hashed alias whose hex is all digits stops only its tool, and a deny of mcp_ and digits stops none (#106)", async () => {
+    const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+    // Found by a search: the hex of tool_1054 on this server is all digits and starts with 1 to 9.
+    const decimal = hashedAlias(long, "tool_1054");
+    expect(decimal).toBe("mcp_a-server-name-long-enough-that-an-older-fx-_5454970473835212");
+    const cases = [
+      { label: "all-digit hashed deny", rule: { "mcp_*": "allow", [decimal]: "deny" }, runs: [["denied", decimal], ["sibling", hashedAlias(long, "safe_read")]], called: ["safe_read"] },
+      { label: "mcp_ and 60 digits deny", rule: { "mcp_*": "allow", [`mcp_${"2".repeat(60)}`]: "deny" }, runs: [["sibling", hashedAlias(long, "safe_read")]], called: ["safe_read"] },
+    ];
+    const results = [];
+    for (const { label, rule, runs } of cases) {
+      const listed = listedRoot([long], { permission: rule });
+      serve(listed, long, ["tool_1054", "safe_read"]);
+      const run = await askIn(listed, [
+        ...runs.map(([id, alias]) => fakeGatewayToolCall(`decimal_${id}`, "toolbox", { run: alias, arguments: { text: id } })),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run the tools."]);
+      results.push({ label, code: run.result.code, called: calledTools(listed, long) });
+    }
+    expect(results).toEqual(cases.map(({ label, called }) => ({ label, code: 0, called })));
+  }, 120_000);
+
   test("a rule written with a hashed alias, the name toolbox search shows, covers that tool: a deny beside mcp_*: allow stops it, and an allow runs it", async () => {
     const alias = hashedAlias("files", "read.page");
     for (const action of ["deny", "allow"] as const) {
