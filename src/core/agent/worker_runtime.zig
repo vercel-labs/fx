@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
-const atomic_value = @import("../mcp/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -21,7 +20,7 @@ const permissions = @import("../permissions/permissions.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const session_runtime = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
-const cancel_marker = @import("../session/cancel_marker.zig");
+const TurnMarks = @import("../session/turn_marks.zig").TurnMarks;
 const continuation = @import("../continuation/continuation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -990,10 +989,6 @@ pub const TurnStop = enum {
 
 const StoppedTurn = struct { turn_id: u64, keep: CancelKeep };
 
-/// How many stops of turns that have not begun a worker holds at once: one
-/// for each work whose prompt waits, which is one per child in practice.
-const max_stopped_turns = 8;
-
 pub const WorkerRuntime = struct {
     worker_mutex: std.Io.Mutex = .init,
     worker_cond: std.Io.Condition = .init,
@@ -1058,25 +1053,23 @@ pub const WorkerRuntime = struct {
     /// it, so a turn's workspace captures, which watch it, stop only when the
     /// turn is cancelled (D98). Cleared as each turn starts.
     turn_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Set only by the person's cancel of the running turn, or a parent's
-    /// stop of a subagent's work, never by a shutdown, a close, or a session
-    /// switch, and only under `worker_mutex`, in the same step as the cancel
-    /// that names the turn (`cancelRunningTurn`, `stopTurn`). The turn's
-    /// session writes its durable cancel mark once it is set (D108,
-    /// `Session.watchCancel`), and a close saves no clean record for the
-    /// turn's request (`AgentRuntimeDeps.cancel_intent`). Set again as each
-    /// prompt turn begins, for a turn whose stop came first.
-    cancel_intent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// The turn whose cancel mark its session synced last, 0 for none, so
-    /// the transcript says "Cancelled" for that turn's cancel and no other
-    /// (`Session.watchCancelSynced`, `tests/tla/recovery/Resume.tla`
-    /// ShownCancelKept).
-    cancel_mark_synced: atomic_value.Value(u64) = .init(0),
+    /// The turns whose cancel their log keeps, and the turns that can never
+    /// resume, by turn id. The worker asks for a turn's mark only for the
+    /// person's cancel of that turn, or a parent's stop of the work it is,
+    /// never for a shutdown, a close, or a session switch, and only under
+    /// `worker_mutex`, in the same step as the cancel that names the turn
+    /// (`cancelRunningTurn`, `beginPromptTurnCancelsLocked`). Each session
+    /// the agent writes reads it (`Session.watchTurns`) and reports there
+    /// the turns that can never resume, which the transcript's "Cancelled"
+    /// waits for (`tests/tla/turn_cancel/TurnCancel.tla` StopOnlyItsTurn,
+    /// ShownCancelKept). The worker outlives every session it writes.
+    turn_marks: TurnMarks = .{},
     /// The turns whose work was stopped before they began; the take of one
     /// begins it stopped (`stopTurn`). An id names one turn only, so an
     /// entry no take reads never stops another turn, and the work forgets it
     /// at its end (`forgetTurnStop`). Guarded by `worker_mutex`.
-    stopped_turns: [max_stopped_turns]?StoppedTurn = @splat(null),
+    /// Allocated with `std.heap.c_allocator`, as the queue is.
+    stopped_turns: std.ArrayList(StoppedTurn) = .empty,
     /// The prompt whose image or `$skill` ended the turn `handed_off_turn_id`
     /// so it runs next (`handOffPromptTurnId`). Guarded by `worker_mutex`.
     hand_off_prompt_turn_id: u64 = 0,
@@ -1336,6 +1329,7 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn deinit(self: *WorkerRuntime, alloc: std.mem.Allocator) void {
+        self.stopped_turns.deinit(std.heap.c_allocator);
         if (self.pending_permission_response) |response| {
             self.discardPermissionResponse(response, "deinit");
         }
@@ -1538,10 +1532,7 @@ pub const WorkerRuntime = struct {
         debug_trace.logf("worker", "cancel requested processing=true queued={d} steering_pending={s}", .{ self.queuedWorkCountLocked(), if (steering_pending) "true" else "false" });
         debug_trace.eventf("interrupt", "cancel_requested", .{ .turn_id = turn_id }, "processing=true queued={d} steering_pending={s} reach={s} kept={s}", .{ self.queuedWorkCountLocked(), if (steering_pending) "true" else "false", @tagName(reach), @tagName(keep) });
         self.markExplicitCancellationLocked();
-        if (keep == .kept_in_log) {
-            self.cancel_intent.store(true, .seq_cst);
-            cancel_marker.wake();
-        }
+        if (keep == .kept_in_log) self.turn_marks.request(turn_id);
         if (reach != .turn) _ = self.resolvePendingPermissionLocked(
             permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null),
         );
@@ -1588,9 +1579,21 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         std.debug.assert(turn_id != 0);
         if (self.cancelRunningTurnLocked(turn_id, keep, .every_wait)) return .running;
-        const entry = self.stoppedTurnLocked(turn_id) orelse self.freeStoppedTurnLocked();
-        const kept = if (entry.*) |stopped| stopped.turn_id == turn_id and stopped.keep == .kept_in_log else false;
-        entry.* = .{ .turn_id = turn_id, .keep = if (kept) .kept_in_log else keep };
+        if (self.stoppedTurnIndexLocked(turn_id)) |index| {
+            // A second stop of the same turn keeps the first's mark.
+            if (keep == .kept_in_log) self.stopped_turns.items[index].keep = .kept_in_log;
+            return .before_start;
+        }
+        self.stopped_turns.append(std.heap.c_allocator, .{ .turn_id = turn_id, .keep = keep }) catch {
+            // Out of memory: the oldest stop gives way to this one, traced.
+            if (self.stopped_turns.items.len == 0) {
+                debug_trace.logf("worker", "stopped turn dropped turn_id={d} reason=out_of_memory", .{turn_id});
+                return .before_start;
+            }
+            debug_trace.logf("worker", "stopped turn dropped turn_id={d} reason=out_of_memory", .{self.stopped_turns.items[0].turn_id});
+            _ = self.stopped_turns.orderedRemove(0);
+            self.stopped_turns.appendAssumeCapacity(.{ .turn_id = turn_id, .keep = keep });
+        };
         return .before_start;
     }
 
@@ -1599,25 +1602,19 @@ pub const WorkerRuntime = struct {
     pub fn forgetTurnStop(self: *WorkerRuntime, turn_id: u64) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.stoppedTurnLocked(turn_id)) |entry| entry.* = null;
+        if (self.stoppedTurnIndexLocked(turn_id)) |index| _ = self.stopped_turns.swapRemove(index);
     }
 
-    fn stoppedTurnLocked(self: *WorkerRuntime, turn_id: u64) ?*?StoppedTurn {
+    /// Where turn `turn_id`'s stop is in `stopped_turns`. Each stop stays
+    /// until its take reads it or its work forgets it, however many wait,
+    /// so no take misses its stop (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// StopReachesItsTurn).
+    fn stoppedTurnIndexLocked(self: *const WorkerRuntime, turn_id: u64) ?usize {
         if (turn_id == 0) return null;
-        for (&self.stopped_turns) |*entry| {
-            if (entry.*) |stopped| if (stopped.turn_id == turn_id) return entry;
+        for (self.stopped_turns.items, 0..) |stopped, index| {
+            if (stopped.turn_id == turn_id) return index;
         }
         return null;
-    }
-
-    /// An empty entry, or, with every entry held by a work that never
-    /// forgot it, the oldest, which is dropped with a trace.
-    fn freeStoppedTurnLocked(self: *WorkerRuntime) *?StoppedTurn {
-        for (&self.stopped_turns) |*entry| if (entry.* == null) return entry;
-        debug_trace.logf("worker", "stopped turn dropped turn_id={d} reason=stopped_turns_full", .{self.stopped_turns[0].?.turn_id});
-        @memmove(self.stopped_turns[0 .. max_stopped_turns - 1], self.stopped_turns[1..]);
-        self.stopped_turns[max_stopped_turns - 1] = null;
-        return &self.stopped_turns[max_stopped_turns - 1];
     }
 
     /// The prompt whose image or `$skill` ended the last handed-off turn, so
@@ -1632,25 +1629,20 @@ pub const WorkerRuntime = struct {
     /// spent, and a stop of its work that came first (`stopTurn`) stops
     /// it from its first step. Call with `worker_mutex` held.
     fn beginPromptTurnCancelsLocked(self: *WorkerRuntime, turn_id: u64) void {
-        const entry = self.stoppedTurnLocked(turn_id);
-        const stop: ?StoppedTurn = if (entry) |value| value.* else null;
-        if (entry) |value| value.* = null;
+        const stop: ?StoppedTurn = if (self.stoppedTurnIndexLocked(turn_id)) |index| self.stopped_turns.swapRemove(index) else null;
         const stopped = stop != null;
         const kept = if (stop) |value| value.keep == .kept_in_log else false;
         self.turn_cancel_requested.store(stopped, .seq_cst);
         self.worker_cancel_requested.store(stopped, .seq_cst);
-        self.cancel_intent.store(kept, .seq_cst);
+        if (kept) self.turn_marks.request(turn_id);
         if (stopped) debug_trace.logf("worker", "prompt turn begins stopped turn_id={d} kept={}", .{ turn_id, kept });
     }
 
-    fn clearPersonCancel(self: *WorkerRuntime) void {
-        self.cancel_intent.store(false, .seq_cst);
-    }
-
-    /// The cancel mark of turn `turn_id` is synced: "Cancelled" may show
-    /// for that turn's cancel.
-    pub fn cancelMarkSyncedFor(self: *const WorkerRuntime, turn_id: u64) bool {
-        return turn_id != 0 and self.cancel_mark_synced.load(.seq_cst) == turn_id;
+    /// Turn `turn_id` can never resume: its end, its mark, or the close of
+    /// its log turn is synced, so "Cancelled" may show for its cancel
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` ShownCancelKept).
+    pub fn turnFinal(self: *const WorkerRuntime, turn_id: u64) bool {
+        return self.turn_marks.isFinal(turn_id);
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -3625,7 +3617,6 @@ pub const WorkerRuntime = struct {
         if (self.queued_context_compaction) |task| {
             self.queued_context_compaction = null;
             self.turn_cancel_requested.store(false, .seq_cst);
-            self.clearPersonCancel();
             self.worker_cancel_requested.store(false, .seq_cst);
             self.worker_processing = true;
             self.began_work = true;
@@ -5300,7 +5291,7 @@ test "a stop of a turn that has not begun stops that turn from its start, howeve
     try std.testing.expectEqual(TurnStop.before_start, runtime.stopTurn(1, .kept_in_log));
     try std.testing.expect(runtime.beginDirectProcessing(1));
     try std.testing.expect(runtime.isCancelRequested() and runtime.isTurnCancelRequested());
-    try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
+    try std.testing.expect(runtime.turn_marks.requested(1));
     // A stop of the turn that runs is the caller's to send to it.
     try std.testing.expectEqual(TurnStop.running, runtime.stopTurn(1, .kept_in_log));
     runtime.finishProcessing();
@@ -5318,7 +5309,7 @@ test "a stop of a turn that has not begun stops that turn from its start, howeve
     const second = runtime.takeQueuedPromptForTurn(alloc, 3) orelse return error.TestExpectedQueuedWork;
     freeQueuedPrompt(alloc, second);
     try std.testing.expect(runtime.isCancelRequested());
-    try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!runtime.turn_marks.requested(3));
     runtime.finishProcessing();
 
     // A stop whose work ended before its turn began is forgotten, and a
@@ -5340,41 +5331,89 @@ test "a stop of a running turn cancels it and keeps its cancel in the same locke
     try std.testing.expect(runtime.beginDirectProcessing(11));
     try std.testing.expectEqual(TurnStop.running, runtime.stopTurn(11, .kept_in_log));
     try std.testing.expect(runtime.isTurnCancelRequested());
-    try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
+    try std.testing.expect(runtime.turn_marks.requested(11));
     runtime.finishProcessing();
     // A stop of turn 11 that comes once it ended reaches nothing that runs.
     try std.testing.expect(runtime.beginDirectProcessing(12));
     try std.testing.expectEqual(TurnStop.before_start, runtime.stopTurn(11, .kept_in_log));
     try std.testing.expect(!runtime.isCancelRequested());
-    try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!runtime.turn_marks.requested(12));
     runtime.finishProcessing();
 }
 
-test "a person's cancel sets the flag the turn's session marks by, a shutdown never does, and a synced mark names only its own turn (D108)" {
+test "a ninth stop before its take never drops a stop that a take still reads (R2.4, D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn: the stops
+    // lived in eight places, and a ninth dropped the oldest, whose turn then
+    // began as if never stopped (#5232's review).
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const waiting = 12;
+    for (1..waiting + 1) |turn| {
+        try queueTestPrompt(alloc, &runtime, turn);
+        try std.testing.expectEqual(TurnStop.before_start, runtime.stopTurn(turn, .kept_in_log));
+    }
+    for (1..waiting + 1) |turn| {
+        const taken = runtime.takeQueuedPromptForTurn(alloc, turn) orelse return error.TestExpectedQueuedWork;
+        freeQueuedPrompt(alloc, taken);
+        try std.testing.expect(runtime.isCancelRequested() and runtime.isTurnCancelRequested());
+        try std.testing.expect(runtime.turn_marks.requested(turn));
+        runtime.finishProcessing();
+    }
+    try std.testing.expectEqual(@as(usize, 0), runtime.stopped_turns.items.len);
+}
+
+test "an approval wait's cancel names the turn that waits, and reaches nothing once the request was answered (R2.4, D108)" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    // No request waits: the cancel reaches nothing.
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(!runtime.cancelApprovalWait(.kept_in_log));
+    try std.testing.expect(!runtime.isCancelRequested());
+    // Turn 41 waits on a request: the cancel declines it and cancels turn 41
+    // alone, and keeps that turn's cancel.
+    runtime.pending_permission_waiting = true;
+    runtime.pending_permission_request_shared =
+        try permission_request.OwnedPermissionRequest.dupe(alloc, .{ .id = 33, .label = "current" });
+    try std.testing.expect(runtime.cancelApprovalWait(.kept_in_log));
+    try std.testing.expect(runtime.isTurnCancelRequested());
+    try std.testing.expect(runtime.turn_marks.requested(41));
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, runtime.pending_permission_response.?.decision);
+    // Once answered, a second cancel finds no request and reaches no turn.
+    try std.testing.expect(!runtime.cancelApprovalWait(.kept_in_log));
+    runtime.finishProcessing();
+    try std.testing.expect(runtime.beginDirectProcessing(42));
+    try std.testing.expect(!runtime.cancelApprovalWait(.kept_in_log));
+    try std.testing.expect(!runtime.turn_marks.requested(42));
+    runtime.finishProcessing();
+}
+
+test "a person's cancel asks for its own turn's mark, a shutdown never does, and a final turn speaks only for itself (D108)" {
     const alloc = std.testing.allocator;
     var shut = WorkerRuntime{};
     defer shut.deinit(alloc);
     try std.testing.expect(shut.beginDirectProcessing(1));
     shut.requestShutdown();
     try std.testing.expect(shut.isCancelRequested());
-    try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!shut.turn_marks.requested(1));
     shut.finishProcessing();
 
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
     try std.testing.expect(runtime.beginDirectProcessing(1));
     try std.testing.expect(runtime.cancelRunningTurn(1, .kept_in_log, .turn));
-    try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
-    // The turn's session stores the turn's id once the mark is synced.
-    runtime.cancel_mark_synced.store(1, .seq_cst);
-    try std.testing.expect(runtime.cancelMarkSyncedFor(1));
+    try std.testing.expect(runtime.turn_marks.requested(1));
+    // The turn's session reports the turn final once its mark is synced.
+    runtime.turn_marks.noteFinal(1);
+    try std.testing.expect(runtime.turnFinal(1));
     runtime.finishProcessing();
-    // A flag set for an ended turn never marks the next one, and its
-    // synced mark says nothing for it.
+    // A mark asked for an ended turn never marks the next one, and its
+    // report says nothing for it.
     try std.testing.expect(runtime.beginDirectProcessing(2));
-    try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
-    try std.testing.expect(!runtime.cancelMarkSyncedFor(2));
-    try std.testing.expect(!runtime.cancelMarkSyncedFor(0));
+    try std.testing.expect(!runtime.turn_marks.requested(2));
+    try std.testing.expect(!runtime.turnFinal(2));
+    try std.testing.expect(!runtime.turnFinal(0));
     runtime.finishProcessing();
 }
 

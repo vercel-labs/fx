@@ -705,20 +705,21 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
-        .cancel_intent = watchChildCancel(context),
+        .turn_cancel = watchChildCancel(context),
     };
 }
 
 /// The child's own session writes the cancel's durable mark, in the child's
-/// log, by its work's flag (D108): a stop or a cancel that came before the
-/// turn began stays set, which the worker's own flag does not, and the slot
-/// that holds it outlives the session. A hosted run's child agent saves its
+/// log, by its work's record (D108): a stop or a cancel that came before the
+/// turn began asked for the mark of the work's turn, and the slot that holds
+/// the record outlives the session. A hosted run's child agent saves its
 /// turns, and wires its own.
-fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
+fn watchChildCancel(context: *Context) ?agent_runtime.AgentRuntimeDeps.TurnCancel {
     const child = context.turn.child orelse return null;
-    const flag = context.turn.durable_cancel orelse return null;
-    child.watchCancel(flag);
-    return flag;
+    const marks = context.turn.turn_marks orelse return null;
+    child.watchTurns(marks);
+    child.turnBegins(context.turn.host_turn);
+    return .{ .marks = marks, .turn = context.turn.host_turn };
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -836,16 +837,20 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .cancel = &cancel,
         .subagent_id = 1,
     };
-    // The work's slot holds its cancel (`managed_owner.zig` Slot.durable_cancel).
-    var work_cancel = std.atomic.Value(bool).init(false);
-    turn.durable_cancel = &work_cancel;
+    // The work's slot holds its cancels (`managed_owner.zig` Slot.turn_marks).
+    const session_adapter = @import("../session/session_adapter.zig");
+    var work_marks: session_adapter.TurnMarks = .{};
+    turn.turn_marks = &work_marks;
+    turn.host_turn = 3;
     const deps = runtimeDeps(&context);
-    // The child's session and the turn's request read the work's flag, never
-    // the worker's in the turn's context: that is freed before the child's
-    // session closes, and the turn's start cleared it after an early stop
-    // (D108).
-    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), deps.cancel_intent);
-    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), child.cancel_intent.load(.acquire));
+    // The child's session and the turn's request read the work's record,
+    // never the worker's in the turn's context: that is freed before the
+    // child's session closes. Both read the work's turn, which a stop that
+    // came before the turn began already named (D108).
+    try std.testing.expectEqual(@as(?*const session_adapter.TurnMarks, &work_marks), deps.turn_cancel.?.marks);
+    try std.testing.expectEqual(@as(u64, 3), deps.turn_cancel.?.turn);
+    try std.testing.expectEqual(@as(?*session_adapter.TurnMarks, &work_marks), child.turn_marks.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 3), child.writer_turn.load(.seq_cst));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");

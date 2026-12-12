@@ -3595,7 +3595,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .cancel_intent = &session.cancel_intent,
+        .turn_cancel = .{ .marks = &session.turn_marks, .turn = session.prompt_turn },
         .recovery_checkpoint = if (session.sink.keeps(.checkpoints))
             .{
                 .set = SessionCallbacks.requestCheckpoint,

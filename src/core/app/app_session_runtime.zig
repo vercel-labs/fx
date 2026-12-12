@@ -2028,6 +2028,7 @@ pub fn Runtime(comptime App: type) type {
             // The closed session's close keeps the cancel (`Session.close`),
             // and its "Cancelling…" line went with its transcript.
             if (comptime @hasField(AppAgent, "cancel_notice")) agent.cancel_notice = null;
+            if (comptime @hasField(AppAgent, "closing_cancel_notice")) agent.closing_cancel_notice = null;
             agent.approval_prompt.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
@@ -4154,7 +4155,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn appendHistoryTurn(app: *App, agent: *AppAgent, turn: types.HistoryTurn) !void {
-            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, 0, false);
+            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, .{}, false);
         }
 
         /// Tells the agent's worker that a finished turn is committed, or
@@ -4220,7 +4221,7 @@ pub fn Runtime(comptime App: type) type {
                 turn,
                 .finished_prompt,
                 finished.snapshot_file_ownership,
-                finished.capture_turn,
+                .{ .capture = finished.capture_turn, .host = finished.turn_id },
                 defer_save_notice,
             );
             // No failure is a saved end, or one a close held back, whose
@@ -4385,31 +4386,37 @@ pub fn Runtime(comptime App: type) type {
             finished_prompt,
         };
 
+        /// What a commit names of its turn: the workspace capture token, 0
+        /// for none, and the turn's id, 0 for the turn whose writes come
+        /// now. The loop can commit a turn after the next one began, so it
+        /// names the turn (`Session.commitTurnOf`).
+        const CommitIds = struct { capture: u64 = 0, host: u64 = 0 };
+
         fn appendHistoryTurnWithPendingPresentation(
             app: *App,
             agent: *AppAgent,
             turn: types.HistoryTurn,
             mode: AppendHistoryMode,
             snapshot_file_ownership: ?types.SnapshotFileOwnership,
-            /// The turn's workspace capture token from its finished prompt
-            /// (`types.FinishedPrompt.capture_turn`); 0 commits no captures.
-            capture_turn: u64,
+            /// The turn's workspace capture token from its finished prompt,
+            /// and its turn id (`types.FinishedPrompt.capture_turn`, `turn_id`).
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             if (comptime !agents.hasAgentField(App, "session_persistence")) {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             }
             const interrupted = switch (turn) {
                 .interrupted => |entry| entry,
-                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice),
+                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice),
             };
             var pending = agent.session_persistence.pending_cancelled_command orelse {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             };
             agent.session_persistence.pending_cancelled_command = null;
             const call = interrupted.tool_call orelse {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             };
             const is_command = try captured_command.isToolCall(
                 app.alloc,
@@ -4420,7 +4427,7 @@ pub fn Runtime(comptime App: type) type {
                 !std.mem.eql(u8, call.id, pending.lifecycle_id.call_id))
             {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             }
             defer pending.discard(app.alloc);
 
@@ -4438,7 +4445,7 @@ pub fn Runtime(comptime App: type) type {
                     .{ .interrupted = enriched_interrupted },
                     mode,
                     snapshot_file_ownership,
-                    capture_turn,
+                    ids,
                     defer_save_notice,
                 );
             }
@@ -4448,7 +4455,7 @@ pub fn Runtime(comptime App: type) type {
                 .command_artifact_handle = pending.command_artifact_handle,
             };
             const enriched: types.HistoryTurn = .{ .interrupted = enriched_interrupted };
-            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, ids, defer_save_notice);
         }
 
         fn ensurePendingCancelledCommand(
@@ -4512,7 +4519,7 @@ pub fn Runtime(comptime App: type) type {
             turn: types.HistoryTurn,
             mode: AppendHistoryMode,
             snapshot_file_ownership: ?types.SnapshotFileOwnership,
-            capture_turn: u64,
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             var prepared = try (if (comptime @hasDecl(@TypeOf(agent.session), "prepareHistoryEntry"))
@@ -4539,7 +4546,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             if (agent.session_persistence.v2) |v2| {
                 defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-                const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn, defer_save_notice);
+                const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, ids, defer_save_notice);
                 if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
                     agent.session.commitPreparedHistoryEntry(app.alloc, prepared);
                     prepared_owned = false;
@@ -4572,25 +4579,23 @@ pub fn Runtime(comptime App: type) type {
             v2: *session_adapter.Session,
             prepared: *types.HistoryTurn,
             mode: AppendHistoryMode,
-            capture_turn: u64,
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             const failure: anyerror = saved: {
-                v2.prepareTurn(prepared) catch |err| break :saved err;
+                v2.prepareTurnOf(ids.host, prepared) catch |err| break :saved err;
                 const captures = &agent.session_persistence.turn_capture;
                 // The token the turn's finished prompt carried, never one
                 // asked of `captures`: a turn the UI commits late must not
                 // take a later turn's captures (D98). The session writes
                 // none when it no longer holds this token's.
-                const capture_token: ?session_adapter.Session.CaptureTurn = if (capture_turn != 0) @fromBackingInt(capture_turn) else null;
+                const capture_token: ?session_adapter.Session.CaptureTurn = if (ids.capture != 0) @fromBackingInt(ids.capture) else null;
                 if (comptime turn_capture.supported) {
                     if (agent.session_persistence.workspace_capture) debug_trace.logf("workspace", "event=workspace_capture_commit session={s} held={} thread={d}", .{ v2.id(), capture_token != null, std.Thread.getCurrentId() });
                 }
-                const committed = if (capture_token) |token|
-                    v2.commitTurnWithCaptures(prepared.*, agent.session.languageSnapshot(), token)
-                else
-                    v2.commitTurn(prepared.*, agent.session.languageSnapshot());
-                committed catch |err| break :saved err;
+                // The turn it commits, which may end after the next turn
+                // began (`Session.commitTurnOf`).
+                v2.commitTurnOf(ids.host, prepared.*, agent.session.languageSnapshot(), capture_token) catch |err| break :saved err;
                 captures.committed(capture_token);
                 return null;
             };
@@ -18515,7 +18520,7 @@ test "a turn end that a close held back is no save failure: a waiting switch sti
     app.agent().session_persistence.pending_live_session_policy = .carry_forward;
     try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig }) == .committed);
     var prepared: types.HistoryTurn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } };
-    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, 0, true);
+    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, .{}, true);
     // A deferred notice goes to the turn's presentation, as the pacer
     // carries it.
     if (failure) |held| try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = held }) == .committed);
@@ -18655,9 +18660,9 @@ test "a cancelled turn's end that the session saves keeps its cancel, and anothe
     const user: types.UserTurn = .{ .text = @constCast("work") };
     // An earlier turn's finish saves nothing about turn 41's cancel.
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 40 });
-    try std.testing.expect(app.agent().cancel_notice.?.end == .waiting);
+    try std.testing.expect(!app.agent().worker.turnFinal(41));
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 41 });
-    try std.testing.expect(app.agent().cancel_notice.?.end == .saved);
+    try std.testing.expect(app.agent().worker.turnFinal(41));
 }
 
 test "an unpainted save-failure notice shows again after Ctrl+L, once" {

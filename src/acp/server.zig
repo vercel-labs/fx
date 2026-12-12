@@ -317,12 +317,16 @@ pub const ActiveSessionState = struct {
     /// so the turn's workspace captures, which watch this, keep running (D98).
     /// Cleared as each prompt starts.
     turn_cancel: std.atomic.Value(bool) = .init(false),
-    /// Set only by the client's own cancel of the running turn
-    /// (`handleUserCancel`), never by the end of input, a close, or a
-    /// session switch: the v2 session writes the turn's durable cancel mark
-    /// when it is set (D108, `session_adapter.Session.watchCancel`). Cleared
-    /// as each prompt starts, before its turn opens.
-    cancel_intent: std.atomic.Value(bool) = .init(false),
+    /// The turns whose cancel this session's log keeps: only the client's
+    /// own cancel of the running prompt asks for its mark
+    /// (`handleUserCancel`), never the end of input, a close, or a session
+    /// switch (D108, `session_adapter.Session.watchTurns`). It outlives the
+    /// session's store, which a switch closes first.
+    turn_marks: session_adapter.TurnMarks = .{},
+    /// The host turn id of the running prompt, or of the last one: each
+    /// prompt takes the next as it starts, before its turn opens
+    /// (`Session.turnBegins`). Read and written on the reader's thread.
+    prompt_turn: u64 = 0,
     /// The host asked the running libfx turn to stop at its next safe point
     /// (`libfx/yield`). Cleared when a prompt starts.
     yield_requested: std.atomic.Value(bool) = .init(false),
@@ -1604,7 +1608,7 @@ fn promptRuns(state: *ServerState) bool {
     // close writes its cancel mark within one bounded wait, so no later
     // start continues it (D108, `tests/tla/recovery/HeadlessClose.tla`
     // CloseKeepsCancel).
-    if (session.cancel_intent.load(.seq_cst)) return true;
+    if (session.turn_marks.requested(session.prompt_turn)) return true;
     return !session.cancel_flag.load(.seq_cst);
 }
 
@@ -3223,7 +3227,8 @@ fn startPromptWithInputId(
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
     session.turn_cancel.store(false, .seq_cst);
-    session.cancel_intent.store(false, .seq_cst);
+    session.prompt_turn +|= 1;
+    session.sink.turnBegins(session.prompt_turn);
     session.cancel_flag.store(false, .seq_cst);
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
@@ -5382,7 +5387,7 @@ fn handleUserCancel(state: *ServerState) bool {
     }
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
-            session.cancel_intent.store(true, .seq_cst);
+            session.turn_marks.request(session.prompt_turn);
             markCancelling(session);
         }
     }
@@ -7926,7 +7931,7 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     closer.claimClose();
     try std.testing.expect(!handleUserCancel(&state));
     const session = &state.active_session.?;
-    try std.testing.expect(!session.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!session.turn_marks.requested(session.prompt_turn));
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
 }

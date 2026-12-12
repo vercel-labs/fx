@@ -155,6 +155,12 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     var coordinator_mutex: std.Io.Mutex = .init;
     var coordinator_active = false;
     var cancel_requested = std.atomic.Value(bool).init(false);
+    /// The turns whose cancel this process's session logs keep. Ctrl+C asks
+    /// for the mark of the run's one turn, `ask_turn` (D108).
+    var turn_marks: session_adapter.TurnMarks = .{};
+    /// The host turn id of the run's prompt: each install of the handler
+    /// takes the next, so a cancel of one run never speaks for another.
+    var ask_turn = std.atomic.Value(u64).init(0);
     var test_after_reset_before_install: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
     var test_after_restore: if (std_builtin.is_test) ?*const fn () void else void =
@@ -170,8 +176,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
         // The session's cancel marker writes the turn's durable cancel
-        // mark; this handler only wakes it, one write(2) (D108).
-        session_adapter.wakeCancelMarker();
+        // mark; this handler only asks for it and wakes the marker: atomic
+        // stores and one write(2) (D108).
+        turn_marks.request(ask_turn.load(.seq_cst));
     }
 
     /// The close's last step: the terminal gets back what the presentation
@@ -213,6 +220,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             };
             var scope = Scope{};
             cancel_requested.store(false, .seq_cst);
+            _ = ask_turn.fetchAdd(1, .seq_cst);
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
@@ -1235,15 +1243,19 @@ const AskContext = struct {
         try self.startV2SubagentHost(v2);
         // Only now: on a failure above, the errdefer closes `v2`.
         self.v2 = v2;
-        if (self.cancelIntent()) |flag| v2.watchCancel(flag);
+        if (self.turnCancel()) |turn| v2.watchTurns(@constCast(turn.marks));
     }
 
-    /// The flag only the person's Ctrl+C sets, which the session's cancel
-    /// mark follows (D108). Null without the process's SIGINT handler: then
-    /// nothing in this run is the person's cancel.
-    fn cancelIntent(self: *const AskContext) ?*std.atomic.Value(bool) {
+    /// The run's turn in the record that the person's Ctrl+C asks for its
+    /// mark in, which the session's cancel mark follows (D108). Null without
+    /// the process's SIGINT handler: then nothing in this run is the
+    /// person's cancel.
+    fn turnCancel(self: *const AskContext) ?agent_runtime.AgentRuntimeDeps.TurnCancel {
         if (comptime supports_headless_interrupt) {
-            if (self.use_process_interrupt_flag) return &headless_interrupt.cancel_requested;
+            if (self.use_process_interrupt_flag) return .{
+                .marks = &headless_interrupt.turn_marks,
+                .turn = headless_interrupt.ask_turn.load(.seq_cst),
+            };
         }
         return null;
     }
@@ -2700,6 +2712,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .agent_settings = ctx.turn_settings,
     };
 
+    // The run's writes are its one turn's (`Session.turnBegins`).
+    if (ctx.v2) |v2| if (ctx.turnCancel()) |turn| v2.turnBegins(turn.turn);
     const deps = agentRuntimeDeps(&ctx);
     const semantic_presentation = if (ctx.presenter) |value| value.semanticSink() else null;
     try ctx.checkCancellation();
@@ -3116,7 +3130,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .append_turn_piece = if (ctx.v2 != null) SessionCallbacks.turnProgress else null,
         .save_recovery_record = if (ctx.v2 != null) SessionCallbacks.requestRecord else null,
-        .cancel_intent = if (ctx.v2 != null) ctx.cancelIntent() else null,
+        .turn_cancel = if (ctx.v2 != null) ctx.turnCancel() else null,
         .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
         .record_usage = if (ctx.v2 != null) SessionCallbacks.replyUsage else null,

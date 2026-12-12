@@ -18,9 +18,10 @@
 (*     names the turn whose cancel it keeps (SyncedMarkNamesItsTurn).      *)
 (*  5. A failed commit leaves the turn open in the log, so a restart can   *)
 (*     still resume it or its mark can still keep its cancel. The next     *)
-(*     turn continues it when its writes match, as a crashed turn's        *)
-(*     continuation is continued, and the log turn then belongs to that    *)
-(*     turn, so its mark names it (MatchingTurnContinues).                 *)
+(*     turn's first write closes it and opens its own: one log turn has    *)
+(*     one owner, so a mark never names another turn. The log turns,       *)
+(*     their failed writes, and their closes are                           *)
+(*     `tests/tla/turn_cancel/TurnCancel.tla`'s.                           *)
 (*  6. A restart resumes only a turn whose cancel no mark keeps, so a turn *)
 (*     the screen said "Cancelled" for never resumes (CancelledNeverResumes)*)
 (*                                                                         *)
@@ -28,8 +29,8 @@
 (* worker_mutex) holds which turn runs, the cancel flags, the durable      *)
 (* intent, and the stopped turns: a cancel names a turn and lands in one   *)
 (* locked step (`cancelRunningTurn`, `stopTurn`). The session holds the    *)
-(* log turn and the host turn that writes it now                           *)
-(* (`Session.watchCancelSynced`, `adoptOpenTurnLocked`).                   *)
+(* log turn and the host turn that owns it (`Session.turnBegins`,          *)
+(* `open_owner`), and marks it by turn id (`TurnMarks`).                   *)
 (*                                                                         *)
 (* Actors: a work's start (`startPost` in app_agents_runtime.zig,          *)
 (* `hostedTurnBegins` and `hostedPromptNamed` in managed_owner.zig), the   *)
@@ -51,10 +52,6 @@
 (*   stale_label     fx in #5089: a failed commit left the log turn open,  *)
 (*                   and the next turn with the same prompt continued it,  *)
 (*                   so its mark named the turn before.                    *)
-(*   supersede_earlier_host  the first fix of stale_label in #5232: a     *)
-(*                   later host turn superseded the open log turn even     *)
-(*                   when its writes matched, so a crashed turn's          *)
-(*                   continuation was dropped and written again.           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -64,7 +61,7 @@ CONSTANTS
   Bug        \* "none" is the design
 
 Bugs == {"none", "counted", "unlabeled_mark", "untargeted_poll", "split_stop",
-         "stale_label", "supersede_earlier_host"}
+         "stale_label"}
 ASSUME Bug \in Bugs
 
 Ids == 1..MaxTurns
@@ -100,19 +97,18 @@ VARIABLES
   flag,         \* the one synced flag (unlabeled_mark only)
   notice,       \* each turn's cancel notice: "none", "cancelling", "cancelled"
   crashed,      \* fx died
-  resumed,      \* the host turns the next launch resumes
-  lostMatch     \* a log turn whose next writes matched was superseded
+  resumed       \* the host turns the next launch resumes
 
 vars == <<next, owner, queue, running, begun, latch, since, phase, prompt,
           stopped, pending, closed, set, hit, stoppedAtEnd, ended, saved,
           intent, intentFor, logOpen, logHost, logHolds, logMarked, marked,
-          markedFor, synced, flag, notice, crashed, resumed, lostMatch>>
+          markedFor, synced, flag, notice, crashed, resumed>>
 
 worker == <<queue, running, begun, latch, set, hit, intent, intentFor>>
 log == <<logOpen, logHost, logHolds, logMarked>>
 mark == <<marked, markedFor, synced, flag>>
 works == <<next, owner, since, phase, prompt, stopped, pending, closed>>
-ends == <<stoppedAtEnd, ended, saved, lostMatch>>
+ends == <<stoppedAtEnd, ended, saved>>
 
 TypeOK ==
   /\ next \in 1..(MaxTurns + 1)
@@ -162,7 +158,6 @@ Init ==
   /\ notice = [t \in Ids |-> "none"]
   /\ crashed = FALSE
   /\ resumed = {}
-  /\ lostMatch = FALSE
 
 Fresh == next <= MaxTurns
 
@@ -234,17 +229,15 @@ Other ==
 
 \* The worker takes the next turn, which begins stopped when its stop came
 \* first, and its first write reaches the session's log turn. A log turn a
-\* failed commit left open is continued when the turn's writes match it
-\* (`continues`), and then belongs to this turn; otherwise it is superseded
-\* and the turn opens its own. stale_label: the continued log turn keeps
-\* naming the turn before. supersede_earlier_host: it is superseded even
-\* when the writes match.
+\* failed commit left open is closed, and the turn opens its own.
+\* stale_label: fx in #5089 continued it when the turn's writes matched
+\* (`continues`), and the continued log turn kept naming the turn before.
 Take(continues) ==
   /\ running = 0
   /\ queue /= <<>>
   /\ LET t == Head(queue)
          stops == IF Bug = "counted" THEN latch ELSE t \in set
-         keeps == logOpen /\ continues /\ Bug /= "supersede_earlier_host"
+         keeps == logOpen /\ continues /\ Bug = "stale_label"
      IN /\ running' = t
         /\ queue' = Tail(queue)
         /\ set' = set \ {t}
@@ -258,7 +251,6 @@ Take(continues) ==
         /\ logHost' = IF keeps /\ Bug = "stale_label" THEN logHost ELSE t
         /\ logHolds' = IF keeps THEN logHolds \cup {t} ELSE {t}
         /\ logMarked' = IF keeps THEN logMarked ELSE FALSE
-        /\ lostMatch' = (lostMatch \/ (logOpen /\ continues /\ ~keeps))
   /\ UNCHANGED <<works, marked, markedFor, synced, stoppedAtEnd, ended, saved, notice, resumed>>
 
 \* The running turn ends, and the loop saves its end, which closes the log
@@ -272,7 +264,7 @@ Finish(save) ==
   /\ logOpen' = IF save THEN FALSE ELSE logOpen
   /\ running' = 0
   /\ UNCHANGED <<works, queue, begun, latch, set, hit, intent, intentFor>>
-  /\ UNCHANGED <<logHost, logHolds, logMarked, mark, notice, resumed, lostMatch>>
+  /\ UNCHANGED <<logHost, logHolds, logMarked, mark, notice, resumed>>
 
 (***************************************************************************)
 (* Cancels                                                                 *)
@@ -424,9 +416,6 @@ ShownCancelKept ==
 \* Fact 4: the synced mark names the turn whose cancel it keeps.
 SyncedMarkNamesItsTurn ==
   synced /= 0 => synced = markedFor
-
-\* Fact 5: a log turn whose next writes match is continued, never dropped.
-MatchingTurnContinues == ~lostMatch
 
 \* Fact 6: a turn the screen said "Cancelled" for never resumes.
 CancelledNeverResumes ==

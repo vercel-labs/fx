@@ -14364,6 +14364,13 @@ pub const TranscriptRuntime = struct {
             try self.syncTranscriptWindow(alloc);
             return;
         }
+        try self.writeCancelledBelow(alloc, metrics);
+    }
+
+    /// Writes "Cancelled" below the transcript's last line, and replaces no
+    /// line: for an earlier turn's cancel, whose "Cancelling…" line a later
+    /// turn's lines follow, and whose question that line already asked.
+    pub fn writeCancelledBelow(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
         const below = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", false);
         defer alloc.free(below);
         try transcript_writer.writeTranscriptClassified(self, alloc, metrics, below, true, .turn_cancellation);
