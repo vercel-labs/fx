@@ -2379,11 +2379,8 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
     defer io_mod.stat_check_for_test = null;
     for (cases) |case| for ([_]@TypeOf(case.plan.answer){ .canceled, .denied }) |answer| {
         errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
-        // A file a failed case leaves goes with the tmp folder, so its delete may fail.
         if (case.profile) try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{}}" });
-        defer if (case.profile) tmp.dir.deleteFile(io, "home/.fx/mcp.json") catch {};
         if (case.settings) try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}" });
-        defer if (case.settings) tmp.dir.deleteFile(io, "home/.fx/settings.json") catch {};
         var plan = case.plan;
         plan.answer = answer;
         const previous = io_mod.replaceIoForTest(testing_cancel.io(&plan));
@@ -2402,5 +2399,8 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         try std.testing.expect(plan.canceled);
         // A catch that goes on asks for the cancel again; one that passes it up leaves that to its caller.
         try std.testing.expectEqual(@as(u32, if (answer == .canceled and !case.passes_up) 1 else 0), plan.recancels);
+        // The next case reads no file of this one.
+        if (case.profile) try tmp.dir.deleteFile(io, "home/.fx/mcp.json");
+        if (case.settings) try tmp.dir.deleteFile(io, "home/.fx/settings.json");
     };
 }
