@@ -1089,8 +1089,11 @@ scenario("a reminder sent with a null placeholder command asks as a reminder and
   );
   expect(second).toContain("Would you like to set a reminder every 1h?");
   await shell.session.sendKeys("3");
-  await shell.session.waitForReplyAndTurnEnd("PLACEHOLDER_REMINDERS_TRIED", 30_000);
+  const ended = await shell.session.waitForReplyAndTurnEnd("PLACEHOLDER_REMINDERS_TRIED", 30_000);
   expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(1);
+  // Its row names a reminder, never a command called `null`.
+  expect(ended).toContain("Started monitor reminder");
+  expect(ended).not.toMatch(/monitor null/i);
   await shell.quit();
 });
 
