@@ -1060,7 +1060,11 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
         for (list.entries.items) |*entry| {
             if (entry.beingSent(alloc, now_ms)) continue;
             entry.lease = lease;
-            try claimed.entries.append(alloc, try entry.clone(alloc));
+            // A copy the list could not take holds the tokens, so it is wiped
+            // and freed here (R4.8).
+            var copy = try entry.clone(alloc);
+            errdefer copy.deinit(alloc);
+            try claimed.entries.append(alloc, copy);
             changed = true;
         }
         // The dropped count stays in the record, held for this retry, so an
@@ -1281,6 +1285,35 @@ test "a kept sign-out is a private record that a confirmed retry removes" {
     try testing.expectEqual(@as(usize, 1), fake.sent.items.len);
     try testing.expectEqualStrings("refresh-1", fake.sent.items[0]);
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "chatgpt-revocations.json"));
+}
+
+test "a retry that runs out of memory at any allocation leaks no copy of a kept sign-out" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const long_token: [3000]u8 = @splat('r');
+    const tokens: Tokens = .{
+        .refresh_token = &long_token,
+        .token_type_hint = "refresh_token",
+        .revocation_endpoint = "https://auth.example.com/revoke",
+        .client_id = "cid",
+        .client_secret = "client-secret",
+        .client_auth = "client_secret_post",
+        .server_url = "https://mcp.example.com/mcp",
+    };
+    // Each run refuses one allocation, the `fail_index`th, until a run asks
+    // for fewer. The testing allocator's leak check names any copy left over.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const place = testPlace(&tmp, .mcp);
+        try keepAt(testing.allocator, place, tokens, 1, null);
+        var fake: FakeRevoker = .{};
+        defer fake.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = fail_index };
+        _ = retryAt(once.allocator(), place, 2, fake.revoker(), null) catch {};
+        if (!once.induced) break;
+    }
+    try testing.expect(fail_index > 0);
 }
 
 test "a refused retry keeps the sign-out and the ones after it" {
