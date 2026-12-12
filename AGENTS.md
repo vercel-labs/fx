@@ -116,7 +116,7 @@ Key rules:
 
 * `src/ui/transcript/derived/` keeps what a notebook's preparations derive from its content, the tool-group projection, and the first entry a write changed since; every write path notes that entry there, and a write that changes nothing notes nothing. Outside code imports only its front door, `derived.zig`, and `scripts/check-transcript-derived-boundary.sh` enforces this in CI.
 
-* Every tmux command fx runs goes through `src/ui/tmux_command.zig`. In a test build it reaches only a server of the test's own, by a socket in the test's tmp folder, and never the default server or the one `TMUX` names, so a test never touches the developer's tmux. `scripts/check-tmux-door-boundary.sh` enforces in CI that no other file under `src/`, tests included, names tmux as a command.
+* fx runs no tmux command, so no code and no unit test can reach the developer's tmux. `scripts/check-tmux-door-boundary.sh` rejects in CI any file under `src/`, tests included, that names tmux as a command.
 
 * `src/gateway/` owns provider transport. It must not absorb product-state logic.
 
@@ -495,7 +495,10 @@ commit before it, smoke-tests them, and caches that commit's binaries, so a
 pull request based on it restores its base binary instead of building it.
 The macOS binaries build on Linux, which gives the same bytes as a build on
 macOS, and a macOS runner of each architecture measures and smoke-tests them.
-Pull requests never save that cache. When the base commit does not build, such
+Pull requests never save that cache. After the saves, the push run deletes
+main's entries of that cache that no job read for 12 hours
+(`scripts/delete_stale_caches.py`); a pull request whose base entry is gone
+builds its base instead. When the base commit does not build, such
 as on a broken `main`, the check warns and reports no delta instead of failing.
 
 Each platform check is informational. An increase of at least 52,429 bytes

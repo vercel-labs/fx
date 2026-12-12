@@ -49,6 +49,8 @@ TuiClose mutant-c-begin-before-words LastWords
 TuiClose mutant-c-main-only-intent LastWords
 TuiClose mutant-c-close-during-exit OneCloser
 TuiClose mutant-c-finish-claims-first ChildrenStopped
+TuiClose mutant-c-line-after-words LineClean
+TuiClose mutant-c-end-keeps-line LineClean
 TuiClose limit-c-no-closer ExitWithinBudget
 HangupClose hangup-current RunningResumes
 HangupClose hangup-design-a -

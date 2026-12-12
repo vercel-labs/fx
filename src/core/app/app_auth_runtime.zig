@@ -49,6 +49,7 @@ const ProviderSwitchIntent = auth_transition.ProviderSwitchIntent;
 const decideProviderSwitch = auth_transition.decideProviderSwitch;
 const provider_busy_message = "Provider switching is unavailable until active and queued work finishes.";
 const credential_busy_message = "Credential switching is unavailable until active and queued work finishes.";
+const sign_out_busy_message = "Sign out is unavailable until active and queued work finishes.";
 
 fn providerFailureMessage(
     intent: ProviderSwitchIntent,
@@ -699,13 +700,11 @@ pub fn Runtime(comptime App: type) type {
                 });
                 return;
             }
+            // A sign-out of the selected provider changes the credential a waiting prompt would use.
+            if (logout_provider.eql(selected_provider) and try refuseCredentialChange(app, agent, .sign_out)) return;
             const hold_turn_start = logout_provider.eql(selected_provider) and logout_provider != .gateway;
             if (hold_turn_start and (agent.stream.active or !agent.worker.tryHoldTurnStart())) {
-                try writeAuthNotice(app, .{
-                    .topic = "auth",
-                    .tone = .warning,
-                    .body = "Sign out is unavailable until active and queued work finishes.",
-                });
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
             }
             defer if (hold_turn_start) agent.worker.releaseTurnStartHold();
@@ -1999,28 +1998,6 @@ pub fn Runtime(comptime App: type) type {
         pub fn beginGoogleSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
             noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .google })) return;
-            if (comptime provider_runtime.supported(App)) {
-                if (!renewsWaitingRequest(app, agent, .google)) {
-                    const decision = decideProviderSwitch(.{
-                        .current = provider_runtime.providerOf(app, agent),
-                        .target = .google,
-                        .target_credential_ready = false,
-                        .intent = .post_oauth,
-                        // A prompt that passed its credential check keeps that credential until it starts, as a
-                        // provider switch waits for it (`startProviderSwitch`).
-                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
-                        .queued_prompts = agent.worker.queuedPromptCount(),
-                    });
-                    if (decision == .busy) {
-                        try app.writeDomainNotice(.{
-                            .topic = "auth",
-                            .tone = .warning,
-                            .body = "Google sign-in is unavailable until active and queued work finishes.",
-                        }, true);
-                        return;
-                    }
-                }
-            }
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGoogleSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
@@ -2318,6 +2295,9 @@ pub fn Runtime(comptime App: type) type {
             team_choice,
             /// The save of an API key, which makes it the active credential.
             api_key_save,
+            /// A sign-out of the selected provider's account, which changes the credential a waiting prompt
+            /// would use.
+            sign_out,
         };
 
         /// The one admission for every sign-in and every change of the selected credential (R4.8). While a prompt
@@ -2332,14 +2312,28 @@ pub fn Runtime(comptime App: type) type {
             switch (change) {
                 .sign_in => |provider| {
                     if (renewsWaitingRequest(app, agent, provider)) return false;
-                    if (pendingPromptBlocksPreparation(app, agent) or signInWorkBusy(app, agent, provider)) {
+                    const busy: ?SignInRefusal = if (pendingPromptBlocksPreparation(app, agent))
+                        .prompt_waits
+                    else if (signInWorkBusy(app, agent, provider))
+                        .work_active
+                    else
+                        null;
+                    if (busy) |reason| {
                         const body = try app.alloc.print("{s} sign-in is unavailable until active and queued work finishes.", .{signInLabel(provider)});
                         defer app.alloc.free(body);
                         try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = body }, true);
+                        noteSignInRefused(app, agent, provider, reason);
                         return true;
                     }
                     // The prompt waits for this sign-in, after its check found no usable credential.
                     if (promptAwaitsSignIn(agent)) return false;
+                    if (!try rejectPendingPreparation(app)) return false;
+                    noteSignInRefused(app, agent, provider, .preparation);
+                    return true;
+                },
+                .sign_out => if (pendingPromptBlocksPreparation(app, agent)) {
+                    try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
+                    return true;
                 },
                 .source_choice => if (pendingPromptBlocksPreparation(app, agent)) {
                     try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = credential_busy_message }, true);
@@ -2359,6 +2353,18 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             return rejectPendingPreparation(app);
+        }
+
+        /// Why the admission refused a sign-in, as `/trace` names it.
+        const SignInRefusal = enum { prompt_waits, work_active, preparation };
+
+        /// A refused sign-in never opens, so it ends as a sign-in that failed to start does: `/trace` says why, and
+        /// a retry that waited for it goes (`cancelPromptRetryAfterAuth`), such as the one a credential repair set
+        /// for a prompt typed behind running work. A prompt that already waits for a sign-in keeps its own retry
+        /// and stays: the person can sign in once the work ends.
+        fn noteSignInRefused(app: *App, agent: *AppAgent, provider: model_provider.ProviderId, reason: SignInRefusal) void {
+            sign_in_trace.record(.sign_in_start, false, "outcome=refused provider={t} reason={t}", .{ provider, reason });
+            if (!promptAwaitsSignIn(agent)) cancelPromptRetryAfterAuth(app, agent);
         }
 
         /// Whether the screen agent's prompt waits for a sign-in, after its credential check found none usable.
@@ -4004,8 +4010,9 @@ const BusySignInApp = struct {
         self.selected_model.deinit(self.alloc);
     }
 
-    pub fn cancelPromptRetryAfterAuth(self: *BusySignInApp, _: anytype) void {
+    pub fn cancelPromptRetryAfterAuth(self: *BusySignInApp, prompt_agent: anytype) void {
         self.retry_cancel_count += 1;
+        prompt_agent.submission.retry_after_auth = false;
     }
 
     fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
@@ -4229,6 +4236,112 @@ test "every sign-in that fails to start lets the prompts waiting for it go, a pr
         // The sign-in's own error.
         try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     }
+}
+
+test "a refused sign-in says in /trace why it was refused" {
+    const Reason = enum { prompt_waits, work_active, preparation };
+    for (std.enums.values(Reason)) |reason| {
+        var app: BusySignInApp = .{};
+        defer app.deinit();
+        sign_in_trace.reset();
+        defer sign_in_trace.reset();
+        switch (reason) {
+            .prompt_waits => {
+                app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+                app.agent().submission.pending.?.phase = .queued;
+            },
+            .work_active => app.agent().stream.active = true,
+            .preparation => app.auth.preparation_pending = true,
+        }
+        defer app.agent().submission.pending = null;
+
+        try startSignIn(&app, .codex);
+
+        try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);
+        var events: [2]sign_in_trace.Event = undefined;
+        try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshot(&events));
+        try std.testing.expectEqualStrings("sign_in_start", events[0].name());
+        try std.testing.expect(!events[0].failed);
+        var expected_buf: [96]u8 = undefined;
+        const expected = try std.mem.print(&expected_buf, "outcome=refused provider=codex reason={t}", .{reason});
+        try std.testing.expectEqualStrings(expected, events[0].detail());
+    }
+}
+
+test "a credential repair the admission refuses leaves no sign-in retry behind" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.active_source = .fx_login;
+    app.auth.credential_due = true;
+    app.auth.credential_failure = .{ .source = .fx_login, .reason = .invalid_credential };
+    // The prompt is typed behind one that waits to start, so the Vercel sign-in its repair needs is refused.
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .queued;
+    defer app.agent().submission.pending = null;
+
+    try std.testing.expect(!try Runtime(TestApp).admitQueuedPromptCredential(&app, (&app).agent()));
+
+    try std.testing.expectEqual(@as(usize, 0), app.auth.sign_in_start_count);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in is unavailable until active and queued work finishes.") != null);
+    // No sign-in opened, so none can later send what the composer holds.
+    try std.testing.expect(!app.agent().submission.retry_after_auth);
+}
+
+test "every refused sign-in clears a retry no waiting prompt owns, and a prompt that waits for a sign-in keeps its own" {
+    for (std.enums.values(SignInStart)) |start| for ([_]bool{ false, true }) |prompt_awaits_sign_in| {
+        var app: BusySignInApp = .{};
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.agent().submission.retry_after_auth = true;
+        if (prompt_awaits_sign_in) {
+            app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+            app.agent().submission.pending.?.phase = .awaiting_auth;
+        }
+        defer app.agent().submission.pending = null;
+
+        try startSignIn(&app, start);
+
+        try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);
+        try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+        // The prompt still waits for its sign-in, which the person can open once the work ends; nothing drops it.
+        try std.testing.expectEqual(prompt_awaits_sign_in, app.agent().submission.retry_after_auth);
+        try std.testing.expectEqual(@as(usize, if (prompt_awaits_sign_in) 0 else 1), app.retry_cancel_count);
+    };
+}
+
+test "a sign-out of the selected provider waits while a prompt that passed its credential check waits to start" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // Every logout here reads and writes this empty home only, never the developer's own login.
+    const env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+
+    const Waiting = enum { admitted, queued, awaiting_auth };
+    for (std.enums.values(Waiting)) |waiting| for ([_][]const u8{ "", "vercel", "codex" }) |target| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+        defer app.agent().submission.pending = null;
+        switch (waiting) {
+            .admitted => {
+                app.agent().submission.pending.?.phase = .adopted;
+                app.agent().submission.pending.?.credential_admitted = true;
+            },
+            .queued => app.agent().submission.pending.?.phase = .queued,
+            .awaiting_auth => app.agent().submission.pending.?.phase = .awaiting_auth,
+        }
+
+        try Runtime(TestApp).runLogoutCommand(&app, (&app).agent(), target);
+
+        // The Vercel login is the selected provider's credential, which the waiting prompt would use. A Codex
+        // sign-out leaves it as it is, and a prompt in awaiting_auth has no credential to keep.
+        const refused = std.mem.find(u8, app.transcript.items, "Sign out is unavailable until active and queued work finishes.") != null;
+        const selected = !std.mem.eql(u8, target, "codex");
+        try std.testing.expectEqual(selected and waiting != .awaiting_auth, refused);
+    };
 }
 
 const TestSelectedTeam = struct {
@@ -4759,6 +4872,14 @@ const TestApp = struct {
 
     pub fn startModelCacheWarmup(self: *TestApp) void {
         self.model_cache_warmup_count += 1;
+    }
+
+    pub fn requestPromptRetryAfterAuth(_: *TestApp, prompt_agent: anytype) void {
+        prompt_agent.submission.retry_after_auth = true;
+    }
+
+    pub fn cancelPromptRetryAfterAuth(_: *TestApp, prompt_agent: anytype) void {
+        prompt_agent.submission.retry_after_auth = false;
     }
 
     fn writeTranscriptClassified(self: *TestApp, text: []const u8, _: bool, _: anytype) !void {

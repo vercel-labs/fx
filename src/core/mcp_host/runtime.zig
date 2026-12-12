@@ -981,9 +981,10 @@ pub const Runtime = struct {
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
         /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
-        /// server had or tried before it, or the one an earlier such sign-in replaced. The store may still hold it, and a refresh takes it as no
-        /// newer login; once it is gone, another fx logged out of it, and the refresh signs out
-        /// (`tests/tla/mcp_host/SharedLogins.tla` `seen`, LogoutStays).
+        /// server had or tried before it, or the one an earlier such sign-in replaced. The store
+        /// may still hold it, and a refresh takes it as no newer login; once it is gone, another
+        /// fx logged out of it, and the refresh signs out (`tests/tla/mcp_host/SharedLogins.tla`
+        /// `seen`, LogoutStays).
         replaced: ?[32]u8 = null,
         /// A save failed, and the user heard so.
         not_saved: bool = false,
@@ -4790,8 +4791,9 @@ const always_refusing_server_script =
     \\
 ;
 
-/// Asks for server `fake`'s tools until its status says `want`, for up to thirty seconds: the snapshot follows the engine a moment later,
-/// and a loaded machine can take longer. It stops as soon as the status is right.
+/// Asks for server `fake`'s tools until its status says the tools were refused, when `want_refused`,
+/// or were not, for up to thirty seconds: the snapshot follows the engine a moment later, and a
+/// loaded machine can take longer. It stops as soon as the status is right.
 fn statusAfterListing(r: *Runtime, arena: Allocator, want_refused: bool) !Status {
     var status: Status = undefined;
     for (0..600) |_| {
