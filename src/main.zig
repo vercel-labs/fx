@@ -9042,9 +9042,10 @@ fn startDeferredSwitch(app: *App) ![2]*app_agents_runtime.ChildAgent {
     try app.newSession(&app.main_agent);
     try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
     try std.testing.expect(app.main_agent.worker.session_transition_held);
+    const c_alloc = std.heap.c_allocator;
     for (children) |child| {
         try std.testing.expect(child.agent.worker.parent_switch_held);
-        try std.testing.expect((try child.agent.worker.tryTakeNextWork(std.heap.c_allocator)) == null);
+        try std.testing.expect((try child.agent.worker.tryTakeNextWork(c_alloc)) == null);
     }
     return children;
 }
