@@ -48,8 +48,10 @@ BUILD_ZIG = REPO_ROOT / "build.zig"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 IMPORTS_FILE = "unit_test_files.zig"
 
-# Builds that are separate from fx's own test binary and that CI shard 0's
-# `zig build test` runs unconditionally (`test_step.dependOn(...)` in build.zig).
+# Builds that are separate from fx's own test binary and that `zig build test`
+# runs unconditionally (`test_step.dependOn(...)` in build.zig). CI runs them in
+# the unit job's "other builds" entry, through `zig build test-other`, which
+# build.zig makes from every build of `test` that `test-fx` lacks.
 TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "zig build test-session-manager": (
         "core/session_manager/api.zig",
@@ -86,6 +88,15 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
 }
+
+# How build.zig makes `test-other`: every dependency of `test` that `test-fx`
+# does not have.
+TEST_OTHER_SNIPPETS = (
+    "addTestOtherStep(b, test_step, test_fx_step);",
+    'const step = b.step("test-other",',
+    "for (test_step.dependencies.items) |dependency| {",
+    "if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) step.dependOn(dependency);",
+)
 
 # Files with named tests that fx's own test binary does not build, each with
 # the build that runs them.
@@ -438,20 +449,21 @@ def outside_problems(
     build_zig_text: str | None = None,
     ci_yml_text: str | None = None,
 ) -> list[str]:
-    """Proves every OUTSIDE_FX_TESTS entry names a real build that CI shard 0's
-    `zig build test` runs and that reaches that file."""
+    """Proves every OUTSIDE_FX_TESTS entry names a real build that `zig build
+    test` runs and that reaches that file, and that CI runs those builds:
+    ci.yml runs `zig build test-other` on its own unit job entry, and build.zig
+    makes that step from every build of `test` that `test-fx` lacks."""
     build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
     found: list[str] = []
 
-    if (
-        not _has_snippet(ci_text, 'if [ "$UNIT_SHARD" = 0 ]; then')
-        or not _has_snippet(ci_text, 'step="test"')
-        or not _has_snippet(ci_text, 'zig build "$step"')
-    ):
-        found.append(".github/workflows/ci.yml does not run `zig build test` on shard 0")
+    if not _has_snippet(ci_text, 'if [ "$UNIT_SHARD" = other ]; then') or not _has_snippet(ci_text, "zig build test-other"):
+        found.append(".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds")
+        return found
+    if not all(_has_snippet(normalized_build, snippet) for snippet in TEST_OTHER_SNIPPETS):
+        found.append("build.zig does not make `test-other` from every build of `test` that `test-fx` lacks")
         return found
 
     build_reachable: dict[str, set[str]] = {}
@@ -473,7 +485,7 @@ def outside_problems(
             continue
         if build_name not in TEST_STEP_BUILDS:
             found.append(
-                f"OUTSIDE_FX_TESTS[src/{namespace}.zig] names {build_name!r}, which is not a CI shard-0 test_step build"
+                f"OUTSIDE_FX_TESTS[src/{namespace}.zig] names {build_name!r}, which is not a test_step build"
             )
             continue
         if build_name in build_errors:

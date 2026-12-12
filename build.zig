@@ -503,7 +503,21 @@ pub fn build(b: *std.Build) void {
     }
 
     addTestCompileStep(b, exe, test_step);
+    addTestOtherStep(b, test_step, test_fx_step);
     refuseTestRunsWithTmux(b);
+}
+
+/// `test-other` runs every build that `test` runs and `test-fx` does not: the
+/// session manager's, fuzz seed's, lab's, and benchmark tests. So `test` is
+/// `test-fx` and `test-other` together, and a build added to `test` later
+/// lands in `test-other` with no edit here. Linux CI runs it in its own unit
+/// job, beside the shards that each run `test-fx` with their filters
+/// (.github/workflows/ci.yml, scripts/unit_test_shards.py).
+fn addTestOtherStep(b: *std.Build, test_step: *std.Build.Step, test_fx_step: *std.Build.Step) void {
+    const step = b.step("test-other", "Run the test builds that `test` runs besides fx's own unit tests");
+    for (test_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) step.dependOn(dependency);
+    }
 }
 
 /// `test-compile` compiles fx and every unit test binary that `test` runs, for

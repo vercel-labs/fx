@@ -63,16 +63,18 @@ def selecting_shards(filters_by_shard: list[list[str]], namespace: str) -> list[
 
 NON_HOOK_BUILD = "zig build test-session-manager"
 HOOK_BUILD = "zig build test-session-manager (hooks)"
-CI_MESSAGE = ".github/workflows/ci.yml does not run `zig build test` on shard 0"
-CI_SHARD_ZERO = 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n'
-SESSION_BUILD_ZIG = "\n".join(
-    (
-        'root_source_file = b.path("src/core/session_manager/api.zig")',
-        "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
-        "const run_session_manager_tests = runTests(b, session_manager_tests);",
-        "test_step.dependOn(&run_session_manager_tests.step);",
-    )
+CI_MESSAGE = ".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds"
+BUILD_MESSAGE = "build.zig does not make `test-other` from every build of `test` that `test-fx` lacks"
+CI_TEST_OTHER = 'if [ "$UNIT_SHARD" = other ]; then\n  zig build test-other -Doptimize=ReleaseSafe\nfi\n'
+# How build.zig makes `test-other`, which every fixture build.zig holds.
+TEST_OTHER_BUILD_ZIG = "\n".join(shards.TEST_OTHER_SNIPPETS)
+SESSION_BUILD_LINES = (
+    'root_source_file = b.path("src/core/session_manager/api.zig")',
+    "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+    "const run_session_manager_tests = runTests(b, session_manager_tests);",
+    "test_step.dependOn(&run_session_manager_tests.step);",
 )
+SESSION_BUILD_ZIG = "\n".join(SESSION_BUILD_LINES) + "\n" + TEST_OTHER_BUILD_ZIG
 HOOK_BUILD_ZIG = "\n".join(
     (
         'root_source_file = b.path("src/core/session_manager/api.zig")',
@@ -194,6 +196,13 @@ def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
     return [(int(index), label) for index, label in re.findall(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$', job)]
 
 
+def macos_runs_test_on_shard_zero(run: str) -> bool:
+    """Whether the macOS unit step `run`, with `#` comments removed, builds
+    `zig build test` on shard 0 and `zig build "$step"` on every shard."""
+    run = shards._without_comments(run, shards._YAML_COMMENT)
+    return all(shards._has_snippet(run, snippet) for snippet in ('if [ "$UNIT_SHARD" = 0 ]; then', 'step="test"', 'zig build "$step"'))
+
+
 def macos_unit_problems(workflow: str) -> list[str]:
     """What the macOS workflow lacks to run fx's unit tests in shards by the
     rules Linux follows, with `#` comments removed. An empty list means it has
@@ -217,9 +226,10 @@ def macos_unit_problems(workflow: str) -> list[str]:
         found.append("does not write the imports file before the shard build")
     if build is None or MACOS_SHARD_FILTERS not in build.group(0).split():
         found.append(f"does not pass {MACOS_SHARD_FILTERS} to the shard build")
-    # The same proof Linux's shard 0 gives: only `zig build test` runs the
-    # session manager, fuzz seed, flight recorder lab, and benchmark tests.
-    if shards.outside_problems(ci_yml_text=run):
+    # macOS has no job for `zig build test-other`, so its shard 0 runs `zig
+    # build test`, the only step that also runs the session manager, fuzz seed,
+    # flight recorder lab, and benchmark tests.
+    if not macos_runs_test_on_shard_zero(run):
         found.append("does not run `zig build test` on shard 0")
     signing = job.count(MACOS_SIGNING)
     signing_step = re.search(r"      - name: Test signing and release routing\n        if: matrix\.shard == 0\n        run: ", job)
@@ -741,9 +751,10 @@ class UnitTestShardTests(unittest.TestCase):
                     "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
                     "const run_session_manager_tests = runTests(b, session_manager_tests);",
                     "test_step.dependOn(&run_session_manager_tests.step);",
+                    TEST_OTHER_BUILD_ZIG,
                 ]
             )
-            ci_yml = 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n'
+            ci_yml = CI_TEST_OTHER
             self.assertEqual(
                 [],
                 shards.outside_problems(
@@ -925,22 +936,22 @@ class UnitTestShardTests(unittest.TestCase):
     def test_the_real_tree_passes_the_outside_proof(self) -> None:
         self.assertEqual([], shards.outside_problems())
 
-    def test_ci_must_run_zig_build_test_on_shard_zero(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            src = session_manager_src(pathlib.Path(tmp))
-            found = shards.outside_problems(
-                {"core/session_manager/storage": NON_HOOK_BUILD},
-                src=src,
-                build_zig_text=SESSION_BUILD_ZIG,
-                ci_yml_text='step="test"\nzig build "$step"\n',
-            )
-        self.assertEqual([CI_MESSAGE], found)
+    def test_ci_must_run_zig_build_test_other(self) -> None:
+        for ci_yml in ("zig build test-other\n", 'if [ "$UNIT_SHARD" = other ]; then\n  zig build test-fx\nfi\n', 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n'):
+            with self.subTest(ci_yml=ci_yml), tempfile.TemporaryDirectory() as tmp:
+                src = session_manager_src(pathlib.Path(tmp))
+                found = shards.outside_problems(
+                    {"core/session_manager/storage": NON_HOOK_BUILD},
+                    src=src,
+                    build_zig_text=SESSION_BUILD_ZIG,
+                    ci_yml_text=ci_yml,
+                )
+                self.assertEqual([CI_MESSAGE], found)
 
     def test_commented_out_ci_lines_do_not_count(self) -> None:
         commented = (
-            '# if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n',
-            'if [ "$UNIT_SHARD" = 0 ]; then\n  # step="test"\nfi\nzig build "$step"\n',
-            'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\n# zig build "$step"\n',
+            '# if [ "$UNIT_SHARD" = other ]; then\n  zig build test-other\nfi\n',
+            'if [ "$UNIT_SHARD" = other ]; then\n  # zig build test-other\nfi\n',
         )
         for ci_yml in commented:
             with self.subTest(ci_yml=ci_yml):
@@ -948,32 +959,32 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertEqual([CI_MESSAGE], found)
 
     def test_a_hash_inside_a_quoted_string_does_not_hide_the_check(self) -> None:
-        ci_yml = 'echo "# not a comment"; if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nzig build "$step"\n'
+        ci_yml = 'echo "# not a comment"; if [ "$UNIT_SHARD" = other ]; then\n  zig build test-other\nfi\n'
         found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
         self.assertEqual([], found)
 
     def test_a_hash_inside_a_single_quoted_string_does_not_hide_the_check(self) -> None:
-        ci_yml = 'if [ "$UNIT_SHARD" = 0 ]; then\n  echo \'a # b\'; step="test"\nfi\nzig build "$step"\n'
+        ci_yml = 'if [ "$UNIT_SHARD" = other ]; then\n  echo \'a # b\'; zig build test-other\nfi\n'
         found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
         self.assertEqual([], found)
 
-    def test_a_longer_name_does_not_satisfy_the_shard_zero_check(self) -> None:
+    def test_a_longer_name_does_not_satisfy_the_ci_check(self) -> None:
         for ci_yml in (
-            'if [ "$UNIT_SHARD" = 0 ]; then\n  mystep="test"\nfi\nzig build "$step"\n',
-            'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nmyzig build "$step"\n',
+            'if [ "$UNIT_SHARD" = other ]; then\n  myzig build test-other\nfi\n',
+            'myif [ "$UNIT_SHARD" = other ]; then\n  zig build test-other\nfi\n',
+            'elif [ "$UNIT_SHARD" = other ]; then\n  zig build test-other\nfi\n',
         ):
             with self.subTest(ci_yml=ci_yml):
                 found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
                 self.assertEqual([CI_MESSAGE], found)
 
-    def test_an_if_with_a_longer_prefix_does_not_satisfy_the_shard_zero_check(self) -> None:
-        for ci_yml in (
-            'myif [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n',
-            'elif [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n',
-        ):
-            with self.subTest(ci_yml=ci_yml):
-                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
-                self.assertEqual([CI_MESSAGE], found)
+    def test_build_zig_must_make_test_other_from_the_builds_test_fx_lacks(self) -> None:
+        for line in shards.TEST_OTHER_SNIPPETS:
+            with self.subTest(line=line):
+                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG.replace(line, "// " + line), ci_yml_text=CI_TEST_OTHER)
+                self.assertEqual([BUILD_MESSAGE], found)
+        found = shards.outside_problems({}, build_zig_text="\n".join(SESSION_BUILD_LINES), ci_yml_text=CI_TEST_OTHER)
+        self.assertEqual([BUILD_MESSAGE], found)
 
     def test_a_missing_build_zig_snippet_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -983,7 +994,7 @@ class UnitTestShardTests(unittest.TestCase):
                 {"core/session_manager/storage": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=build_zig,
-                ci_yml_text=CI_SHARD_ZERO,
+                ci_yml_text=CI_TEST_OTHER,
             )
         self.assertEqual(1, len(found), found)
         self.assertIn("does not wire 'zig build test-session-manager' into test_step (missing 'const session_manager_tests", found[0])
@@ -991,14 +1002,14 @@ class UnitTestShardTests(unittest.TestCase):
     def test_a_commented_out_build_zig_snippet_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
-            for line in zig_text.lines(SESSION_BUILD_ZIG):
+            for line in SESSION_BUILD_LINES:
                 with self.subTest(line=line):
                     build_zig = SESSION_BUILD_ZIG.replace(line, "// " + line)
                     found = shards.outside_problems(
                         {"core/session_manager/storage": NON_HOOK_BUILD},
                         src=src,
                         build_zig_text=build_zig,
-                        ci_yml_text=CI_SHARD_ZERO,
+                        ci_yml_text=CI_TEST_OTHER,
                     )
                     self.assertEqual(1, len(found), found)
                     self.assertIn("does not wire 'zig build test-session-manager'", found[0])
@@ -1010,7 +1021,7 @@ class UnitTestShardTests(unittest.TestCase):
                 {"core/session_manager/gone": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
-                ci_yml_text=CI_SHARD_ZERO,
+                ci_yml_text=CI_TEST_OTHER,
             )
         self.assertEqual(["OUTSIDE_FX_TESTS names src/core/session_manager/gone.zig, which is missing"], found)
 
@@ -1022,7 +1033,7 @@ class UnitTestShardTests(unittest.TestCase):
                 {"core/session_manager/storage": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
-                ci_yml_text=CI_SHARD_ZERO,
+                ci_yml_text=CI_TEST_OTHER,
             )
         self.assertEqual(["OUTSIDE_FX_TESTS names src/core/session_manager/storage.zig, which has no named tests"], found)
 
@@ -1034,7 +1045,7 @@ class UnitTestShardTests(unittest.TestCase):
                 {"core/session_manager/storage": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
-                ci_yml_text=CI_SHARD_ZERO,
+                ci_yml_text=CI_TEST_OTHER,
             )
         self.assertEqual(
             [
@@ -1051,10 +1062,10 @@ class UnitTestShardTests(unittest.TestCase):
                 {"core/session_manager/storage": "zig build nothing"},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
-                ci_yml_text=CI_SHARD_ZERO,
+                ci_yml_text=CI_TEST_OTHER,
             )
         self.assertEqual(
-            ["OUTSIDE_FX_TESTS[src/core/session_manager/storage.zig] names 'zig build nothing', which is not a CI shard-0 test_step build"],
+            ["OUTSIDE_FX_TESTS[src/core/session_manager/storage.zig] names 'zig build nothing', which is not a test_step build"],
             found,
         )
 
@@ -1065,7 +1076,7 @@ class UnitTestShardTests(unittest.TestCase):
                 {"core/session_manager/storage_fault": HOOK_BUILD, "core/session_manager/trace": HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG + "\n" + HOOK_BUILD_ZIG,
-                ci_yml_text=CI_SHARD_ZERO,
+                ci_yml_text=CI_TEST_OTHER,
             )
         self.assertEqual([], found)
 
@@ -1076,7 +1087,7 @@ class UnitTestShardTests(unittest.TestCase):
                 {"core/session_manager/storage_fault": HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
-                ci_yml_text=CI_SHARD_ZERO,
+                ci_yml_text=CI_TEST_OTHER,
             )
         self.assertEqual(1, len(found), found)
         self.assertIn("does not wire 'zig build test-session-manager (hooks)' into test_step", found[0])
