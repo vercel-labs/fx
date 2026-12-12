@@ -742,6 +742,8 @@ const App = struct {
     approval_screen: ApprovalScreenState = .{},
 
     should_exit: bool = false,
+    /// The notices no frame has shown yet, which the exit writes if it comes first.
+    owed_notices: app_lifecycle.OwedNotices = .{},
     /// The restart the picker's folder question asked for, which the exit runs.
     session_folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
     /// This launch's flags as argv words, for the restart in a session's
@@ -1433,6 +1435,9 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
+        // The notices the input pass that ended fx wrote, which no frame showed. Taken before the exit writes its
+        // own, which its last words already say.
+        const owed_notices = self.owed_notices.take();
         // Shutdown is main's own; its subagents stop in stopChildren and
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
@@ -1466,6 +1471,7 @@ const App = struct {
         // ends next. A cut from here on, also one while the terminal is given
         // back, ends with these words.
         app_lifecycle.beginExit(.{
+            .owed_notices = owed_notices,
             .unsent_prompts = unsent_prompts,
             .resume_line = self.exitResumeLine(&resume_line_buffer),
         });
@@ -3838,6 +3844,7 @@ const App = struct {
 
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
+        if (record and notice.visibility != .full_only) self.owed_notices.note(agents.screenAgentOf(self).screen_id, notice.body);
     }
 
     pub fn writeCommandOutputChunk(self: *App, stream: command_output_content.Stream, text: []const u8, record: bool) !void {
