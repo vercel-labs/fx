@@ -5,6 +5,7 @@ const auto_compact_percent = @import("auto_compact_percent.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -700,7 +701,7 @@ fn mergeProfileAndModProviders(
                 fresh_arena = null;
             }
             if (diagnostics) |diag_list| {
-                try appendModDiagnostic(alloc, diag_list, try alloc.print("mods folder could not be read: {s}.", .{@errorName(err)}));
+                try appendModDiagnostic(alloc, diag_list, try alloc.print("mods folder could not be read: {f}.", .{error_words.of(err)}));
             }
             return settings_reg;
         },
@@ -7183,4 +7184,21 @@ test "too many settings connections name the providers setting with no trailing 
 test "sessionConnectionNotice includes installed mods for removed connections" {
     const notice = sessionConnectionNotice(error.ConfiguredProviderRemoved).?;
     try std.testing.expect(std.mem.find(u8, notice, "settings.json or an installed mod") != null);
+}
+
+test "a mods folder fx can't read says why in words, not by its error's name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixtureFile(tmp.dir, "mods", "not a folder\n");
+    const mods_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "mods");
+    defer std.testing.allocator.free(mods_root);
+    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(std.testing.allocator);
+        diagnostics.deinit(std.testing.allocator);
+    }
+    var registry = try mergeProfileAndModProviders(std.testing.allocator, null, mods_root, &diagnostics);
+    defer if (registry) |*reg| reg.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.items.len);
+    try std.testing.expectEqualStrings("mods folder could not be read: a part of the path is not a folder.", diagnostics.items[0].message.?);
 }

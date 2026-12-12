@@ -429,7 +429,7 @@ pub fn formatToolExecutionErrorJson(
 /// Why a tool call failed, as a sentence a person reads, for a failure whose
 /// model text names the error: never the error's own name
 /// (`error_words`). The caller owns the result.
-pub fn personText(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
+fn personText(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
     const text = try alloc.print("{f}.", .{error_words.of(err)});
     if (!std.mem.startsWith(u8, text, "fx ")) text[0] = std.ascii.toUpper(text[0]);
     return text;
