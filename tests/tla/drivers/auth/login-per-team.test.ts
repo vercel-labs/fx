@@ -12,6 +12,11 @@
 // account, and X is on both teams), two new chats start on it, one picks team
 // B on the same working login, account Y signs in on team A, and X's token
 // stops working: one renewal of X's credential must serve both of X's teams.
+// Last, one fx process with two instances (FX_TEST_INSTANCES=2, chats p7 and
+// p8) starts on Y's team A: p8 resumes p5's session, saved on X's team A,
+// then picks team B, and X's token stops working again, which p8 renews.
+// After each of p8's steps p7 must still send Y's login: each chat of a
+// process keeps its own key.
 //
 // One ordered log holds what the fakes saw (each token sent, each refresh),
 // what the driver read in the store files (~/.fx/logins/<key>.json,
@@ -30,7 +35,8 @@
 // writes another team's credential, a chat moved to another team, a refresh
 // token redeemed twice, an old record kept, a chat woken by another team's
 // sign-in, account Y's sign-in writing X's credential, a team pick that
-// copies the token, an earlier credential left behind), an impossible
+// copies the token, an earlier credential left behind, a resume or a renewal
+// in one instance that moves the other), an impossible
 // record, and an empty log must not be.
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -57,7 +63,12 @@ const ACCOUNTS = Object.keys(ACCOUNT_TEAMS);
 // A login key: the team, or `<account>.<team>` once fx knows the account.
 const keyOf = (team: string, account?: string) => (account ? `${account}.${team}` : team);
 const KEYS = ["team_a", "team_b", ...ACCOUNTS.flatMap((a) => ACCOUNT_TEAMS[a]!.map((t) => keyOf(t, a)))];
-const PROCS = ["p1", "p2", "p3", "p4", "p5", "p6"];
+const PROCS = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
+// Chats p7 and p8 are instances 1 and 2 of one fx process, h7; every other
+// chat is a process of its own.
+const HOST = "h7";
+const INSTANCE: Record<string, number> = { p7: 1, p8: 2 };
+const procOf = (p: string) => (p in INSTANCE ? HOST : p);
 const CLIENT_ID = "test-client";
 const NO_LEGACY = { k: "none", fam: 0, gen: 0 };
 const ANSWER_MS = 20_000;
@@ -113,6 +124,7 @@ function traceObs(records: LoginRecord[]): string {
     records.map((r) => `    [event |-> ${tla(r.event)}, data |-> ${tla(r.data)}]`).join(",\n"),
     ">>",
     `ObsProcs == ${tla(PROCS)}`,
+    `ObsProcOf == [c \\in ObsProcs |-> CASE ${PROCS.map((p) => `c = ${tla(p)} -> ${tla(procOf(p))}`).join(" [] ")}]`,
     `ObsKeys == ${tla(KEYS)}`,
     `ObsCreds == ${tla(credIds(records))}`,
     `ObsAccounts == ${tla(ACCOUNTS)}`,
@@ -526,10 +538,68 @@ async function untilTrue(condition: () => boolean, timeoutMs: number): Promise<b
   return true;
 }
 
+// The agent list of a process with several fx instances (Ctrl+X), as
+// tests/e2e/login-per-team.test.ts reads it: its rows, top to bottom, and the
+// selected one, which the list draws bold.
+const AGENT_LIST_HINT = "enter switch";
+
+function instanceRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
+  const rows: Array<{ name: string; selected: boolean }> = [];
+  for (const line of paneEscapes.split("\n")) {
+    const row = /^ {2}(fx \d+) {2,}\S/.exec(line.replace(/\x1b\[[0-9;]*m/g, ""));
+    if (row) rows.push({ name: row[1]!, selected: line.includes("\x1b[1m") });
+  }
+  return rows;
+}
+
 /** Drives fx along the scenario and returns its log; each deadline that passes is a record, not a throw. */
 async function driveRun(world: World, out: string): Promise<LoginRecord[]> {
   const { note, snapshot } = world;
   const chats = new Map<string, TmuxSession>();
+  // The instance each multi-instance session shows.
+  const shown = new Map<TmuxSession, number>();
+
+  /** Shows p's instance on its process's screen, as a person does with Ctrl+X. */
+  const show = async (p: string) => {
+    const chat = chats.get(p)!;
+    const want = INSTANCE[p];
+    if (want === undefined || shown.get(chat) === want) return;
+    const of = Object.keys(INSTANCE).length;
+    await chat.sendKeys("C-x");
+    await chat.waitForText(AGENT_LIST_HINT, 30_000);
+    const pane = await chat.capturePaneEscapes();
+    const rows = instanceRows(pane);
+    const from = rows.findIndex((row) => row.selected);
+    const to = rows.findIndex((row) => row.name === `fx ${want}`);
+    if (from < 0 || to < 0) throw new Error(`no fx ${want} row in the agent list:\n${pane}`);
+    for (let step = 0; step < Math.abs(to - from); step += 1) await chat.sendKeys(to > from ? "Down" : "Up");
+    await chat.sendKeys("Enter");
+    await chat.waitForPane((value) => !value.includes(AGENT_LIST_HINT) && value.includes(`fx ${want}/${of}`), 30_000);
+    await chat.waitForComposer(30_000);
+    shown.set(chat, want);
+  };
+
+  /** One fx process showing several instances, one chat each; instance 1 is on screen. */
+  const startHost = async (ps: string[]) => {
+    for (const p of ps) note("start", { p });
+    const stderrPath = join(out, `${HOST}-stderr.log`);
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(binary),
+      env: { ...world.env(), FX_TEST_INSTANCES: String(ps.length), FX_TRACE_LOG: join(out, `${HOST}-trace.log`) },
+      stderrPath,
+      width: 110,
+      height: 32,
+    });
+    cleanups.push(async () => {
+      writeFileSync(join(out, `${HOST}-pane.txt`), await session.capturePane().catch(() => ""));
+      await session.kill();
+    });
+    for (const p of ps) chats.set(p, session);
+    await session.waitForText(`fx 1/${ps.length}`, 30_000).catch(() => {});
+    await session.waitForComposer(30_000).catch(() => {});
+    shown.set(session, 1);
+  };
 
   const startChat = async (p: string) => {
     note("start", { p });
@@ -560,6 +630,7 @@ async function driveRun(world: World, out: string): Promise<LoginRecord[]> {
     }
   };
   const ask = async (p: string, n: number) => {
+    await show(p);
     await chats.get(p)!.sendText(`Q-${p}-${n}`);
     await answered(p, n);
     snapshot();
@@ -633,6 +704,7 @@ async function driveRun(world: World, out: string): Promise<LoginRecord[]> {
     note("pick", { p, k, fam });
     let code = 0;
     try {
+      await show(p);
       await chat.sendText("/login");
       await chat.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), 30_000);
       await chat.sendKeys("Enter");
@@ -647,6 +719,25 @@ async function driveRun(world: World, out: string): Promise<LoginRecord[]> {
       code = 1;
     }
     note("signed", { k, code });
+    snapshot();
+  };
+
+  /** `/resume` in p's chat, and the session whose first prompt is `first`, saved on key k. */
+  const resume = async (p: string, first: string, k: string) => {
+    const chat = chats.get(p)!;
+    note("resume", { p, k });
+    try {
+      await show(p);
+      await chat.sendText("/resume");
+      await chat.waitForPane((pane) => /Sessions \d+/.test(pane), 30_000);
+      await chat.sendLiteralText(first);
+      await chat.waitForPane((pane) => pane.includes("Sessions 1"), 30_000);
+      await chat.sendKeys("Enter");
+      await chat.waitForPane((pane) => pane.includes(first.replace(/^Q-/, "ANSWER-")), 30_000);
+      await chat.waitForComposer(30_000);
+    } catch {
+      note("noresume", { p });
+    }
     snapshot();
   };
 
@@ -737,6 +828,25 @@ async function driveRun(world: World, out: string): Promise<LoginRecord[]> {
   world.revoke({ k: "team_a", fam: 6, gen: 0 });
   await ask("p5", 3);
   await ask("p6", 4);
+
+  // One fx with two instances starts on Y's team A, the key chosen last. p5
+  // ends, and instance 2 (p8) resumes p5's session, saved on X's team A.
+  const p5 = chats.get("p5")!;
+  await p5.sendText("/quit");
+  await p5.waitForSessionEnd(30_000);
+  await startHost(["p7", "p8"]);
+  await ask("p7", 1);
+  await resume("p8", "Q-p5-1", XA);
+  await ask("p8", 1);
+  await ask("p7", 2);
+  // p8 picks team B on X's working login; p7 stays on Y's team A.
+  await pickTeam("p8", "acct_x", "team_b", 6);
+  await ask("p8", 2);
+  await ask("p7", 3);
+  // X's token stops working: p8 renews X's credential; p7 keeps Y's login.
+  world.revoke({ k: "team_a", fam: 6, gen: 1 });
+  await ask("p8", 3);
+  await ask("p7", 4);
   return [...world.log];
 }
 
@@ -829,6 +939,7 @@ function allowedRun(): LoginRecord[] {
     ...send("p4", "team_a", a50),
     S([["team_a", "ca5", a50], ["team_b", "cb3", b30]], ["team_b", "team_a"], "team_a"),
     ...accountPart([["team_a", "ca5", a50], ["team_b", "cb3", b30]], ["team_b", "team_a"]),
+    ...hostPart([["team_a", "ca5", a50], ["team_b", "cb3", b30]], ["team_b", "team_a"]),
   ];
 }
 
@@ -860,6 +971,35 @@ function accountPart(base: Row[], baseIndex: string[]): LoginRecord[] {
     S(renewed, yi, YA), ...send("p6", XB, x60, false),
     S(renewed, yi, YA), ...send("p6", XB, x61), S(renewed, yi, YA),
   ];
+}
+
+/** The two-instance part: p7 on Y's team A, p8 resumes X's team A, picks team B, and renews X's credential. */
+function hostPart(base: Row[], baseIndex: string[]): LoginRecord[] {
+  const x61 = L("team_a", 6, 1), x62 = L("team_a", 6, 2), y70 = L("team_a", 7, 0);
+  const rows: Row[] = [...base, [XA, "acct_x", x61], [XB, "acct_x", x61], [YA, "acct_y", y70]];
+  const renewed: Row[] = [...base, [XA, "acct_x", x62], [XB, "acct_x", x62], [YA, "acct_y", y70]];
+  const index = [...baseIndex, XA, XB, YA];
+  return [
+    E("start", { p: "p7" }), E("start", { p: "p8" }), S(rows, index, YA),
+    ...send("p7", YA, y70), S(rows, index, YA),
+    E("resume", { p: "p8", k: XA }), S(rows, index, YA),
+    S(rows, index, YA), ...send("p8", XA, x61), S(rows, index, YA),
+    S(rows, index, YA), ...send("p7", YA, y70), S(rows, index, YA),
+    E("pick", { p: "p8", k: XB, fam: 6 }), E("signed", { k: XB, code: 0 }), S(rows, index, XB),
+    S(rows, index, XB), ...send("p8", XB, x61), S(rows, index, XB),
+    S(rows, index, XB), ...send("p7", YA, y70), S(rows, index, XB),
+    E("revoke", x61),
+    S(rows, index, XB), ...send("p8", XB, x61, false),
+    S(rows, index, XB), E("redeem", x61), E("issue", x62),
+    S(renewed, index, XB), ...send("p8", XB, x62), S(renewed, index, XB),
+    S(renewed, index, XB), ...send("p7", YA, y70), S(renewed, index, XB),
+  ];
+}
+
+/** The index of chat p's first send after the first record that `after` picks. */
+function sendAfter(run: LoginRecord[], after: (r: LoginRecord) => boolean, p: string): number {
+  const from = run.findIndex(after);
+  return run.findIndex((r, i) => i > from && r.event === "send" && r.data.p === p);
 }
 
 /** `run` with the record that `match` picks first replaced by `make(record)`. */
@@ -988,6 +1128,28 @@ const controls: { name: string; records: () => LoginRecord[]; expect: Verdict["v
     },
     expect: "VIOLATES",
     broken: "NoUnusedCredential",
+  },
+  {
+    // The resume in instance 2 moves instance 1 too: p7 sends on X's team A (/104).
+    name: "resume-moves-other-chat",
+    records: () => {
+      const run = allowedRun();
+      run[sendAfter(run, (r) => r.event === "resume", "p7")] = E("send", { p: "p7", k: XA, fam: 6, gen: 1 });
+      return run;
+    },
+    expect: "VIOLATES",
+    broken: "NoSilentMove",
+  },
+  {
+    // p8's renewal of X's login becomes the process's: p7 sends X's new token on team B.
+    name: "renewal-moves-other-chat",
+    records: () => {
+      const run = allowedRun();
+      run[sendAfter(run, (r) => r.event === "issue" && r.data.gen === 2, "p7")] = E("send", { p: "p7", k: XB, fam: 6, gen: 2 });
+      return run;
+    },
+    expect: "VIOLATES",
+    broken: "NoSilentMove",
   },
   {
     name: "impossible-record",

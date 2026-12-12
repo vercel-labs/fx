@@ -22,12 +22,17 @@
 # through LoginPerTeamMC.tla; gen-login-per-team-cfgs.sh writes the configs),
 # FXC-3064: two fx processes, three chats, two keys. Design B is the landed
 # store: entries per key and an index under one lock, and the tokens once per
-# account in a credential under its own lock. The current-* configs are fx
-# before it, one record for every team, and must break the rule each names;
-# design-a (one item with every login, not built) and design-b must pass,
-# alone and with limits or an old fx (design-b: a team on each account;
-# design-b-limit: both teams on one account, with team picks); each mutant
-# plants one defect:
+# account in a credential under its own lock, with a login key per chat. The
+# current-* configs are fx before it, one record for every team, and
+# current-hold is fx at 2d74228a, one key per process with a resumed chat
+# held off it (NoHeldChat); each must break the rule it names. design-a (one
+# item with every login, not built) and the design-b-* configs must pass:
+# design-b-chat is fx's design (a pick moves its own chat, one renewal per
+# key; a team on each account), with design-b-limit (both teams on one
+# account, with team picks and limits) and design-b-legacy (an old fx);
+# design-b-window (a pick moves its window) and design-b-chat-renew-chat
+# (each chat renews its own copy) are the compared designs. Each mutant plants
+# one defect:
 #
 #   a-replace-store       a sign-in writes only its own entry as the item    NoLostLogin
 #   a-key-lock            a lock per key around the one shared item          NoLostLogin
@@ -45,8 +50,14 @@
 #                         credential                                         NoLostLogin
 #   b-legacy-fallback-any-key  the old record read in place, while the store
 #                         cannot open, serves a chat on another key          NoSilentMove
-#   b-resume-moves-process  a resume rebinds the process while another of
-#                         its chats has a key, which then sends on it        NoSilentMove
+#   b-resume-moves-process  a resume moves every chat of its process       NoSilentMove
+#   b-renewal-moves-other-chat  a renewal's login goes to every chat of the
+#                         process (the shared app.auth selection)            NoSilentMove
+#   b-pick-moves-window   a pick for one chat moves the window's other chats NoSilentMove
+#   b-ended-reaches-other-key  a refusal of one key shows "login ended" in
+#                         the process's chats on another key                 EndedOnlyOwnKey
+#   b-chat-renew-no-reread  a chat renews its own copy without re-reading
+#                         the credential under its lock                      NoSpentRefresh
 #
 # tests/tla/drivers/auth/login-per-team.test.ts runs the built fx along
 # LoginPerTeamTrace.tla.
@@ -100,7 +111,8 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # With --ci <set> it checks the LoginPerTeam configs CI checks: "pr" is
-# design-b, design-b-limit, and every planted bug, on each pull request;
+# design-b-chat, design-b-limit, current-hold, and every planted bug, on each
+# pull request;
 # "main-1", "main-2", and "main-3" together are every LoginPerTeam config, on
 # each push to main. The other auth configs stay local.
 #
@@ -117,14 +129,17 @@ LPT_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-ke
 $LPT-mutant-b-stale-index $LPT-mutant-b-watch-one-key $LPT-mutant-b-watch-one-key-live
 $LPT-mutant-b-copy-legacy $LPT-mutant-b-unreadable-ended $LPT-mutant-b-switch-all-every-chat
 $LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-sign-in-writes-other-account
-$LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-resume-moves-process"
+$LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-resume-moves-process
+$LPT-mutant-b-renewal-moves-other-chat $LPT-mutant-b-pick-moves-window
+$LPT-mutant-b-ended-reaches-other-key $LPT-mutant-b-chat-renew-no-reread"
+LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
 if [ "${1:-}" = "--ci" ]; then
     case "${2:-}" in
-    pr) configs="$LPT-design-b $LPT-design-b-limit $LPT_MUTANTS" ;;
+    pr) configs="$LPT-design-b-chat $LPT-design-b-limit $LPT-current-hold $LPT_MUTANTS" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
-$LPT-current-lines $LPT-simulate-ideal $LPT-simulate-nonideal" ;;
+$LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal" ;;
     main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;
-    main-3) configs="$LPT-design-a $LPT-design-a-limit $LPT-design-b $LPT_MUTANTS" ;;
+    main-3) configs="$LPT-design-a $LPT-design-a-limit $LPT-design-b-chat $LPT_COMPARED $LPT_MUTANTS" ;;
     *)
         echo "usage: ./check.sh --ci pr|main-1|main-2|main-3" >&2
         exit 2
@@ -151,10 +166,13 @@ LoginPerTeamMC LoginPerTeam-current-stuck NoStuckChat
 LoginPerTeamMC LoginPerTeam-current-lost NoLostLogin
 LoginPerTeamMC LoginPerTeam-current-move NoSilentMove
 LoginPerTeamMC LoginPerTeam-current-lines OneLinePerProblem
+LoginPerTeamMC LoginPerTeam-current-hold NoHeldChat
 LoginPerTeamMC LoginPerTeam-design-a -
 LoginPerTeamMC LoginPerTeam-design-a-limit -
 LoginPerTeamMC LoginPerTeam-design-a-legacy -
-LoginPerTeamMC LoginPerTeam-design-b -
+LoginPerTeamMC LoginPerTeam-design-b-chat -
+LoginPerTeamMC LoginPerTeam-design-b-window -
+LoginPerTeamMC LoginPerTeam-design-b-chat-renew-chat -
 LoginPerTeamMC LoginPerTeam-design-b-limit -
 LoginPerTeamMC LoginPerTeam-design-b-legacy -
 LoginPerTeamMC LoginPerTeam-mutant-a-replace-store NoLostLogin
@@ -170,6 +188,10 @@ LoginPerTeamMC LoginPerTeam-mutant-b-team-pick-copies-token NoSpentRefresh
 LoginPerTeamMC LoginPerTeam-mutant-b-sign-in-writes-other-account NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-b-legacy-fallback-any-key NoSilentMove
 LoginPerTeamMC LoginPerTeam-mutant-b-resume-moves-process NoSilentMove
+LoginPerTeamMC LoginPerTeam-mutant-b-renewal-moves-other-chat NoSilentMove
+LoginPerTeamMC LoginPerTeam-mutant-b-pick-moves-window NoSilentMove
+LoginPerTeamMC LoginPerTeam-mutant-b-ended-reaches-other-key EndedOnlyOwnKey
+LoginPerTeamMC LoginPerTeam-mutant-b-chat-renew-no-reread NoSpentRefresh
 LoginPerTeamMC LoginPerTeam-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 LoginPerTeamMC LoginPerTeam-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 SubscriptionRefresh refresh -

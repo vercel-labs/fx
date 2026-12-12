@@ -14,6 +14,7 @@ const agent_stream_provider = @import("../agent/stream_provider.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -338,6 +339,25 @@ pub fn Bindings(comptime App: type) type {
             return app_agents_runtime.appOf(App, agent);
         }
 
+        /// The fx login key of `agent`'s chat (`App.loginChatOf`), for a read
+        /// on its worker; it names none while the chat has no key yet.
+        fn chatLoginKeyOf(app: *App, agent: *AppAgent) oauth_session.ChatKey {
+            if (comptime !@hasDecl(App, "loginChatOf")) return .{};
+            const chat = app.loginChatOf(agent);
+            const key = chat.login_key.get() orelse return .{};
+            return oauth_session.ChatKey.of(key.slice()) catch .{};
+        }
+
+        fn enterChatLogin(app: *App, agent: *AppAgent) ?*AppAgent {
+            if (comptime !@hasDecl(App, "enterChatLogin")) return null;
+            return app.enterChatLogin(agent);
+        }
+
+        fn leaveChatLogin(app: *App, previous: ?*AppAgent) void {
+            if (comptime !@hasDecl(App, "leaveChatLogin")) return;
+            app.leaveChatLogin(previous);
+        }
+
         pub fn finishPromptPresentation(app: *App, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {
             if (presentation.save_failure) |failure| {
                 app_session_runtime.Runtime(App).writeFinishedSaveFailureNotice(app, failure) catch |err| {
@@ -553,6 +573,13 @@ pub fn Bindings(comptime App: type) type {
                 debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
                 return null;
             }
+            // This worker renews its own chat's login only: its key, named on
+            // this thread for the read, decides which login it reads, and no
+            // other chat's renewal changes it (`LoginPerTeam.tla`
+            // `NoSilentMove`).
+            const chat_key = chatLoginKeyOf(app, agent);
+            const outer_key = oauth_session.useChatKey(chat_key);
+            defer _ = oauth_session.useChatKey(outer_key);
             var refreshed = (try auth_runtime.refreshCredentialForAccount(
                 app.auth.oauthTransport(),
                 std.heap.c_allocator,
@@ -571,7 +598,11 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            if (app.auth.storedCredentialChange(refreshed) == .authority) {
+            if (chat_key.slice()) |key| {
+                if (refreshed.source == .fx_login and !auth_runtime.credentialServesKey(refreshed, key)) {
+                    return error.CredentialAuthorityChanged;
+                }
+            } else if (app.auth.storedCredentialChange(refreshed) == .authority) {
                 return error.CredentialAuthorityChanged;
             }
 
@@ -1915,6 +1946,9 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
+            // The renewal goes to the slot of its own chat's key.
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             if (app.auth.storedCredentialChange(owned) == .authority) {
                 return error.CredentialAuthorityChanged;
             }

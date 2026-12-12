@@ -1,14 +1,17 @@
 ---- MODULE LoginPerTeamTrace ----
 \* Real runs of fx processes on one profile with logins kept per key, checked
 \* against LoginPerTeam.tla's design "B". tests/tla/drivers/auth/
-\* login-per-team.test.ts writes TraceObs.tla (ObsTrace, ObsProcs, ObsKeys,
-\* ObsCreds, ObsAccounts, ObsAcctOf: key -> account or "none", ObsFams) from
+\* login-per-team.test.ts writes TraceObs.tla (ObsTrace, ObsProcs: the chats,
+\* ObsProcOf: chat -> its fx process, ObsKeys, ObsCreds, ObsAccounts,
+\* ObsAcctOf: key -> account or "none", ObsFams) from
 \* one ordered log of what its fake issuer and gateway saw,
 \* what it read in the store files, and what it did and saw on the screens.
 \* A login is its family and generation: the issuer names every token it
 \* makes by them.
 \*   oldsignin {k, fam, gen}  the harness wrote ~/.fx/auth.json as an old fx
-\*   start {p}                fx process p started on the profile
+\*   start {p}                chat p started on the profile: an fx process, or
+\*                            an instance of one (FX_TEST_INSTANCES)
+\*   resume {p, k}            chat p resumed a session saved on key k (/resume)
 \*   signin {k, fam, acct}    `fx login vercel` started; the issuer grants login
 \*                            <<fam, 0>> to it, of account acct ("none" when its
 \*                            answer names none), and fx saves it for key k
@@ -41,9 +44,10 @@
 \* other credential is one of its own (OwnIds). A credential whose login the issuer refused,
 \* while it is gone or still holds that login, is "ended", and a key whose
 \* entry went with it still points at it and stays in the index (fx retires a
-\* refused login, as before; the ended fact is still design). Each process
-\* has one chat, whose key is the team of its last send and whose chosen key
-\* is the index's last when it first sent; a key is wanted once its sign-in
+\* refused login, as before; the ended fact is still design). A chat's key
+\* is the team of its last send; its chosen key is the index's last when it
+\* first sent, or the key its resume or pick named. Chats of one process
+\* (ObsProcOf) each keep their own key; a key is wanted once its sign-in
 \* or the old record's move is saved. LoginPerTeam's rules are checked on
 \* every mapped state:
 \*   NoLostLogin, NoSilentMove, NoSpentRefresh, NoStuckChat
@@ -100,10 +104,10 @@ VARIABLES
     idx,        \* the keys ~/.fx/logins.json lists
     last,       \* its last key, "" for none
     legacy,     \* the old record's login
-    bound,      \* processes that sent at least once
-    chosen,     \* process -> the key it started on
-    ckey,       \* process -> the team of its last send
-    cst,        \* process -> "run" | "wait_ended"
+    bound,      \* chats that have a key: they sent, or resumed or picked one
+    chosen,     \* chat -> the key it started on, or its resume or pick named
+    ckey,       \* chat -> the team of its last send
+    cst,        \* chat -> "run" | "wait_ended"
     wanted, needs, acts, spent, reused,
     known,      \* logins <<fam, gen>> the issuer or the harness made
     famTeam,    \* <<fam, k>>: login family fam was signed in, picked, or saved by the old fx, for key k
@@ -125,25 +129,29 @@ MEntry == [k \in ObsKeys |->
     ELSE IF endedKey[k] # None THEN [cred |-> endedKey[k], limited |-> FALSE]
     ELSE EntryNone]
 MIndex == idx \cup {k \in ObsKeys : entries[k] = None /\ endedKey[k] # None}
-MWriters == ObsProcs \cup {"shell", "old"}
+MProcs == {ObsProcOf[c] : c \in ObsProcs}
+MWriters == MProcs \cup {"shell", "old"}
 
 M == INSTANCE LoginPerTeam WITH
-    Procs <- ObsProcs, Chats <- ObsProcs, Keys <- ObsKeys,
-    ProcOf <- [c \in ObsProcs |-> c], StartKey <- [c \in ObsProcs |-> AnyKey],
+    Procs <- MProcs, Chats <- ObsProcs, Keys <- ObsKeys,
+    ProcOf <- ObsProcOf, StartKey <- [c \in ObsProcs |-> AnyKey],
     Accounts <- ObsAccounts, AcctOf <- ObsAcctOf, OwnIds <- ObsCreds \ ObsAccounts,
     Design <- "B", MaxEnv <- 1000, MaxGen <- 1000, WithLimit <- FALSE, WithLegacy <- TRUE,
     ReplaceWholeStore <- FALSE, KeyLockSharedItem <- FALSE, StaleIndex <- FALSE,
     WatchOneKey <- FALSE, CopyLegacy <- FALSE, KeyedInOldItem <- FALSE,
     UnreadableIsEnded <- FALSE, SwitchAllEveryChat <- FALSE,
     TeamPickCopies <- FALSE, SignInWritesOther <- FALSE, LegacyFallbackAnyKey <- FALSE,
-    ResumeMovesProcess <- FALSE,
+    PickScope <- "chat", RenewScope <- "key", Hold <- FALSE,
+    ResumeMovesProcess <- FALSE, RenewMovesOther <- FALSE, PickMovesWindow <- FALSE,
+    EndedReachesOther <- FALSE, RenewNoReread <- FALSE,
     store <- [k \in ObsKeys |-> Absent], entry <- MEntry, cred <- MCred,
     famAcct <- famAcct, index <- MIndex, legacy <- legacy,
     lock <- [l \in ObsKeys \cup {"auth"} \cup ObsCreds |-> None],
     wop <- [w \in MWriters |-> [kind |-> "none", k |-> None, by |-> None, c |-> None]],
     snap <- [w \in MWriters |-> [k \in ObsKeys |-> Absent]], snapIndex <- [w \in MWriters |-> MIndex],
     ckey <- ckey, chosen <- chosen, cst <- cst, lines <- [c \in ObsProcs |-> 0],
-    pkey <- ckey, pinned <- [c \in ObsProcs |-> FALSE],
+    pkey <- [q \in MProcs |-> AnyKey], last <- None, held <- [c \in ObsProcs |-> [fam |-> 0, gen |-> 0]],
+    endKey <- [c \in ObsProcs |-> None],
     busy <- {}, nextFam <- 0, spent <- spent, wanted <- wanted, needs <- needs,
     acts <- acts, reused <- reused, falseEnded <- FALSE, envUsed <- 0
 
@@ -292,10 +300,19 @@ Step(r) ==
             \* credential, and the chat moves to it by the person's choice.
             /\ chosen' = [chosen EXCEPT ![d.p] = d.k]
             /\ ckey' = [ckey EXCEPT ![d.p] = d.k]
+            /\ bound' = bound \cup {d.p}
             /\ famTeam' = famTeam \cup {<<d.fam, d.k>>}
             /\ pending' = pending \cup {<<d.k, d.fam>>}
-            /\ UNCHANGED <<entries, creds, ended, endedKey, idx, last, legacy, bound, cst,
+            /\ UNCHANGED <<entries, creds, ended, endedKey, idx, last, legacy, cst,
                            wanted, needs, acts, spent, reused, known, famAcct, oldLogins, settling,
+                           sentOld>>
+      [] r.event = "resume" ->
+            \* LoginPerTeam Resume: only this chat moves to the saved key.
+            /\ chosen' = [chosen EXCEPT ![d.p] = d.k]
+            /\ ckey' = [ckey EXCEPT ![d.p] = d.k]
+            /\ bound' = bound \cup {d.p}
+            /\ UNCHANGED <<entries, creds, ended, endedKey, idx, last, legacy, cst, wanted, needs,
+                           acts, spent, reused, known, famTeam, famAcct, oldLogins, pending, settling,
                            sentOld>>
       [] r.event = "signed" ->
             \* Its commit is done (LoginPerTeam CommitKeyed, "signin"); the

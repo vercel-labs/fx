@@ -1743,7 +1743,10 @@ pub fn Runtime(comptime App: type) type {
                         // screen and continues the request of the agent there.
                         if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn()) {
                             if (comptime @hasDecl(App, "beginRecoverySignIn")) {
-                                if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
+                                // The chat the person sees, not one the loop
+                                // visits: a hidden chat's sign-in waits for its
+                                // own screen, and its login is its own.
+                                if (agent == agents.onScreenAgentOf(app)) try app.beginRecoverySignIn(agent);
                             }
                         }
                         app.shell.render_requests.request(.footer);

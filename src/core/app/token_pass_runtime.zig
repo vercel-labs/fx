@@ -3,6 +3,7 @@
 //! answer to the app's start model, and notes Token Pass in the transcript.
 
 const std = @import("std");
+const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -38,6 +39,9 @@ pub fn Runtime(comptime App: type) type {
         pub fn start(app: *App) void {
             if (comptime builtin.single_threaded or !@hasField(App, "token_pass_check")) return;
             if (!gatewayInUse(app)) return;
+            // The check is the on-screen chat's team's.
+            const login_focus = if (comptime @hasDecl(App, "enterChatLogin")) app.enterChatLogin(agents.onScreenAgentOf(app)) else null;
+            defer if (comptime @hasDecl(App, "leaveChatLogin")) app.leaveChatLogin(login_focus);
             const credential = app.auth.queuedPromptCredential() orelse return;
             // A login due for renewal waits for it, as `/credits` does: its
             // renewal starts the warmup, and so the check, again.

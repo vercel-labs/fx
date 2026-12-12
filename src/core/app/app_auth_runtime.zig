@@ -9,6 +9,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const io_mod = @import("../shared/io.zig");
 const credentials = @import("../auth/credentials.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
@@ -512,27 +513,8 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (app.auth.credentialSource()) |source| {
-                if (try refuseOtherChatLogin(app, agent, source)) return false;
-                return true;
-            }
+            if (app.auth.credentialSource() != null) return true;
             return missingPromptCredential(app, agent, .gateway);
-        }
-
-        /// A chat a resume held on its own fx login key while this fx's other
-        /// chats run on another one sends nothing with theirs
-        /// (`chatRefusesProcessKey`, `LoginPerTeam.tla` `NoSilentMove`).
-        fn refuseOtherChatLogin(app: *App, agent: *AppAgent, source: credentials.Source) !bool {
-            if (comptime !@hasDecl(App, "chatRefusesProcessKey")) return false;
-            if (!app.chatRefusesProcessKey(agent, source)) return false;
-            debug_trace.logf("auth", "prompt refused reason=chat_on_other_login_key", .{});
-            if (compactionOwnsCredentialFeedback(app, agent)) return true;
-            try writeAuthNotice(app, .{
-                .topic = "auth",
-                .tone = .@"error",
-                .body = "This chat uses another Vercel team's login than the other chats in this window, so it sends nothing here. Open it in a new fx window with fx --resume to keep both teams.",
-            });
-            return true;
         }
 
         fn selectProviderCredential(app: *App, provider: model_provider.ProviderId) !auth_runtime.ProviderCredentialSelection {
@@ -1179,6 +1161,14 @@ pub fn Runtime(comptime App: type) type {
             if (resolution.credential) |*credential| {
                 if (app.auth.credentialSource()) |selected| {
                     debug_trace.logf("auth", "startup credential dropped source={t} reason=selected_during_load selected={t}", .{ credential.source, selected });
+                } else if (comptime @hasDecl(@TypeOf(app.auth), "fitsFocusedFxKey")) if (!app.auth.fitsFocusedFxKey(credential.*)) {
+                    // A resumed chat named its own key meanwhile, whose login
+                    // this read is not (`LoginPerTeam.tla` `NoSilentMove`).
+                    debug_trace.logf("auth", "startup credential dropped source={t} reason=chat_key_named", .{credential.source});
+                } else {
+                    var owned = try credential.clone(app.alloc);
+                    defer owned.deinit(app.alloc);
+                    adopted = app.auth.adoptCredential(app.alloc, &owned);
                 } else {
                     var owned = try credential.clone(app.alloc);
                     defer owned.deinit(app.alloc);
@@ -1268,6 +1258,9 @@ pub fn Runtime(comptime App: type) type {
             // is the only way one can be remembered; clearing otherwise is a
             // no-op against a store that holds nothing.
             if (app.auth.credentialSource() == .fx_login) forgetCredentialSource(app);
+            // The sign-out removed every team of that sign-in: other chats read
+            // their key's login again, and a key with none asks for a sign-in.
+            if (comptime @hasDecl(@TypeOf(app.auth), "dropParkedFxLogins")) app.auth.dropParkedFxLogins(app.alloc);
             applyCredentialChange(app, try app.auth.reconcileAfterFxLoginLogout(app.alloc));
             try writeAuthNotice(app, if (result.local_durability_failed)
                 .{
@@ -2890,6 +2883,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyTeamChoice(app: *App, agent: *AppAgent, index: usize) !bool {
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .team_choice)) return false;
             if (try rejectFinishingSignInRefresh(app)) return false;
@@ -2970,6 +2965,8 @@ pub fn Runtime(comptime App: type) type {
             prepared: ?*auth_runtime.ProviderPreparation,
             activate_gateway: bool,
         ) !bool {
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             const selection = app.auth.loadedTeamSelection() orelse return false;
             if (index >= selection.teams.items.len) return false;
             const team = selection.teams.items[index];
@@ -3022,6 +3019,9 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             };
             defer selected_team.deinit(app.alloc);
+            // The chat takes the key the pick saved now, before any other work
+            // brings a chat key back into focus on this thread.
+            rememberChatLogin(app, agent);
 
             const catalog_has_marks = validation.accepted.has_token_pass_marks;
             const credits_snapshot = if (prepared) |task| task.credits else null;
@@ -3253,6 +3253,93 @@ pub fn Runtime(comptime App: type) type {
             applyCredentialRefreshChange(app, change);
         }
 
+        fn chatKeys() bool {
+            return !host_target.is_wasm and agents.hasAgentField(App, "login_key") and
+                @hasField(App, "auth") and @hasDecl(@FieldType(App, "auth"), "focusFxLoginKey");
+        }
+
+        /// The chat whose fx login key `agent`'s turns use: a subagent's root
+        /// instance, or the first instance while it has none yet; else
+        /// `agent` itself.
+        pub fn loginChatOf(app: *App, agent: *AppAgent) *AppAgent {
+            if (comptime !chatKeys()) return agent;
+            if (agent.role != .subagent) return agent;
+            if (agent.root_instance) |root| return root;
+            const first_open = if (comptime @hasField(App, "instances")) app.instances.first_open else true;
+            if (first_open) return &app.main_agent;
+            for (app.child_agents.items) |child| if (child.agent.role == .instance) return &child.agent;
+            return agent;
+        }
+
+        /// Brings the fx login key of `agent`'s chat into focus on this
+        /// thread: the store reads and changes that key's login, and the
+        /// selection holds it, one slot per key
+        /// (`auth_runtime.Runtime.focusFxLoginKey`). Returns the chat in
+        /// focus before, which `leaveChatLogin` brings back.
+        pub fn enterChatLogin(app: *App, agent: *AppAgent) ?*AppAgent {
+            if (comptime !chatKeys()) return null;
+            const previous: ?*AppAgent = @ptrCast(@alignCast(app.auth.focused_chat));
+            focusChat(app, loginChatOf(app, agent));
+            return previous;
+        }
+
+        pub fn leaveChatLogin(app: *App, previous: ?*AppAgent) void {
+            if (comptime !chatKeys()) return;
+            focusChat(app, previous orelse return);
+        }
+
+        fn focusChat(app: *App, chat: *AppAgent) void {
+            app.auth.focused_chat = chat;
+            if (chat.login_key.get() == null) {
+                // A chat that names no key yet, as the first one at launch,
+                // takes the key this fx read.
+                _ = oauth_session.useChatKey(.{});
+                const read = (oauth_session.processKey(app.alloc) catch |err| {
+                    debug_trace.logf("auth", "chat login key unread err={s}", .{@errorName(err)});
+                    return;
+                }) orelse return;
+                defer app.alloc.free(read);
+                chat.login_key.set(read) catch |err| {
+                    debug_trace.logf("auth", "chat login key dropped reason=invalid err={s}", .{@errorName(err)});
+                    return;
+                };
+            }
+            const key = chat.login_key.get() orelse return;
+            _ = oauth_session.useChatKey(oauth_session.ChatKey.of(key.slice()) catch .{});
+            const focus = app.auth.focusFxLoginKey(app.alloc, key.slice()) catch |err| {
+                debug_trace.logf("auth", "chat login focus failed err={s} kept=selection", .{@errorName(err)});
+                return;
+            };
+            if (focus != .unloaded) return;
+            _ = app.auth.loadFocusedFxLogin(app.alloc) catch |err| {
+                // The chat's next prompt reads its key again and shows the error.
+                debug_trace.logf("auth", "chat login read failed err={s}", .{@errorName(err)});
+            };
+        }
+
+        /// After a sign-in or a team pick in `agent`'s chat: the chat uses the
+        /// key that choice saved, its slot reads that key's login, and no
+        /// other chat moves (`LoginPerTeam.tla` `PickScope` "chat"). A login
+        /// it cannot read leaves the chat asking for a sign-in, never on the
+        /// key it left.
+        fn rememberChatLogin(app: *App, agent: *AppAgent) void {
+            if (comptime !chatKeys()) return;
+            const chat = loginChatOf(app, agent);
+            const key = (oauth_session.processKey(app.alloc) catch |err| {
+                debug_trace.logf("auth", "chat login key unread after choice err={s}", .{@errorName(err)});
+                return;
+            }) orelse return;
+            defer app.alloc.free(key);
+            chat.login_key.set(key) catch |err| {
+                debug_trace.logf("auth", "chat login key dropped reason=invalid err={s}", .{@errorName(err)});
+                return;
+            };
+            debug_trace.logf("auth", "chat login key chosen key_bytes={d}", .{key.len});
+            focusChat(app, chat);
+            // The model catalog is the on-screen chat's team's, now the picked one.
+            if (chat == agents.onScreenAgentOf(app)) applyCredentialChange(app, true);
+        }
+
         /// A resumed session bound its own fx login key: the selection reads
         /// that key's login, or drops when the key has none
         /// (`auth_runtime.reloadBoundFxLogin`).
@@ -3296,6 +3383,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn admitPromptCredential(app: *App, agent: *AppAgent) !bool {
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             if (comptime !oauthAuthEnabled(App)) {
                 if (app.auth.apiKey() != null) return true;
                 if (compactionOwnsCredentialFeedback(app, agent)) return false;
@@ -3315,6 +3404,8 @@ pub fn Runtime(comptime App: type) type {
         /// because the worker refreshes it before the turn's first request.
         /// Only a failure that needs a new sign-in stops the prompt here.
         pub fn admitQueuedPromptCredential(app: *App, agent: *AppAgent) !bool {
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             if (comptime host_target.is_wasm or !oauthAuthEnabled(App)) return admitPromptCredential(app, agent);
             if (!try ensurePromptCredential(app, agent)) return false;
             if (comptime @hasDecl(@TypeOf(app.auth), "credentialFailure")) {
@@ -3360,6 +3451,8 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
             if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
@@ -3400,6 +3493,8 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
             if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {

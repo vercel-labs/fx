@@ -159,7 +159,8 @@ pub const TeamSelection = struct {
         if (selected_index >= self.teams.items.len) return LoginError.InvalidTeamSelection;
         const selected = self.teams.items[selected_index];
 
-        var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse return LoginError.SessionChanged;
+        // The pick changes the login this list came from, by its own key.
+        var mutation = (try oauth_session.beginSessionMutation(alloc, session)) orelse return LoginError.SessionChanged;
         defer mutation.deinit();
         var current = (try mutation.load(alloc)) orelse return LoginError.SessionChanged;
         defer current.deinit(alloc);

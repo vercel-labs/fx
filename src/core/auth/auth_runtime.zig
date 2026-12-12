@@ -18,6 +18,7 @@ const team_readiness = @import("../team_readiness/team_readiness.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const mcp_kept_sign_outs = @import("../mcp_host/kept_sign_outs.zig");
 const oauth_session = @import("oauth_session.zig");
+const login_store = @import("login_store.zig");
 const oauth = @import("oauth.zig");
 const model_provider = @import("../config/model_provider.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -1213,6 +1214,9 @@ pub const PromptCredentialRefreshPoll = union(enum) {
 /// until the refresh ends and saves the new login
 /// (`Runtime.cancelPromptCredentialRefresh`).
 const PromptCredentialRefreshTask = struct {
+    /// The chat this task works for, named on its thread
+    /// (`oauth_session.useChatKey`), so it reads that chat's fx login key.
+    chat_key: oauth_session.ChatKey = .{},
     transport: oauth_transport.Provider,
     source: credentials.Source,
     expected_account_id: ?[]u8,
@@ -1239,11 +1243,14 @@ const PromptCredentialRefreshTask = struct {
             .source = source,
             .expected_account_id = owned_account_id,
         };
+        task.chat_key = oauth_session.currentChatKey();
         task.thread = try std.Thread.spawn(.{}, workerMain, .{task});
         return task;
     }
 
     fn workerMain(self: *PromptCredentialRefreshTask) void {
+        const outer_key = oauth_session.useChatKey(self.chat_key);
+        defer _ = oauth_session.useChatKey(outer_key);
         self.credential = refreshCredentialForAccount(
             self.transport,
             std.heap.c_allocator,
@@ -1751,6 +1758,9 @@ pub const ProviderPreparationInput = struct {
 /// Provider capabilities must outlive the task. Only the worker writes results;
 /// the main thread reads them after the release/acquire completion and join.
 pub const ProviderPreparation = struct {
+    /// The chat this task works for, named on its thread
+    /// (`oauth_session.useChatKey`), so it reads that chat's fx login key.
+    chat_key: oauth_session.ChatKey = .{},
     alloc: Allocator,
     input: ProviderPreparationInput,
     transport: oauth_transport.Provider,
@@ -1783,6 +1793,7 @@ pub const ProviderPreparation = struct {
         if (input.primary_model) |value| self.input.primary_model = try alloc.dupe(u8, value);
         if (input.preferred_model) |value| self.input.preferred_model = try alloc.dupe(u8, value);
         if (input.candidate) |candidate| self.input.candidate = try candidate.clone(alloc);
+        self.chat_key = oauth_session.currentChatKey();
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
     }
@@ -1809,6 +1820,8 @@ pub const ProviderPreparation = struct {
     };
 
     fn run(self: *ProviderPreparation) void {
+        const outer_key = oauth_session.useChatKey(self.chat_key);
+        defer _ = oauth_session.useChatKey(outer_key);
         defer self.done.store(true, .release);
         if (self.cancel_requested.load(.seq_cst)) return;
         if (self.input.candidate) |candidate| {
@@ -2187,6 +2200,9 @@ test "provider preparation is invalidated by a credential authority change" {
 }
 
 const InventoryRefreshTask = struct {
+    /// The chat this task works for, named on its thread
+    /// (`oauth_session.useChatKey`), so it reads that chat's fx login key.
+    chat_key: oauth_session.ChatKey = .{},
     alloc: Allocator,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -2206,6 +2222,7 @@ const InventoryRefreshTask = struct {
             .action = action,
             .deps = deps,
         };
+        task.chat_key = oauth_session.currentChatKey();
         task.thread = std.Thread.spawn(.{}, workerMain, .{task}) catch |err| {
             alloc.destroy(task);
             return err;
@@ -2214,6 +2231,8 @@ const InventoryRefreshTask = struct {
     }
 
     fn workerMain(self: *InventoryRefreshTask) void {
+        const outer_key = oauth_session.useChatKey(self.chat_key);
+        defer _ = oauth_session.useChatKey(outer_key);
         self.inventory = SourceInventory.detect(self.alloc, self.deps.ctx, self.deps.probe) catch |err| {
             self.failure = err;
             self.done.store(true, .release);
@@ -2359,6 +2378,9 @@ test "only a status AI Gateway answered with refuses a team; a reply fx could no
 /// team with AI Gateway. Listing can renew the session first, and every
 /// step talks to the network.
 const TeamListTask = struct {
+    /// The chat this task works for, named on its thread
+    /// (`oauth_session.useChatKey`), so it reads that chat's fx login key.
+    chat_key: oauth_session.ChatKey = .{},
     alloc: Allocator,
     transport: oauth_transport.Provider,
     purpose: TeamListPurpose,
@@ -2381,11 +2403,14 @@ const TeamListTask = struct {
         if (owned_check) |*value| value.models_path = try alloc.dupe(u8, value.models_path);
         errdefer if (owned_check) |value| alloc.free(value.models_path);
         task.* = .{ .alloc = alloc, .transport = transport, .purpose = purpose, .check = owned_check };
+        task.chat_key = oauth_session.currentChatKey();
         task.future = try io_mod.getIo().concurrent(workerMain, .{task});
         return task;
     }
 
     fn workerMain(self: *TeamListTask) void {
+        const outer_key = oauth_session.useChatKey(self.chat_key);
+        defer _ = oauth_session.useChatKey(outer_key);
         defer self.done.store(true, .release);
         var transport: oauth_transport.Cancellable = .{ .inner = self.transport, .cancel_flag = &self.cancel };
         self.selection = login_flow.loadTeamSelection(self.alloc, transport.provider());
@@ -3033,6 +3058,17 @@ pub const Runtime = struct {
         /// (`recordCredentialFailure`).
         notice_screens: NoticeScreens,
     } = null,
+    /// The fx login of each login key the window's chats use but the key in
+    /// focus, whose login the fields above hold (`focusFxLoginKey`). One per
+    /// key: the chats on one key share its login, its failure, and its one
+    /// renewal (`LoginPerTeam.tla` `RenewScope` "key"). Owned.
+    parked_fx_logins: std.ArrayList(ParkedFxLogin) = .empty,
+    /// The key whose fx login the selection holds; it names none while the
+    /// selection holds a login no chat named yet, as the launch reads.
+    focused_fx_key: oauth_session.ChatKey = .{},
+    /// The app's chat whose key is in focus, which the app reads back to
+    /// bring it into focus again; never read here. Borrowed.
+    focused_chat: ?*anyopaque = null,
     source_inventory: SourceSet = .empty,
     unavailable_sources: SourceSet = .empty,
     stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
@@ -3140,7 +3176,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 48) {
+            if (@typeInfo(Self).@"struct".field_names.len != 51) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3152,6 +3188,9 @@ pub const Runtime = struct {
         storage.selected_credential = null;
         storage.configured_for = null;
         storage.credential_failure = null;
+        storage.parked_fx_logins = .empty;
+        storage.focused_fx_key = .{};
+        storage.focused_chat = null;
         storage.source_inventory = .empty;
         storage.unavailable_sources = .empty;
         storage.stored_key_status = .not_attempted;
@@ -3203,6 +3242,9 @@ pub const Runtime = struct {
         self.inventory_refresh_task = null;
         if (self.prompt_credential_refresh_task) |task| task.deinit();
         self.prompt_credential_refresh_task = null;
+        for (self.parked_fx_logins.items) |*parked| parked.deinit(alloc);
+        self.parked_fx_logins.deinit(alloc);
+        self.parked_fx_logins = .empty;
         if (self.kept_sign_out_retry_task) |task| task.stop();
         self.kept_sign_out_retry_task = null;
         for (self.abandoned_prompt_refreshes.items) |task| task.deinit();
@@ -4593,6 +4635,113 @@ pub const Runtime = struct {
             .authority;
     }
 
+    /// An fx login of a key no chat holds in focus now (`focusFxLoginKey`).
+    const ParkedFxLogin = struct {
+        key: login_store.KeyBuffer,
+        credential: ?credentials.Credential,
+        failure: @FieldType(Self, "credential_failure"),
+        refresh: ?*PromptCredentialRefreshTask,
+
+        fn deinit(self: *ParkedFxLogin, alloc: Allocator) void {
+            if (self.credential) |*credential| credential.deinit(alloc);
+            if (self.refresh) |task| task.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub const FxLoginFocus = enum {
+        /// The selection holds `key`'s login already, or no fx login is in use.
+        kept,
+        /// The selection now holds the login of `key` parked before.
+        swapped,
+        /// No login of `key` is held yet: the caller reads it (`loadFocusedFxLogin`).
+        unloaded,
+    };
+
+    /// Brings the fx login of chat key `key` into the selection, and parks
+    /// the one it held under its own key, with its failure and its renewal.
+    /// Each chat sends, renews, and is told of its login's end only on its
+    /// own key (`LoginPerTeam.tla` `NoSilentMove`, `EndedOnlyOwnKey`). Only
+    /// an fx login is per key: an API key or another provider's sign-in is
+    /// the window's, and stays.
+    pub fn focusFxLoginKey(self: *Self, alloc: Allocator, key: []const u8) !FxLoginFocus {
+        if (self.auth_mode == .host_managed) return .kept;
+        if (self.focused_fx_key.slice()) |focused| if (std.mem.eql(u8, focused, key)) return .kept;
+        if (self.selected_credential) |selected| if (selected.source != .fx_login) return .kept;
+        const target = try oauth_session.ChatKey.of(key);
+        if (!self.focused_fx_key.named) if (self.selected_credential) |selected| {
+            // A login no chat named yet, as the launch reads, is its own key's.
+            if (credentialServesKey(selected, key)) {
+                self.focused_fx_key = target;
+                return .kept;
+            }
+            self.focused_fx_key = fxLoginKeyOf(selected) orelse .{};
+        };
+        try self.parkFocusedFxLogin(alloc);
+        self.focused_fx_key = target;
+        for (self.parked_fx_logins.items, 0..) |parked, index| {
+            if (!std.mem.eql(u8, parked.key.slice(), key)) continue;
+            const taken = self.parked_fx_logins.swapRemove(index);
+            self.selected_credential = taken.credential;
+            self.credential_failure = taken.failure;
+            self.prompt_credential_refresh_task = taken.refresh;
+            self.configured_for = null;
+            return .swapped;
+        }
+        return .unloaded;
+    }
+
+    /// Parks the selection's fx login under the key in focus. A login no chat
+    /// named, such as one with no team yet, serves no chat, so it goes.
+    fn parkFocusedFxLogin(self: *Self, alloc: Allocator) !void {
+        if (!self.focused_fx_key.named) {
+            if (self.selected_credential != null) debug_trace.logf("auth", "fx login dropped reason=no_chat_key", .{});
+            self.dropSelectedCredential(alloc);
+            self.cancelPromptCredentialRefresh();
+            return;
+        }
+        try self.parked_fx_logins.append(alloc, .{
+            .key = self.focused_fx_key.key,
+            .credential = self.selected_credential,
+            .failure = self.credential_failure,
+            .refresh = self.prompt_credential_refresh_task,
+        });
+        self.selected_credential = null;
+        self.credential_failure = null;
+        self.prompt_credential_refresh_task = null;
+        self.configured_for = null;
+    }
+
+    /// Whether `credential` may fill the selection for the key in focus: any
+    /// credential while no chat key is in focus, else only that key's fx login.
+    pub fn fitsFocusedFxKey(self: *const Self, credential: credentials.Credential) bool {
+        const key = self.focused_fx_key.slice() orelse return true;
+        if (credential.source != .fx_login) return true;
+        return credentialServesKey(credential, key);
+    }
+
+    /// Reads the fx login of the key in focus into the selection. A key with
+    /// no login leaves it empty, and that chat's next prompt asks for a
+    /// sign-in; no other key's login takes its place.
+    pub fn loadFocusedFxLogin(self: *Self, alloc: Allocator) !auth_transition.CredentialChange {
+        const loaded = (try credentials.loadSource(alloc, self.oauth_transport, self.secret_store, .fx_login)) orelse {
+            debug_trace.logf("auth", "fx login dropped reason=bound_key_has_no_login", .{});
+            self.dropSelectedCredential(alloc);
+            return .authority;
+        };
+        var credential = loaded;
+        defer credential.deinit(alloc);
+        return self.adoptPreparedCredential(alloc, &credential);
+    }
+
+    /// Forgets the fx logins parked for chats out of focus, as after a
+    /// sign-out: each chat reads its key's login again when it comes into
+    /// focus.
+    pub fn dropParkedFxLogins(self: *Self, alloc: Allocator) void {
+        for (self.parked_fx_logins.items) |*parked| parked.deinit(alloc);
+        self.parked_fx_logins.clearRetainingCapacity();
+    }
+
     /// How a login read again from the store differs from the selected one.
     /// It is the selected login once more, so not a change of authority,
     /// only when it is of the same account and the same team: the same team
@@ -5251,6 +5400,39 @@ fn gatewaySourceAtIndex(sources: SourceSet, wanted_index: usize) ?credentials.So
     return null;
 }
 
+/// Whether `credential` is the fx login of chat key `key`: the key its team
+/// and account file it under, by its team's id or by the slug an old login
+/// was saved under, with or without the account an old login lacks. A login
+/// of any other key never serves the chat (`LoginPerTeam.tla` `NoSilentMove`).
+pub fn credentialServesKey(credential: credentials.Credential, key: []const u8) bool {
+    if (credential.source != .fx_login) return false;
+    const account = credential.accountId();
+    const accounts = [_]?[]const u8{ account, null };
+    for (accounts, 0..) |owner, round| {
+        if (round == 1 and (account == null or login_store.hasAccount(key))) break;
+        var own: login_store.KeyBuffer = .{};
+        if (login_store.keyFor(&own, owner, credential.team_id, credential.team_slug)) |_| {
+            if (std.mem.eql(u8, own.slice(), key)) return true;
+        } else |_| {}
+        if (credential.team_slug) |slug| {
+            if (login_store.keyFor(&own, owner, null, slug)) |_| {
+                if (std.mem.eql(u8, own.slice(), key)) return true;
+            } else |_| {}
+        }
+    }
+    return false;
+}
+
+/// The chat key `credential`, an fx login, is filed under, or null when it
+/// names no team or no valid key.
+fn fxLoginKeyOf(credential: credentials.Credential) ?oauth_session.ChatKey {
+    if (credential.source != .fx_login) return null;
+    if (credential.team_id == null and credential.team_slug == null) return null;
+    var own: login_store.KeyBuffer = .{};
+    login_store.keyFor(&own, credential.accountId(), credential.team_id, credential.team_slug) catch return null;
+    return oauth_session.ChatKey.of(own.slice()) catch null;
+}
+
 /// Whether two fx logins name one team: the same team id, or the same slug
 /// when one of them names no id.
 fn sameGatewayTeam(left: credentials.Credential, right: credentials.Credential) bool {
@@ -5857,6 +6039,49 @@ test "a login read again from the store of another team or another account is a 
     defer renewed.deinit(alloc);
     renewed.account_id = try alloc.dupe(u8, "user_x");
     try std.testing.expectEqual(auth_transition.CredentialChange.secret_only, runtime.storedCredentialChange(renewed));
+}
+
+test "each chat key keeps its own fx login slot, and a focus brings back the one it parked" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var team_a = try makeTestCredential(alloc, "token-a", .fx_login, "team_a", null);
+    defer team_a.deinit(alloc);
+    team_a.account_id = try alloc.dupe(u8, "user_x");
+    _ = runtime.adoptCredential(alloc, &team_a);
+
+    // The launch's login, which no chat named yet, is its own key's.
+    try std.testing.expectEqual(Runtime.FxLoginFocus.kept, try runtime.focusFxLoginKey(alloc, "user_x.team_a"));
+    try std.testing.expectEqual(Runtime.FxLoginFocus.unloaded, try runtime.focusFxLoginKey(alloc, "user_x.team_b"));
+    try std.testing.expect(runtime.gatewayCredential() == null);
+    var team_b = try makeTestCredential(alloc, "token-b", .fx_login, "team_b", null);
+    defer team_b.deinit(alloc);
+    team_b.account_id = try alloc.dupe(u8, "user_x");
+    _ = runtime.adoptPreparedCredential(alloc, &team_b);
+    try std.testing.expectEqualStrings("token-b", runtime.gatewayCredential().?.api_key.?);
+
+    try std.testing.expectEqual(Runtime.FxLoginFocus.swapped, try runtime.focusFxLoginKey(alloc, "user_x.team_a"));
+    try std.testing.expectEqualStrings("token-a", runtime.gatewayCredential().?.api_key.?);
+    try std.testing.expectEqualStrings("team_a", runtime.gatewayCredential().?.gateway_team.?);
+    try std.testing.expectEqual(Runtime.FxLoginFocus.swapped, try runtime.focusFxLoginKey(alloc, "user_x.team_b"));
+    try std.testing.expectEqualStrings("token-b", runtime.gatewayCredential().?.api_key.?);
+    try std.testing.expectEqual(@as(usize, 1), runtime.parked_fx_logins.items.len);
+}
+
+test "an fx login serves only its own chat key" {
+    const alloc = std.testing.allocator;
+    var credential = try makeTestCredential(alloc, "token-a", .fx_login, "team_a", "a-slug");
+    defer credential.deinit(alloc);
+    credential.account_id = try alloc.dupe(u8, "user_x");
+    try std.testing.expect(credentialServesKey(credential, "user_x.team_a"));
+    try std.testing.expect(credentialServesKey(credential, "user_x.a-slug"));
+    // A key saved before accounts names none.
+    try std.testing.expect(credentialServesKey(credential, "team_a"));
+    try std.testing.expect(!credentialServesKey(credential, "user_x.team_b"));
+    try std.testing.expect(!credentialServesKey(credential, "user_y.team_a"));
+    var key = try makeTestCredential(alloc, "key", .stored_key, null, null);
+    defer key.deinit(alloc);
+    try std.testing.expect(!credentialServesKey(key, "team_a"));
 }
 
 test "auth runtime exposes one current Gateway credential for prompt admission" {

@@ -17,6 +17,7 @@ import { anyFxLoginStored, signInKeyedFxLogin } from "./fx-login-store";
 import { rootSessionIds } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
+  fakeGatewaySse,
   fakeGatewayFinalText,
   shellQuote,
   startDynamicFakeGateway,
@@ -219,6 +220,9 @@ function startWorld(teams: Team[]) {
   // The first request of a prompt in `holds` waits for its promise before
   // the gateway answers, so the test can change the store meanwhile.
   const holds = new Map<string, Promise<void>>();
+  // A test's own answer to a request whose login the gateway serves, such as
+  // a call of the subagent tool; null or undefined answers the prompt.
+  const script: { respond: ((body: string) => Response | undefined) | null } = { respond: null };
   const gateway = startDynamicFakeGateway(async (body) => {
     const request = gateway.requests.at(-1)!;
     const prompt = body.match(PROMPT_MARK)?.at(-1) ?? "?";
@@ -231,9 +235,10 @@ function startWorld(teams: Team[]) {
     }
     const login = loginOf(token);
     const live = login !== undefined && acceptedLogins.has(login) && !refusedTokens.has(token);
-    return live ? fakeGatewayFinalText(answerOf(prompt)) : unauthorized();
+    if (!live) return unauthorized();
+    return script.respond?.(body) ?? fakeGatewayFinalText(answerOf(prompt));
   });
-  const world = { home, issuer, gateway, sent, acceptedLogins, refusedTokens, holds, sessions: [] as TmuxSession[], stderrPaths: [] as string[] };
+  const world = { home, issuer, gateway, sent, acceptedLogins, refusedTokens, holds, script, sessions: [] as TmuxSession[], stderrPaths: [] as string[] };
   worlds.push(world);
   return world;
 }
@@ -1085,16 +1090,20 @@ function hostRecords(world: World): string[][] {
     .map((name) => (JSON.parse(readFileSync(join(dir, name), "utf8")) as { sessions: string[] }).sessions);
 }
 
+// The notice of a chat that a window held while its other chats ran on
+// another team (2d74228a). Each chat now sends with its own team's login.
+const HOLD_NOTICE = /another Vercel team's login than the other chats|sends nothing here/;
+
 /** Requests from the session saved on team B that carry team A's login or id. */
 const TEAM_A_SENT_FOR_B_SESSION = (world: World, from: number) =>
   world.sent.slice(from).filter((entry) => entry.prompt.startsWith("Q-c9-") && (loginOf(entry.token) === "a1" || entry.team === TEAM_A.id));
 
 tmuxTest(
-  "an in-app /resume of a team B session in a second instance never sends team A's login for it, and the first instance stays on team A",
+  "an in-app /resume of a team B session in a second instance sends team B's login for it, and the first instance stays on team A",
   async () => {
     const world = startWorld([TEAM_A, TEAM_B]);
     await withReport(world, async () => {
-      const sessionOnB = await saveSessionOnTeamBThenChooseTeamA(world);
+      await saveSessionOnTeamBThenChooseTeamA(world);
       const host = await startChat(world, "host", [], { FX_TEST_INSTANCES: "2" });
       await host.waitForText("fx 1/2", TIMEOUT);
       expect(await sendAndWait(host, "Q-c1-1 answer on team A.")).toBe(true);
@@ -1111,19 +1120,20 @@ tmuxTest(
       expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
       expect(answered).toBe(true);
 
-      // The instance on the team B session never sends team A's login or id.
+      // The instance on the team B session sends with team B's login and id.
       await showInstance(host, 2, 2);
-      await host.sendText("Q-c9-2 answer on this session's team.");
-      await Bun.sleep(NOTHING_SENT_MS);
-      console.log(`team B session ${sessionOnB} after the resume: ${JSON.stringify(sentFor(world, "Q-c9-2").map((entry) => `${entry.token} ${entry.team}`))}`);
+      const answeredOnB = await sendAndWait(host, "Q-c9-2 answer on this session's team.");
+      expect(lastSent(world, "Q-c9-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+      expect(answeredOnB).toBe(true);
       expect(TEAM_A_SENT_FOR_B_SESSION(world, afterResume)).toEqual([]);
+      expect(await host.captureFullScrollback()).not.toMatch(HOLD_NOTICE);
     });
   },
   TEST_TIMEOUT,
 );
 
 tmuxTest(
-  "a resumed group whose second instance holds a team B session leaves its first instance on team A",
+  "a resumed group whose second instance holds a team B session sends team B's login there and leaves its first instance on team A",
   async () => {
     const world = startWorld([TEAM_A, TEAM_B]);
     await withReport(world, async () => {
@@ -1152,13 +1162,14 @@ tmuxTest(
       expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
       expect(answered).toBe(true);
 
-      // The instance on the team B session never sends team A's login or id.
+      // The instance on the team B session sends with team B's login and id.
       await showInstance(host, 2, 2);
       await host.waitForText("ANSWER-c9-1", TIMEOUT);
-      await host.sendText("Q-c9-2 answer on this session's team.");
-      await Bun.sleep(NOTHING_SENT_MS);
-      console.log(`team B session ${sessionOnB} in the resumed group: ${JSON.stringify(sentFor(world, "Q-c9-2").map((entry) => `${entry.token} ${entry.team}`))}`);
+      const answeredOnB = await sendAndWait(host, "Q-c9-2 answer on this session's team.");
+      expect(lastSent(world, "Q-c9-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+      expect(answeredOnB).toBe(true);
       expect(TEAM_A_SENT_FOR_B_SESSION(world, afterResume)).toEqual([]);
+      expect(await host.captureFullScrollback()).not.toMatch(HOLD_NOTICE);
     });
   },
   TEST_TIMEOUT,
@@ -1182,6 +1193,8 @@ tmuxTest(
       expect(await sendAndWait(chat, "Q-c1-2 answer on team A again.")).toBe(true);
       expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
       expect(TEAM_A_SENT_FOR_B_SESSION(world, afterResume)).toEqual([]);
+      expect(await resumed.captureFullScrollback()).not.toMatch(HOLD_NOTICE);
+      expect(await chat.captureFullScrollback()).not.toMatch(HOLD_NOTICE);
     });
   },
   TEST_TIMEOUT,
@@ -1239,6 +1252,267 @@ tmuxTest(
       expect(await sendAndWait(chat2, "Q-c2-3 answer on team A's new login.")).toBe(true);
       expect(lastSent(world, "Q-c2-3")).toEqual({ token: "tok-a2-1", team: TEAM_A.id });
       expect(world.sent.filter((entry) => /^Q-c[12]-/.test(entry.prompt) && (loginOf(entry.token) === "b1" || entry.team === TEAM_B.id))).toEqual([]);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+// Each chat of one fx window holds its own login key and sends with its own
+// team's login: a resume, a team pick, a renewal and a subagent each stay on
+// the chat's own key (`LoginPerTeam.tla` `NoHeldChat`, `EndedOnlyOwnKey`).
+
+/** A session saved on team A by a real chat (`Q-c1-1`); then team B's login
+ * is saved and chosen last. Returns the session id. */
+async function saveSessionOnTeamAThenChooseTeamB(world: World): Promise<string> {
+  seedKeyedLogin(world, world.issuer.seed("a1"), TEAM_A);
+  world.acceptedLogins.add("a1");
+  const chat = await startChat(world, "chat-a");
+  expect(await sendAndWait(chat, "Q-c1-1 answer on team A.")).toBe(true);
+  expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+  await chat.sendText("/quit");
+  await chat.waitForSessionEnd(TIMEOUT);
+  const sessions = rootSessionIds(world.home);
+  expect(sessions).toHaveLength(1);
+  const log = readFileSync(join(world.home, ".fx", "sessions", "v2", sessions[0]!, "log.jsonl"), "utf8");
+  expect(log).toContain(`"type":"login","data":{"key":"${TEAM_A.id}"}`);
+
+  seedKeyedLogin(world, world.issuer.seed("b1"), TEAM_B);
+  world.acceptedLogins.add("b1");
+  return sessions[0]!;
+}
+
+/** In the instance on screen, `/resume` and the saved session whose first
+ * prompt is `prompt`; no turn is sent in it. */
+async function resumeSessionByPrompt(host: TmuxSession, prompt: string, of: number): Promise<void> {
+  await host.sendText("/resume");
+  await host.waitForPane((pane) => /Sessions \d+/.test(pane), TIMEOUT);
+  await host.sendLiteralText(prompt);
+  await host.waitForPane((pane) => pane.includes("Sessions 1"), TIMEOUT);
+  await host.sendKeys("Enter");
+  await host.waitForPane((pane) => pane.includes(answerOf(prompt)) && pane.includes(`/${of}`), TIMEOUT);
+}
+
+/** How a window comes to hold a chat on team A and a chat on team B. */
+const TWO_TEAM_WINDOWS = {
+  "picker-b": "after an in-app /resume of the team B chat",
+  "picker-a": "after an in-app /resume of the team A chat",
+  "group-from-a": "in a group restored from the team A chat",
+  "group-from-b": "in a group restored from the team B chat",
+} as const;
+type TwoTeamWindow = { host: TmuxSession; onA: number; onB: number };
+
+/** One fx process with two instances: one chat on team A, whose prompts are
+ * `Q-c1-*`, and one on team B, whose prompts are `Q-c9-*`. */
+async function openTwoTeamWindow(
+  world: World,
+  how: keyof typeof TWO_TEAM_WINDOWS,
+  env: Record<string, string> = {},
+): Promise<TwoTeamWindow> {
+  if (how === "picker-a") {
+    await saveSessionOnTeamAThenChooseTeamB(world);
+    const host = await startChat(world, "host", [], { FX_TEST_INSTANCES: "2", ...env });
+    await host.waitForText("fx 1/2", TIMEOUT);
+    expect(await sendAndWait(host, "Q-c9-1 answer on team B.")).toBe(true);
+    expect(lastSent(world, "Q-c9-1")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+    await showInstance(host, 2, 2);
+    await resumeSessionByPrompt(host, "Q-c1-1", 2);
+    return { host, onA: 2, onB: 1 };
+  }
+  const sessionOnB = await saveSessionOnTeamBThenChooseTeamA(world);
+  const first = await startChat(world, how === "picker-b" ? "host" : "host1", [], { FX_TEST_INSTANCES: "2", ...env });
+  await first.waitForText("fx 1/2", TIMEOUT);
+  expect(await sendAndWait(first, "Q-c1-1 answer on team A.")).toBe(true);
+  expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+  await showInstance(first, 2, 2);
+  await resumeSessionByPrompt(first, "Q-c9-1", 2);
+  if (how === "picker-b") return { host: first, onA: 1, onB: 2 };
+
+  await first.sendText("/exit");
+  await first.waitForSessionEnd(TIMEOUT);
+  const sessionOnA = rootSessionIds(world.home).find((id) => id !== sessionOnB)!;
+  expect(hostRecords(world).some((ids) => ids.includes(sessionOnA) && ids.includes(sessionOnB)), JSON.stringify(hostRecords(world))).toBe(true);
+  const fromA = how === "group-from-a";
+  const host = await startChat(world, "host2", ["--resume", fromA ? sessionOnA : sessionOnB], env);
+  await host.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes(fromA ? "ANSWER-c1-1" : "ANSWER-c9-1"), TIMEOUT);
+  return fromA ? { host, onA: 1, onB: 2 } : { host, onA: 2, onB: 1 };
+}
+
+/** Each user message's text in a request body. */
+function userTexts(body: string): string[] {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  return (request.prompt ?? []).filter((message) => message.role === "user").map((message) => {
+    if (typeof message.content === "string") return message.content;
+    if (!Array.isArray(message.content)) return "";
+    return message.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("");
+  });
+}
+
+/** Whether the request's last message is a tool result. */
+function answersToolCall(body: string): boolean {
+  return (JSON.parse(body) as { prompt?: Array<{ role?: string }> }).prompt?.at(-1)?.role === "tool";
+}
+
+function toolCall(id: string, tool: string, input: object): Response {
+  return fakeGatewaySse([
+    { type: "tool-call", toolCallId: id, toolName: tool, input },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+/** Turn `n` of each chat in overlapping turns: the gateway holds the team A
+ * chat's request until the team B chat's request has come too, so both are
+ * open at once, and checks the token and team of each. */
+async function overlappingTurns(world: World, window: TwoTeamWindow, n: number): Promise<void> {
+  const { host, onA, onB } = window;
+  const onTeamA = `Q-c1-${n}`;
+  const onTeamB = `Q-c9-${n}`;
+  const releases: Array<() => void> = [];
+  for (const tag of [onTeamA, onTeamB]) world.holds.set(tag, new Promise<void>((resolve) => releases.push(resolve)));
+  await showInstance(host, onA, 2);
+  await host.sendText(`${onTeamA} answer on team A while team B's turn runs.`);
+  await waitUntil(() => sentFor(world, onTeamA).length > 0, TIMEOUT);
+  await showInstance(host, onB, 2);
+  await host.sendText(`${onTeamB} answer on team B while team A's turn runs.`);
+  await waitUntil(() => sentFor(world, onTeamB).length > 0, TIMEOUT);
+  expect(lastSent(world, onTeamA)).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+  expect(lastSent(world, onTeamB)).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+  for (const release of releases) release();
+  expect(await host.waitForReplyAndTurnEnd(answerOf(onTeamB), TIMEOUT).then(() => true, () => false)).toBe(true);
+  await showInstance(host, onA, 2);
+  expect(await host.waitForReplyAndTurnEnd(answerOf(onTeamA), TIMEOUT).then(() => true, () => false)).toBe(true);
+  expect(world.sent.filter((entry) => entry.prompt.startsWith("Q-c1-") && (loginOf(entry.token) !== "a1" || entry.team !== TEAM_A.id))).toEqual([]);
+  expect(world.sent.filter((entry) => entry.prompt.startsWith("Q-c9-") && (loginOf(entry.token) !== "b1" || entry.team !== TEAM_B.id))).toEqual([]);
+  expect(await host.captureFullScrollback()).not.toMatch(HOLD_NOTICE);
+}
+
+for (const [how, label] of Object.entries(TWO_TEAM_WINDOWS) as Array<[keyof typeof TWO_TEAM_WINDOWS, string]>) {
+  tmuxTest(
+    `two chats of one window send team A's and team B's own logins in overlapping turns, ${label}`,
+    async () => {
+      const world = startWorld([TEAM_A, TEAM_B]);
+      await withReport(world, async () => {
+        await overlappingTurns(world, await openTwoTeamWindow(world, how), 2);
+      });
+    },
+    TEST_TIMEOUT,
+  );
+}
+
+tmuxTest(
+  "a team pick in one chat of a window leaves the window's other chat on its team",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      seedKeyedLogin(world, world.issuer.seed("a1"), TEAM_A);
+      world.acceptedLogins.add("a1");
+      const host = await startChat(world, "host", [], { FX_TEST_INSTANCES: "2" });
+      await host.waitForText("fx 1/2", TIMEOUT);
+      expect(await sendAndWait(host, "Q-c1-1 answer on team A.")).toBe(true);
+      await showInstance(host, 2, 2);
+      expect(await sendAndWait(host, "Q-c2-1 answer on team A.")).toBe(true);
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+
+      // The second chat picks team B on the same login.
+      await pickTeamBInChat(world, host, { login: "a1" });
+      const answeredOnB = await sendAndWait(host, "Q-c2-2 answer on team B.");
+      expect(lastSent(world, "Q-c2-2")).toEqual({ token: "tok-a1-1", team: TEAM_B.id });
+      expect(answeredOnB).toBe(true);
+
+      // The first chat's next turn sends its old token and team.
+      await showInstance(host, 1, 2);
+      const answeredOnA = await sendAndWait(host, "Q-c1-2 answer on team A again.");
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(answeredOnA).toBe(true);
+      expect(await host.capturePane()).not.toContain("Changed Vercel team");
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+// What a chat shows when its login ended: the wait of a refused renewal, the
+// hint to sign in, or the sign-in panel that opens for it.
+const LOGIN_ENDED = /Sign-in expired|login ended|run \/login|Sign in with Vercel/i;
+
+tmuxTest(
+  "a refused team A renewal ends the login only in the window's team A chat, and its team B chat goes on with team B",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      const { host, onA, onB } = await openTwoTeamWindow(world, "picker-b");
+
+      // AI Gateway refuses team A's token and the issuer refuses its renewal.
+      // The team A chat's request waits at the gateway until the team B chat
+      // is on screen, so its login ends while the person looks at team B.
+      world.acceptedLogins.delete("a1");
+      world.issuer.refuseRenewals();
+      let release!: () => void;
+      world.holds.set("Q-c1-2", new Promise<void>((resolve) => { release = resolve; }));
+      await showInstance(host, onA, 2);
+      await host.sendText("Q-c1-2 answer once team A signs in again.");
+      await waitUntil(() => sentFor(world, "Q-c1-2").length > 0, TIMEOUT);
+      await showInstance(host, onB, 2);
+      release();
+      expect(await waitUntil(() => world.issuer.refreshes.includes("a1"), TIMEOUT)).toBe(true);
+      await Bun.sleep(NOTHING_SENT_MS);
+      expect(await host.capturePane()).not.toMatch(LOGIN_ENDED);
+
+      const answered = await sendAndWait(host, "Q-c9-2 answer on team B.");
+      expect(lastSent(world, "Q-c9-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+      expect(answered).toBe(true);
+      expect(await host.capturePane()).not.toMatch(LOGIN_ENDED);
+      expect(world.issuer.refreshes.filter((login) => login !== "a1")).toEqual([]);
+
+      // The team A chat shows its login ended.
+      await showInstance(host, onA, 2);
+      await host.waitForText("Sign-in expired", TIMEOUT);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+tmuxTest(
+  "a subagent of a team B chat sends with team B's login while the window's other chat is on team A and on screen",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      // The team B chat's prompt starts a helper whose task is `Q-c8-1`.
+      const childSent: Sent[] = [];
+      world.script.respond = (body) => {
+        const texts = userTexts(body);
+        if ((texts[0] ?? "").includes("Q-c8-1")) {
+          childSent.push(world.sent.at(-1)!);
+          return fakeGatewayFinalText("CHILD-DONE-c8-1");
+        }
+        if (!(texts.at(-1) ?? "").includes("Q-c9-2")) return undefined;
+        if (answersToolCall(body)) return fakeGatewayFinalText(answerOf("Q-c9-2"));
+        return toolCall("start_helper", "subagent", { request: { action: "message", agent: "helper", message: "Q-c8-1 helper task on team B." } });
+      };
+      const { host, onA, onB } = await openTwoTeamWindow(world, "picker-b", { FX_PERMISSION_MODE: "full-access" });
+
+      // The gateway holds the team B chat's first request, whose answer
+      // starts the helper, until the team A chat is on screen: every request
+      // of the helper goes out while the person looks at team A.
+      let release!: () => void;
+      world.holds.set("Q-c9-2", new Promise<void>((resolve) => { release = resolve; }));
+      await showInstance(host, onB, 2);
+      await host.sendText("Q-c9-2 start a helper on team B.");
+      await waitUntil(() => sentFor(world, "Q-c9-2").length > 0, TIMEOUT);
+      expect(lastSent(world, "Q-c9-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+      await showInstance(host, onA, 2);
+      release();
+      await waitUntil(() => childSent.length > 0, TIMEOUT);
+      expect(childSent.length).toBeGreaterThan(0);
+      expect(childSent.filter((entry) => entry.token !== "tok-b1-1" || entry.team !== TEAM_B.id)).toEqual([]);
+
+      const answeredOnA = await sendAndWait(host, "Q-c1-2 answer on team A.");
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(answeredOnA).toBe(true);
+      expect(childSent.filter((entry) => entry.token !== "tok-b1-1" || entry.team !== TEAM_B.id)).toEqual([]);
+
+      await showInstance(host, onB, 2);
+      await host.waitForText(answerOf("Q-c9-2"), TIMEOUT);
+      expect(world.sent.filter((entry) => /^Q-c[89]-/.test(entry.prompt) && (loginOf(entry.token) === "a1" || entry.team === TEAM_A.id))).toEqual([]);
     });
   },
   TEST_TIMEOUT,

@@ -1087,6 +1087,9 @@ const App = struct {
         // The pulse points at main's agent, so it waits for the final address too.
         self.installCooperativePulse(agent);
         self.auth.picker_opening = .{ .context = self, .run = closeComposerMenusForAuthPicker };
+        // A resume during init brought main's chat key into focus at `init`'s
+        // local app, whose only chat is main's.
+        if (self.auth.focused_chat != null) self.auth.focused_chat = agent;
         // The bootstrap set the one tty writer on `init`'s local app. Left
         // there, every terminal query, mode, and title would change the
         // queue of a stack frame that is gone.
@@ -1835,8 +1838,16 @@ const App = struct {
         try AuthAppRuntime.reloadFxLoginForBoundKey(self);
     }
 
-    pub fn chatRefusesProcessKey(self: *App, agent: *agents.Agent, source: credentials.Source) bool {
-        return SessionAppRuntime.chatRefusesProcessKey(self, agent, source);
+    pub fn loginChatOf(self: *App, agent: *agents.Agent) *agents.Agent {
+        return AuthAppRuntime.loginChatOf(self, agent);
+    }
+
+    pub fn enterChatLogin(self: *App, agent: *agents.Agent) ?*agents.Agent {
+        return AuthAppRuntime.enterChatLogin(self, agent);
+    }
+
+    pub fn leaveChatLogin(self: *App, previous: ?*agents.Agent) void {
+        AuthAppRuntime.leaveChatLogin(self, previous);
     }
 
     pub fn noteSessionLoginKey(self: *App, agent: *agents.Agent, source: credentials.Source) void {
@@ -2546,6 +2557,9 @@ const App = struct {
             provider_runtime.modelOf(self, agent));
         errdefer std.heap.c_allocator.free(model_copy);
 
+        // Each chat's turns send with its own fx login key (`loginChatOf`).
+        const login_focus = self.enterChatLogin(agent);
+        defer self.leaveChatLogin(login_focus);
         const gateway_credential: auth_runtime.GatewayCredential = if (child_run) |active_run| routed: {
             const credential = active_run.credential orelse break :routed self.auth.queuedPromptCredential() orelse return error.MissingApiKey;
             break :routed .{
@@ -2555,9 +2569,6 @@ const App = struct {
                 .team_slug = credential.team_slug,
             };
         } else self.auth.queuedPromptCredential() orelse return error.MissingApiKey;
-        // A chat held on another fx login key never sends with this one
-        // (`chatRefusesProcessKey`); admission tells the person first.
-        if (self.chatRefusesProcessKey(agent, gateway_credential.source)) return error.CredentialAuthorityChanged;
         self.noteSessionLoginKey(agent, gateway_credential.source);
         const api_key_copy = if (gateway_credential.api_key) |api_key|
             try std.heap.c_allocator.dupe(u8, api_key)
@@ -2678,6 +2689,8 @@ const App = struct {
     }
 
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
+        const login_focus = self.enterChatLogin(agent);
+        defer self.leaveChatLogin(login_focus);
         if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
         // The compaction sizes its room by the model's context window, which
         // a provider switch left unloaded until a load starts
@@ -3327,6 +3340,9 @@ const App = struct {
     }
 
     fn loadModelCatalog(self: *App, trigger: model_cache_runtime.LoadTrigger) void {
+        // The catalog is the on-screen chat's team's.
+        const login_focus = self.enterChatLogin(agents.onScreenAgentOf(self));
+        defer self.leaveChatLogin(login_focus);
         if (comptime host_profile.cooperative_agent) {
             // Cooperative hosts fetch inline, so only stale catalogs reload there.
             if (self.auth.credentialNeedsRefresh()) {
