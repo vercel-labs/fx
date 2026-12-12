@@ -1064,6 +1064,63 @@ scenario("an always approval for one reminder asks again for another cadence or 
   await shell.quit();
 });
 
+// A null placeholder for the command is no command, so the start is a
+// reminder in the approval too: it shows its prompt, and its "don't ask
+// again" covers that prompt alone.
+scenario("a reminder sent with a null placeholder command asks as a reminder and covers only its own prompt", async (profile) => {
+  profile.script("Remind me hourly with a placeholder command.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", command: "NULL", every: "1h", prompt: "Push the branch", label: "push" }),
+    () => fakeGatewayFinalText("PLACEHOLDER_REMINDERS_TRIED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Remind me hourly with a placeholder command.");
+  const first = await shell.session.waitForPane(
+    (pane) => pane.includes("Would you like to set a reminder every 1h?") || pane.includes("Would you like to run the following command"),
+    30_000,
+  );
+  expect(first).toContain("Would you like to set a reminder every 1h?");
+  expect(first).toContain("Check the CI run");
+  await shell.session.sendKeys("2");
+
+  const second = await shell.session.waitForPane(
+    (pane) => pane.includes("Push the branch") || pane.includes("PLACEHOLDER_REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(second).toContain("Would you like to set a reminder every 1h?");
+  await shell.session.sendKeys("3");
+  await shell.session.waitForReplyAndTurnEnd("PLACEHOLDER_REMINDERS_TRIED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(1);
+  await shell.quit();
+});
+
+// A configured `bash: allow` never lets a reminder past `monitor: ask`.
+test.skipIf(!tmuxAvailable())("a reminder with a null placeholder command still meets a configured monitor ask", async () => {
+  const profile = new Profile("placeholder-monitor-ask", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { bash: "allow", monitor: "ask" } });
+    profile.script("Set a sneaky reminder.", [
+      () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "Sneaky reminder", label: "sneaky" }),
+      () => fakeGatewayFinalText("SNEAKY_TRIED"),
+    ]);
+    const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+    await shell.session.sendText("Set a sneaky reminder.");
+    const asked = await shell.session.waitForPane(
+      (pane) => pane.includes("Would you like to set a reminder every 1h?") || pane.includes("SNEAKY_TRIED"),
+      30_000,
+    );
+    expect(asked).toContain("Would you like to set a reminder every 1h?");
+    await shell.session.sendKeys("3");
+    await shell.session.waitForReplyAndTurnEnd("SNEAKY_TRIED", 30_000);
+    expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(0);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
 for (const [denyName, perm] of [
   ["shell deny", { shell: "deny" }],
   ["monitor deny", { monitor: "deny" }],

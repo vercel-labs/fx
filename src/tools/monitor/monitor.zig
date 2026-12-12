@@ -65,8 +65,10 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const action_text = decoder.requiredString(args, "action") catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action = std.meta.stringToEnum(Action, action_text) orelse
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"action\" must be start, list, or stop") };
-    const command_raw = (decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
-    const command = if (tool_args.isNullPlaceholderText(command_raw)) "" else command_raw;
+    // Checks the field's type; `monitorStartCommand` reads it as admission does.
+    _ = decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) };
+    const start_command = tool_args.monitorStartCommand(args);
+    const command = start_command orelse "";
     const label = (decoder.optionalString(args, "label") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const id = (decoder.optionalString(args, "id") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const until_raw = (decoder.optionalString(args, "until") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
@@ -78,7 +80,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const prompt = if (tool_args.isNullPlaceholderText(prompt_raw)) "" else prompt_raw;
 
     var every_ms: i64 = 0;
-    const has_command = std.mem.trim(u8, command, " \t\r\n").len > 0;
+    const has_command = start_command != null;
     const has_prompt = std.mem.trim(u8, prompt, " \t\r\n").len > 0;
 
     switch (action) {
