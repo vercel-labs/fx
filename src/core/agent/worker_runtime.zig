@@ -1158,6 +1158,10 @@ pub const WorkerRuntime = struct {
     /// Independent of a pending submission's turn-start hold; protects queued
     /// work until a fresh-session scrollback handoff succeeds or is cancelled.
     session_transition_held: bool = false,
+    /// Set on a subagent's worker while a session switch of its root waits for the root's own turn to end
+    /// (`holdForParentSwitch`): no turn starts and the running turn takes no steering, so the prompts the switch
+    /// then counts are all still queued. Guarded by `worker_mutex`.
+    parent_switch_held: bool = false,
     accepted_input_hooks: ?AcceptedInputHooks = null,
     /// The app's restart phase, the one stop request every agent's worker
     /// reads (`RestartPhase`). The running turn reads it at each step
@@ -2728,9 +2732,10 @@ pub const WorkerRuntime = struct {
         }
 
         switch (kind) {
+            // A switch that holds this worker counts its queued prompts later, so none goes into the running turn.
             .cancelled => {
                 if (!cancel_requested) return .none;
-                if (self.steering_cancel_turn_id != turn_id) return .interrupt;
+                if (self.steering_cancel_turn_id != turn_id or self.switchHeldLocked()) return .interrupt;
                 const messages = try self.takeSteeringLocked(alloc, result_alloc, turn_id);
                 if (messages.len == 0) return .interrupt;
                 self.steering_cancel_turn_id = null;
@@ -2738,7 +2743,7 @@ pub const WorkerRuntime = struct {
                 return .{ .continue_turn = messages };
             },
             .model, .finalizing => {
-                if (cancel_requested) return .none;
+                if (cancel_requested or self.switchHeldLocked()) return .none;
                 for (self.queued_prompts.items) |prompt| {
                     if (prompt.delivery.activeTurnId() == turn_id and !sameTurnSteeringEligible(prompt)) {
                         self.handed_off_turn_id = turn_id;
@@ -2909,12 +2914,34 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
+    /// Holds this subagent's next turn and the steering its running turn would take while its root's session
+    /// switch waits (`parent_switch_held`). Apart from the worker's own switch hold, which a switch on this
+    /// agent's own screen takes and releases.
+    pub fn holdForParentSwitch(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.parent_switch_held = true;
+    }
+
+    pub fn releaseParentSwitchHold(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.parent_switch_held) return;
+        self.parent_switch_held = false;
+        self.worker_cond.broadcast(io_mod.getIo());
+    }
+
+    /// Whether a session switch holds this worker's turns: its own, or its root's.
+    fn switchHeldLocked(self: *const WorkerRuntime) bool {
+        return self.session_transition_held or self.parent_switch_held;
+    }
+
     /// Hold turn admission only when no turn is active or queued.
     pub fn tryHoldTurnStart(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.worker_processing or self.queuedWorkCountLocked() > 0 or
-            self.turn_start_held or self.session_transition_held)
+            self.turn_start_held or self.switchHeldLocked())
         {
             return false;
         }
@@ -3483,7 +3510,7 @@ pub const WorkerRuntime = struct {
             // Leftover steering is not work: with only that queued, wait on.
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
-            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.session_transition_held or
+            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.switchHeldLocked() or
                 gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
@@ -3508,7 +3535,7 @@ pub const WorkerRuntime = struct {
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!(((self.queued_prompts.items.len == 0 and
                 self.queued_context_compaction == null) or self.turn_start_held or
-                self.session_transition_held or gate_ms != null or self.stopsForRestart()) and
+                self.switchHeldLocked() or gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
@@ -3564,7 +3591,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if (self.queued_prompts.items.len == 0 or
-            self.turn_start_held or self.session_transition_held or
+            self.turn_start_held or self.switchHeldLocked() or
             self.worker_stop_requested or self.commitGateRemainingMsLocked() != null or
             self.stopsForRestart())
         {
@@ -3579,7 +3606,7 @@ pub const WorkerRuntime = struct {
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if ((self.queued_prompts.items.len == 0 and
             self.queued_context_compaction == null) or self.turn_start_held or
-            self.session_transition_held or self.worker_stop_requested or
+            self.switchHeldLocked() or self.worker_stop_requested or
             self.commitGateRemainingMsLocked() != null or self.stopsForRestart())
         {
             return null;
@@ -7623,6 +7650,32 @@ test "direct steering applies at the boundary without cancellation and seals bef
     defer freeQueuedPrompt(alloc, late);
     try std.testing.expect(!try runtime.admitActiveSteering(alloc, late));
     try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+}
+
+test "a root's session switch holds a subagent's steering and its next turn until it lets go" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "typed on the subagent", "model")));
+
+    // While the root's switch waits, the running turn goes on without the prompt, which stays queued for the
+    // switch to count.
+    runtime.holdForParentSwitch();
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .model)) == .none);
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .finalizing)) == .none);
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    runtime.finishProcessing();
+    try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
+    try std.testing.expect((try runtime.tryTakeNextWork(alloc)) == null);
+    try std.testing.expect(!runtime.tryHoldTurnStart());
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+
+    // A switch that does not go ahead lets go, and the prompt starts as the next turn.
+    runtime.releaseParentSwitchHold();
+    const job = (try runtime.tryTakeNextPrompt(alloc)) orelse return error.TestExpectedPrompt;
+    defer freeQueuedPrompt(alloc, job);
+    try std.testing.expectEqualStrings("typed on the subagent", job.prompt);
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
