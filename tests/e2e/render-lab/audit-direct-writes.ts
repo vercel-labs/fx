@@ -154,8 +154,6 @@ type Frame = {
   name: string;
   /** The signature read so far, or null once the body is open. */
   signature: Signature | null;
-  /** The column its signature reads from: after its name on its first line, 0 on the next ones. */
-  readFrom: number;
   /** The brace depth just outside the body, once the body is open. */
   depth: number;
   provenance: StdioProvenance;
@@ -376,9 +374,11 @@ function scanFile(root: string, path: string): Site[] {
 
     // The line is read column by column, and each part of it belongs to the
     // innermost function open over it. Every `fn` starts a frame at its
-    // column, and every signature still open reads each character after it,
-    // so an enclosing one counts the parentheses and braces of a method in its
-    // types. A body ends at the brace that closes it, and a prototype at its `;`.
+    // column, and every signature still open reads each character from there
+    // on, so an enclosing one counts the parentheses and braces of a method in
+    // its types. The words of `pub fn name` change no signature, so a new one
+    // reads them too. A body ends at the brace that closes it, and a prototype
+    // at its `;`.
     // `frames` gets a new array at each change, so a part keeps its own stack.
     // A line with no `fn`, no brace, and no signature open changes no frame,
     // so it is scanned whole.
@@ -403,7 +403,6 @@ function scanFile(root: string, path: string): Site[] {
         frames = [...frames, {
           name: start[1]!,
           signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
-          readFrom: column + start[0].length,
           depth: 0,
           provenance: { acquirers: new Set(), handles: new Set() },
         }];
@@ -415,7 +414,7 @@ function scanFile(root: string, path: string): Site[] {
         const reader = frames;
         for (let at = 0; at < reader.length; at += 1) {
           const frame = reader[at]!;
-          if (frame.signature === null || column < frame.readFrom) continue;
+          if (frame.signature === null) continue;
           const read = readSignatureCharacter(frame.signature, code[column]!);
           if (read === "body") {
             frame.signature = null;
@@ -437,13 +436,12 @@ function scanFile(root: string, path: string): Site[] {
         }
       }
     }
-    if (reading || starts.length > 0) {
+    if (reading) {
       for (let at = 0; at < frames.length; at += 1) {
-        const frame = frames[at]!;
+        const signature = frames[at]!.signature;
         // A line break parts two words as a space does, such as `packed` at
         // the end of a line and `struct` at the start of the next.
-        if (frame.signature?.paramsClosed) frame.signature.afterParams += " ";
-        frame.readFrom = 0;
+        if (signature?.paramsClosed) signature.afterParams += " ";
       }
     }
 
