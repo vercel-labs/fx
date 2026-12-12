@@ -34,6 +34,7 @@ FlowLedger mutant-recover-holds NoBusyFrames
 FlowLedger mutant-recut-drops-behind temporal
 FlowLedger mutant-reset-resends NoBusyFrames
 FlowLedger mutant-replay-keeps-receipt LedgerExact
+FlowLedger mutant-replay-extra-line LedgerExact
 FlowLedger mutant-frame-while-owed OneFrameOwed
 FlowLedger mutant-partial-counts-plan LedgerExact
 FlowLedger mutant-partial-drops-debt LedgerExact

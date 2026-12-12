@@ -22,6 +22,8 @@ const startup_state = @import("../config/startup_state.zig");
 const ui_render = @import("../../ui/render.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
+const wait = @import("../wait/wait.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
@@ -84,9 +86,27 @@ var cut_resume_line_len: std.atomic.Value(usize) = .init(0);
 /// a host that never began one, as the unit tests' apps, writes its own.
 var exit_began: std.atomic.Value(bool) = .init(false);
 
-/// Taken by the first of the exit's own end, a cut, or a close signal's
-/// handler to write the exit's last words, so they appear once.
-var exit_lines_claimed: std.atomic.Value(bool) = .init(false);
+/// The exit's own lines on the terminal once it gave the terminal back: the
+/// line that says fx is stopping, its erase, and the last words. Each writer
+/// takes `exit_screen_lock` with the close signals blocked on its thread, so
+/// a close signal's handler never waits on a lock its own thread holds, and
+/// the line, its erase, and the words never interleave
+/// (`tests/tla/tui_close/TuiClose.tla` LineClean).
+var exit_screen_lock: std.atomic.Value(bool) = .init(false);
+/// Under the lock: taken by the first of the exit's own end, a cut, or a
+/// close signal's handler, which writes the last words, so they appear once
+/// and no stopping line comes after them.
+var exit_lines_taken = false;
+/// Under the lock: the stopping line is on the screen, so the end that takes
+/// the last words erases it first.
+var stopping_line_shown = false;
+/// Each form of the stopping line in fx's own theme, kept by `beginExit`
+/// before the closer can show one (`ui_render.stopping_line_forms`).
+var stopping_lines: [ui_render.stopping_line_forms.len][96]u8 = undefined;
+var stopping_line_lens: [ui_render.stopping_line_forms.len]usize = @splat(0);
+/// Erases the stopping line, which ends with no newline and never wraps:
+/// back to its first column, then clear the row.
+const stopping_line_erase = "\r\x1b[2K";
 
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
@@ -258,8 +278,89 @@ pub const ExitLastWords = struct {
 pub fn beginExit(words: ExitLastWords) void {
     noteExitUnsentPrompts(words.dropped_prompts);
     if (words.resume_line) |line| keepExitResumeLine(line);
+    keepStoppingLines();
     exit_began.store(true, .release);
-    closer.beginExit(exitCutFinish);
+    // A slow exit says that fx is stopping, not stuck, once it has run as
+    // long as the activity row lets any wait run unnamed.
+    closer.beginExit(exitCutFinish, .{ .after_ms = @intCast(wait.wait_grace_ms), .show = showStoppingLine });
+}
+
+/// Keeps each form of the stopping line in fx's own theme, while the theme
+/// is still fx's to read.
+fn keepStoppingLines() void {
+    for (&stopping_lines, &stopping_line_lens, 0..) |*buffer, *len, index| {
+        // Every form fits its buffer; without one the exit shows none.
+        len.* = if (ui_render.formatOwnStoppingLine(buffer, index)) |line| line.len else |_| 0;
+    }
+}
+
+/// The closer's notice for an exit that still runs past its grace: writes
+/// the stopping line where the footer was, in the longest form narrower than
+/// the terminal is now, so it never wraps. Returns false while the exit has
+/// not given the terminal back, so the closer asks again. Writes nothing once
+/// an end took the last words, so the line never comes after them, nor when
+/// stdout is no terminal, such as one that hung up, nor when even the
+/// shortest form does not fit.
+fn showStoppingLine() bool {
+    if (!terminal_given_back.load(.acquire)) return false;
+    const shown = shown: {
+        const hold = ScreenHold.take();
+        defer hold.release();
+        if (exit_lines_taken or stopping_line_shown) break :shown false;
+        const form = ui_render.stoppingLineForm(terminal_env.stdoutColumns()) orelse break :shown false;
+        const len = stopping_line_lens[form];
+        if (len == 0) break :shown false;
+        stopping_line_shown = writeExitScreen(stopping_lines[form][0..len]);
+        break :shown stopping_line_shown;
+    };
+    if (shown) debug_trace.logf("shutdown", "event=exit_stopping_line_shown", .{});
+    return true;
+}
+
+/// The exit screen's lock, held with the close signals blocked on the
+/// holder's thread. Async-signal-safe: a signal mask change and atomics.
+const ScreenHold = struct {
+    before: if (shell_runtime.supports_resize_signal) std.posix.sigset_t else void,
+
+    fn take() ScreenHold {
+        var hold: ScreenHold = undefined;
+        if (comptime shell_runtime.supports_resize_signal) {
+            var close_signals = std.posix.sigemptyset();
+            for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaddset(&close_signals, sig);
+            setThreadSignalMask(std.posix.SIG.BLOCK, &close_signals, &hold.before);
+        }
+        while (exit_screen_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        return hold;
+    }
+
+    fn release(hold: ScreenHold) void {
+        exit_screen_lock.store(false, .release);
+        if (comptime shell_runtime.supports_resize_signal) setThreadSignalMask(std.posix.SIG.SETMASK, &hold.before, null);
+    }
+};
+
+/// Sets the calling thread's signal mask: `sigprocmask` is the thread's own
+/// on Linux, and macOS names it `pthread_sigmask`.
+fn setThreadSignalMask(how: anytype, set: *const std.posix.sigset_t, before: ?*std.posix.sigset_t) void {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        var unused: std.posix.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(@intCast(how), set, before orelse &unused);
+    } else {
+        std.posix.sigprocmask(@intCast(how), set, before);
+    }
+}
+
+/// Takes the exit's last words for the caller, under the exit screen's lock:
+/// false when another end took them first. Erases the stopping line first.
+fn takeExitLinesLocked() bool {
+    if (exit_lines_taken) return false;
+    exit_lines_taken = true;
+    if (stopping_line_shown) {
+        // Nothing is left to tell when this write fails.
+        _ = writeExitScreen(stopping_line_erase);
+        stopping_line_shown = false;
+    }
+    return true;
 }
 
 /// Keeps the resume line that a cut of the exit writes as the exit would
@@ -286,27 +387,42 @@ fn noteExitUnsentPrompts(prompts: ExitPrompts) void {
 /// began no exit always writes its own.
 pub fn claimExitLines() bool {
     if (!exit_began.load(.acquire)) return true;
-    return !exit_lines_claimed.swap(true, .acq_rel);
+    const hold = ScreenHold.take();
+    defer hold.release();
+    // Once taken, no other end and no stopping line writes, so the caller's
+    // own writes after this need no lock.
+    return takeExitLinesLocked();
 }
 
 /// Test-only: forgets the exit's last words and their claim.
 fn resetExitLinesForTest() void {
     if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
     exit_began.store(false, .seq_cst);
-    exit_lines_claimed.store(false, .seq_cst);
+    exit_lines_taken = false;
+    stopping_line_shown = false;
+    stopping_line_lens = @splat(0);
     cut_unsent_line_len.store(0, .seq_cst);
     cut_resume_line_len.store(0, .seq_cst);
 }
 
 /// Writes the exit's last words that it kept, unless another took them.
-/// Async-signal-safe: one atomic exchange and `write(2)`.
+/// Async-signal-safe: the exit screen's lock and `write(2)`.
 fn writeExitLines() void {
-    if (exit_lines_claimed.swap(true, .acq_rel)) return;
+    const hold = ScreenHold.take();
+    defer hold.release();
+    if (!takeExitLinesLocked()) return;
     // Nothing is left to tell when these writes fail.
     const unsent_len = cut_unsent_line_len.load(.acquire);
-    if (unsent_len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_unsent_line, unsent_len);
+    if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
     const resume_len = cut_resume_line_len.load(.acquire);
-    if (resume_len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_resume_line, resume_len);
+    if (resume_len > 0) _ = writeExitScreen(cut_resume_line[0..resume_len]);
+}
+
+/// The exit screen's one writer to stdout: the stopping line, its erase, a
+/// cut's terminal give-back, and a cut's last words. Async-signal-safe: one
+/// `write(2)`. Returns whether any of `bytes` went out.
+fn writeExitScreen(bytes: []const u8) bool {
+    return std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len) > 0;
 }
 
 /// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (R3.8). A
@@ -365,7 +481,7 @@ fn exitCutFinish() void {
     if (!terminal_given_back.load(.acquire)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Nothing is left to tell when this write fails.
-        _ = std.c.write(std.posix.STDOUT_FILENO, cut_restore.ptr, cut_restore.len);
+        _ = writeExitScreen(cut_restore);
         // The signal's own handler then leaves the terminal as it is.
         terminal_given_back.store(true, .release);
     }
@@ -2899,4 +3015,161 @@ test "a close signal at once after the exit began still writes both of the exit'
         "2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
         buffer[0..len],
     );
+}
+
+/// Test-only: points stdout at `fd` until `restoreStdoutForTest` with the
+/// copy this returns, so the exit's lines go where a test reads them and
+/// never to the test runner's own stdout.
+fn pointStdoutForTest(fd: std.posix.fd_t) !std.posix.fd_t {
+    if (comptime !builtin.is_test) @compileError("pointStdoutForTest is test-only");
+    const saved = std.c.dup(std.posix.STDOUT_FILENO);
+    if (saved < 0) return error.DupFailed;
+    if (std.c.dup2(fd, std.posix.STDOUT_FILENO) < 0) return error.DupFailed;
+    return saved;
+}
+
+/// Test-only: stdout back from `pointStdoutForTest`.
+fn restoreStdoutForTest(saved: std.posix.fd_t) void {
+    if (comptime !builtin.is_test) @compileError("restoreStdoutForTest is test-only");
+    // A failed restore leaves nothing a test can do.
+    _ = std.c.dup2(saved, std.posix.STDOUT_FILENO);
+    _ = std.c.close(saved);
+}
+
+/// Test-only: what `fd` holds now, waiting at most a moment for each part.
+fn drainForTest(fd: std.posix.fd_t, buffer: []u8) []u8 {
+    var len: usize = 0;
+    while (len < buffer.len) {
+        var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&fds, 1, 100) <= 0) break;
+        const read = std.c.read(fd, buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    return buffer[0..len];
+}
+
+fn beginLinesForTest() void {
+    resetExitLinesForTest();
+    exit_began.store(true, .seq_cst);
+    terminal_given_back.store(false, .seq_cst);
+    keepStoppingLines();
+    noteExitUnsentPrompts(1);
+    keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
+}
+
+test "a slow exit's stopping line waits for the terminal, comes before the last words, and never after them" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    // The closer asks before the exit gave the terminal back: nothing yet, ask again.
+    const before_given_back = showStoppingLine();
+    const nothing = drainForTest(pty.master, &buffer).len;
+    terminal_given_back.store(true, .seq_cst);
+    const shown = showStoppingLine();
+    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(line_bytes);
+    // The exit's own end takes the last words: it erases the line first.
+    const took = claimExitLines();
+    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(erase_bytes);
+    // The closer's timer fires at the edge, right after the words began.
+    const late = showStoppingLine();
+    const late_bytes = drainForTest(pty.master, &buffer).len;
+    restoreStdoutForTest(saved_stdout);
+
+    try std.testing.expect(!before_given_back);
+    try std.testing.expectEqual(@as(usize, 0), nothing);
+    try std.testing.expect(shown);
+    try std.testing.expect(std.mem.find(u8, line_bytes, ui_render.stopping_line_forms[0]) != null);
+    try std.testing.expect(std.mem.find(u8, line_bytes, "\n") == null);
+    try std.testing.expect(took);
+    try std.testing.expectEqualStrings(stopping_line_erase, erase_bytes);
+    try std.testing.expect(late);
+    try std.testing.expectEqual(@as(usize, 0), late_bytes);
+    try std.testing.expect(!claimExitLines());
+}
+
+test "a cut after the stopping line erases it before it writes the last words" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    terminal_given_back.store(true, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    _ = showStoppingLine();
+    writeExitLines();
+    const out = drainForTest(pty.master, &buffer);
+    restoreStdoutForTest(saved_stdout);
+
+    const line_at = std.mem.find(u8, out, ui_render.stopping_line_forms[0]) orelse return error.TestExpectedLine;
+    const erase_at = std.mem.findPos(u8, out, line_at, stopping_line_erase) orelse return error.TestExpectedErase;
+    const words_at = std.mem.find(u8, out, "1 prompt had not started") orelse return error.TestExpectedWords;
+    try std.testing.expect(line_at < erase_at and erase_at < words_at);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Resume this session with:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, ui_render.stopping_line_forms[0]));
+}
+
+test "a narrow pane gets the stopping line's short form, and one too narrow for it gets none" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    defer restoreStdoutForTest(saved_stdout);
+
+    // 20 columns: the full form would wrap, so the short one shows, and the
+    // end's one erase clears it.
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(24, 20);
+    try std.testing.expect(showStoppingLine());
+    const short = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(short);
+    try std.testing.expect(claimExitLines());
+    try std.testing.expectEqualStrings(stopping_line_erase, drainForTest(pty.master, &buffer));
+    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[1]) != null);
+    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[0]) == null);
+
+    // 11 columns: not even "Stopping fx" fits, so nothing shows and the end
+    // erases nothing.
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(24, 11);
+    try std.testing.expect(showStoppingLine());
+    try std.testing.expect(claimExitLines());
+    try std.testing.expectEqual(@as(usize, 0), drainForTest(pty.master, &buffer).len);
+}
+
+test "with stdout no terminal the exit writes no stopping line and so erases none" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    terminal_given_back.store(true, .seq_cst);
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    var buffer: [256]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pipe[1]);
+    _ = std.c.close(pipe[1]);
+    const done = showStoppingLine();
+    const took = claimExitLines();
+    restoreStdoutForTest(saved_stdout);
+    const out = drainForTest(pipe[0], &buffer);
+
+    try std.testing.expect(done);
+    try std.testing.expect(took);
+    try std.testing.expectEqual(@as(usize, 0), out.len);
 }

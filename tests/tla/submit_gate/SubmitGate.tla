@@ -99,7 +99,7 @@ Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "clear_after_hook_return",
             "clear_only_on_tick", "misses_queued_prompts", "close_cancels_only",
             "configured_holds_on_screen", "join_before_stop", "cancel_then_stop",
-            "join_before_stop_all", "switch_waits_before_hold"}
+            "join_before_stop_all", "switch_waits_before_hold", "switch_never_releases"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -491,6 +491,17 @@ EnterSwitchAfterWait ==
   /\ closeStep = "switching" /\ phase = "idle"
   /\ DropWaiting(SaysDrop, SaysSwitchChildDrop, SaysQueuedDrop(SaysSwitchChildDrop), FALSE)
 
+(* A deferred switch is cancelled, for a resize that does not settle,     *)
+(* input that comes too fast, or a turn that does not stop, and the old    *)
+(* session goes on. The cancel lets go of the subagent with the agent      *)
+(* (`releaseSwitchHolds`), not stopped, so its queued prompt can start.    *)
+(* The planted bug "switch_never_releases" keeps the subagent held.       *)
+SwitchCancelled ==
+  /\ closeStep = "switching"
+  /\ closeStep' = "none"
+  /\ childStopped' = (Mutant = "switch_never_releases")
+  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, startedInClose, childStartedInStop>>
+
 (* /close, or the close of the first instance while another runs, takes    *)
 (* the agent's waiting prompt and the ones held behind it, and the agent   *)
 (* left on screen says how many. Its next prompt is the model's next       *)
@@ -568,7 +579,9 @@ ChildPromptQueued ==
   /\ UNCHANGED promptVars
   /\ UNCHANGED screenVars
 
+(* A subagent that a switch holds starts nothing.                         *)
 ChildPromptStarts ==
+  /\ ~childStopped
   /\ \E id \in childQueued :
        /\ childQueued' = childQueued \ {id}
        /\ childSent' = childSent \cup {id}
@@ -634,7 +647,7 @@ HookGate ==
 (* agent's turn, only the workers and the close or the switch go on.       *)
 Next ==
   IF closeStep # "none"
-    THEN WorkerBegins \/ TurnEnds \/ CloseStops \/ ChildLateStop \/ ChildStartsInStop \/ EnterClose \/ EnterSwitchAfterWait
+    THEN WorkerBegins \/ TurnEnds \/ CloseStops \/ ChildLateStop \/ ChildStartsInStop \/ EnterClose \/ EnterSwitchAfterWait \/ SwitchCancelled
     ELSE
       \/ Advance
       \/ Tick
@@ -660,11 +673,31 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+(* The agent's turn ends, a close or a switch that began finishes, and a   *)
+(* subagent's queued prompt that can start, starts.                        *)
+FairSpec ==
+  /\ Spec
+  /\ WF_vars(TurnEnds) /\ WF_vars(CloseStops) /\ WF_vars(ChildLateStop)
+  /\ WF_vars(EnterClose) /\ WF_vars(EnterSwitchAfterWait)
+  /\ SF_vars(ChildPromptStarts)
+
 (* -------------------------------- Rules --------------------------------- *)
 
 LocalCommandRuns == ~held
 OnePending == pendingCount <= 1
 NoSilentDrop == ~silentDrop
+
+(* No subagent stays held once no close or switch is under way: a         *)
+(* cancelled switch lets it go.                                            *)
+NoHoldOutsideStop == closeStep = "none" => ~childStopped
+
+(* A subagent's prompt starts at most once: one that started is no longer  *)
+(* waiting or queued.                                                      *)
+StartsOnce == childSent \cap (childHeld \cup childQueued) = {}
+
+(* A subagent's queued prompt starts, or leaves with a notice, also after  *)
+(* a cancelled switch held it.                                             *)
+HeldPromptStarts == \A id \in 1..MaxSent : id \in childQueued ~> (id \in childSent \/ id \in accounted)
 
 PromptKept ==
   \A id \in 1..sent :

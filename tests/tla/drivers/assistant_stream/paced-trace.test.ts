@@ -30,7 +30,10 @@ const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 const FIXTURE_A_WORDS = /\b(?:pa\d{2}|ps\d{2})\b/g;
 // Fixture (d) counts only the line after the rule. Before #5614 its words
 // showed 9 or 10 at once; paced, they show a few a frame: about 2 in a
-// release build, and up to 4 in a Debug build, whose frames are slower.
+// release build, and up to 4 in a Debug build on an idle machine, whose
+// frames are slower. On a busy machine a Debug build's late frame can show
+// the words that waited past the age cap at once and pass the limit, so run
+// this fixture on a release build, as CI does.
 const FIXTURE_D_WORDS = /\bpe\d{2}\b/g;
 const MAX_NEW_WORDS_PER_FRAME_D = 6;
 
