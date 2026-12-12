@@ -5058,6 +5058,61 @@ test "split utf8 keeps cross-stream first-byte ownership and pure ansi is pruned
     try std.testing.expect(entryIndex(&runtime, stdout_entry_id).? < entryIndex(&runtime, stderr_entry_id).?);
 }
 
+// From #5611's gate (FXC-3895): the compact prefix's memory follows its rows
+// only for text with no carriage return, escape, or control byte but a tab
+// (`assistant_wrap.wrapLiteralCommandOutputPrefix`). The writer makes such
+// records of raw output with long runs of them.
+test "compact command output memory follows its rows for raw carriage return, escape and control runs" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const units = [_][]const u8{ "\r", "50%\r", "\x1b[1m", "\x1b]8;;https://example.com\x1b\\", "\x07" };
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    var buffer: [32 * 1024]u8 = undefined;
+    for (units) |unit| {
+        var runtime = TranscriptRuntime{ .layout = .{
+            .rows = 24,
+            .cols = 72,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        } };
+        defer runtime.deinit(alloc);
+        var metrics: Metrics = .{};
+        raw.clearRetainingCapacity();
+        try raw.append(alloc, 'x');
+        while (raw.items.len < 64 * 1024) try raw.appendSlice(alloc, unit);
+        try raw.appendSlice(alloc, "done\n");
+        // Chunks of an odd size end inside a sequence and between a carriage
+        // return and the byte after it.
+        var start: usize = 0;
+        while (start < raw.items.len) : (start += 4093) {
+            const chunk = raw.items[start..@min(start + 4093, raw.items.len)];
+            try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, chunk, true);
+        }
+        try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
+
+        const block = runtime.notebook.command_output_blocks.items[0];
+        for (block.lines.items) |line| for (line.text) |byte| {
+            try std.testing.expect(byte == '\t' or (byte >= 0x20 and byte != 0x7f));
+        };
+        for ([_]u16{ 1, 3, 80 }) |cols| {
+            errdefer std.debug.print("{f} at {d} columns\n", .{ std.zig.fmtString(unit), cols });
+            var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+            var projection = try command_output_runtime.renderCompactCommandOutput(fixed.allocator(), block, .{ .styles = styles }, cols);
+            projection.deinit(fixed.allocator());
+        }
+    }
+}
+
 test "prepared canonical command mutation stays bounded across twenty four thousand records" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = .{

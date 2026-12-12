@@ -910,8 +910,17 @@ pub const LiteralCommandOutputPrefix = struct {
 
 /// The first `row_limit` rows of `wrapLiteralCommandOutput`, for the compact
 /// view, and whether the whole wrap has more. It is the same wrap, stopped at
-/// the row after the limit, so its work and memory follow the rows it shows,
-/// not the size of the record.
+/// the row after the limit, so its memory follows the rows it shows, not the
+/// size of the record.
+///
+/// That bound holds for a record as `command_output_content.Decoder` writes
+/// it, with no line break, carriage return, escape, or control byte but a
+/// tab: a row of such text draws at most its columns, and starts the next row
+/// after `literal_command_zero_width_row_byte_limit` bytes of zero-width
+/// characters. Tabs past the row's last column and the marks a `?` drops
+/// write nothing, but the wrap still reads them. A carriage return, an
+/// escape, or a control byte starts no row, so in other text a long run of
+/// them makes one row as long as the run.
 pub fn wrapLiteralCommandOutputPrefix(
     alloc: Allocator,
     text: []const u8,
@@ -2743,21 +2752,91 @@ test "a command output prefix is the full wrap's first rows for any mix of space
 // From #5531's deep review (FXC-3858): after a full row the lookahead moved a
 // tab back to the last column, so the character after it fit there and no row
 // ever ended. The prefix then wrapped the whole record to show eight rows.
+// From #5611's gate (FXC-3895): a wrap that did not count the rows it started
+// at a line break, a wrapped space, a moved word or a row of zero-width
+// characters went on to the end of the record too.
 test "a command output prefix allocates for the rows it shows, not for the whole record" {
     const alloc = std.testing.allocator;
-    const pairs = 100_000;
-    const text = try alloc.alloc(u8, 2 * pairs);
-    defer alloc.free(text);
-    for (0..pairs) |index| @memcpy(text[2 * index ..][0..2], "x\t");
+    const Shape = struct { lead: []const u8 = "", unit: []const u8, count: usize = 100_000 };
+    const shapes = [_]Shape{
+        .{ .unit = "x\t" },
+        // The deep review's case, at 20 columns below.
+        .{ .lead = @import("../../core/shared/text_utils.zig").repeat("a", 18), .unit = "a\t", .count = 50_000 },
+        .{ .unit = "a\n" },
+        .{ .lead = "a", .unit = " ", .count = 200_000 },
+        .{ .unit = "abc " },
+        .{ .lead = "a", .unit = "\u{301}" },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
     var buffer: [16 * 1024]u8 = undefined;
-    for (1..5) |cols| {
-        errdefer std.debug.print("{d} columns\n", .{cols});
-        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-        var prefix = try wrapLiteralCommandOutputPrefix(fixed.allocator(), text, @intCast(cols), 8);
-        defer prefix.deinit(fixed.allocator());
-        try std.testing.expect(prefix.has_more);
-        try std.testing.expectEqual(@as(usize, 8), literalHardLineCount(prefix.bytes));
+    for (shapes) |shape| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, shape.lead);
+        for (0..shape.count) |_| try text.appendSlice(alloc, shape.unit);
+        for ([_]u16{ 1, 2, 3, 4, 10, 20, 80 }) |cols| {
+            errdefer std.debug.print("{f} after {f}, {d} columns\n", .{ std.zig.fmtString(shape.unit), std.zig.fmtString(shape.lead), cols });
+            var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+            var prefix = try wrapLiteralCommandOutputPrefix(fixed.allocator(), text.items, cols, 8);
+            defer prefix.deinit(fixed.allocator());
+            try std.testing.expect(prefix.has_more);
+            try std.testing.expectEqual(@as(usize, 8), literalHardLineCount(prefix.bytes));
+        }
     }
+}
+
+// From #5611's gate (FXC-3895): the wrap stops at the row after the limit. A
+// wrap that stopped a row late, or that did not count the row it started at
+// a line's last word, which takes the word before it down, gave the same
+// prefix after more work.
+test "a command output prefix stops its wrap at the row after the limit at every kind of row start" {
+    const alloc = std.testing.allocator;
+    const text_utils = @import("../../core/shared/text_utils.zig");
+    // None of them holds an escape, so each line break of a wrap starts a row.
+    const texts = [_][]const u8{
+        text_utils.repeat("x", 400),
+        text_utils.repeat("a\n", 40),
+        "a" ++ text_utils.repeat(" ", 400),
+        text_utils.repeat("abc ", 100),
+        text_utils.repeat("aaa bbbb cc\n", 20),
+        "a" ++ text_utils.repeat("\u{301}", 1500),
+    };
+    for (texts) |text| for (1..41) |cols_usize| for ([_]usize{ 1, 2, 3, 5, 8 }) |row_limit| {
+        const cols: u16 = @intCast(cols_usize);
+        const full = try wrapLiteralCommandOutput(alloc, text, cols);
+        defer alloc.free(full);
+        const rows = try wrapLiteralCommandOutputRows(alloc, text, cols, row_limit);
+        defer alloc.free(rows);
+        errdefer std.debug.print("{d} columns, {d} rows: {f}\n", .{ cols, row_limit, std.zig.fmtString(rows) });
+        if (literalHardLineCount(full) > row_limit) {
+            try std.testing.expectEqual(row_limit, std.mem.count(u8, rows, "\n"));
+        } else {
+            try std.testing.expectEqualStrings(full, rows);
+        }
+    };
+}
+
+// From #5531's deep review (FXC-3858): its probe's cases at their own widths.
+test "a command output prefix is the full wrap's first rows in the deep review's cases" {
+    const alloc = std.testing.allocator;
+    const text_utils = @import("../../core/shared/text_utils.zig");
+    var tabs: std.ArrayList(u8) = .empty;
+    defer tabs.deinit(alloc);
+    try tabs.appendSlice(alloc, text_utils.repeat("a", 18));
+    for (0..50_000) |_| try tabs.appendSlice(alloc, "a\t");
+    const Case = struct { text: []const u8, cols: u16, row_limit: usize };
+    const cases = [_]Case{
+        .{ .text = "a b c d e", .cols = 1, .row_limit = 5 },
+        .{ .text = "a b c d e", .cols = 3, .row_limit = 5 },
+        .{ .text = "\u{65e5} \u{65e5} \u{65e5} \u{65e5} \u{65e5}", .cols = 1, .row_limit = 5 },
+        .{ .text = "\u{65e5} \u{65e5} \u{65e5} \u{65e5} \u{65e5}", .cols = 3, .row_limit = 5 },
+        .{ .text = text_utils.repeat(" ", 9), .cols = 1, .row_limit = 5 },
+        .{ .text = text_utils.repeat(" ", 9), .cols = 3, .row_limit = 5 },
+        .{ .text = "ab cd ef gh ij kl mn op qr st", .cols = 4, .row_limit = 10 },
+        .{ .text = text_utils.repeat("\r", 9) ++ "abc", .cols = 10, .row_limit = 5 },
+        .{ .text = tabs.items, .cols = 20, .row_limit = 5 },
+    };
+    for (cases) |case| try expectPrefixOfFullWrap(alloc, case.text, case.cols, case.row_limit);
 }
 
 test "wrapLiteralCommandOutput preserves and rows a pathological zero width run" {
