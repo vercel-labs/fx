@@ -5385,9 +5385,11 @@ tmuxTest(
 );
 
 // `/fork`'s question shows over a sign-in that opens under it, so a control
-// key the question drops, such as Ctrl+U, closes no sign-in behind it.
+// key the question drops, such as Ctrl+U, closes no sign-in behind it, and
+// neither does a click on the composer row, in a terminal that still sends
+// mouse reports.
 tmuxTest(
-  "Ctrl+U on /fork's question keeps the sign-in that opened under it",
+  "Ctrl+U and a click on /fork's question keep the sign-in that opened under it",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-signin-under-fork-question-"));
     stderrPath = join(home, "stderr.log");
@@ -5480,12 +5482,19 @@ tmuxTest(
 
     await session.sendKeys("C-u");
     await waitForTrace(tracePath, "fork question ignored shortcut reason=not_an_answer");
+    // A primary press and release on the composer row, its first row from
+    // the top being row 1.
+    const composerRow = (await session.capturePaneGrid()).findLastIndex((line) => line.startsWith("┃")) + 1;
+    expect(composerRow).toBeGreaterThan(0);
+    const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+    await session.sendHexBytes(toHex(`\x1b[<0;3;${composerRow}M\x1b[<0;3;${composerRow}m`));
     await session.sendKeys("n");
     const forked = await session.waitForPane(
       (pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"),
       TIMEOUT,
     );
     expect(forked).toContain("› Vercel Labs");
+    expect(readFileSync(tracePath, "utf8")).toContain("composer press ignored reason=prompt_shows");
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
