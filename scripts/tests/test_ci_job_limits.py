@@ -13,6 +13,7 @@ import re
 import time
 import unittest
 
+from scripts import zig_text
 from scripts.tests.workflow_text import WORKFLOWS, has_line, workflow_files, workflow_jobs
 
 CI = WORKFLOWS / "ci.yml"
@@ -180,7 +181,8 @@ class CiJobLimitTests(unittest.TestCase):
         self.assertIn("macos-compile", needs)
         job = jobs["macos-compile"]
         self.assertEqual("ubuntu-latest", job_key(job, "runs-on"))
-        self.assertIsNone(re.search(r"(?m)^\s+if:", job))
+        # It runs on every pull request and push; only the dev gate leaves it out.
+        self.assertEqual(["${{ !inputs.dev_gate }}"], re.findall(r"(?m)^\s+if:[ \t]+(.+?)[ \t]*$", job))
         self.assertIsNone(re.search(r"continue-on-error", job))
         self.assertTrue(has_line(job, "target: [aarch64-macos, x86_64-macos]"))
         self.assertTrue(has_line(job, "TARGET: ${{ matrix.target }}"))
@@ -191,7 +193,7 @@ class CiJobLimitTests(unittest.TestCase):
         self.assertTrue(has_line(unit, imports))
         self.assertIn("-Doptimize=ReleaseSafe", unit)
         # The step compiles a twin of every binary that `zig build test` runs.
-        build = BUILD_ZIG.read_text(encoding="utf-8")
+        build = zig_text.read(BUILD_ZIG)
         self.assertTrue(has_line(build, "addTestCompileStep(b, exe, test_step);"))
         self.assertEqual(1, build.count('b.step("test-compile",'))
 
