@@ -1267,6 +1267,11 @@ const SecretSpans = struct {
     /// Where the last span returned ends: a text that stops reading as JSON
     /// is read again as plain text from there.
     returned_end: usize = 0,
+    /// Where the last URL read ends. No URL is looked for before it: a URL
+    /// that starts inside one is part of it, as door 2's `UrlSpans` reads it,
+    /// so each byte is read for URLs once and a run of nested URLs is not
+    /// read again from each of its starts.
+    url_end: usize = 0,
 
     fn next(self: *SecretSpans) ?SecretSpan {
         return self.nextBefore(self.text.len);
@@ -1287,13 +1292,18 @@ const SecretSpans = struct {
                 // No span starts in JSON text between the last span and here,
                 // so it is read again as plain text from that span's end.
                 self.at = self.returned_end;
+                self.url_end = @min(self.url_end, self.at);
                 self.reader = .plainAt(self.text, self.at);
                 continue;
             }
             const rule_span = reader.memberValue() orelse
                 findKnownSecretSpan(self.text, self.at) orelse
                 if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null;
-            const url_span = if (self.with_urls) matchesHidingUrl(self.text, self.at) else null;
+            const url_span = if (self.with_urls and self.at >= self.url_end) url: {
+                const url = urlAt(self.text, self.at) orelse break :url null;
+                self.url_end = url.end;
+                break :url url.span;
+            } else null;
             if (unionSpan(url_span, rule_span)) |whole| {
                 const covered = if (whole.structured) coverSecrets(reader.seg, whole) else whole;
                 if (reader.inJsonString(covered)) |kept| {
@@ -1332,6 +1342,7 @@ const SecretSpans = struct {
     /// `nextBefore` does where the text stops reading as JSON.
     fn readAsPlainText(self: *SecretSpans) void {
         self.at = self.returned_end;
+        self.url_end = @min(self.url_end, self.at);
         self.reader = .plainAt(self.text, self.at);
     }
 };
@@ -1590,6 +1601,23 @@ test "maskSecrets trims a URL that a long run of closing brackets ends in one pa
         try std.testing.expect(std.mem.find(u8, masked, "example.com/p") != null);
         try std.testing.expect(std.mem.endsWith(u8, masked, text[text.len - 64 ..]));
     }
+}
+
+test "masking reads a long run of nested readable URLs in one pass" {
+    // A reply can repeat URL starts in one URL's path; the scan must not read
+    // the rest again from each start (`SecretSpans.url_end`).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const unit = "https://a.example/";
+    const units = 256 * 1024 / unit.len;
+    const text = try arena.alloc(u8, units * unit.len);
+    for (0..units) |index| @memcpy(text[index * unit.len ..][0..unit.len], unit);
+    var budget: usize = max_piece_compare_bytes;
+    // The URL reads, so none of it hides.
+    try std.testing.expectEqualStrings(text, try maskSecretsAndPieces(arena, text, &.{}, &budget, null));
+    try std.testing.expectEqualStrings(text, try maskToolSecrets(arena, text));
+    try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
 }
 
 test "maskSecrets leaves prose punctuation around a URL out of it, and a bare scheme as a word" {
@@ -3690,6 +3718,15 @@ fn findSecretSpanWith(text: []const u8, start: usize, with_urls: bool) ?SecretSp
 /// a cut splits (`maskSecretTailsAfterBreaks`, `joinLinesInsideSecrets`,
 /// `secretSafeSuffixStart`) see it whole. It ends as `UrlSpans` ends one.
 fn matchesHidingUrl(text: []const u8, start: usize) ?SecretSpan {
+    const url = urlAt(text, start) orelse return null;
+    return url.span;
+}
+
+/// A URL that starts at `start`: where it ends, and its span when door 2
+/// would not show it as written. Null when no URL starts there.
+const UrlAt = struct { end: usize, span: ?SecretSpan };
+
+fn urlAt(text: []const u8, start: usize) ?UrlAt {
     const http = urlStartAt(text, start) orelse return null;
     var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
     var runs_on = false;
@@ -3704,8 +3741,8 @@ fn matchesHidingUrl(text: []const u8, start: usize) ?SecretSpan {
     const url = text[start..end];
     if (isBareScheme(url)) return null;
     const hides = if (http) !url_reader.showsAsWritten(url) else std.mem.findAny(u8, url, "@?#;%") != null;
-    if (!hides) return null;
-    return .{ .prefix_end = start, .value_len = end - start, .kind = "url_credentials" };
+    if (!hides) return .{ .end = end, .span = null };
+    return .{ .end = end, .span = .{ .prefix_end = start, .value_len = end - start, .kind = "url_credentials" } };
 }
 
 /// The keys and tokens that need no context around them. URLs are not
@@ -5163,18 +5200,35 @@ const max_token_count_digits = 20;
 
 /// Whether `key` and the value at `value_start` in `text` hold a count, as
 /// fx's trace lines write (`image_tokens=0`, `prior_input_tokens=null`): the
-/// key names a secret only by the word `token`, and the value is `null` or a
-/// decimal number of at most `max_token_count_digits` digits. Any other value,
-/// such as a word or a longer number, may be a credential and stays masked.
+/// key names a count of tokens (`namesTokenCount`), and the whole value is
+/// `null` or at most `max_token_count_digits` decimal digits, up to a value
+/// end (`isCountValueEnd`). A value that goes on past its digits, as a
+/// Telegram bot token's `123456789:AAH...` does, is no count and stays masked.
 fn isTokenCount(key: []const u8, text: []const u8, value_start: usize) bool {
-    if (!namesSecretOnlyByToken(key)) return false;
+    if (!namesTokenCount(key)) return false;
     var end = value_start;
-    while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
-    const value = text[value_start..end];
-    return std.mem.eql(u8, value, "null") or isDecimalCount(value);
+    while (end < text.len and std.ascii.isDigit(text[end])) : (end += 1) {}
+    if (end == value_start) {
+        if (!std.mem.startsWith(u8, text[value_start..], "null")) return false;
+        end += "null".len;
+    } else if (end - value_start > max_token_count_digits) return false;
+    return end == text.len or isCountValueEnd(text[end]);
 }
 
-fn namesSecretOnlyByToken(key: []const u8) bool {
+/// Whether `byte` ends a count's value: a space, a line end, or the
+/// punctuation after a value in a list or a structure.
+fn isCountValueEnd(byte: u8) bool {
+    return switch (byte) {
+        ' ', '\t', '\r', '\n', ',', ';', '}', ')', '"' => true,
+        else => false,
+    };
+}
+
+/// Whether `key` names a count of tokens: it names a secret only by the word
+/// `token`, and each `token` in it is the plural `tokens` that ends a word,
+/// as in `input_tokens` or `estimated_tokens_before`. A key that names one
+/// token, such as `TELEGRAM_BOT_TOKEN`, names a credential.
+fn namesTokenCount(key: []const u8) bool {
     for (secret_key_names) |name| {
         if (eqlIgnoreCase(key, name)) return false;
     }
@@ -5184,24 +5238,15 @@ fn namesSecretOnlyByToken(key: []const u8) bool {
         if (!std.mem.eql(u8, part, "token")) return false;
         by_token = true;
     }
-    return by_token;
-}
-
-/// Digits, with at most one `.` between digits, as `120` or `79.92906`.
-fn isDecimalCount(value: []const u8) bool {
-    if (value.len == 0) return false;
-    var digits: usize = 0;
-    var seen_dot = false;
-    for (value, 0..) |c, index| {
-        if (std.ascii.isDigit(c)) {
-            digits += 1;
-        } else if (c == '.' and !seen_dot and index > 0 and index + 1 < value.len) {
-            seen_dot = true;
-        } else {
-            return false;
-        }
+    if (!by_token) return false;
+    var at: usize = 0;
+    while (at + "token".len <= key.len) : (at += 1) {
+        if (!std.ascii.startsWithIgnoreCase(key[at..], "token")) continue;
+        const after = at + "token".len;
+        if (after >= key.len or std.ascii.toLower(key[after]) != 's') return false;
+        if (after + 1 < key.len and std.ascii.isAlphanumeric(key[after + 1])) return false;
     }
-    return digits <= max_token_count_digits;
+    return true;
 }
 
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
@@ -5304,14 +5349,16 @@ test "maskSecrets keeps a token count and masks a token secret" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Counts that fx's own trace lines write: a number or null after a key that names tokens.
+    // Counts that fx's own trace lines write: a whole value of digits or null,
+    // up to a value end, after a key whose every `token` is the plural `tokens`.
     const kept = [_][]const u8{
         "[effort_menu] event=closed image_tokens=0 skill_tokens=0 draft_restored=true",
         "[context_compaction] event=decision max_output_tokens=7000 estimated_tokens=15000",
         "prior_input_tokens=null fixed_tokens=888 measured_tokens=777",
         "tokens=120, input_tokens=99999999999999999999)",
-        "token_pass_remaining=79.92906",
-        "token=null",
+        "{input_tokens=5;output_tokens=6}",
+        "\"cache_read_tokens=0\"",
+        "estimated_tokens_before=12\tafter_tokens=3",
     };
     for (kept) |text| {
         errdefer std.debug.print("kept case: {s}\n", .{text});
@@ -5321,8 +5368,19 @@ test "maskSecrets keeps a token count and masks a token secret" {
         .{ "GITHUB_TOKEN=ghp_examplefaketoken1234567890 end", "GITHUB_TOKEN=[redacted] end" },
         .{ "access_token=abc123def456 end", "access_token=[redacted] end" },
         .{ "tokens=tok_test_abcdef123456 end", "tokens=[redacted] end" },
+        // A Telegram bot token: digits, then a colon and the secret. The
+        // digits are a prefix of the value, never a count.
+        .{ "TELEGRAM_BOT_TOKEN=123456789:AAHtok_test_telegram end", "TELEGRAM_BOT_TOKEN=[redacted] end" },
+        .{ "token=123abc end", "token=[redacted] end" },
+        .{ "tokens=12:34 end", "tokens=[redacted] end" },
+        .{ "api_token=0x1f end", "api_token=[redacted] end" },
+        .{ "tokens=12.5 end", "tokens=[redacted] end" },
+        // A number under a key that names one token is a credential.
+        .{ "GITHUB_TOKEN=123456789012 end", "GITHUB_TOKEN=[redacted] end" },
+        .{ "token=null end", "token=[redacted] end" },
+        .{ "token_pass_remaining=79.92906 end", "token_pass_remaining=[redacted] end" },
         // Longer than any count, so it may be a credential.
-        .{ "refresh_token=123456789012345678901 end", "refresh_token=[redacted] end" },
+        .{ "input_tokens=123456789012345678901 end", "input_tokens=[redacted] end" },
         .{ "input_tokens=120ms end", "input_tokens=[redacted] end" },
         // A number is still a secret under a key that names one by another word.
         .{ "password=123456 end", "password=[redacted] end" },
@@ -5332,6 +5390,11 @@ test "maskSecrets keeps a token count and masks a token secret" {
         errdefer std.debug.print("masked case: {s}\n", .{case[1]});
         try std.testing.expectEqualStrings(case[1], try maskSecrets(arena, case[0]));
     }
+    // A tool's payload, as `/trace` masks it.
+    const payload = try maskToolSecrets(arena, "{\"command\":\"TELEGRAM_BOT_TOKEN=123456789:AAHtok_test_telegram ./bot\",\"input_tokens=120\":1}");
+    try std.testing.expect(std.mem.find(u8, payload, "tok_test_") == null);
+    try std.testing.expect(std.mem.find(u8, payload, "123456789") == null);
+    try std.testing.expect(std.mem.find(u8, payload, "input_tokens=120") != null);
 }
 
 test "maskSecrets masks quoted sensitive assignments" {

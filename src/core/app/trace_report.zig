@@ -7151,6 +7151,30 @@ test "trace tool calls name why an MCP server refused the parameters" {
     try std.testing.expectEqual(@as(usize, 1), causes);
 }
 
+test "trace export masks a Telegram bot token and a numeric token, and keeps a token count" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"TELEGRAM_BOT_TOKEN=123456789:AAHtok_test_telegram ./bot\"}",
+        .model_output = "GITHUB_TOKEN=987654321012 sent input_tokens=120, done",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp() - 1000,
+    });
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const written = w.out.written();
+    try expectNotIn(written, "tok_test_");
+    try expectNotIn(written, "123456789");
+    try expectNotIn(written, "987654321012");
+    const call = try trace.one("tool_call");
+    try std.testing.expect(std.mem.find(u8, try testString(call, "args"), "TELEGRAM_BOT_TOKEN=[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, try testString(call, "result_preview"), "input_tokens=120,") != null);
+}
+
 test "trace tool calls keep outcomes and mask obvious secrets" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
