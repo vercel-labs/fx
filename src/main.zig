@@ -8780,6 +8780,145 @@ fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize, recorded: bool) !vo
     }
 }
 
+test "a close, a switch, and fx's end stop every subagent's worker before they join any agent's commands" {
+    const managed_execution = @import("core/execution/managed_execution.zig");
+    const Stop = enum { close_first_instance, switch_subagents, stop_children };
+    for ([_]Stop{ .close_first_instance, .switch_subagents, .stop_children }) |stop| {
+        const alloc = std.testing.allocator;
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        if (stop == .close_first_instance) _ = try addTestInstanceAgent(&app, "second");
+        const first = try addTestChildAgent(&app, "child-1");
+        const second = try addTestChildAgent(&app, "child-2");
+        // Runs inside the first join of an agent's commands, the wait that can take seconds: by then the
+        // other subagent's worker must be stopped too, or it starts its queued prompt meanwhile.
+        const Seen = struct {
+            var workers: [2]*WorkerRuntime = undefined;
+            var all_stopped_at_first_join: ?bool = null;
+            fn run(_: *anyopaque) void {
+                if (all_stopped_at_first_join != null) return;
+                all_stopped_at_first_join = workers[0].interactiveAdmissionSnapshot() == .stopped and
+                    workers[1].interactiveAdmissionSnapshot() == .stopped;
+            }
+        };
+        Seen.workers = .{ &first.agent.worker, &second.agent.worker };
+        Seen.all_stopped_at_first_join = null;
+        managed_execution.test_stop_window_hook = .{ .context = &app, .run = Seen.run };
+        defer managed_execution.test_stop_window_hook = null;
+
+        switch (stop) {
+            .close_first_instance => try App.AgentsAppRuntime.closeFirstInstance(&app),
+            .switch_subagents => _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent),
+            .stop_children => App.AgentsAppRuntime.stopChildren(&app, .cooperative),
+        }
+
+        try std.testing.expectEqual(@as(?bool, true), Seen.all_stopped_at_first_join);
+    }
+}
+
+/// How a deferred session switch with held subagents ends, for `deferredSwitchWithSubagents`.
+const DeferredSwitchEnd = enum { input_limit, resize_timeout, worker_timeout, ctrl_c_then_worker_timeout, goes_ahead };
+
+/// A real `newSession` while main's turn runs and a resize is pending, so the switch defers, with two subagents
+/// that each hold a queued prompt (`holdSubagentsForSwitch`). A cancel lets main and both subagents go on, and
+/// each subagent then starts its held prompt exactly once; a switch that goes ahead counts both prompts in its
+/// notice and drops the subagents (R3.8).
+fn deferredSwitchWithSubagents(end: DeferredSwitchEnd) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.terminal_input_runtime.deinit(alloc);
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const beta = try addTestChildAgent(&app, "beta");
+    const children = [_]*app_agents_runtime.ChildAgent{ alpha, beta };
+    try giveTestQueuedPrompts(&alpha.agent, 1, false);
+    try giveTestQueuedPrompts(&beta.agent, 1, false);
+    // A native switch defers while a resize is pending, as "active native turn cancels before resize-deferred
+    // session handoff" sets up.
+    app.shell.has_committed_frame = true;
+    app.shell.render_requests.observeResizeSignal(100, 100);
+    app.main_agent.worker.worker_processing = true;
+    defer app.main_agent.worker.worker_processing = false;
+
+    try app.newSession(&app.main_agent);
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
+    try std.testing.expect(app.main_agent.worker.session_transition_held);
+    const c_alloc = std.heap.c_allocator;
+    for (children) |child| {
+        try std.testing.expect(child.agent.worker.parent_switch_held);
+        try std.testing.expect((try child.agent.worker.tryTakeNextWork(c_alloc)) == null);
+    }
+
+    const switch_runtime = app_session_runtime.Runtime(App);
+    switch (end) {
+        .input_limit => try switch_runtime.cancelPendingLiveSessionForInputLimit(&app, &app.main_agent),
+        .resize_timeout => try switch_runtime.cancelPendingLiveSessionForTimeout(&app, &app.main_agent),
+        .worker_timeout => {
+            app.main_agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+            try switch_runtime.settlePendingLiveSessionTransition(&app, &app.main_agent);
+        },
+        .ctrl_c_then_worker_timeout => {
+            try app.handleTerminalInputByte(3);
+            try std.testing.expect(app.terminal_input_runtime.hasDeferredSessionInput());
+            app.main_agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+            try switch_runtime.settlePendingLiveSessionTransition(&app, &app.main_agent);
+            try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+            // Main and the subagents stay held until the deferred Ctrl+C replays.
+            try std.testing.expect(app.main_agent.worker.session_transition_held);
+            for (children) |child| try std.testing.expect(child.agent.worker.parent_switch_held);
+            _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+            switch_runtime.finishDeferredSessionInputReplay(&app, &app.main_agent);
+        },
+        .goes_ahead => {
+            app.main_agent.worker.worker_processing = false;
+            app.shell.has_committed_frame = false;
+            app.main_agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+            try switch_runtime.settlePendingLiveSessionTransition(&app, &app.main_agent);
+            try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+            try std.testing.expect(!app.main_agent.worker.session_transition_held);
+            try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "2 queued subagent prompts were not sent.") != null);
+            return;
+        },
+    }
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(!app.main_agent.worker.session_transition_held);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Session change cancelled") != null);
+    for (children) |child| {
+        try std.testing.expect(!child.agent.worker.parent_switch_held);
+        const job = (try child.agent.worker.tryTakeNextWork(c_alloc)) orelse return error.TestExpectedPrompt;
+        try std.testing.expect(job == .prompt);
+        worker_runtime.freeWorkItem(c_alloc, job);
+        try std.testing.expect((try child.agent.worker.tryTakeNextWork(c_alloc)) == null);
+    }
+}
+
+test "a deferred switch cancelled for the input limit lets main and both held subagents go on, each prompt once" {
+    try deferredSwitchWithSubagents(.input_limit);
+}
+
+test "a deferred switch cancelled for the resize timeout lets main and both held subagents go on, each prompt once" {
+    try deferredSwitchWithSubagents(.resize_timeout);
+}
+
+test "a deferred switch cancelled for the worker timeout lets main and both held subagents go on, each prompt once" {
+    try deferredSwitchWithSubagents(.worker_timeout);
+}
+
+test "a deferred switch with a deferred Ctrl+C lets main and both held subagents go on after the replay, each prompt once" {
+    try deferredSwitchWithSubagents(.ctrl_c_then_worker_timeout);
+}
+
+test "a deferred switch that goes ahead counts both held subagents' prompts and drops the subagents" {
+    try deferredSwitchWithSubagents(.goes_ahead);
+}
+
 test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
