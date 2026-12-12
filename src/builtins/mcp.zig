@@ -2039,6 +2039,13 @@ const ModServersFixture = struct {
     fn destroyHost(h: *mcp_host.Host) void {
         h.destroy();
     }
+
+    /// Destroys `h`, then says whether a cancel of this task is still requested.
+    fn destroyHostKeepingCancel(h: *mcp_host.Host) bool {
+        h.destroy();
+        io_mod.getIo().checkCancel() catch return true;
+        return false;
+    }
 };
 
 test "a host's destroy returns only once the store cleanup of its mod versions has ended" {
@@ -2057,7 +2064,7 @@ test "a host's destroy returns only once the store cleanup of its mod versions h
     try std.testing.expect(mods_mod.mod_pins.cleanupsRunning() <= before);
 }
 
-test "a cancel of a host's destroy ends its store cleanup at once, though another fx holds the store lock of each mod" {
+test "a cancel of a host's destroy ends its store cleanup at once, though another fx holds the store lock of each mod, and stays requested for the task" {
     if (comptime build_options.libfx) return error.SkipZigTest;
     const io = io_mod.getIo();
     var fx: ModServersFixture = undefined;
@@ -2069,14 +2076,21 @@ test "a cancel of a host's destroy ends its store cleanup at once, though anothe
     const before = mods_mod.mod_pins.cleanupsRunning();
     const sleeps = io_mod.lockSleeps();
     h.retire();
-    var destroying = try io.concurrent(ModServersFixture.destroyHost, .{h});
+    var destroying = try io.concurrent(ModServersFixture.destroyHostKeepingCancel, .{h});
+    // A failed check below still ends the destroy before the fixture's folder goes.
+    var cancelled = false;
+    defer if (!cancelled) {
+        _ = destroying.cancel(io);
+    };
     try std.testing.expect(mods_mod.mod_pins.cleanupsRunningAbove(before, ModServersFixture.start_limit_ms));
     // The cleanup sleeps between its tries of alpha's lock: the cancel comes in that sleep.
     try std.testing.expect(io_mod.lockSleptSince(sleeps, ModServersFixture.start_limit_ms));
     const cancelled_at = io_mod.milliTimestamp();
-    destroying.cancel(io);
+    const still_requested = destroying.cancel(io);
+    cancelled = true;
     try std.testing.expect(io_mod.milliTimestamp() - cancelled_at < ModServersFixture.cancel_limit_ms);
     try std.testing.expect(mods_mod.mod_pins.cleanupsRunning() <= before);
+    try std.testing.expect(still_requested);
 }
 
 test "a new host starts its servers while the replaced host's store cleanup still waits on another fx's lock" {
