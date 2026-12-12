@@ -2283,6 +2283,13 @@ pub fn wakeCancelMarker() void {
     cancel_marker.wake();
 }
 
+/// For a host's end, once its sessions ended: stops the cancel marker and
+/// awaits every marker task, which the end of a session only asked to stop
+/// (`RULES.md` R3.9). Never on the input loop.
+pub fn stopCancelMarker() void {
+    cancel_marker.stopAndAwait();
+}
+
 /// The cancel marker's scan: writes the mark of every registered open turn
 /// whose host flag says the person cancelled it. Takes no session lock it
 /// would wait for, because a session takes the registry lock while it holds
@@ -13087,6 +13094,41 @@ test "the end of the session that watches a cancel stops the cancel marker it st
     // libfx's `destroyCore` ends its engine's sessions this way.
     s.close();
     try testing.expect(!cancel_marker.runningForTest());
+}
+
+test "after a session switch, a late cancel of the ended session writes no mark in its log, and the next session's cancel gets its mark (D108)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const old = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const old_id = try testing.allocator.dupe(u8, old.id());
+    defer testing.allocator.free(old_id);
+    var old_cancelled = std.atomic.Value(bool).init(false);
+    old.watchCancel(&old_cancelled);
+    try old.appendProgress(.{ .text = @constCast("old work") }, .{}, .{});
+    // `/new`: the old session ends on the input loop, which only asks its marker to stop, and the next one starts
+    // a marker of its own.
+    old.close();
+    const next = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer next.close();
+    var next_cancelled = std.atomic.Value(bool).init(false);
+    next.watchCancel(&next_cancelled);
+    try next.appendProgress(.{ .text = @constCast("next work") }, .{}, .{});
+
+    // A cancel the old session's host set late, then the person's cancel of the next turn.
+    old_cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    next_cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, next.id(), .turn_cancelling));
+    // The old session left the registry before its end stopped the marker, so no scan reached it, also once every
+    // marker task ended.
+    stopCancelMarker();
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, old_id, .turn_cancelling));
 }
 
 test "a close writes a cancelled turn's mark itself when the marker has not (D108)" {

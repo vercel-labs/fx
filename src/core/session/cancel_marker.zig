@@ -18,13 +18,18 @@
 //!
 //! The sessions that watch a cancel own it (`RULES.md` R3.9): it runs from
 //! the first `start` while one of them is open, and the end of the last one
-//! stops it and awaits it (`release`), so an embedded libfx host that
-//! destroys its engine keeps no marker. The closer ends the process with the
-//! task running, as it ends every other thread: a scan holds nothing across
-//! that end.
+//! asks it to stop (`release`) and never waits for it, since that end runs on
+//! the input loop for `/new`, a resume, or a switch (R2.1). Every stopped task
+//! stays in `tasks` until the host's end awaits it (`stopAndAwait`), so an
+//! embedded libfx host that destroys its engine keeps no marker. A stopped
+//! task can still finish a scan after the next session started its own
+//! marker, but a session leaves the registry of open turns before its end
+//! stops the marker, and a scan holds the registry's lock for its whole run,
+//! so no scan, stopped or not, writes to a session that ended. The closer ends
+//! the process with the tasks running, as it ends every other thread: a scan
+//! holds nothing across that end.
 
 const std = @import("std");
-const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -74,22 +79,33 @@ const Signal = struct {
 var wakes: Signal = .{};
 /// Raised by each finished scan and by each stop: a close's wait.
 var scanned: Signal = .{};
-/// Set by a stop: the task ends at its next look.
-var stop_asked: std.atomic.Value(bool) = .init(false);
+/// Raised by each start and each stop. A task runs while it holds the
+/// newest one, so a stopped task ends at its next look even when the next
+/// session already started a marker.
+var generation: std.atomic.Value(u32) = .init(0);
 /// Whether a marker runs, and the stops so far, for `waitMarked`, which
 /// takes no lock. The count shows a close a stop even when another marker
 /// started after it.
 var running: std.atomic.Value(bool) = .init(false);
 var stops: std.atomic.Value(u32) = .init(0);
 /// Scans begun and finished, and the missing marks the newest finished
-/// scan left. A wait compares them against the scan count at its call.
+/// scan left.
 var scans_started: std.atomic.Value(u64) = .init(0);
 var scans_done: std.atomic.Value(u64) = .init(0);
 var missing: std.atomic.Value(usize) = .init(0);
+/// One past the start number of the newest-started scan that found no mark
+/// missing. A close's wait is done once it passes the scan count at its call:
+/// a scan that began after the call found every mark. A stopped task's scan
+/// can end after a newer task's, so the order scans end in proves nothing.
+var clean_through: std.atomic.Value(u64) = .init(0);
 
 var start_mutex: std.Io.Mutex = .init;
-/// The running marker's task, under `start_mutex`.
-var marker: ?std.Io.Future(void) = null;
+/// Whether a task holds the newest generation, under `start_mutex`.
+var marker_runs: bool = false;
+/// Every marker task, the running one and those stopped but not yet awaited,
+/// under `start_mutex`. A task frees its resources when it ends, so stops
+/// that nothing awaits do not add up.
+var tasks: std.Io.Group = .init;
 /// The sessions that watch a cancel, under `start_mutex`.
 var holders: u32 = 0;
 
@@ -101,14 +117,15 @@ pub fn start(scan: Scan) bool {
     const io = io_mod.getIo();
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
-    if (marker != null) return true;
-    stop_asked.store(false, .seq_cst);
+    if (marker_runs) return true;
+    const mine = generation.fetchAdd(1, .seq_cst) + 1;
     // The task scans for each wake after this count, even one that comes
     // before it begins.
-    marker = io.concurrent(markerMain, .{ scan, wakes.seen() }) catch |err| {
+    tasks.concurrent(io, markerMain, .{ scan, wakes.seen(), mine }) catch |err| {
         debug_trace.logf("session", "event=cancel_marker_unavailable err={s}", .{@errorName(err)});
         return false;
     };
+    marker_runs = true;
     running.store(true, .seq_cst);
     return true;
 }
@@ -124,8 +141,8 @@ pub fn hold() void {
 }
 
 /// A session that watched a cancel ended, out of the registry of open turns
-/// first, so no scan reaches it. The end of the last one stops the marker
-/// and awaits it.
+/// first, so no scan reaches it. The end of the last one asks the marker to
+/// stop and returns at once; the host's end awaits it (`stopAndAwait`).
 pub fn release() void {
     if (comptime !supported) return;
     const io = io_mod.getIo();
@@ -133,22 +150,34 @@ pub fn release() void {
     defer start_mutex.unlock(io);
     std.debug.assert(holders > 0);
     holders -= 1;
-    if (holders == 0) stopLocked(io);
+    if (holders == 0) stopLocked();
 }
 
-/// Under `start_mutex`: ends the marker's task and awaits it, then tells a
-/// close that waits for its scans.
-fn stopLocked(io: std.Io) void {
-    var task = marker orelse return;
+/// Under `start_mutex`: asks the running marker to stop, without waiting for
+/// it, and tells a close that waits for its scans.
+fn stopLocked() void {
+    if (!marker_runs) return;
+    marker_runs = false;
     running.store(false, .seq_cst);
-    stop_asked.store(true, .seq_cst);
+    _ = generation.fetchAdd(1, .seq_cst);
     wakes.raise();
-    const known = input_loop_guard.beginKnownWait(.session_close_cancel_marker, &.{.task_await});
-    task.await(io);
-    known.end();
-    marker = null;
     _ = stops.fetchAdd(1, .seq_cst);
     scanned.raise();
+}
+
+/// For the host's end, once its sessions ended: stops the marker if one still
+/// runs and awaits every marker task, each of which ends after the scan it is
+/// in, if any. Never call it on the input loop.
+pub fn stopAndAwait() void {
+    if (comptime !supported) return;
+    const io = io_mod.getIo();
+    start_mutex.lockUncancelable(io);
+    defer start_mutex.unlock(io);
+    stopLocked();
+    tasks.await(io) catch |err| switch (err) {
+        // Every task has run once the await returns, canceled or not.
+        error.Canceled => {},
+    };
 }
 
 /// Asks the marker to scan. Async-signal-safe: it only raises `wakes`.
@@ -173,16 +202,17 @@ pub fn waitMarked(scan: Scan, deadline_ms: i64) bool {
         const last = scanned.seen();
         if (stops.load(.seq_cst) != stops_seen) return scan() == 0;
         // The marker tries a missing mark again on its own, each retry time.
-        if (scans_done.load(.seq_cst) >= wanted and missing.load(.seq_cst) == 0) return true;
+        if (clean_through.load(.seq_cst) >= wanted) return true;
         const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
         if (left_ms <= 0) return false;
         scanned.wait(last, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
 }
 
-/// The marker's task. Each scan takes every wake before it, from
-/// `taken_at_start` on, so a wake gets one scan.
-fn markerMain(scan: Scan, taken_at_start: u32) void {
+/// The marker's task, which runs while generation `mine` is the newest. Each
+/// scan takes every wake before it, from `taken_at_start` on, so a wake gets
+/// one scan.
+fn markerMain(scan: Scan, taken_at_start: u32, mine: u32) void {
     if (builtin.is_test) _ = markers_running.fetchAdd(1, .seq_cst);
     defer if (builtin.is_test) {
         _ = markers_running.fetchSub(1, .seq_cst);
@@ -191,7 +221,7 @@ fn markerMain(scan: Scan, taken_at_start: u32) void {
     var left: usize = 0;
     while (true) {
         const seen = wakes.seen();
-        if (stop_asked.load(.seq_cst)) return;
+        if (generation.load(.seq_cst) != mine) return;
         if (seen == taken) {
             if (left == 0) {
                 wakes.wait(seen, .none);
@@ -200,28 +230,29 @@ fn markerMain(scan: Scan, taken_at_start: u32) void {
             // A mark another thread's lock kept out is tried again after
             // `retry_ms`, or at once on a wake.
             wakes.wait(seen, retry_wait);
-            if (stop_asked.load(.seq_cst)) return;
+            if (generation.load(.seq_cst) != mine) return;
         }
         taken = wakes.seen();
-        _ = scans_started.fetchAdd(1, .seq_cst);
+        const number = scans_started.fetchAdd(1, .seq_cst);
         left = scan();
+        if (left == 0) _ = clean_through.fetchMax(number + 1, .seq_cst);
         missing.store(left, .seq_cst);
         _ = scans_done.fetchAdd(1, .seq_cst);
         scanned.raise();
     }
 }
 
-/// Test-only: stops the marker and awaits it, as the last watching
-/// session's end does, so the next `start` begins again. It also drops the
-/// holds of sessions that a failed test left open, so a later test's last
-/// session end still stops the marker and the test runner's end does not
-/// wait for it. Call it after the test's own sessions ended.
+/// Test-only: stops the marker and awaits every marker task, as the host's
+/// end does, so the next `start` begins again. It also drops the holds of
+/// sessions that a failed test left open, so a later test's last session end
+/// still stops the marker and the test runner's end does not wait for it.
+/// Call it after the test's own sessions ended.
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
+    stopAndAwait();
     const io = io_mod.getIo();
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
-    stopLocked(io);
     holders = 0;
 }
 
@@ -395,11 +426,119 @@ test "the end of the last session that watches a cancel stops the marker, and an
     // A running marker still scans for a close.
     try std.testing.expect(waitMarked(TestScan.scan, io_mod.awakeMilliTimestamp() + 10_000));
     release();
-    try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
     try std.testing.expect(!running.load(.seq_cst));
+    // The host's end awaits the stopped marker.
+    stopAndAwait();
+    try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
     // A session that watches a cancel later gets a marker again.
     hold();
     defer release();
     try std.testing.expect(start(TestScan.scan));
+    try std.testing.expect(running.load(.seq_cst));
+}
+
+/// A scan whose first call the test holds inside until it lets it go, or until `hold_ms` passed, as a mark write
+/// that waits on the disk.
+const HeldScan = struct {
+    /// 1 while the first call is inside.
+    var inside: std.atomic.Value(u32) = .init(0);
+    /// 1 once the test let the first call go.
+    var gate: std.atomic.Value(u32) = .init(0);
+    var calls: std.atomic.Value(u32) = .init(0);
+    const hold_ms: i64 = 3_000;
+
+    fn reset() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        calls.store(0, .seq_cst);
+    }
+
+    fn scan() usize {
+        if (calls.fetchAdd(1, .seq_cst) != 0) return 0;
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + hold_ms;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+        inside.store(0, .seq_cst);
+        return 0;
+    }
+
+    /// Returns once the first call is inside.
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+};
+
+/// Whether the marker tasks running fall to `count` before `deadline_ms` on the awake clock.
+fn markersFallTo(count: u32, deadline_ms: i64) bool {
+    while (markers_running.load(.seq_cst) > count) {
+        if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
+        // A failed yield only makes this look again sooner.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
+
+test "the end of the last session that watches a cancel returns at once while the marker's scan runs, and the host's end awaits the marker" {
+    resetForTest();
+    defer resetForTest();
+    HeldScan.reset();
+    hold();
+    try std.testing.expect(start(HeldScan.scan));
+    wake();
+    HeldScan.waitInside();
+
+    // The input loop closes the session for /new, a resume, or a switch.
+    release();
+
+    // The scan is still held: the close did not wait for it.
+    try std.testing.expectEqual(@as(u32, 1), HeldScan.inside.load(.seq_cst));
+    try std.testing.expect(!running.load(.seq_cst));
+    HeldScan.letGo();
+    // The host's end awaits every marker it stopped.
+    resetForTest();
+    try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
+}
+
+test "a marker that starts while a stopped one still scans answers the next close's wait, and the stopped one ends" {
+    resetForTest();
+    defer resetForTest();
+    HeldScan.reset();
+    hold();
+    try std.testing.expect(start(HeldScan.scan));
+    wake();
+    HeldScan.waitInside();
+    release();
+
+    // The next session watches a cancel while the stopped marker's scan is still held.
+    hold();
+    defer release();
+    try std.testing.expect(start(HeldScan.scan));
+    try std.testing.expect(waitMarked(HeldScan.scan, io_mod.awakeMilliTimestamp() + 10_000));
+    // A scan that began after the wait answered it, while the stopped marker's scan was still held.
+    try std.testing.expectEqual(@as(u32, 1), HeldScan.inside.load(.seq_cst));
+
+    HeldScan.letGo();
+    // The stopped marker ends at its next look, though a marker started after its stop; the new one runs on.
+    try std.testing.expect(markersFallTo(1, io_mod.awakeMilliTimestamp() + 10_000));
     try std.testing.expect(running.load(.seq_cst));
 }
