@@ -1449,7 +1449,7 @@ pub fn formatCompactCommandStatus(
     // The row leaves out a close that closes nothing and an opener after its
     // last cell (`link_rows.appendRowText`, #5352's deep review).
     var held: ?[]const u8 = null;
-    if (next == text.len and display_width.visibleWidthIgnoringAnsi(line) <= cols) {
+    if (next == text.len and display_width.fitsWidthIgnoringAnsi(line, cols)) {
         try link_rows.appendRowText(alloc, &out, line, &held);
         if (preserve_trailing_newline) try out.append(alloc, '\n');
         return out.toOwnedSlice(alloc);
@@ -1482,6 +1482,26 @@ test "a compact command status row closes only a link it holds, at every width" 
         errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ cols, case.text, row });
         try link_rows.expectRowsLinkTheirOwnText(row);
     };
+}
+
+// FXC-4044: the footer draws a running command's status row each frame, and
+// it measured the whole line only to see that it fits (R2.1).
+test "a compact command status row reads a long line only up to the columns it has" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    var rows: [2][]u8 = undefined;
+    for ([_]usize{ 60, 600 }, &reads, &rows) |words, *read, *row| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "word ");
+        const before = display_width.unitReadsForTest();
+        row.* = try formatCompactCommandStatus(alloc, text.items, 20);
+        read.* = display_width.unitReadsForTest() - before;
+    }
+    defer for (rows) |row| alloc.free(row);
+    try std.testing.expectEqualStrings(rows[0], rows[1]);
+    try std.testing.expectEqualStrings("word word word word…", rows[0]);
+    try std.testing.expectEqual(reads[0], reads[1]);
 }
 
 fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
