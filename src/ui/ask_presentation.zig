@@ -1165,6 +1165,14 @@ fn abandonLateAnswers(at: []const u8) void {
 
 fn releaseLateAnswers() void {
     const own = probe_answers.answers.end() orelse return;
+    // A close signal or a Ctrl+Z between the two steps would find the hold
+    // gone and the quiet mode still set, or set it again after a resume, so
+    // they wait until both are done.
+    var held_signals = std.posix.sigemptyset();
+    for ([_]std.posix.SIG{ .INT, .TERM, .HUP, .TSTP }) |sig| std.posix.sigaddset(&held_signals, sig);
+    var old_mask: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, &held_signals, &old_mask);
+    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
     giveback.quiet_held.store(false, .release);
     // Without dropping unread input: keys typed after the answers stay for
     // the shell or the prompt.
