@@ -2208,6 +2208,52 @@ test "compact command output draws the full rows of a ? that drops its marks" {
     };
 }
 
+// From #5723's deep review (FXC-4042): the decoder let an unfinished escape's
+// C1 control in UTF-8 through, and Ctrl+O's full detail wrote it to the
+// terminal, where VTE, Konsole and Alacritty act on it. Both views draw it as
+// the text `\u{00NN}`.
+test "full detail and compact views draw an unfinished escape's C1 control as text" {
+    const alloc = std.testing.allocator;
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const styles = Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    var canonical: command_output_content.CanonicalOutput = .{};
+    defer canonical.deinit(alloc);
+    try canonical.append(alloc, .stdout, "title \x1b[\xc2\x9d0;1234\x01 csi \x1b[\xc2\x9b?25\x01 end\n");
+    try canonical.finish(alloc);
+    try std.testing.expectEqual(@as(usize, 1), canonical.records.items.len);
+    const text = canonical.records.items[0].text.items;
+
+    var block: CommandOutputBlock = .{ .total_lines = 1 };
+    defer block.deinit(alloc);
+    try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, text), .entry_id = 10 });
+    const cols: u16 = 120;
+    var compact = try renderCompactCommandOutput(alloc, block, .{ .styles = styles }, cols);
+    defer compact.deinit(alloc);
+    const full = try renderFullDetailCommandOutputRecord(alloc, styles, text, cols);
+    defer alloc.free(full);
+
+    for ([_][]const u8{ compact.bytes.items, full }) |drawn| {
+        errdefer std.debug.print("drawn {f}\n", .{std.zig.fmtString(drawn)});
+        for (drawn[0..drawn.len -| 1], drawn[1..]) |lead, next| {
+            try std.testing.expect(!(lead == 0xc2 and next >= 0x80 and next <= 0x9f));
+        }
+        var grid = try vt_emulator.Grid.init(alloc, cols, 4);
+        defer grid.deinit();
+        try grid.feed(drawn);
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try grid.rowTextTrimmed(1, &row);
+        errdefer std.debug.print("row {f}\n", .{std.zig.fmtString(row.items)});
+        try std.testing.expect(std.mem.find(u8, row.items, "title \\x1b[\\u{009d}0;1234\\x01 csi \\x1b[\\u{009b}?25\\x01 end") != null);
+    }
+}
+
 test "compact incomplete retained record shows one hidden line" {
     const alloc = std.testing.allocator;
     var block: CommandOutputBlock = .{
