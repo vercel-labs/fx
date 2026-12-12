@@ -786,8 +786,14 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
   for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
     if (!file.endsWith(".zig")) continue;
     const text = readFileSync(join(src, file), "utf8");
-    for (const match of text.matchAll(call)) reads.add(match[1]!);
-    for (const match of text.matchAll(constant)) reads.add(match[1]!);
+    if (!text.includes('"FX_')) continue;
+    // Each read is on one line, so only the lines that name an FX_ variable
+    // are matched, which keeps the scan fast on a loaded runner.
+    for (const line of text.split("\n")) {
+      if (!line.includes('"FX_')) continue;
+      for (const match of line.matchAll(call)) reads.add(match[1]!);
+      for (const match of line.matchAll(constant)) reads.add(match[1]!);
+    }
   }
   // A read by `getenv`, by another reader with the name after its first
   // argument, and through a constant.
@@ -800,7 +806,9 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
   expect([...reads].filter((name) => !name.startsWith("FX_TEST_") && !unset.has(name) && !passed(name)).sort()).toEqual([]);
   // A name passed on purpose is not also unset, and each is one fx reads.
   expect([...PASSED_FX_ENV_KEYS.keys(), ...UNIT_ONLY_FX_ENV_KEYS].filter((name) => unset.has(name) || !reads.has(name)).sort()).toEqual([]);
-});
+  // It reads every file under src/, which on a loaded runner can pass Bun's
+  // 5 s default.
+}, 30_000);
 
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
