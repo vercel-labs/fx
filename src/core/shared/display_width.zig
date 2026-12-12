@@ -1070,14 +1070,30 @@ fn isWordPieceWhitespace(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
 }
 
-pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool) usize {
+/// The end of the word piece at `start`, with the whitespace after it. A
+/// piece ends at whitespace or before a character two or more cells wide,
+/// which is a piece of its own. The bytes of an ANSI escape sequence count
+/// as text.
+pub fn nextWordPieceEnd(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .text);
+}
+
+/// `nextWordPieceEnd` for text with ANSI escape sequences in it: a sequence
+/// takes no cell, and a piece never ends inside one.
+pub fn nextWordPieceEndIgnoringAnsi(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .ignored);
+}
+
+const AnsiEscapes = enum { text, ignored };
+
+fn wordPieceEnd(bytes: []const u8, start: usize, escapes: AnsiEscapes) usize {
     if (start >= bytes.len) return bytes.len;
     var i = start;
     var saw_visible = false;
 
     while (i < bytes.len) {
         const byte = bytes[i];
-        if (skip_ansi_escapes and byte == 0x1b) {
+        if (escapes == .ignored and byte == 0x1b) {
             const end = ansiSequenceEnd(bytes, i);
             i = if (end > i) end else i + 1;
             continue;
@@ -1899,13 +1915,14 @@ fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
 
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, false));
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, true));
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len));
+    try std.testing.expectEqual(text.len, nextWordPieceEndIgnoringAnsi(text, text.len));
 
-    for ([_]bool{ false, true }) |skip_ansi| {
+    inline for (.{ .{ nextWordPieceEnd, false }, .{ nextWordPieceEndIgnoringAnsi, true } }) |case| {
+        const pieceEnd, const skip_ansi = case;
         var pos: usize = 0;
         while (pos < text.len) {
-            const end = nextWordPieceEnd(text, pos, skip_ansi);
+            const end = pieceEnd(text, pos);
             try std.testing.expect(end > pos and end <= text.len);
             try std.testing.expect(isValidUtf8Boundary(text, end));
             if (skip_ansi) {

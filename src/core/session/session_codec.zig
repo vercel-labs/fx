@@ -62,7 +62,46 @@ pub const DurableSessionPreferences = struct {
         }
         return next;
     }
+
+    /// The speeds a loaded or resumed session runs at: the process's own
+    /// value, from a flag or the environment, where it has one, else what
+    /// the session saved. Fast and ultrafast never run together: when both
+    /// would be on, the one the process set wins, else ultrafast, as a fresh
+    /// launch has it.
+    pub fn restoredSpeeds(self: DurableSessionPreferences, fast_override: ?bool, ultrafast_override: ?bool) Speeds {
+        var speeds: Speeds = .{
+            .fast_mode = fast_override orelse self.fast_mode,
+            .ultrafast_mode = ultrafast_override orelse self.ultrafast_mode,
+        };
+        if (speeds.fast_mode and speeds.ultrafast_mode) {
+            if (fast_override != null and ultrafast_override == null) speeds.ultrafast_mode = false else speeds.fast_mode = false;
+        }
+        return speeds;
+    }
 };
+
+/// A session's two speeds, which never both run.
+pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
+
+test "a loaded session's speeds take the process's own value and never run Fast and Ultrafast together" {
+    const Case = struct { name: []const u8, saved_fast: bool, saved_ultrafast: bool, fast: ?bool = null, ultrafast: ?bool = null, want: Speeds };
+    const cases = [_]Case{
+        .{ .name = "saved fast", .saved_fast = true, .saved_ultrafast = false, .want = .{ .fast_mode = true, .ultrafast_mode = false } },
+        .{ .name = "saved both on: ultrafast wins", .saved_fast = true, .saved_ultrafast = true, .want = .{ .fast_mode = false, .ultrafast_mode = true } },
+        .{ .name = "saved fast, FX_ULTRAFAST=1: the process's ultrafast wins", .saved_fast = true, .saved_ultrafast = false, .ultrafast = true, .want = .{ .fast_mode = false, .ultrafast_mode = true } },
+        .{ .name = "saved ultrafast, --fast: the process's fast wins", .saved_fast = false, .saved_ultrafast = true, .fast = true, .want = .{ .fast_mode = true, .ultrafast_mode = false } },
+        .{ .name = "saved both on, --no-ultrafast", .saved_fast = true, .saved_ultrafast = true, .ultrafast = false, .want = .{ .fast_mode = true, .ultrafast_mode = false } },
+        .{ .name = "saved both on, --no-fast", .saved_fast = true, .saved_ultrafast = true, .fast = false, .want = .{ .fast_mode = false, .ultrafast_mode = true } },
+        .{ .name = "saved ultrafast, FX_ULTRAFAST=0", .saved_fast = false, .saved_ultrafast = true, .ultrafast = false, .want = .{ .fast_mode = false, .ultrafast_mode = false } },
+        .{ .name = "both overrides on: ultrafast wins", .saved_fast = false, .saved_ultrafast = false, .fast = true, .ultrafast = true, .want = .{ .fast_mode = false, .ultrafast_mode = true } },
+    };
+    var model = "saved/model".*;
+    for (cases) |case| {
+        const saved: DurableSessionPreferences = .{ .model = &model, .effort = .auto, .fast_mode = case.saved_fast, .ultrafast_mode = case.saved_ultrafast };
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqual(case.want, saved.restoredSpeeds(case.fast, case.ultrafast));
+    }
+}
 
 /// A provider and a model that ran together. A session saves its provider
 /// and model only as one pair, so its later runs send the conversation to

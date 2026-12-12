@@ -300,7 +300,10 @@ PrepareA(s, n, c, e) ==
         sizeOk == m.valid /\ Len(m.outs) <= Len(n)
         widthOk == m.cols = c \/ Mutant = "memo-ignores-width"
         f == IF sizeOk /\ widthOk THEN Min(floor[s], Len(m.outs) + 1) ELSE 1
-        start == IF f > Len(n) THEN Len(n) + 1 ELSE GroupStart(n, f)
+        \* Model text between calls can put the cache boundary inside their
+        \* group. Reusing the header before that cut leaves its old members.
+        start == IF f > Len(n) THEN Len(n) + 1
+                 ELSE IF Mutant = "split-group" THEN f ELSE GroupStart(n, f)
         new == [i \in 1..Len(n) |-> IF i < start THEN m.outs[i] ELSE Out(n, i, c, e)]
     IN /\ screen' = new
        /\ memo' = [memo EXCEPT ![MemoSlot(s)] = [outs |-> new, keys |-> <<>>, cols |-> c, valid |-> TRUE]]

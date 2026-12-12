@@ -7,6 +7,7 @@ const activity_status = @import("../../core/output/activity_status.zig");
 const wait = @import("../../core/wait/wait.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const session_catalog = @import("../../core/session/session_catalog.zig");
@@ -546,6 +547,7 @@ pub const RenderContext = struct {
     },
     skills_menu: SkillsMenuProjection = .{},
     mcp_host_menu: mcp_host_menu_presentation.Projection = .{},
+    monitor_menu: monitor_menu_presentation.Projection = .{},
     help_menu: HelpMenuProjection = .{},
     settings_menu: SettingsMenuProjection = .{},
     model_menu: ModelMenuProjection = .{},
@@ -1077,6 +1079,17 @@ fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) Activity
         return .{ .turn_thinking = thinking };
     }
     return .{ .turn_thinking = .{ .label = short, .tone = thinking.tone } };
+}
+
+// From #5695's deep review (FXC-3984): no test pinned the status at no
+// columns, where the row draws none of either form, so it keeps the full one.
+test "a status keeps its full label at no columns" {
+    const thinking: ActivityProjection.TurnThinking = .{
+        .label = "\u{26a0} Blocked by the content filter \u{b7} press Esc and rephrase",
+        .short_label = "\u{26a0} Blocked \u{b7} Esc",
+        .tone = .danger,
+    };
+    try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(thinking, 0).turn_thinking.label);
 }
 
 test "a status shows its short form only when the row is narrower than its text" {
