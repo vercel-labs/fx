@@ -1024,6 +1024,46 @@ scenario("a reminder asks once in ask mode, arrives as untrusted child mail, and
   await shell.quit();
 });
 
+// "Don't ask again for this reminder" covers that prompt and cadence alone:
+// another cadence or another prompt asks again (`vercel-labs/fx/116`).
+scenario("an always approval for one reminder asks again for another cadence or prompt", async (profile) => {
+  profile.script("Remind me hourly to check CI.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1h", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", every: "30s", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r3", "monitor", { action: "start", every: "1h", prompt: "Push the branch", label: "push" }),
+    () => fakeGatewayFinalText("REMINDERS_TRIED"),
+  ]);
+  profile.script("Set the hourly CI reminder again.", [
+    () => fakeGatewayToolCall("r4", "monitor", { action: "start", every: "1h", prompt: "Check the CI run", label: "again" }),
+    () => fakeGatewayFinalText("SAME_REMINDER_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Remind me hourly to check CI.");
+  await shell.session.waitForText("Would you like to set a reminder every 1h?", 30_000);
+  await shell.session.sendKeys("2");
+
+  const faster = await shell.session.waitForPane(
+    (pane) => pane.includes("Would you like to set a reminder every 30s?") || pane.includes("REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(faster).toContain("Would you like to set a reminder every 30s?");
+  await shell.session.sendKeys("3");
+  const other = await shell.session.waitForPane(
+    (pane) => (pane.includes("Would you like to set a reminder every 1h?") && pane.includes("Push the branch")) || pane.includes("REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(other).toContain("Push the branch");
+  await shell.session.sendKeys("3");
+  await shell.session.waitForReplyAndTurnEnd("REMINDERS_TRIED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(1);
+
+  // The approved reminder itself starts again with no question.
+  await shell.session.sendText("Set the hourly CI reminder again.");
+  await shell.session.waitForReplyAndTurnEnd("SAME_REMINDER_STARTED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(2);
+  await shell.quit();
+});
+
 for (const [denyName, perm] of [
   ["shell deny", { shell: "deny" }],
   ["monitor deny", { monitor: "deny" }],
