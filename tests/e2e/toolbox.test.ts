@@ -1390,7 +1390,7 @@ describe("MCP tool names", () => {
   const LONG_SENDER = "prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool";
 
   // The server and tool whose plain name would be `alias`.
-  const permissionOnlyWarning = (name: string) => `[permissions] warning: the rule allow ${name} names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.\n`;
+  const permissionOnlyWarning = (name: string) => `[permissions] warning: the rule allow ${name} names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n`;
 
   function lookalikeOf(alias: string) {
     const cut = alias.lastIndexOf("_");
@@ -1648,7 +1648,7 @@ describe("MCP tool names", () => {
     expect(results).toEqual(cases.map(({ label, called, denied }) => ({ label, code: 0, called, shown: 0, warning: words(denied) })));
   }, 120_000);
 
-  test("a rule written with a hashed alias, the name toolbox search shows, covers that tool: a deny beside mcp_*: allow stops it, and an allow runs it", async () => {
+  test("a rule written with a hashed alias, the name the agent calls the tool by, covers that tool: a deny beside mcp_*: allow stops it, and an allow runs it", async () => {
     const alias = hashedAlias("files", "read.page");
     for (const action of ["deny", "allow"] as const) {
       const listed = listedRoot(["files"], { permission: action === "deny" ? { "mcp_*": "allow", [alias]: "deny" } : { [alias]: "allow" } });
@@ -1782,7 +1782,7 @@ describe("MCP tool names", () => {
     const listed = listedRoot([LONG_T], { permission: { [rule]: "allow", "mcp_files_*": "allow" } });
     const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
     expect(shown.code).toBe(0);
-    expect(shown.stdout).toContain(`[permissions] warning: the rule allow ${rule} has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.\n`);
+    expect(shown.stdout).toContain(`[permissions] warning: the rule allow ${rule} has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n`);
     expect(shown.stdout.match(/\[permissions\] warning:/g)).toHaveLength(1);
   }, 60_000);
 

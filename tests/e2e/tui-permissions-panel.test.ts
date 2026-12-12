@@ -132,7 +132,7 @@ scenario("an exact allow of an MCP permission name that is no tool's alias shows
   expectPanel(report!, "auto");
   expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
   expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
-    "The rule allow mcp_a_b_c names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.",
+    "The rule allow mcp_a_b_c names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.",
   );
 });
 
