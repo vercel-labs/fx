@@ -1414,6 +1414,59 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
+// The full transcript covers the composer, so a click where the composer was
+// is not on the composer, and moves no caret behind the screen.
+test.skipIf(!tmuxAvailable())(
+  "a click on the old composer row behind Ctrl-O moves no caret in the draft",
+  async () => {
+    const paths = makeRoot("click-behind");
+    mkdirSync(join(paths.home, ".fx"), { recursive: true });
+    mkdirSync(paths.workspace);
+    writeFileSync(paths.stderrPath, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("CLICK_BEHIND_DONE")]);
+    const draft = "CLICK_BEHIND_DRAFT";
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: paths.workspace,
+        env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.tracePath, FX_TRACE_SCOPES: "input" },
+        stderrPath: paths.stderrPath,
+        width: 80,
+        height: 24,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("CLICK_BEHIND_PROMPT");
+      await session.waitForReplyAndTurnEnd("CLICK_BEHIND_DONE", TIMEOUT);
+      await session.sendLiteralText(draft);
+      await waitForMode(session, "main", draft);
+      // Rows count from 1 at the top; column 3 is the draft's first character.
+      const composerRow = (await session.capturePaneGrid()).findLastIndex((line) => line.startsWith(`┃ ${draft}`)) + 1;
+      expect(composerRow).toBeGreaterThan(0);
+
+      await session.sendHexBytes(CTRL_O);
+      await waitForMode(session, "full", draft);
+      const click = `\x1b[<0;3;${composerRow}M\x1b[<0;3;${composerRow}m`;
+      await session.sendHexBytes(Array.from(Buffer.from(click), (b) => b.toString(16).padStart(2, "0")));
+      await session.sendKeys("Escape");
+      await waitForMode(session, "main", draft);
+      await session.sendLiteralText("Z");
+
+      const typed = await session.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
+      const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));
+      expect(composer?.trimEnd()).toBe(`┃ ${draft}Z`);
+      expect(readFileSync(paths.tracePath, "utf8")).toContain("composer press ignored reason=alternate_screen");
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(paths.stderrPath, "utf8")).toBe("");
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(paths.root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
 test.skipIf(!tmuxAvailable())(
   "Ctrl-O resized close preserves long history within ordinary resize cost",
   async () => {
