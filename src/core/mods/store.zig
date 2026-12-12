@@ -2247,3 +2247,64 @@ test "collectUninstalled sweeps unpinned versions of removed mods and keeps live
     defer alloc.free(pins_path);
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(pins_path));
 }
+
+test "a cancel during the sweep after a change leaves the change done and stays requested for its task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const src_alpha = try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0");
+    defer alloc.free(src_alpha);
+    // A version folder of a removed mod: the sweep after the change collects it under that mod's lock.
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    try root_dir.createDirPath(io, ".store/delta-0123456789abcdef");
+
+    const Change = struct {
+        var waiting: std.Io.Event = .unset;
+        /// Never set: only a cancel ends a wait on it.
+        var released: std.Io.Event = .unset;
+        var state: TestLockState = .{};
+
+        /// Alpha's lock is free. Another fx holds delta's: the sweep waits for it until a cancel ends the wait.
+        fn acquire(ctx: ?*anyopaque, lock_io: std.Io, root_path: []const u8, name: []const u8, deadline_ms: u64) anyerror!LockAttempt {
+            if (!std.mem.eql(u8, name, "delta")) return testAcquireLock(ctx, lock_io, root_path, name, deadline_ms);
+            waiting.set(lock_io);
+            released.wait(lock_io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+            };
+            return .busy;
+        }
+
+        const Result = struct {
+            outcome: anyerror!Outcome,
+            /// Whether a cancel of this task is still requested once the change returns.
+            still_requested: bool,
+        };
+
+        fn run(change_root: []const u8, source: []const u8) Result {
+            var s = testStore(change_root, &state);
+            s.ops.acquire_lock = acquire;
+            const outcome = add(std.testing.allocator, s, "alpha", source, null);
+            const still_requested = if (std.testing.io.checkCancel()) |_| false else |_| true;
+            return .{ .outcome = outcome, .still_requested = still_requested };
+        }
+    };
+    Change.waiting = .unset;
+    Change.released = .unset;
+    Change.state = .{};
+    defer Change.state.steps.deinit(alloc);
+    var changing = try io.concurrent(Change.run, .{ root, src_alpha });
+    var cancelled = false;
+    defer if (!cancelled) {
+        _ = changing.cancel(io);
+    };
+    try Change.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    const result = changing.cancel(io);
+    cancelled = true;
+    // The change itself completed before its sweep; only the sweep ended at the cancel.
+    try std.testing.expectEqual(Outcome.ok, try result.outcome);
+    try std.testing.expect(result.still_requested);
+}
