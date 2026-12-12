@@ -106,11 +106,14 @@ describe("tui: direct-write audit", () => {
     expect(output).toMatch(
       /path=src\/core\/terminal\/native_session\.zig .*function=runLauncher .*category=subprocess_protocol_transport/,
     );
-    expect(output).toContain("function=clearTmuxScreenAndHistory");
-    expect(output).toContain("category=terminal_reset");
     expect(output).toContain("path=src/core/app/app_entry_runtime.zig");
     expect(output).toContain("function=writeRealStdout");
-  });
+    // The audit reads every Zig file under src/, about 1.4 million lines in
+    // December 2026, and grows with the tree. It took 2 to 3.5 s idle and up to
+    // 8 s with twice as many busy processes as CPUs, as a loaded CI runner has,
+    // past Bun's 5 s default. 30 s, as the stale-name test below has for two
+    // runs of it, leaves room for a busier runner and a larger tree.
+  }, 30_000);
 
   test("accepts owned forms and rejects unowned acquisition or writes", () => {
     const fixtures: Fixture[] = [
@@ -134,9 +137,9 @@ describe("tui: direct-write audit", () => {
           }`,
       },
       {
-        name: "tmux history reset",
+        name: "tmux history reset outside the frame",
         path: "src/ui/shell_runtime.zig",
-        accepted: true,
+        accepted: false,
         source: `const std = @import("std");
           fn clearTmuxScreenAndHistory() !void {
             const stdout_file = std.Io.File.stdout();
@@ -660,6 +663,157 @@ describe("tui: direct-write audit", () => {
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("names every line of a prototype after the prototype, its last line included, and no line after it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a field default of a one-line extern prototype's struct parameter",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn rogue(x: extern struct { fd: c_int = std.Io.File.stdout().handle }) void;`,
+          `pub fn use() void {`,
+          `    rogue(.{});`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout on the last line of an extern prototype over several lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn rogue(`,
+          `    x: c_int,`,
+          `) align(@intFromBool(@TypeOf(std.Io.File.stdout()) == std.Io.File)) void;`,
+        ].join("\n"),
+      },
+      {
+        // The ask presenter's init may keep stdout, so the prototype must not take its name.
+        name: "stdout in a one-line extern prototype of a local struct in the ask presenter's init",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {`,
+          `    const Local = struct {`,
+          `        extern "c" fn helper(x: extern struct { fd: c_int = std.Io.File.stdout().handle }) void;`,
+          `    };`,
+          `    _ = Local;`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stored stdout handle on the line after a one-line extern prototype",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn write(fd: c_int, bytes: [*]const u8, len: usize) isize;`,
+          `const Holder = struct {`,
+          `    stdout_file: std.Io.File = std.Io.File.stdout(),`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout that the ask presenter's init keeps after a local struct's one-line extern prototype",
+        path: "src/ui/ask_presentation.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {`,
+          `    const Local = struct {`,
+          `        extern "c" fn write(fd: c_int, bytes: [*]const u8, len: usize) isize;`,
+          `    };`,
+          `    _ = Local;`,
+          `    const out = std.Io.File.stdout();`,
+          `    _ = out;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("reads the stdio names of every function around a line, as a local struct's method can use them", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through the ask presenter init's alias in a local struct's method",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `pub fn init(io: std.Io) void {`,
+          `    const out = std.Io.File.stdout;`,
+          `    const Local = struct {`,
+          `        fn helper(io2: std.Io) void {`,
+          `            const h = out();`,
+          `            h.writeStreamingAll(io2, "leak") catch {};`,
+          `        }`,
+          `    };`,
+          `    Local.helper(io);`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  // zig fmt refuses these one-line layouts, but the audit does not rely on zig fmt.
+  test("reads every fn on a line, and names each part of the line after the function open over it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a method of a one-line struct at the top level",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `const Holder = struct { pub fn helper() void { const s = std.Io.File.stdout(); _ = s; } };`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a method of a method's inline struct type, all on one line",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "inner",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() struct { fn helper() struct { fn inner() void { const s = std.Io.File.stdout(); _ = s; } } { return .{}; } } { return .{}; }`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+
+    // A write before a one-line method and a write after it, on the method's line, belong to the function around it.
+    const result = runFixture({
+      name: "stdio before, in, and after a one-line method of a local struct",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      source: [
+        `const std = @import("std");`,
+        `fn rogue() void {`,
+        `    const a = std.Io.File.stdout(); const Local = struct { fn helper() void { const b = std.Io.File.stderr(); _ = b; } }; const c = std.Io.File.stderr(); _ = .{ a, c }; _ = Local;`,
+        `}`,
+      ].join("\n"),
+    });
+    const unclassified = String(result.stderr)
+      .split("\n")
+      .flatMap((line) => /^unclassified_direct_write (\S+) (function=\S+) primitive=/.exec(line)?.slice(1, 3).join(" ") ?? []);
+    expect({ failed: result.status !== 0, unclassified }).toEqual({
+      failed: true,
+      unclassified: [
+        "src/ui/transcript/runtime.zig:3 function=rogue",
+        "src/ui/transcript/runtime.zig:3 function=helper",
+        "src/ui/transcript/runtime.zig:3 function=rogue",
+      ],
+    });
   });
 
   test("requires exactly one normal interactive frame commit", () => {

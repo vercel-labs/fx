@@ -317,7 +317,7 @@ class FuzzTargetTests(unittest.TestCase):
     def test_runs_rounds_until_the_budget_is_spent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            ticks = iter([0, 10, 20, 30])
+            ticks = iter([0, 0, 10, 20, 30])
             runner = CountingRunner([Outcome(CLEAN_ROUND, 0)] * 4, [1, 4113, 4113, 4113])
 
             result = fuzz_target(
@@ -327,6 +327,38 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual("ok", result["status"])
             self.assertEqual(3, result["rounds"])
             self.assertEqual("ok", json.loads((root / "out" / "result.json").read_text())["status"])
+
+    def test_each_round_prints_and_logs_its_seconds(self) -> None:
+        # From #5724's deep review (FXC-4051): a round's time could be read
+        # only from the job's log times, so a round near the limit showed
+        # only once it passed it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # The deadline, the end of the build, then the end of each round.
+            ticks = iter([0, 160, 172.5, 179.5, 779.5])
+            runner = CountingRunner(
+                [Outcome(CLEAN_ROUND, 0)] * 3 + [Outcome("", None)], [1, 4113, 4113, 4113]
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                result = fuzz_target(
+                    TARGET, root, root / "out", budget=900, runner=runner, clock=lambda: next(ticks)
+                )
+
+            self.assertEqual("hang", result["status"])
+            self.assertEqual(3, result["rounds"])
+            self.assertEqual(
+                [
+                    f"{TARGET.name}: build: ok",
+                    f"{TARGET.name}: round 1: ok (12.5 s)",
+                    f"{TARGET.name}: round 2: ok (7.0 s)",
+                    f"{TARGET.name}: round 3: hang (600.0 s)",
+                ],
+                stdout.getvalue().splitlines(),
+            )
+            log = (root / "out" / "fuzz.log").read_text()
+            self.assertIn("=== round 1: ok (12.5 s) ===", log)
+            self.assertIn("=== round 3: hang (600.0 s) ===", log)
 
     def test_builds_first_so_no_round_waits_for_the_compiler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
