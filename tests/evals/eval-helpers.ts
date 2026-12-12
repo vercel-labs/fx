@@ -739,9 +739,9 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
   RUNNER_CANARY_ENV_KEY,
-  // The tmux server and pane of the shell that ran the tests. An fx started
-  // with them runs tmux commands on that server, such as the history clear
-  // after a resize (src/ui/shell_runtime.zig clearTmuxScreenAndHistory).
+  // The tmux server and pane of the shell that ran the tests. They change
+  // how an fx started with them draws, and would point a tmux command it
+  // ran at the developer's server.
   "TMUX",
   "TMUX_PANE",
 ] as const;
