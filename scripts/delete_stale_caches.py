@@ -27,6 +27,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -50,24 +51,56 @@ class Entry:
     last_accessed: datetime.datetime
 
 
+# An API time: a date and time, a fraction of any length, and a zone of "Z", a
+# "+HH:MM" or "-HH:MM" offset, or none, which reads as UTC.
+API_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?")
+
+
 def parse_time(text: str) -> datetime.datetime:
-    """An API time such as 2026-12-12T08:08:21.936795Z, in UTC. Its fraction
-    can have more than the six digits that fromisoformat reads."""
-    stamp = text.removesuffix("Z")
-    if "." in stamp:
-        whole, fraction = stamp.split(".", 1)
-        stamp = f"{whole}.{fraction[:6]}"
-    return datetime.datetime.fromisoformat(stamp).replace(tzinfo=datetime.timezone.utc)
+    """An API time such as 2026-12-12T08:08:21.936795Z, converted to UTC. Its
+    fraction can have more than the six digits that fromisoformat reads, so it
+    is cut to six. Raises ValueError for any other text."""
+    match = API_TIME.fullmatch(text)
+    if match is None:
+        raise ValueError(f"not a time: {text!r}")
+    whole, fraction, zone = match.groups()
+    stamp = whole + (f".{fraction[:6]}" if fraction else "") + ("+00:00" if zone in (None, "Z") else zone)
+    return datetime.datetime.fromisoformat(stamp).astimezone(datetime.timezone.utc)
+
+
+def show(text: str) -> str:
+    """`text` made safe to print in a workflow log: display() escapes control
+    characters, such as a newline that would start a line read as a workflow
+    command, and each lone surrogate that display() keeps is written as
+    \\uNNNN, so print never fails on it."""
+    return "".join(f"\\u{ord(ch):04x}" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in display(text))
+
+
+def describe(error: BaseException) -> str:
+    """An exception's type and message, cut to 200 characters."""
+    return f"{type(error).__name__}: {error}"[:200]
 
 
 def parse_entry(line: str) -> Entry | str:
     """The cache entry in `line`, one API cache object as JSON, or why the
     line is not one: an object with an integer id and a string key, ref, and
-    last_accessed_at that is a time."""
+    last_accessed_at that is a time. Any exception while reading the line
+    only makes it a line to skip, with the exception named in the reason, so
+    one odd line never stops the prune of the others."""
+    try:
+        return read_entry(line)
+    except Exception as error:  # noqa: BLE001 - one line must never stop the others
+        return f"reading it raised {describe(error)}"
+
+
+def read_entry(line: str) -> Entry | str:
+    """parse_entry's work, which may raise."""
     try:
         item = json.loads(line)
-    except ValueError:
-        return "it is not JSON"
+    except RecursionError as error:
+        return f"it is nested too deeply to read ({describe(error)})"
+    except ValueError as error:
+        return f"it is not JSON ({describe(error)})"
     if not isinstance(item, dict):
         return "it is not an object"
     id = item.get("id")
@@ -78,8 +111,8 @@ def parse_entry(line: str) -> Entry | str:
             return f"its {field} is not a string"
     try:
         accessed = parse_time(item["last_accessed_at"])
-    except ValueError:
-        return "its last_accessed_at is not a time"
+    except Exception as error:  # noqa: BLE001 - such as OverflowError outside years 1 to 9999
+        return f"its last_accessed_at is not a time ({describe(error)})"
     return Entry(id, item["key"], item["ref"], accessed)
 
 
@@ -145,7 +178,7 @@ def main(argv: list[str]) -> int:
     try:
         prune(options.prefix, options.keep_suffix)
     except Exception as error:  # noqa: BLE001 - pruning must never fail the run
-        print(f"::warning::pruning {display(options.prefix)} stopped, so the entries not yet deleted stay: {display(repr(error))}")
+        print(f"::warning::pruning {show(options.prefix)} stopped, so the entries not yet deleted stay: {show(repr(error))}")
     return 0
 
 
@@ -162,11 +195,11 @@ def prune(prefix: str, keep_suffix: str) -> None:
         ".actions_caches[]",
     )
     if listed.returncode != 0:
-        print(f"::warning::could not list the cache entries under {display(prefix)}, so every one stays: {display(listed.stderr.strip())}")
+        print(f"::warning::could not list the cache entries under {show(prefix)}, so every one stays: {show(listed.stderr.strip())}")
         return
     entries, skipped = parse_entries(listed.stdout)
     for line, why in skipped:
-        print(f"::warning::skipped a listed item under {display(prefix)}, because {why}, so it stays: {display(line[:200])}")
+        print(f"::warning::skipped a listed item under {show(prefix)}, because {show(why)}, so it stays: {show(line[:200])}")
 
     now = datetime.datetime.now(datetime.timezone.utc)
     stale = stale_entries(entries, prefix, keep_suffix, now)
@@ -175,12 +208,12 @@ def prune(prefix: str, keep_suffix: str) -> None:
         hours = (now - entry.last_accessed).total_seconds() / 3600
         result = gh("api", "-X", "DELETE", f"repos/{repo}/actions/caches/{entry.id}")
         if result.returncode != 0:
-            print(f"::warning::could not delete {display(entry.key)}, last read {hours:.1f} h ago, so it stays: {display(result.stderr.strip())}")
+            print(f"::warning::could not delete {show(entry.key)}, last read {hours:.1f} h ago, so it stays: {show(result.stderr.strip())}")
             failed += 1
             continue
-        print(f"deleted {display(entry.key)}, last read {hours:.1f} h ago")
+        print(f"deleted {show(entry.key)}, last read {hours:.1f} h ago")
         deleted += 1
-    print(f"{display(prefix)}: {len(entries)} entries, {deleted} deleted, {failed} not deleted, {len(entries) - deleted} kept, {len(skipped)} items skipped")
+    print(f"{show(prefix)}: {len(entries)} entries, {deleted} deleted, {failed} not deleted, {len(entries) - deleted} kept, {len(skipped)} items skipped")
 
 
 if __name__ == "__main__":

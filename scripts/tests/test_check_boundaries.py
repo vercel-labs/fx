@@ -61,8 +61,6 @@ NAMED_FILES = (
     "src/core/session/session_adapter.zig",
     # The session log's owner, a folder the session-log-writer rule allows.
     "src/core/session_manager/api.zig",
-    # The tmux door.
-    "src/ui/tmux_command.zig",
     # GatewayRouting's own file, which the gateway-routing rule allows.
     "src/core/config/model_capabilities.zig",
     # The turn settings' owner, a file the turn-settings rule allows.
@@ -2030,10 +2028,10 @@ class StartDoorTests(unittest.TestCase):
 
 
 class TmuxDoorTests(unittest.TestCase):
-    """Only src/ui/tmux_command.zig runs tmux (FXC-3256): a unit test that ran
-    tmux itself cleared a live pane's history on the developer's server."""
+    """No file under src/ runs tmux (FXC-3256): a unit test that ran tmux
+    itself cleared a live pane's history on the developer's server."""
 
-    def test_a_tmux_call_past_the_door_is_found_in_code_and_tests(self) -> None:
+    def test_a_tmux_call_is_found_in_code_and_tests_in_every_file(self) -> None:
         repo = Repo(self)
         repo.write(
             {
@@ -2068,7 +2066,7 @@ class TmuxDoorTests(unittest.TestCase):
                     '    try std.testing.expect(inTmux("tmux"));\n'
                     "}\n"
                 ),
-                # The door itself.
+                # The file that once held fx's tmux door has no exception.
                 "src/ui/tmux_command.zig": 'const argv = .{ "tmux", "-S", "s" };\n',
             }
         )
@@ -2083,9 +2081,10 @@ class TmuxDoorTests(unittest.TestCase):
             # In a test too.
             b'src/ui/pane.zig:15:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });',
             b'src/ui/pane.zig:16:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });',
+            b'src/ui/tmux_command.zig:1: const argv = .{ "tmux", "-S", "s" };',
         ):
             self.assertIn(line, result.stderr)
-        for line in (b"src/ui/term.zig:", b"src/ui/tmux_command.zig:", b"pane.zig:6:"):
+        for line in (b"src/ui/term.zig:", b"pane.zig:6:"):
             self.assertNotIn(line, result.stderr)
 
 
@@ -2749,6 +2748,49 @@ class DestructureTests(unittest.TestCase):
         starts = repo.check("process-door")
         self.assertEqual(1, starts.returncode, starts.stderr)
         self.assertIn(b'src/core/session/speed.zig:5: _ = try p.spawn(io, .{ .argv = &.{"x"} });', starts.stderr)
+
+
+class ResolveEdgeTests(unittest.TestCase):
+    """What Source.resolve reads (#5518's review): for the eql facts, a chain
+    past the old limit of 64 and a comptime value give the name, and two
+    constants that name each other give none; a field of a string gives no
+    @field name."""
+
+    PRELUDE = NameFrontDoorTests.PRELUDE
+    found = NameFrontDoorTests.found
+
+    def test_a_compare_through_many_constants_or_comptime_is_found(self) -> None:
+        cases = {
+            "through 70 constants": 'const t0 = "toolbox";\n'
+            + "".join(f"const t{i} = t{i - 1};\n" for i in range(1, 70))
+            + "fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, t69);\n}\n",
+            "through a comptime value": 'fn f(n: []const u8) bool {\n    const own = comptime "toolbox";\n    return std.mem.eql(u8, n, own);\n}\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                result = self.found(text)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(b": return std.mem.eql(u8, n, ", result.stderr)
+
+    def test_two_constants_that_name_each_other_are_no_name(self) -> None:
+        text = "const a = b;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, a);\n}\n"
+        result = self.found(text)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_field_of_a_string_is_no_field_name(self) -> None:
+        # The eql facts read each string inside an argument by itself, so a
+        # whole argument is read only as a @field name.
+        text = (
+            "fn f(w: anytype) void {\n"
+            '    _ = @field(w, "agent_turn_settings".len);\n'
+            "    _ = @field(w, (\n        \\\\agent_turn_settings\n    ).len);\n"
+            "}\n"
+        )
+        self.assertTrue(zig_accepts(text.encode()), text)
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(0, result.returncode, result.stderr)
 
 
 if __name__ == "__main__":

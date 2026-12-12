@@ -33,7 +33,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }\ncommand -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }\necho 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null"
+      "run": "command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }\necho 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null"
     },
     {
       "job": "zig_mode",
