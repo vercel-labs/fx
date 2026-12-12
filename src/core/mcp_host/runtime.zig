@@ -979,7 +979,7 @@ pub const Runtime = struct {
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
         /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
-        /// server had or tried before it. The store may still hold it, and a refresh takes it as no
+        /// server had or tried before it, or the one an earlier such sign-in replaced. The store may still hold it, and a refresh takes it as no
         /// newer login; once it is gone, another fx logged out of it, and the refresh signs out
         /// (`tests/tla/mcp_host/SharedLogins.tla` `seen`, LogoutStays).
         replaced: ?[32]u8 = null,
@@ -3663,7 +3663,9 @@ pub const Runtime = struct {
     /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
     /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
     fn saveSignedIn(r: *Runtime, i: usize) !void {
-        const before = r.flags[i].tried;
+        // After a sign-in whose save failed, `tried` is empty: a second such sign-in keeps the
+        // login the first replaced (`tests/tla/mcp_host/SharedLogins.tla` `seen`).
+        const before = r.flags[i].tried orelse r.flags[i].replaced;
         r.setLoginFlags(i, .{ .signed_in = true });
         try r.saveCredential(i);
         if (r.flags[i].not_saved) r.flags[i].replaced = before;
