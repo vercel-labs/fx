@@ -2625,7 +2625,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
     expect(alphaRows).toContain("● Starting alpha");
-    expect(alphaRows).not.toContain("● Messaging alpha");
+    expect(alphaRows.filter((line) => line.includes("● Messaging alpha"))).toEqual([]);
     expect(reopenFrames.at(-1)).toContain("● Started alpha");
   },
   TIMEOUT * 3,

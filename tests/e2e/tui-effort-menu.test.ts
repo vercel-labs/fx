@@ -1014,7 +1014,7 @@ test.skipIf(!tmuxAvailable())("Tab over the open /effort menu leaves its query a
   // No frame showed a completion that Tab wrote into the query.
   const rows = [...replayGrids(FX_BIN, current.tape, join(current.root, "tab.frames")).values()]
     .flatMap((grid) => grid.map((row) => row.trimEnd()));
-  expect(rows).not.toContain("┃ /effort high");
+  expect(rows.filter((row) => row.includes("┃ /effort high"))).toEqual([]);
   expect(rows.filter((row) => /^┃ \/model \S/.test(row))).toEqual([]);
 }, TIMEOUT);
 
