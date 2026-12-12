@@ -91,7 +91,7 @@ async function twoToolAgent(whileFirstToolRuns) {
     const events = [];
     const drain = (async () => { for await (const event of run.turn) events.push(event); })();
     const [result] = await withTimeout(Promise.all([run.turn.result, drain]), `the prompt "${text}"`);
-    return { result, toolEnds: events.filter((event) => event.type === "tool_end") };
+    return { result, events, toolEnds: events.filter((event) => event.type === "tool_end") };
   };
   run.close = () => withTimeout(agent.close().catch(() => {}), "close");
   return run;
@@ -102,14 +102,27 @@ const ends = (toolEnds) => toolEnds.map((event) => [event.id, event.content, eve
 
 const cases = {
   // A steer the host queues while the first tool runs waits for the second
-  // tool, then joins the turn's next request with both results.
+  // tool, then joins the turn's next request with both results. The steer
+  // settles only once the turn takes it, after both tools, so the first tool
+  // starts it and the case awaits it after the prompt: a tool that awaited
+  // it would wait for itself (#5706).
   async steer() {
     const steerText = "STEER_SENT_DURING_WORK_1";
-    const run = await twoToolAgent(async ({ turn }) => { await turn.steer(steerText); });
+    let steered = null;
+    const run = await twoToolAgent(({ turn }) => {
+      steered = turn.steer(steerText);
+      // Awaited below; a rejection before then must not end the process.
+      steered.catch(() => {});
+    });
     try {
-      const { result, toolEnds } = await run.prompt("do the work");
+      const { result, events, toolEnds } = await run.prompt("do the work");
+      assert.deepEqual(await steered, { id: steered.id }, "the turn took the steer");
       assert.deepEqual(run.calls, [1, 2], "both tools ran");
       assert.deepEqual(ends(toolEnds), bothToolsEnded, "no tool was cancelled");
+      const order = events
+        .filter((event) => event.type === "tool_end" || (event.type === "user_message" && event.id === steered.id))
+        .map((event) => (event.type === "tool_end" ? event.id : event.text));
+      assert.deepEqual(order, ["work_1", "work_2", steerText], "the turn took the steer after both tools");
       assert.equal(run.requests.length, 2, "the steer joined a second request of the same turn");
       for (const text of ["WORK_DONE_1", "WORK_DONE_2", steerText]) {
         assert.ok(run.requests[1].includes(text), `the second request holds ${text}`);

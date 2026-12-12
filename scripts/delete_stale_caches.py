@@ -1,19 +1,24 @@
 """Deletes main's Actions cache entries under one key prefix that no job has
-read for more than MAX_AGE.
+read for more than a limit, MAX_AGE unless --max-age-hours says otherwise.
 
 binary-size.yml saves each main commit's binaries under a key that ends in the
 commit, and a pull request restores only its base commit's entry, almost
-always within an hour. Old entries are seldom read again but fill the
-repository's cache quota, and eviction then removes the entries read longest
-ago, which can be main's Zig caches.
+always within an hour. zig-cache-prune.yml deletes the Zig cache entries of
+build files that main no longer has, which only pull requests on an older base
+read. Old entries are seldom read again but fill the repository's cache quota,
+and eviction then removes the entries read longest ago, which can be main's
+current Zig caches.
 
 Usage: python3 -m scripts.delete_stale_caches --prefix <prefix> --keep-suffix=<suffix>
+           [--max-age-hours <hours>] [--hash-keys]
 
 <suffix> starts with "-", so it is given after "=".
 
 Every entry on refs/heads/main whose key starts with <prefix> and was last read
-more than MAX_AGE ago is deleted, except one whose key ends with <suffix>, such
-as the commit that was just saved. A failed list or delete call deletes nothing
+more than the limit ago is deleted, except one whose key ends with <suffix>,
+such as the commit that was just saved or main's build-file hash. With
+--hash-keys, <suffix> must be "-" and a 64-digit hash, and only a key that also
+ends in "-" and such a hash is deleted, as setup-zig's keys do. A failed list or delete call deletes nothing
 more and prints a warning that names what stays, as does a listed item that is
 not a cache entry, and the script still exits 0 for any error but a bad argument:
 the cache only makes later runs faster, so pruning it never fails a check.
@@ -39,7 +44,10 @@ from scripts.zig_imports import display
 # commits, 410 of the 412 binary-size entries that a job read again were read
 # within 12 hours of the save.
 MAX_AGE = datetime.timedelta(hours=12)
+# The longest limit --max-age-hours takes, so a typo cannot keep every entry.
+MAX_AGE_HOURS_LIMIT = 168
 MAIN = "refs/heads/main"
+HASH_SUFFIX = re.compile(r"-[0-9a-f]{64}")
 GH_TIMEOUT_SECONDS = 120
 
 
@@ -132,27 +140,40 @@ def parse_entries(lines: str) -> tuple[list[Entry], list[tuple[str, str]]]:
     return entries, skipped
 
 
-def stale_entries(entries: list[Entry], prefix: str, keep_suffix: str, now: datetime.datetime) -> list[Entry]:
+def stale_entries(
+    entries: list[Entry],
+    prefix: str,
+    keep_suffix: str,
+    now: datetime.datetime,
+    max_age: datetime.timedelta = MAX_AGE,
+    hash_keys: bool = False,
+) -> list[Entry]:
     """The entries to delete: on main, under `prefix`, not ending with
-    `keep_suffix`, and last read more than MAX_AGE before `now`."""
+    `keep_suffix`, and last read more than `max_age` before `now`. With
+    `hash_keys`, only keys that end in "-" and a 64-digit hash."""
     return [
         entry
         for entry in entries
         if entry.ref == MAIN
         and entry.key.startswith(prefix)
         and not entry.key.endswith(keep_suffix)
-        and now - entry.last_accessed > MAX_AGE
+        and (not hash_keys or (len(entry.key) >= len(prefix) + 65 and HASH_SUFFIX.fullmatch(entry.key[-65:]) is not None))
+        and now - entry.last_accessed > max_age
     ]
 
 
-def argument_problem(prefix: str, keep_suffix: str) -> str | None:
-    """Why `prefix` and `keep_suffix` cannot be used, or None. A prefix must
-    name one family of keys up to a "-", so it never matches another target
-    whose name starts the same way."""
-    if len(prefix) < 8 or not prefix.endswith("-"):
-        return f"the prefix {prefix!r} must be at least 8 characters and end with '-'"
+def argument_problem(prefix: str, keep_suffix: str, max_age_hours: int = 12, hash_keys: bool = False) -> str | None:
+    """Why the arguments cannot be used, or None. A prefix must name one
+    family of keys up to a "-", so it never matches another target whose name
+    starts the same way."""
+    if len(prefix) < 7 or not prefix.endswith("-"):
+        return f"the prefix {prefix!r} must be at least 7 characters and end with '-'"
     if len(keep_suffix) < 8:
         return f"the keep suffix {keep_suffix!r} must be at least 8 characters"
+    if hash_keys and HASH_SUFFIX.fullmatch(keep_suffix) is None:
+        return f"with --hash-keys, the keep suffix {keep_suffix!r} must be '-' and a 64-digit hash"
+    if not 1 <= max_age_hours <= MAX_AGE_HOURS_LIMIT:
+        return f"--max-age-hours {max_age_hours} must be 1 to {MAX_AGE_HOURS_LIMIT}"
     return None
 
 
@@ -170,21 +191,23 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--keep-suffix", required=True)
+    parser.add_argument("--max-age-hours", type=int, default=int(MAX_AGE.total_seconds() // 3600))
+    parser.add_argument("--hash-keys", action="store_true")
     options = parser.parse_args(argv)
-    problem = argument_problem(options.prefix, options.keep_suffix)
+    problem = argument_problem(options.prefix, options.keep_suffix, options.max_age_hours, options.hash_keys)
     if problem:
         print(f"::error::{display(problem)}", file=sys.stderr)
         return 2
     try:
-        prune(options.prefix, options.keep_suffix)
+        prune(options.prefix, options.keep_suffix, datetime.timedelta(hours=options.max_age_hours), options.hash_keys)
     except Exception as error:  # noqa: BLE001 - pruning must never fail the run
         print(f"::warning::pruning {show(options.prefix)} stopped, so the entries not yet deleted stay: {show(repr(error))}")
     return 0
 
 
-def prune(prefix: str, keep_suffix: str) -> None:
-    """Deletes main's entries under `prefix` that no job read for MAX_AGE, but
-    one whose key ends with `keep_suffix`, and logs each one."""
+def prune(prefix: str, keep_suffix: str, max_age: datetime.timedelta = MAX_AGE, hash_keys: bool = False) -> None:
+    """Deletes main's entries under `prefix` that no job read for `max_age`,
+    but one whose key ends with `keep_suffix`, and logs each one."""
     repo = os.environ["GITHUB_REPOSITORY"]
 
     listed = gh(
@@ -202,7 +225,7 @@ def prune(prefix: str, keep_suffix: str) -> None:
         print(f"::warning::skipped a listed item under {show(prefix)}, because {show(why)}, so it stays: {show(line[:200])}")
 
     now = datetime.datetime.now(datetime.timezone.utc)
-    stale = stale_entries(entries, prefix, keep_suffix, now)
+    stale = stale_entries(entries, prefix, keep_suffix, now, max_age, hash_keys)
     deleted = failed = 0
     for entry in stale:
         hours = (now - entry.last_accessed).total_seconds() / 3600

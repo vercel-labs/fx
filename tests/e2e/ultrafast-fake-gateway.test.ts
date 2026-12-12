@@ -2203,4 +2203,146 @@ describe("ACP speed options", () => {
     },
     TIMEOUT,
   );
+  // Fast and ultrafast never run together, and a value from the environment
+  // is not the person's choice, so a session never saves it.
+  test(
+    "a loaded session never runs Fast and Ultrafast together, and a new one does not save FX_ULTRAFAST's effect",
+    async () => {
+      const speedOf = (body: string) => {
+        const options = JSON.parse(body).providerOptions;
+        return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+      };
+      const savedFast = (home: string, id: string) =>
+        (endedLogLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "prefs").at(-1)?.value?.fast_mode;
+      type Case = { name: string; settings: Record<string, unknown>; create: "acp" | "ask"; createEnv: Record<string, string>; loadEnv: Record<string, string>; loadArgs?: string[]; saved: boolean; loaded: { fast: string; ultrafast: string }; afterOff: string };
+      const cases: Case[] = [
+        // A session saved with Fast, loaded under FX_ULTRAFAST: ultrafast wins.
+        { name: "saved fast, loaded with FX_ULTRAFAST=1", settings: { fast_mode: true }, create: "acp", createEnv: {}, loadEnv: { FX_ULTRAFAST: "1" }, saved: true, loaded: { fast: "false", ultrafast: "true" }, afterOff: "standard" },
+        // A session saved with both on, as fx ask saves settings that name both.
+        { name: "saved with both on, loaded with no environment", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", createEnv: {}, loadEnv: {}, saved: true, loaded: { fast: "false", ultrafast: "true" }, afterOff: "standard" },
+        // A new session under FX_ULTRAFAST saves the settings' fast mode.
+        { name: "made with FX_ULTRAFAST=1, loaded with no environment", settings: { fast_mode: true }, create: "acp", createEnv: { FX_ULTRAFAST: "1" }, loadEnv: {}, saved: true, loaded: { fast: "true", ultrafast: "false" }, afterOff: "fast" },
+        // A load keeps its saved fast mode over `--fast`, as it does today;
+        // `--fast` still turns ultrafast off.
+        { name: "saved ultrafast, loaded under fx acp --fast", settings: { ultrafast_mode: true }, create: "ask", createEnv: {}, loadEnv: {}, loadArgs: ["--fast"], saved: false, loaded: { fast: "false", ultrafast: "false" }, afterOff: "standard" },
+      ];
+      const results: Record<string, unknown> = {};
+      const expected: Record<string, unknown> = {};
+      for (const testCase of cases) {
+        const root = createIsolatedRoot({ ...testCase.settings, models: { gateway: ULTRA_MODEL } });
+        const gateway = startFakeGateway(
+          [fakeGatewayFinalText("made"), fakeGatewayFinalText("loaded")],
+          { models: speedCatalog() },
+        );
+        try {
+          let sessionId: string;
+          if (testCase.create === "ask") {
+            const made = await runFx(["ask", "--auto", "--json", "Make the session."], {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.createEnv }),
+              timeoutMs: TIMEOUT,
+            });
+            expect(made.code, made.stderr).toBe(0);
+            sessionId = JSON.parse(made.stdout).session_id as string;
+          } else {
+            const maker = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.createEnv }));
+            try {
+              await maker.request("initialize", { protocolVersion: 1 }, 1);
+              const created = await maker.request("session/new", { mcpServers: [] }, 2);
+              expect(created.error, JSON.stringify(created)).toBeUndefined();
+              sessionId = created.result.sessionId as string;
+              await maker.prompt(sessionId, "Make the session.", 3);
+            } finally {
+              await maker.close();
+            }
+          }
+          const saved = savedFast(root.home, sessionId);
+          const loader = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.loadEnv }), testCase.loadArgs ?? []);
+          try {
+            await loader.request("initialize", { protocolVersion: 1 }, 1);
+            const loaded = await loader.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2);
+            expect(loaded.error, JSON.stringify(loaded)).toBeUndefined();
+            const options = speedOptions(loaded.result);
+            const off = await loader.request("session/set_config_option", { sessionId, configId: "ultrafast", value: "false" }, 3);
+            expect(off.error, JSON.stringify(off)).toBeUndefined();
+            const since = gateway.requests.length;
+            await loader.prompt(sessionId, "After ultrafast off.", 4);
+            results[testCase.name] = { saved, loaded: options, afterOff: gateway.requests.slice(since).map((request) => speedOf(request.body)) };
+            expected[testCase.name] = { saved: testCase.saved, loaded: testCase.loaded, afterOff: [testCase.afterOff] };
+          } finally {
+            await loader.close();
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+      expect(results).toEqual(expected);
+    },
+    TIMEOUT * 3,
+  );
+});
+
+describe.skipIf(TMUX_SKIP)("terminal resume speeds", () => {
+  // A resumed session never runs Fast and Ultrafast together: when both
+  // would be on, ultrafast wins, as a fresh launch has it, so `/ultrafast off`
+  // lands on standard speed, not fast.
+  test(
+    "a resumed session never runs Fast and Ultrafast together",
+    async () => {
+      const cases = [
+        { name: "saved fast, resumed with FX_ULTRAFAST=1", settings: { fast_mode: true }, resumeEnv: { FX_ULTRAFAST: "1" } },
+        { name: "saved with both on, resumed with no environment", settings: { fast_mode: true, ultrafast_mode: true }, resumeEnv: {} },
+      ];
+      const speedOf = (body: string) => {
+        const options = JSON.parse(body).providerOptions;
+        return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+      };
+      const results: Record<string, string[]> = {};
+      const expected: Record<string, string[]> = {};
+      for (const testCase of cases) {
+        const root = createIsolatedRoot({ ...testCase.settings, models: { gateway: ULTRA_MODEL } });
+        const gateway = startFakeGateway(
+          [fakeGatewayFinalText("MADE_REPLY"), fakeGatewayFinalText("RESUMED_REPLY")],
+          { models: speedCatalog() },
+        );
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          const made = await runFx(["ask", "--auto", "--json", "Make the session."], {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined }),
+            timeoutMs: TIMEOUT,
+          });
+          expect(made.code, made.stderr).toBe(0);
+          const sessionId = JSON.parse(made.stdout).session_id as string;
+          session = await TmuxSession.create({
+            cmd: `"${FX_BIN}" --resume ${sessionId}`,
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, ...testCase.resumeEnv }),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await session.sendText("/ultrafast off");
+          await session.waitForText("requested off", TIMEOUT);
+          const since = gateway.requests.length;
+          await session.sendText("After ultrafast off.");
+          await session.waitForReplyAndTurnEnd("RESUMED_REPLY", TIMEOUT);
+          results[testCase.name] = gateway.requests.slice(since).map((request) => speedOf(request.body));
+          expected[testCase.name] = ["standard"];
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          await session?.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+      expect(results).toEqual(expected);
+    },
+    TIMEOUT * 3,
+  );
 });

@@ -60,7 +60,8 @@
 //! reads them, each constant of a chain once for the whole file. Its type,
 //! and any comment between its tokens, do not change what it holds. A value
 //! Zig builds, such as with `++` or a branch, is not held, nor is a
-//! `comptime` value, which Zig rejects at container level.
+//! `comptime` value, which Zig rejects at container level, or a `var`'s,
+//! which Zig rejects in a constant there.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -184,11 +185,13 @@ fn readRegular(io: std.Io, root: std.Io.Dir, path: []const u8, gpa: Allocator) !
     return root.readFileAllocOptions(io, path, gpa, .limited(max_file_bytes), .of(u8), 0);
 }
 
-/// A name in scope from token `first` to token `last`, and its value.
+/// A name in scope from token `first` to token `last`, its value, and
+/// whether a `const` declares it, not a `var`.
 const Decl = struct {
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,
     value: Ast.Node.OptionalIndex,
+    is_const: bool,
 };
 
 /// What a name, field, string, or import in an argument stands for.
@@ -250,10 +253,17 @@ const Source = struct {
         };
     }
 
-    fn declare(source: *Source, name_token: Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex, value: Ast.Node.OptionalIndex) Allocator.Error!void {
-        const entry = try source.decls.getOrPut(source.gpa, try source.name(name_token));
+    /// Declares the name after `mut_token`, the `const` or `var` of its
+    /// declaration.
+    fn declare(source: *Source, mut_token: Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex, value: Ast.Node.OptionalIndex) Allocator.Error!void {
+        const entry = try source.decls.getOrPut(source.gpa, try source.name(mut_token + 1));
         if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(source.gpa, .{ .first = first, .last = last, .value = value });
+        try entry.value_ptr.append(source.gpa, .{
+            .first = first,
+            .last = last,
+            .value = value,
+            .is_const = source.tree.tokenTag(mut_token) == .keyword_const,
+        });
     }
 
     /// The declaration that `name` at `token` refers to: of the ones in
@@ -391,7 +401,7 @@ fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenInde
     for (variables, 0..) |variable, index| {
         const decl = tree.fullVarDecl(variable) orelse continue;
         const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
-        try source.declare(decl.ast.mut_token + 1, decl.ast.mut_token, last, value);
+        try source.declare(decl.ast.mut_token, decl.ast.mut_token, last, value);
     }
 }
 
@@ -466,7 +476,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             const last = if (tree.nodeTag(node) == .root) last_token else tree.lastToken(node);
             for (container.ast.members) |member| {
                 const decl = tree.fullVarDecl(member) orelse continue;
-                try source.declare(decl.ast.mut_token + 1, first, last, decl.ast.init_node);
+                try source.declare(decl.ast.mut_token, first, last, decl.ast.init_node);
                 if (std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token), "var")) {
                     try globals.append(gpa, .{ source.line(decl.firstToken()), tree.tokenStart(decl.firstToken()) });
                 }
@@ -475,7 +485,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             const last = tree.lastToken(node);
             for (statements) |statement| {
                 if (tree.fullVarDecl(statement)) |decl| {
-                    try source.declare(decl.ast.mut_token + 1, decl.ast.mut_token, last, decl.ast.init_node);
+                    try source.declare(decl.ast.mut_token, decl.ast.mut_token, last, decl.ast.init_node);
                 } else if (tree.nodeTag(statement) == .assign_destructure) {
                     try declareDestructure(&source, statement, last);
                 }
@@ -693,8 +703,9 @@ fn writeConstStrings(out: *Writer, source: *const Source) !void {
 /// each value node read so far in the file and its text, so the constants
 /// of a chain are each read once for the whole file, not once for every
 /// constant that names the chain. A chain that names itself reads as null,
-/// as does a `comptime` value, which Zig rejects at container level, and
-/// any other value, such as a field or an import, which is never a string.
+/// as do a `comptime` value, which Zig rejects at container level, a
+/// `var`, which Zig rejects in a constant there, and any other value, such
+/// as a field or an import, which is never a string.
 fn constText(source: *const Source, known: *std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const u8), value: Ast.Node.Index) Allocator.Error!?[]const u8 {
     const tree = &source.tree;
     var walked: std.ArrayList(Ast.Node.Index) = .empty;
@@ -710,6 +721,7 @@ fn constText(source: *const Source, known: *std.AutoHashMapUnmanaged(Ast.Node.In
             .identifier => {
                 const token = tree.nodeMainToken(node);
                 const decl = source.lookup(try source.name(token), token) orelse break null;
+                if (!decl.is_const) break null;
                 next = decl.value.unwrap() orelse break null;
             },
             .string_literal, .multiline_string_literal => break switch (try source.resolve(node)) {

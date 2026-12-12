@@ -2029,6 +2029,7 @@ const DispatchMetadata = struct {
     tool_result_memory: ?types.ToolResultMemory = null,
     command_result_json: ?[]const u8 = null,
     display_output: ?[]u8 = null,
+    status_detail: ?[]u8 = null,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
         ctx.model_content_kind_sink = &self.model_content_kind;
@@ -2038,6 +2039,7 @@ const DispatchMetadata = struct {
         ctx.tool_result_memory_sink = &self.tool_result_memory;
         ctx.command_result_json_sink = &self.command_result_json;
         ctx.display_output_sink = &self.display_output;
+        ctx.status_detail_sink = &self.status_detail;
     }
 };
 
@@ -2064,6 +2066,7 @@ fn toolExecutionResultFromDispatch(
         },
         .failure => .{
             .status = .failure,
+            .status_detail = metadata.status_detail,
             .model_output = result.body,
             .display_output = result.display_output orelse metadata.display_output,
             .inner_usage = metadata.inner_usage,

@@ -22,9 +22,11 @@
 # read waits to ask, as the frames of a held switch did, so the read settles on
 # the guess, reads-mutant-paint-over-owed-read.cfg gives it while a query is
 # out and a second read is owed, so that read asks nothing,
-# reads-mutant-bg-in-hold.cfg sets it during a hold once no read keeps it, and
+# reads-mutant-bg-in-hold.cfg sets it during a hold once no read keeps it,
 # reads-mutant-clear-dirty-with-no-guess.cfg lets an earlier read's deadline in
-# a hold drop the read a switch left to the loop.
+# a hold drop the read a switch left to the loop, and
+# reads-mutant-guess-over-held-read.cfg lets that deadline settle the switch's
+# guess before the loop does that read.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -64,4 +66,5 @@ ThemeReads reads-mutant-paint-before-read ReadsTerminal
 ThemeReads reads-mutant-paint-over-owed-read ReadsTerminal
 ThemeReads reads-mutant-bg-in-hold WritesHeld
 ThemeReads reads-mutant-clear-dirty-with-no-guess ReadDone
+ThemeReads reads-mutant-guess-over-held-read GuessLast
 CHECKS

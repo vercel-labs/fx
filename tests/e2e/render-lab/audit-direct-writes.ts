@@ -79,9 +79,10 @@ function braceDelta(code: string): number {
   return delta;
 }
 
-// A function declaration with any of Zig's prefixes: `pub`, then `export`,
-// `extern` and its library name, `inline` or `noinline`.
-const functionStart = /^\s*(?:pub\s+)?(?:(?:export|extern|inline|noinline)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+// Every function declaration on a line, with any of Zig's prefixes: `pub`,
+// then `export`, `extern` and its library name, `inline` or `noinline`. A
+// function type, such as `*const fn (u32) void`, has no name, so it is not one.
+const functionStarts = /\b(?:pub\s+)?(?:(?:export|extern|inline|noinline)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
 
 const typeKeywordAtEnd = /\b(?:error|struct|union|enum|opaque)$/;
 
@@ -118,42 +119,36 @@ type Signature = {
 };
 
 /**
- * Reads `code` from `from` as more of `signature`. Returns the index of the
- * brace that opens the body, "prototype" when a `;` ends a declaration that
- * has no body, such as an `extern` one, or null when the line does neither.
- * A brace in a parameter type or in the return type is not the body's.
+ * Reads one character of code as more of `signature`. Returns "body" for the
+ * brace that opens the body, "prototype" for the `;` that ends a declaration
+ * with no body, such as an `extern` one, and null for any other character. A
+ * brace in a parameter type or in the return type is not the body's.
  */
-function readSignature(signature: Signature, code: string, from: number): number | "prototype" | null {
-  for (let index = from; index < code.length; index += 1) {
-    const character = code[index]!;
-    if (signature.paramsClosed) signature.afterParams += character;
-    if (character === "(") {
-      signature.parens += 1;
-    } else if (character === ")") {
-      signature.parens -= 1;
-      if (signature.parens === 0) signature.paramsClosed = true;
-    } else if (signature.parens > 0) {
-      continue;
-    } else if (character === "{") {
-      if (signature.typeBraces === 0 && !opensType(signature.afterParams.slice(0, -1))) return index;
-      signature.typeBraces += 1;
-    } else if (character === "}") {
-      signature.typeBraces = Math.max(0, signature.typeBraces - 1);
-    } else if (character === ";" && signature.typeBraces === 0) {
-      return "prototype";
-    }
+function readSignatureCharacter(signature: Signature, character: string): "body" | "prototype" | null {
+  if (signature.paramsClosed) signature.afterParams += character;
+  if (character === "(") {
+    signature.parens += 1;
+  } else if (character === ")") {
+    signature.parens -= 1;
+    if (signature.parens === 0) signature.paramsClosed = true;
+  } else if (signature.parens > 0) {
+    return null;
+  } else if (character === "{") {
+    if (signature.typeBraces === 0 && !opensType(signature.afterParams.slice(0, -1))) return "body";
+    signature.typeBraces += 1;
+  } else if (character === "}") {
+    signature.typeBraces = Math.max(0, signature.typeBraces - 1);
+  } else if (character === ";" && signature.typeBraces === 0) {
+    return "prototype";
   }
-  // A line break parts two words as a space does, such as `packed` at the end
-  // of a line and `struct` at the start of the next.
-  if (signature.paramsClosed) signature.afterParams += " ";
   return null;
 }
 
 /**
  * A function being read: its signature up to the brace that opens its body,
- * then its body. A method of a struct in a parameter's type or in the return
- * type is a frame above its enclosing signature, which reads on past the
- * method as past any type's braces.
+ * or up to the `;` of a prototype, then its body. A method of a struct in a
+ * parameter's type or in the return type is a frame above its enclosing
+ * signature, which reads on past the method as past any type's braces.
  */
 type Frame = {
   name: string;
@@ -161,10 +156,37 @@ type Frame = {
   signature: Signature | null;
   /** The brace depth just outside the body, once the body is open. */
   depth: number;
-  /** The `;` of a prototype came on this line: the frame names the line, then leaves. */
-  ended: boolean;
   provenance: StdioProvenance;
 };
+
+/** A stretch of a line, up to the next part, and the functions open over it, the innermost last. */
+type Part = {
+  from: number;
+  stack: Frame[];
+};
+
+/** Whether the brace that brought the depth down to `depth` closes the body of a frame. */
+function closesBody(frames: Frame[], depth: number): boolean {
+  for (let at = 0; at < frames.length; at += 1) {
+    const frame = frames[at]!;
+    if (frame.signature === null && depth <= frame.depth) return true;
+  }
+  return false;
+}
+
+/**
+ * Starts a part at `from` when the innermost function open there is not the
+ * last part's. `parts` is null until the first change on a line, whose first
+ * part has the stack the line started with, `atStart`. Returns the parts.
+ */
+function markPart(parts: Part[] | null, atStart: Frame[], from: number, frames: Frame[]): Part[] {
+  const list = parts ?? [{ from: 0, stack: atStart }];
+  const last = list.at(-1)!;
+  if (last.stack.at(-1) === frames.at(-1)) return list;
+  if (last.from === from) last.stack = frames;
+  else list.push({ from, stack: frames });
+  return list;
+}
 
 function assignment(line: string): { target: string; expression: string } | null {
   const match = /\b(?:const|var)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:[^=;]+)?\s*=\s*([^;]+);/.exec(line);
@@ -306,6 +328,37 @@ function scanFile(root: string, path: string): Site[] {
   const topLevel: StdioProvenance = { acquirers: new Set(), handles: new Set() };
   /** The functions being read, the innermost last. */
   let frames: Frame[] = [];
+  /** Whether a frame's signature is still open. */
+  let reading = false;
+
+  /** Records the primitive in `text`, a part of the line at `index`, under the functions in `stack`. */
+  const scanPart = (index: number, text: string, stack: Frame[]) => {
+    // A part of a signature belongs to its function, never to the top level.
+    const functionName = stack.at(-1)?.name ?? "<top-level>";
+    const provenance = stack.at(-1)?.provenance ?? topLevel;
+    // A local struct's method can use a comptime name of any function around it.
+    const visible = visibleStdio([topLevel, ...stack.map((frame) => frame.provenance)]);
+    const aliasedAcquisition = recordStdioProvenance(text, provenance, visible);
+
+    const primitive = detectPrimitive(
+      path,
+      text,
+      functionName,
+      visible.isAcquirer,
+      visible.isHandle,
+      aliasedAcquisition,
+    );
+    if (primitive) {
+      sites.push({
+        path,
+        line: index + 1,
+        functionName,
+        primitive,
+        snippet: lines[index]!.trim(),
+        ...classify(path, functionName, primitive),
+      });
+    }
+  };
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
@@ -319,60 +372,87 @@ function scanFile(root: string, path: string): Site[] {
       continue;
     }
 
-    // A function starts at the brace that opens its body, which can be lines
-    // after its name. Every signature still open reads the whole line, so an
-    // enclosing one counts the parentheses and braces of a method in its types.
-    const functionMatch = functionStart.exec(code);
-    let started: Frame | null = null;
-    if (functionMatch) {
-      // Only a type in a signature can hold a function, so a signature left
-      // open outside one was misread, and the new function replaces it.
-      const open = frames.at(-1)?.signature;
-      if (open && open.parens === 0 && open.typeBraces === 0) frames.pop();
-      started = {
-        name: functionMatch[1]!,
-        signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
-        depth: 0,
-        ended: false,
-        provenance: { acquirers: new Set(), handles: new Set() },
-      };
-      frames.push(started);
+    // The line is read column by column, and each part of it belongs to the
+    // innermost function open over it. Every `fn` starts a frame at its
+    // column, and every signature still open reads each character from there
+    // on, so an enclosing one counts the parentheses and braces of a method in
+    // its types. The words of `pub fn name` change no signature, so a new one
+    // reads them too. A body ends at the brace that closes it, and a prototype
+    // at its `;`.
+    // `frames` gets a new array at each change, so a part keeps its own stack.
+    // A line with no `fn`, no brace, and no signature open changes no frame,
+    // so it is scanned whole.
+    const starts = code.includes("fn") ? [...code.matchAll(functionStarts)] : [];
+    if (!reading && starts.length === 0 && !code.includes("{") && !code.includes("}")) {
+      scanPart(index, line, frames);
+      continue;
     }
-    frames = frames.flatMap((frame) => {
-      if (frame.signature === null) return [frame];
-      const body = readSignature(frame.signature, code, frame === started ? functionMatch![0].length : 0);
-      if (body === "prototype") return [{ ...frame, ended: true }];
-      if (body === null) return [frame];
-      return [{ ...frame, signature: null, depth: depth + braceDelta(code.slice(0, body)) }];
-    });
-    // A line of a signature belongs to its function, never to the top level.
-    const functionName = frames.at(-1)?.name ?? "<top-level>";
-    const provenance = frames.at(-1)?.provenance ?? topLevel;
-    // A local struct's method can use a comptime name of any function around it.
-    const visible = visibleStdio([topLevel, ...frames.map((frame) => frame.provenance)]);
-    const aliasedAcquisition = recordStdioProvenance(line, provenance, visible);
-
-    const primitive = detectPrimitive(
-      path,
-      line,
-      functionName,
-      visible.isAcquirer,
-      visible.isHandle,
-      aliasedAcquisition,
-    );
-    if (primitive) {
-      sites.push({
-        path,
-        line: index + 1,
-        functionName,
-        primitive,
-        snippet: line.trim(),
-        ...classify(path, functionName, primitive),
-      });
+    const atStart = frames;
+    let parts: Part[] | null = null;
+    let next = 0;
+    let nextStart = starts.length > 0 ? starts[0]!.index : -1;
+    for (let column = 0; column < code.length; column += 1) {
+      if (column === nextStart) {
+        const start = starts[next]!;
+        next += 1;
+        nextStart = next < starts.length ? starts[next]!.index : -1;
+        // Only a type in a signature can hold a function, so a signature left
+        // open outside one was misread, and the new function replaces it.
+        const open = frames.at(-1)?.signature;
+        if (open && open.parens === 0 && open.typeBraces === 0) frames = frames.slice(0, -1);
+        frames = [...frames, {
+          name: start[1]!,
+          signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
+          depth: 0,
+          provenance: { acquirers: new Set(), handles: new Set() },
+        }];
+        reading = true;
+        parts = markPart(parts, atStart, column, frames);
+      }
+      const character = code.charCodeAt(column);
+      if (reading) {
+        const reader = frames;
+        for (let at = 0; at < reader.length; at += 1) {
+          const frame = reader[at]!;
+          if (frame.signature === null) continue;
+          const read = readSignatureCharacter(frame.signature, code[column]!);
+          if (read === "body") {
+            frame.signature = null;
+            frame.depth = depth;
+          } else if (read === "prototype") {
+            frames = frames.filter((other) => other !== frame);
+          }
+        }
+        reading = frames.some((frame) => frame.signature !== null);
+        if (frames !== reader) parts = markPart(parts, atStart, column + 1, frames);
+      }
+      if (character === openBrace) {
+        depth += 1;
+      } else if (character === closeBrace) {
+        depth -= 1;
+        if (closesBody(frames, depth)) {
+          frames = frames.filter((frame) => frame.signature !== null || depth > frame.depth);
+          parts = markPart(parts, atStart, column + 1, frames);
+        }
+      }
+    }
+    if (reading) {
+      for (let at = 0; at < frames.length; at += 1) {
+        const signature = frames[at]!.signature;
+        // A line break parts two words as a space does, such as `packed` at
+        // the end of a line and `struct` at the start of the next.
+        if (signature?.paramsClosed) signature.afterParams += " ";
+      }
     }
 
-    depth += braceDelta(code);
-    frames = frames.filter((frame) => !frame.ended && (frame.signature !== null || depth > frame.depth));
+    if (parts === null) {
+      scanPart(index, line, atStart);
+      continue;
+    }
+    for (let at = 0; at < parts.length; at += 1) {
+      const part = parts[at]!;
+      scanPart(index, line.slice(part.from, parts[at + 1]?.from ?? line.length), part.stack);
+    }
   }
   return sites;
 }
