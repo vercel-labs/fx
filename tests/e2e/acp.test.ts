@@ -3349,6 +3349,68 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP /rename names the session again from its recent messages, or takes the title given",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-session-rename-");
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_MAIN_ANSWER_OK"), {
+        titleResponses: [
+          finalText("ACP Generated Title"),
+          finalText("ACP Renamed Title"),
+          new Response("forbidden", { status: 403 }),
+        ],
+      });
+      const titleUpdates = (messages: any[]) => messages
+        .filter((message) => message.params?.update?.sessionUpdate === "session_info_update" && "title" in message.params.update)
+        .map((message) => message.params.update.title);
+      const savedTitle = () => savedSessionIds(root.home).flatMap((id) => logLines(root.home, id)
+        .filter((line: any) => line.kind === "set" && line.key === "title")
+        .map((line: any) => line.value)).at(-1);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine();
+        expect((await runPrompt(client, "https://example.slack.com/archives/C0123/p1796941198307639", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(savedTitle()).toBe("ACP Generated Title");
+
+        const renamed = await runPrompt(client, "/rename", TIMEOUT);
+        expect(renamed.promptResult.result.stopReason).toBe("end_turn");
+        expect(titleUpdates(renamed.messages)).toEqual(["ACP Renamed Title"]);
+        expect(JSON.stringify(renamed.messages)).toContain("Renamed to \\\"ACP Renamed Title\\\".");
+        expect(gateway.titleRequests).toHaveLength(2);
+        expect(gateway.titleRequests[1]!.body).toContain("from its most recent messages");
+        expect(gateway.titleRequests[1]!.body).toContain("ACP_MAIN_ANSWER_OK");
+        expect(savedTitle()).toBe("ACP Renamed Title");
+
+        const typed = await runPrompt(client, "/rename  Release checklist ", TIMEOUT);
+        expect(typed.promptResult.result.stopReason).toBe("end_turn");
+        expect(titleUpdates(typed.messages)).toEqual(["Release checklist"]);
+        expect(gateway.titleRequests).toHaveLength(2);
+        expect(savedTitle()).toBe("Release checklist");
+
+        // A refused title request keeps the title and says why.
+        const refused = await runPrompt(client, "/rename", TIMEOUT);
+        expect(refused.promptResult.result.stopReason).toBe("end_turn");
+        expect(titleUpdates(refused.messages)).toEqual([]);
+        expect(JSON.stringify(refused.messages)).toContain("Kept \\\"Release checklist\\\": the title model refused the request (forbidden).");
+        expect(savedTitle()).toBe("Release checklist");
+
+        // None of the commands reached the agent's model.
+        expect(gateway.requests).toHaveLength(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP titles a Token Pass session with a Token Pass model",
     async () => {
       const root = createIsolatedRoot("fx-acp-token-pass-title-");
@@ -5661,7 +5723,7 @@ describe("acp: model-independent", () => {
         const notification = await client.readLine() as any;
         expect(notification.method).toBe("session/update");
         expect(notification.params.update.sessionUpdate).toBe("available_commands_update");
-        expect(notification.params.update.availableCommands.map((command: any) => command.name)).toEqual(["compact"]);
+        expect(notification.params.update.availableCommands.map((command: any) => command.name)).toEqual(["compact", "rename"]);
 
         expect((await runPrompt(client, "Save one turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
         await client.close();
@@ -5691,7 +5753,7 @@ describe("acp: model-independent", () => {
           }
           const commandsUpdate = updates.find((update) => update.sessionUpdate === "available_commands_update");
           expect(commandsUpdate, method).toBeDefined();
-          expect(commandsUpdate.availableCommands.map((command: any) => command.name), method).toEqual(["compact"]);
+          expect(commandsUpdate.availableCommands.map((command: any) => command.name), method).toEqual(["compact", "rename"]);
           expect(client.stderr).toBe("");
           await client.close();
         }
