@@ -102,12 +102,16 @@ const ends = (toolEnds) => toolEnds.map((event) => [event.id, event.content, eve
 
 const cases = {
   // A steer the host queues while the first tool runs waits for the second
-  // tool, then joins the turn's next request with both results.
+  // tool, then joins the turn's next request with both results. Its promise
+  // resolves only when the turn takes it at that boundary, after both tools,
+  // so the tool queues it and does not wait for it.
   async steer() {
     const steerText = "STEER_SENT_DURING_WORK_1";
-    const run = await twoToolAgent(async ({ turn }) => { await turn.steer(steerText); });
+    let steered = null;
+    const run = await twoToolAgent(({ turn }) => { steered = turn.steer(steerText); });
     try {
       const { result, toolEnds } = await run.prompt("do the work");
+      assert.deepEqual(await withTimeout(steered, "the steer"), { id: steered.id }, "the turn took the steer");
       assert.deepEqual(run.calls, [1, 2], "both tools ran");
       assert.deepEqual(ends(toolEnds), bothToolsEnded, "no tool was cancelled");
       assert.equal(run.requests.length, 2, "the steer joined a second request of the same turn");
