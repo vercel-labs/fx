@@ -2496,6 +2496,16 @@ test "a request that would carry steering the exit counted as unsent never leave
     try std.testing.expectEqual(@as(usize, 1), deps.exit_count.total());
     try std.testing.expectEqual(@as(usize, 0), gateway.admitted_requests);
     try std.testing.expect(worker.worker_cancel_requested.load(.seq_cst));
+    // The cancelled turn's history keeps the steer it took, so a later request in this session carries it: a
+    // steer a cancel stranded goes to the model with the next turn, not twice, and the worker counts it until then.
+    var kept: usize = 0;
+    for (deps.history_turns.items) |turn| switch (turn) {
+        .interrupted => |entry| for (entry.execution.steering) |steer| {
+            if (std.mem.find(u8, steer.text, "typed before the exit") != null) kept += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), kept);
 }
 
 /// Runs one turn the way the worker loop starts it, with `deps` taking its

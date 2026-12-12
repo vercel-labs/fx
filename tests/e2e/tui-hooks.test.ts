@@ -2588,8 +2588,13 @@ const STEER_TAKEN_PROMPT = "STEER_TAKEN_NOT_SENT";
 const UNSAVED_STEER_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
 const RUN_COUNTING_HOOK_CMD = 'N=$(cat "$REV_COUNT" 2>/dev/null || echo 0); echo $$ > "$REV_PID"; echo $((N+1)) > "$REV_COUNT"; exec sleep 30';
 
-test.skipIf(!tmuxAvailable())(
-  "/quit names a steer that the running turn took but no request carried, in an unsaved session",
+// Two exits: /quit, and Ctrl+C twice, whose first press cancels the turn before its request, so the turn has ended
+// when the second press decides the exit.
+for (const [exit, name] of [
+  ["quit", "/quit names a steer that the running turn took but no request carried, in an unsaved session"],
+  ["ctrl_c_twice", "Ctrl+C twice names a steer that the turn took but no request carried, after the first press ended the turn"],
+] as const) test.skipIf(!tmuxAvailable())(
+  name,
   async () => {
     const fixture = makeFixture();
     writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
@@ -2641,7 +2646,15 @@ test.skipIf(!tmuxAvailable())(
       await session.sendText(STEER_TAKEN_PROMPT);
       expect(await waitForCondition(() => hookRuns() === 2, TIMEOUT)).toBe(true);
 
-      await session.sendText("/quit");
+      if (exit === "quit") {
+        await session.sendText("/quit");
+      } else {
+        session.sendKeysImmediate(["C-c"]);
+        // The cancel has ended the turn, well inside the second press's window.
+        await session.waitForPane((pane) => pane.includes("Cancelled"), TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+        session.sendKeysImmediate(["C-c"]);
+      }
       expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
       expect(session.paneStatus().status).toBe(0);
       const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");

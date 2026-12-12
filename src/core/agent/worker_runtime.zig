@@ -1124,12 +1124,12 @@ pub const WorkerRuntime = struct {
     /// joins the running turn from then on, so every prompt the exit counted stays unsent. The worker waits
     /// until the exit stops it. Guarded by `worker_mutex`.
     exit_queue_closed: bool = false,
-    /// The prompts the person typed that turn `steering_unsent_turn_id` took as steering and that no model
-    /// request has carried yet, by whether the session log keeps them (`pendingUserPromptsIn`). The exit
-    /// counts them with the queue, and `admitModelRequest` clears them as a request leaves. Guarded by
-    /// `worker_mutex`.
+    /// The prompts the person typed that a turn took as steering and that no model request has carried yet, by
+    /// whether the session log keeps them (`pendingUserPromptsIn`). They outlive the turn that took them: a
+    /// cancel can end it before its request, and the turn's history keeps the steering, so the next request,
+    /// of any turn, carries it. The exit counts them with the queue, and `admitModelRequest` clears them as a
+    /// request leaves. Guarded by `worker_mutex`.
     steering_unsent: PendingUserPrompts = .{},
-    steering_unsent_turn_id: u64 = 0,
     /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
     test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
     /// Set once by a host that applies each `finish_prompt` this worker
@@ -2838,26 +2838,21 @@ pub const WorkerRuntime = struct {
         self.typed_this_turn.appendAssumeCapacity(line);
     }
 
-    /// Counts `prompt`, which turn `turn_id` takes as steering, until a model request carries it
-    /// (`steering_unsent`).
-    fn noteSteeringUnsentLocked(self: *WorkerRuntime, turn_id: u64, prompt: QueuedPrompt) void {
-        if (self.steering_unsent_turn_id != turn_id) {
-            self.steering_unsent = .{};
-            self.steering_unsent_turn_id = turn_id;
-        }
+    /// Counts `prompt`, which a turn takes as steering, until a model request carries it (`steering_unsent`).
+    fn noteSteeringUnsentLocked(self: *WorkerRuntime, prompt: QueuedPrompt) void {
         const one = pendingUserPromptsIn(&.{prompt}, runtime_profile.host.durable_sessions);
         self.steering_unsent.recorded += one.recorded;
         self.steering_unsent.unrecorded += one.unrecorded;
     }
 
-    /// Whether turn `turn_id`'s model request may leave, asked once as it is about to. It clears the
-    /// steering the turn took (`steering_unsent`), which this request carries. False once the exit closed the
-    /// queue and counted that steering as unsent: the request must not leave, so no counted prompt reaches the
-    /// model (R3.8).
+    /// Whether turn `turn_id`'s model request may leave, asked once as it is about to. It clears the steering
+    /// no request carried yet (`steering_unsent`), which this request carries: in its own turn, or in the history
+    /// of the earlier turn that took it and ended first. False once the exit closed the queue and counted that
+    /// steering as unsent: the request must not leave, so no counted prompt reaches the model (R3.8).
     pub fn admitModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.steering_unsent_turn_id != turn_id or self.steering_unsent.total() == 0) return true;
+        if (self.steering_unsent.total() == 0) return true;
         if (self.exit_queue_closed) {
             debug_trace.eventf("worker", "model_request_refused_for_exit", .{ .turn_id = turn_id }, "steering_unsent={d}", .{self.steering_unsent.total()});
             return false;
@@ -2917,7 +2912,7 @@ pub const WorkerRuntime = struct {
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
             }
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
-            self.noteSteeringUnsentLocked(turn_id, prompt);
+            self.noteSteeringUnsentLocked(prompt);
             freeQueuedPrompt(alloc, prompt);
         }
         self.queued_prompts.shrinkRetainingCapacity(kept);
@@ -4158,19 +4153,16 @@ pub const WorkerRuntime = struct {
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
     }
 
-    /// The exit's count of this worker's queue (`countPendingUserPrompts`) and of the steering its running turn
-    /// took but no model request carried (`steering_unsent`), taken in the same step that closes the queue: from
-    /// here no queued prompt starts or joins the running turn, and the turn sends no request with that steering
-    /// (`admitModelRequest`), so none counted is sent after (R3.8).
+    /// The exit's count of this worker's queue (`countPendingUserPrompts`) and of the steering a turn took but no
+    /// model request carried (`steering_unsent`), also when a cancel already ended that turn, taken in the same
+    /// step that closes the queue: from here no queued prompt starts or joins the running turn, and no request
+    /// with that steering leaves (`admitModelRequest`), so none counted is sent after (R3.8).
     pub fn closeQueueForExit(self: *WorkerRuntime) PendingUserPrompts {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.exit_queue_closed = true;
         var counts = pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
-        const steering: PendingUserPrompts = if (self.worker_processing and self.steering_unsent_turn_id == self.active_turn_id)
-            self.steering_unsent
-        else
-            .{};
+        const steering = self.steering_unsent;
         counts.recorded += steering.recorded;
         counts.unrecorded += steering.unrecorded;
         debug_trace.logf("worker", "queue closed for exit queued={d} steering_unsent={d}", .{ self.queued_prompts.items.len, steering.total() });
@@ -7815,6 +7807,34 @@ test "the exit counts the steering a turn took until a model request carries it,
     try std.testing.expectEqual(PendingUserPrompts{ .recorded = @intFromBool(runtime_profile.host.durable_sessions), .unrecorded = 2 - @as(usize, @intFromBool(runtime_profile.host.durable_sessions)) }, counted);
     try std.testing.expect(!runtime.admitModelRequest(41));
     try std.testing.expect(!runtime.admitModelRequest(41));
+}
+
+test "a steer whose turn a cancel ended before its request is counted by the exit, until a later request carries it" {
+    const alloc = std.testing.allocator;
+    const Next = enum { exit, next_turn };
+    for (std.enums.values(Next)) |next| {
+        errdefer std.debug.print("next: {s}\n", .{@tagName(next)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(runtime.beginDirectProcessing(41));
+        try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+        var output = std.heap.ArenaAllocator.init(alloc);
+        defer output.deinit();
+        _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+        // The first Ctrl+C cancels the turn before its request leaves.
+        runtime.finishProcessing();
+
+        switch (next) {
+            // The second Ctrl+C exits: the steer is not in the queue, and still counted.
+            .exit => try std.testing.expectEqual(@as(usize, 1), runtime.closeQueueForExit().unrecorded),
+            // The next turn's request carries the cancelled turn's history, the steer with it.
+            .next_turn => {
+                try std.testing.expect(runtime.beginDirectProcessing(42));
+                try std.testing.expect(runtime.admitModelRequest(42));
+                try std.testing.expectEqual(@as(usize, 0), runtime.closeQueueForExit().total());
+            },
+        }
+    }
 }
 
 test "the exit does not count steering that a model request already carried" {
