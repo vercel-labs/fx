@@ -26,7 +26,7 @@ const phrases = [_]Phrase{
     .{ .name = "HomeNotSet", .words = "HOME is not set" },
     .{ .name = "OutOfMemory", .words = "fx ran out of memory" },
     .{ .name = "McpConfigInvalidJson", .words = "it is not valid JSON" },
-    .{ .name = "DurablePathUnsafe", .words = "it is not a regular file, or it is reached through a link" },
+    .{ .name = "DurablePathUnsafe", .words = "it is a link, or not the kind of file or folder fx expects" },
 };
 
 /// Writes the error that `name` names, as the module comment says.
@@ -38,6 +38,11 @@ pub fn write(writer: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void 
 /// `err` in words as a `{f}` format argument.
 pub fn of(err: anyerror) Words {
     return .{ .name = @errorName(err) };
+}
+
+/// `err` in words, for a message kept as a string. The caller owns the result.
+pub fn text(allocator: std.mem.Allocator, err: anyerror) std.mem.Allocator.Error![]u8 {
+    return allocator.print("{f}", .{of(err)});
 }
 
 /// The error `name` names, in words, as a `{f}` format argument.
@@ -76,7 +81,7 @@ test "an error reads in words, never by its name" {
         .{ .name = "FileNotFound", .words = "the file was not found" },
         .{ .name = "AccessDenied", .words = "access was denied" },
         .{ .name = "ReadFailed", .words = "read failed" },
-        .{ .name = "DurablePathUnsafe", .words = "it is not a regular file, or it is reached through a link" },
+        .{ .name = "DurablePathUnsafe", .words = "it is a link, or not the kind of file or folder fx expects" },
         .{ .name = "TLSInitializationFailed", .words = "tls initialization failed" },
         .{ .name = "rate_limited", .words = "rate limited" },
         .{ .name = "unavailable", .words = "unavailable" },

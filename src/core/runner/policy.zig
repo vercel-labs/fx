@@ -11,6 +11,7 @@ const config = @import("config.zig");
 const consent = @import("consent.zig");
 const decide = @import("decide.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const launch = @import("launch.zig");
 const remote_slot = @import("remote_slot.zig");
@@ -48,7 +49,7 @@ pub const PlaceError = error{
 pub const Refusal = struct {
     /// The workspace folder (E16), or the keyed state folder (E17).
     path: []const u8 = "",
-    /// The operating-system error, by name.
+    /// The operating-system error, in words (`error_words`).
     detail: []const u8 = "",
     /// Why the provider cannot be used, when the provider itself gives none.
     reason: []const u8 = "",
@@ -237,7 +238,7 @@ pub const Policy = struct {
         refusal: ?*Refusal,
     ) PlaceError!BuiltinRun {
         const destination = (try self.remote.currentDestination(arena)) orelse return .no_destination;
-        const root = io_mod.realpathAlloc(arena, workspace_root) catch |err| return workspaceRefusal(refusal, workspace_root, err);
+        const root = io_mod.realpathAlloc(arena, workspace_root) catch |err| return workspaceRefusal(arena, refusal, workspace_root, err);
         const key = try repoKey(arena, destination.user_id, root);
         try ensureStateDir(arena, state_root, key, refusal);
         // The digest of the login that the user check passed for this destination (R5, V1). The login
@@ -299,12 +300,12 @@ pub const Policy = struct {
         defer self.provider.mutex.unlock(io);
         if (self.provider.state != .not_prepared) return;
         var home_dir = io_mod.openDirAbsoluteNoFollow(self.fx_home, .{ .iterate = true }) catch |err| {
-            return notReady(self.provider, "could not open {s}: {s}", .{ self.fx_home, @errorName(err) });
+            return notReady(self.provider, "could not open {s}: {f}", .{ self.fx_home, error_words.of(err) });
         };
         defer home_dir.close(io);
         var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
         var sandbox = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-            return notReady(self.provider, "could not open {s}/sandbox: {s}", .{ self.fx_home, @errorName(err) });
+            return notReady(self.provider, "could not open {s}/sandbox: {f}", .{ self.fx_home, error_words.of(err) });
         }) orelse return notReady(self.provider, "the sandbox folder is missing", .{});
         defer sandbox.close();
         try prepare(self.provider, self.fx_home, &sandbox, self.path_env, .{});
@@ -412,24 +413,24 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, error_words.of(err) });
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
     var sandbox = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-        return invalid(self, arena, "could not open {s}/sandbox: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}/sandbox: {f}", .{ fx_home, error_words.of(err) });
     }) orelse return;
     defer sandbox.close();
 
     const config_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "config.json" });
     var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ config_path, error_words.of(err) });
     };
     defer file.close(zio);
     const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not read {s} (at most 256 KiB): {f}", .{ config_path, error_words.of(err) });
     };
 
     var diagnostic: config.Diagnostic = .{};
@@ -470,13 +471,13 @@ fn prepare(
     provider.state_dir = state_dir;
 
     var state = io_mod.openOrCreateVerifiedPrivateDir(sandbox, "state") catch |err| {
-        return notReady(provider, "could not create {s}: {s}", .{ state_dir, @errorName(err) });
+        return notReady(provider, "could not create {s}: {f}", .{ state_dir, error_words.of(err) });
     };
     state.close();
 
     const argv = providerArgv(arena, cfg.provider) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return notReady(provider, "could not find the fx program: {s}", .{@errorName(err)});
+        return notReady(provider, "could not find the fx program: {f}", .{error_words.of(err)});
     };
     provider.argv = argv;
     if (try programProblem(arena, path_env, argv[0])) |problem| {
@@ -516,9 +517,9 @@ fn ensureStateDir(arena: Allocator, state_root: []const u8, key: []const u8, ref
 }
 
 /// Records E16 for a workspace folder that cannot be resolved, and returns its error.
-fn workspaceRefusal(refusal: ?*Refusal, workspace_root: []const u8, err: anyerror) PlaceError {
+fn workspaceRefusal(arena: Allocator, refusal: ?*Refusal, workspace_root: []const u8, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    setRefusal(refusal, .{ .path = workspace_root, .detail = @errorName(err) });
+    setRefusal(refusal, .{ .path = workspace_root, .detail = try error_words.text(arena, err) });
     return error.SandboxWorkspaceUnresolved;
 }
 
@@ -526,7 +527,7 @@ fn workspaceRefusal(refusal: ?*Refusal, workspace_root: []const u8, err: anyerro
 fn stateRefusal(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const path = try std.Io.Dir.path.join(arena, &.{ state_root, key });
-    setRefusal(refusal, .{ .path = path, .detail = @errorName(err) });
+    setRefusal(refusal, .{ .path = path, .detail = try error_words.text(arena, err) });
     return error.SandboxStateUnavailable;
 }
 
@@ -1119,7 +1120,7 @@ test "a built-in run in a workspace folder that does not exist refuses with E16,
         policy.place(arena, "/Users/example/missing", "zig build test", .remote, &refusal),
     );
     try testing.expectEqualStrings("/Users/example/missing", refusal.path);
-    try testing.expectEqualStrings("FileNotFound", refusal.detail);
+    try testing.expectEqualStrings("the file was not found", refusal.detail);
 }
 
 test "a built-in run whose keyed state folder cannot be created refuses with E17, naming the folder and the error" {
@@ -1158,7 +1159,7 @@ test "a built-in run whose keyed state folder cannot be created refuses with E17
         policy.place(arena, repo, "zig build test", .remote, &refusal),
     );
     try testing.expectEqualStrings(blocker, refusal.path);
-    try testing.expect(refusal.detail.len > 0);
+    try expectWords(refusal.detail);
 }
 
 test "an isolated run on the built-in runner needs remote setup too, and a third-party provider never does" {
@@ -1324,4 +1325,86 @@ test "the policy keeps no copy of VERCEL_TOKEN: a check reads it, and no block t
 
     try testing.expect(found_login);
     try scan.expectWiped();
+}
+
+/// Fails when `text` names an error the way Zig does, as in `NotDir`, rather
+/// than in words.
+fn expectWords(text: []const u8) !void {
+    for (text, 0..) |byte, index| {
+        if (index == 0 or !std.ascii.isUpper(byte) or !std.ascii.isLower(text[index - 1])) continue;
+        std.debug.print("an error name in: {s}\n", .{text});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a sandbox config fx can't read says why in words, not by its error's name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+
+    // Past the 256 KiB a config may hold.
+    const large = try alloc.alloc(u8, max_config_bytes + 1);
+    defer alloc.free(large);
+    @memset(large, ' ');
+    try writeConfigFile(tmp.dir, large);
+    {
+        const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+        defer policy.destroy();
+        const expected = try alloc.print("could not read {s}/sandbox/config.json (at most 256 KiB): the file is too large", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+
+    // A folder where the config file goes.
+    try tmp.dir.deleteFile(testing.io, "fxhome/sandbox/config.json");
+    try tmp.dir.createDirPath(testing.io, "fxhome/sandbox/config.json");
+    {
+        const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}/sandbox/config.json: it is a link, or not the kind of file or folder fx expects", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+}
+
+test "an fx home that is not a folder says why in words, when the config loads and when setup prepares it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ root, "fxhome" });
+    defer alloc.free(fx_home);
+    const expected = try alloc.print("could not open {s}: a part of the path is not a folder", .{fx_home});
+    defer alloc.free(expected);
+
+    // No fx home when the policy loads, so setup prepares it later; by then
+    // a file stands where it belongs.
+    const later = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer later.destroy();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fxhome", .data = "not a folder" });
+    try later.provisionBuiltin();
+    try testing.expectEqualStrings(expected, later.message());
+
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    try testing.expectEqualStrings(expected, policy.message());
+}
+
+test "a sandbox state folder fx can't create says why in words" {
+    try self_exe.requireInstalledForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    try writeConfigFile(tmp.dir, remote_config_text);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fxhome/sandbox/state", .data = "not a folder" });
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    const expected = try alloc.print("could not create {s}/sandbox/state: it is a link, or not the kind of file or folder fx expects", .{fx_home});
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, policy.message());
 }

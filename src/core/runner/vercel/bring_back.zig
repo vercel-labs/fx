@@ -17,6 +17,7 @@ const credentials = @import("credentials.zig");
 const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
 const testing_fifo = @import("../../shared/testing_fifo.zig");
 const stream = @import("stream.zig");
 const sync = @import("sync.zig");
@@ -183,7 +184,7 @@ pub fn run(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, inpu
     var lock = io_mod.acquireTimedAdvisoryLockCancellableWithOps(ctx.state_dir, sync.lock_name, input.lock_wait_ms, ctx.cancel, input.lock_ops) catch |err| return .{ .failed = switch (err) {
         error.LockBusy => sync.busy_detail,
         error.Cancelled => "the run was cancelled",
-        else => @errorName(err),
+        else => error_words.text(arena, err) catch "fx ran out of memory",
     } };
     defer lock.release();
 
@@ -603,7 +604,7 @@ fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, reques
         .path = path,
         .body = .{ .sized = .{ .len = request.len, .source = &body } },
         .limits = stream.bring_back_limits,
-    }) catch |err| return @errorName(err);
+    }) catch |err| return error_words.text(arena, err) catch "fx ran out of memory";
     defer opened.close();
     if (opened.status != 200) return "the sandbox did not accept the bring-back";
 
@@ -612,7 +613,7 @@ fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, reques
     var feed: Feed = undefined;
     const text = source.source();
     feed.init(text);
-    applyArchive(&feed.reader, apply) catch |err| return @errorName(err);
+    applyArchive(&feed.reader, apply) catch |err| return error_words.text(arena, err) catch "fx ran out of memory";
     while (text.next() catch return "the stream from the sandbox broke") |_| {}
     const code = source.exit_code orelse return "the sandbox did not report an exit code";
     if (code != 0) return "the bring-back script failed";
@@ -2182,4 +2183,48 @@ test "a lock timeout ends the bring-back with its busy detail, and the pending r
 
 test "bring_back raw template inflates byte for byte" {
     try std.testing.expectEqualStrings(@embedFile("bring_back_script.txt"), cold_blob.bring_back.get());
+}
+
+/// Fails when `text` names an error the way Zig does, as in `ConnectionRefused`.
+fn expectNoErrorName(text: []const u8) !void {
+    for (text, 0..) |byte, index| {
+        if (index == 0 or !std.ascii.isUpper(byte) or !std.ascii.isLower(text[index - 1])) continue;
+        std.debug.print("an error name in: {s}\n", .{text});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a bring-back request that can't reach the sandbox says why in words" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var buffer: [64]u8 = undefined;
+    // Nothing listens on port 1.
+    var context: sandbox.Context = .{
+        .alloc = arena,
+        .cancel = &cancel,
+        .base = transport.resolveBaseUrl(try std.mem.print(&buffer, "http://127.0.0.1:{d}", .{1})),
+        .token = .{ .value = "fx-test-token" },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-repo",
+        .repo_root = "/vercel/sandbox/repo",
+        .state_dir = &state_dir,
+    };
+    var manifest = try testManifest(arena, &.{});
+    var counts: Counts = .{};
+    var overflow: std.ArrayList([]const u8) = .empty;
+    var baselines: Baselines = .empty;
+    var notes: Notes = .{ .alloc = arena };
+    var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
+    apply.ctx = &context;
+    const detail = fetch(arena, &context, "sess_1", "{}", &apply, &notes) orelse return error.TestExpectedFailure;
+    try expectNoErrorName(detail);
 }
