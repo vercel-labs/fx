@@ -146,8 +146,9 @@ fn appendLeavingOut(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8
 
 /// Where the last cell that the row `text` draws ends, or 0 when it draws
 /// none: the escape sequences and zero-width characters after it draw no
-/// cell, as `rowFirstCell` reads them.
-fn rowCellsEnd(text: []const u8) usize {
+/// cell, as `rowFirstCell` reads them. An opener from here on is one that
+/// `appendRowText` leaves out.
+pub fn rowCellsEnd(text: []const u8) usize {
     var cells_end: usize = 0;
     var index: usize = 0;
     while (index < text.len) {

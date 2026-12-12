@@ -346,9 +346,10 @@ pub fn marksRunGoesOn(text: []const u8, end: usize) bool {
 }
 
 /// The end of the zero-width units at `text[start..]` that are not ASCII. It
-/// stops at the first ASCII byte, such as a tab, without reading past it, so
-/// `marksRunEnd` reads each unit of a run once (vercel-labs/fx/89).
-fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
+/// stops at the first ASCII byte, such as a tab, a line break, or an escape,
+/// without reading past it, so `marksRunEnd` reads each unit of a run once
+/// (vercel-labs/fx/89).
+pub fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len and text[end] >= 0x80) {
         const unit = displayUnitAt(text, end);
@@ -830,6 +831,45 @@ test "the rows of only zero-width characters that a break leaves alone make no r
     try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\x1b[1m\u{301} cd", 2, false));
 }
 
+// From #5639's deep review (FXC-4027): each guard of the rule has a case
+// that fails without it.
+test "each guard of the zero-width row rule has a case that fails without it" {
+    // An escape draws no cell, and it is a control character of no width,
+    // but it starts a sequence, so it is no zero-width character, alone or
+    // before a mark.
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b\u{301}"));
+    try std.testing.expect(!onlyZeroWidthCharacters(" \x1b \u{301} "));
+    // A character with a cell makes a row of its own, wherever it is.
+    try std.testing.expect(!onlyZeroWidthCharacters("a"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\u{301}a"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\u{301} \u{65e5}"));
+    // Nothing, or only break spaces, holds no zero-width character.
+    try std.testing.expect(!onlyZeroWidthCharacters(""));
+    try std.testing.expect(!onlyZeroWidthCharacters("  \t "));
+    try std.testing.expect(onlyZeroWidthCharacters("\t\u{200d}"));
+
+    // Nothing to skip.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("", 2, true));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("", 2, false));
+    // A row of no columns holds nothing, so nothing is skipped.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301} cd", 0, false));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301} cd", 0, true));
+    // The skip stops at the first row that draws a cell, after one row or
+    // more, and takes the break spaces after each row it skips.
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLen("\u{301} ab \u{302} cd", 2, true));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{302}\t".len), zeroWidthRowsLen("\u{301} \u{302}\tab", 1, false));
+    // A mark that a cut leaves alone before a character too wide for the
+    // row goes too, and the wide character stays.
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLen("\u{301}\u{65e5}", 1, true));
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLen("\u{301} \u{65e5}", 1, false));
+    // A whole line of only such rows keeps its last row, and one that fits
+    // in a row keeps it whole; after a break, they all go.
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLen("\u{301}  \u{302}", 1, true));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301} \u{302}", 1, true));
+    try std.testing.expectEqual(@as(usize, "\u{301}  \u{302}".len), zeroWidthRowsLen("\u{301}  \u{302}", 1, false));
+}
+
 fn isCombining(codepoint: u21) bool {
     return (codepoint >= 0x0300 and codepoint <= 0x036f) or
         (codepoint >= 0x1ab0 and codepoint <= 0x1aff) or
@@ -1026,7 +1066,7 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
         if (isWordPieceWhitespace(byte)) break;
         if (byte < 0x80) {
             const unit = displayUnitAt(bytes, i);
-            if (unit.cell_width == 2) {
+            if (unit.cell_width > 1) {
                 if (!saw_visible) i += unit.byte_len;
                 break;
             }
@@ -1041,7 +1081,7 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
         };
         if (i + seq_len > bytes.len) return bytes.len;
         const unit = displayUnitAt(bytes, i);
-        if (unit.cell_width == 2) {
+        if (unit.cell_width > 1) {
             if (!saw_visible) i += unit.byte_len;
             break;
         }
