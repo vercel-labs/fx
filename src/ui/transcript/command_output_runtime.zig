@@ -16,6 +16,7 @@
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -1937,12 +1938,15 @@ test "dimmed command rows frame physical lines independently" {
 
 fn foldedHint(alloc: Allocator, hidden_records: usize, cols: u16) ![]u8 {
     const noun = if (hidden_records == 1) "line" else "lines";
-    const candidates = [_][]u8{
-        try alloc.print("│ … {d} {s} more (ctrl+o to view)", .{ hidden_records, noun }),
-        try alloc.print("│ … {d} more (ctrl+o)", .{hidden_records}),
-        try alloc.print("│ … {d} more", .{hidden_records}),
-    };
-    defer for (candidates) |candidate| alloc.free(candidate);
+    // Each hint is freed from its own print on, so a print that fails frees
+    // the ones before it.
+    const long = try alloc.print("│ … {d} {s} more (ctrl+o to view)", .{ hidden_records, noun });
+    defer alloc.free(long);
+    const medium = try alloc.print("│ … {d} more (ctrl+o)", .{hidden_records});
+    defer alloc.free(medium);
+    const short = try alloc.print("│ … {d} more", .{hidden_records});
+    defer alloc.free(short);
+    const candidates = [_][]const u8{ long, medium, short };
 
     for (candidates) |candidate| {
         if (display_width.visibleWidthIgnoringAnsi(candidate) <= cols) {
@@ -1953,6 +1957,20 @@ fn foldedHint(alloc: Allocator, hidden_records: usize, cols: u16) ![]u8 {
         u8,
         display_width.prefixByWidthIgnoringAnsi(candidates[candidates.len - 1], cols),
     );
+}
+
+// FXC-4076: a print that failed after the first left the hints printed
+// before it unfreed.
+test "foldedHint frees the hints it printed when a later print fails" {
+    const Fold = struct {
+        fn hintAndFree(alloc: Allocator, hidden_records: usize, cols: u16) !void {
+            alloc.free(try foldedHint(alloc, hidden_records, cols));
+        }
+    };
+    // A width for each hint, and one too narrow for any.
+    for ([_]u16{ 80, 20, 12, 4 }) |cols| {
+        try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Fold.hintAndFree, .{ @as(usize, 12), cols });
+    }
 }
 
 fn processStatusRow(

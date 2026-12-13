@@ -523,7 +523,7 @@ fn startV2Session(
         .provider = state.seed_provider,
         .model = pair.seed_model.?,
         .effort = state.turn_settings.effort,
-        .fast_mode = pair.speeds.fast_mode,
+        .fast_mode = pair.saved_fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
         .provider = .{ .value = pair.provider, .source = run_sources.provider },
@@ -1029,6 +1029,9 @@ fn handleRestoreSession(
     defer if (client_system_prompt) |text| state.alloc.free(text);
     // The session's downloads are its blobs (D44).
     session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
+    // A load keeps its saved fast mode over `--fast`, and never runs fast and
+    // ultrafast together (`restoredSpeeds`).
+    const speeds = durable.preferences.restoredSpeeds(null, state.process_ultrafast_override);
     server.cancelAndReapActivePrompt(state);
     activateSession(state, .{
         .session_id = sid_copy,
@@ -1037,8 +1040,8 @@ fn handleRestoreSession(
         .model = model_copy,
         .provider = effective_provider,
         .credential = if (staged_credential) |*credential| credential else null,
-        .fast_mode = durable.preferences.fast_mode,
-        .ultrafast_mode = restoredUltrafastMode(state, durable.preferences.ultrafast_mode),
+        .fast_mode = speeds.fast_mode,
+        .ultrafast_mode = speeds.ultrafast_mode,
         .effort = durable.preferences.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
@@ -1451,25 +1454,41 @@ fn freshAcpState(
     };
 }
 
-fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
-    return state.process_ultrafast_override orelse preference;
-}
-
-/// A loaded wasm session's effort, Fast, and Ultrafast: the environment's
-/// where the process has one, else what the session saved. Fast and
-/// Ultrafast exclude each other, so the one the environment set wins over a
-/// saved one.
+/// A loaded wasm session's effort, Fast, and Ultrafast: the process's own,
+/// from a flag or the environment, where it has one, else what the session
+/// saved. Fast and Ultrafast never run together (`restoredSpeeds`).
 fn restoredRunSettings(state: *const server.ServerState, saved: session_codec.DurableSessionPreferences) SavedTurnSettings {
-    var fast = state.process_fast_override orelse saved.fast_mode;
-    var ultrafast = restoredUltrafastMode(state, saved.ultrafast_mode);
-    if (fast and ultrafast) {
-        if (state.process_fast_override == null) fast = false else if (state.process_ultrafast_override == null) ultrafast = false;
-    }
+    const speeds = saved.restoredSpeeds(state.process_fast_override, state.process_ultrafast_override);
     return .{
-        .fast_mode = fast,
-        .ultrafast_mode = ultrafast,
+        .fast_mode = speeds.fast_mode,
+        .ultrafast_mode = speeds.ultrafast_mode,
         .effort = state.process_effort_override orelse saved.effort,
     };
+}
+
+test "a loaded wasm session never runs Fast and Ultrafast together" {
+    var model = "saved/model".*;
+    const both: session_codec.DurableSessionPreferences = .{ .model = &model, .effort = .auto, .fast_mode = true, .ultrafast_mode = true };
+    const Case = struct { name: []const u8, fast: ?bool, ultrafast: ?bool, want_fast: bool, want_ultrafast: bool };
+    const cases = [_]Case{
+        .{ .name = "no override: ultrafast wins", .fast = null, .ultrafast = null, .want_fast = false, .want_ultrafast = true },
+        .{ .name = "the process's fast wins", .fast = true, .ultrafast = null, .want_fast = true, .want_ultrafast = false },
+        .{ .name = "both overrides on: ultrafast wins", .fast = true, .ultrafast = true, .want_fast = false, .want_ultrafast = true },
+    };
+    for (cases) |case| {
+        var state = server.ServerState{
+            .alloc = std.testing.allocator,
+            .cfg = undefined,
+            .writer = jsonrpc.Writer.init(),
+            .process_fast_override = case.fast,
+            .process_ultrafast_override = case.ultrafast,
+        };
+        _ = &state;
+        const restored = restoredRunSettings(&state, both);
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqual(case.want_fast, restored.fast_mode);
+        try std.testing.expectEqual(case.want_ultrafast, restored.ultrafast_mode);
+    }
 }
 
 /// What a saved session keeps of its own turn settings.
@@ -1574,7 +1593,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     };
     // The session lives in `state.active_session` until the next switch,
     // which closes its store first (`releaseActiveSession`).
-    state.active_session.?.sink.watchCancel(&state.active_session.?.cancel_intent);
+    state.active_session.?.sink.watchTurns(&state.active_session.?.turn_marks);
     server.enableSubagentHostResuming(state, activation.owed_reports);
 }
 
@@ -3130,6 +3149,30 @@ test "ACP load of the active session keeps its subagent host and the session it 
     try std.testing.expect(state.active_session.?.sink.v2 == parent);
     // It is wired to the live server: a report a child posts reaches this session's queue.
     try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
+}
+
+test "the ACP server's end awaits a cancel marker that a session's end only asked to stop (RULES R3.9)" {
+    // The end of the last session that watches a cancel only asks the marker to stop, so a libfx host that
+    // destroys its engine relies on this end to keep no marker task.
+    const cancel_marker = @import("../core/session/cancel_marker.zig");
+    const alloc = std.testing.allocator;
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "end.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena_state.allocator(), workspace, capture);
+
+    // A stopped marker whose scan still waits.
+    cancel_marker.leaveStoppedMarkerForTest(1_000);
+    try std.testing.expectEqual(@as(u32, 1), cancel_marker.markersRunningForTest());
+    state.deinit();
+    try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
 }
 
 test "ACP history excludes typed summaries without filtering original user text" {
@@ -5423,7 +5466,7 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
     defer native_out.deinit();
     try writeAvailableCommandsArray(&native_out.writer, &state);
     try std.testing.expectEqualStrings(
-        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]",
+        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}]",
         native_out.writer.buffered(),
     );
 

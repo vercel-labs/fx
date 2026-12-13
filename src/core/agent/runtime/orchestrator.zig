@@ -21,6 +21,7 @@ const worker_runtime = @import("../worker_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session_codec.zig");
+const continuation = @import("../../continuation/continuation.zig");
 const result_store = @import("../../session/result_store.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
@@ -1227,6 +1228,145 @@ fn endBeforeFirstStep(
             return error.CrashLoop;
         },
     }
+}
+
+/// How asking a resumed turn's open questions again went.
+const AskedAgain = enum { none, answered, cancelled };
+
+/// Asks again each question the stop left open in a resumed turn's newest
+/// step, before the turn's first request (D116), and puts each answer in the
+/// place of the one that says it may have partly run, in `within_turn_suffix`.
+/// The question goes through the host's own question path, as a live call
+/// does: the terminal's box, or the answer a host that asks no one gives.
+/// First the turn is written with the step's calls running, as a live step is
+/// before its tools run (D28), so the continuation's count of abrupt deaths
+/// is in the log before anything shows (`tests/tla/recovery/Resume.tla`
+/// `Rerun`). A cancel while one shows stops there, and that question keeps
+/// the answer its cancel gave.
+fn askStoppedQuestionsAgain(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    config: Config,
+    job: QueuedPrompt,
+    turn_id: u64,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+) !AskedAgain {
+    const checkpoint = job.resumed.checkpoint orelse return .none;
+    const asker: continuation.Asker = if (config.origin == .subagent) .parent else .person;
+    if (continuation.openQuestion(asker) == .keep_answer) return .none;
+    const steps = checkpoint.execution.tool_steps;
+    if (steps.len == 0) return .none;
+    const step = steps[steps.len - 1];
+    for (step.tool_calls) |call| {
+        if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
+    } else return .none;
+    const issuing = issuingMessageIndex(within_turn_suffix.items, step.tool_calls) orelse {
+        debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
+        return .none;
+    };
+    try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items[0 .. issuing + 1], within_turn_suffix.items[issuing].tool_calls);
+    for (step.tool_calls) |call| {
+        const stopped = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
+        debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
+        const execution = deps.executeToolCall(.{
+            .call_allocator = arena,
+            .result_allocator = arena,
+            .call = call,
+            .authority = .ordinary,
+            .credential = activeCredentialLease(job.api_key, job),
+            .permission_mode = job.permission_mode,
+            .authorized_image_catalog = job.authorized_image_catalog,
+            .current_turn_messages = within_turn_suffix.items,
+            .session_grants = &.{},
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = job.agent_settings,
+            .toolbox_behind = config.toolbox_behind,
+            .toolbox_mcp_servers = config.toolbox_mcp_servers,
+            .lifecycle_id = .{ .turn_id = turn_id, .call_id = call.id },
+        }) catch |err| blk: {
+            if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
+            // A cancel keeps the answer that the question may have partly run.
+            if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) return .cancelled;
+            break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, call.name, err) };
+        };
+        if (execution.result_commit) |commit| try commit.commit();
+        var answered = stopped;
+        answered.output = @constCast(execution.model_output);
+        answered.status = if (execution.status == .success) .success else .failure;
+        answered.output_bytes = execution.model_output.len;
+        answered.stored_output_bytes = execution.model_output.len;
+        for (within_turn_suffix.items[issuing + 1 ..]) |*message| {
+            if (message.role != .tool) continue;
+            if (!std.mem.eql(u8, message.tool_call_id orelse continue, call.id)) continue;
+            message.* = try session_runtime.savedResultChatMessage(arena, step.tool_calls, answered);
+            break;
+        }
+        if (execution.cancelled or config.cancel_flag.load(.seq_cst)) return .cancelled;
+    }
+    return .answered;
+}
+
+/// The result in `results` that answers `call` as a question a stop left open
+/// (`session_codec.isStoppedQuestion`), when `call` runs fx's own question
+/// tool, direct or through `toolbox`. A host's tool with that name may have
+/// effects outside fx, so it keeps its host's rule for running again.
+fn stoppedBuiltinQuestion(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    call: ToolCall,
+    results: []const types.PersistedToolResult,
+) Allocator.Error!?types.PersistedToolResult {
+    const stopped = for (results) |result| {
+        if (try session_codec.isStoppedQuestion(arena, call, result)) break result;
+    } else return null;
+    const carried = try toolbox.carriedCall(arena, call.name, call.arguments_json);
+    const tool = registry.lookup(if (carried) |run| run.name else call.name) orelse return null;
+    return if (tool.executor_kind == .ask_user_question) stopped else null;
+}
+
+test "only fx's own question tool is asked again, never a host's tool with its name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const question_tool = tool_dispatch.Tool{
+        .name = "ask_user_question",
+        .description = "ask",
+        .model_schema = .{ .name = "ask_user_question", .description = "ask" },
+        .executor_kind = .ask_user_question,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var host_tool = question_tool;
+    host_tool.executor_kind = .host;
+    const direct: ToolCall = .{ .id = "q1", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" };
+    const carried: ToolCall = .{ .id = "q1", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" };
+    const results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "ask_user_question", null)};
+    const own = tool_dispatch.Registry{ .tools = &.{question_tool} };
+    const hosted = tool_dispatch.Registry{ .tools = &.{host_tool} };
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, direct, &results) != null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, carried, &results) != null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, hosted, direct, &results) == null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, hosted, carried, &results) == null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, .{}, direct, &results) == null);
+    // A recorded answer is no open question.
+    const answered = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "ask_user_question", .{ .failed = false, .output = "[]" })};
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, direct, &answered) == null);
+}
+
+/// The index in `messages` of the assistant message that issued `calls`.
+fn issuingMessageIndex(messages: []const ChatMessage, calls: []const ToolCall) ?usize {
+    if (calls.len == 0) return null;
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        const message = messages[index];
+        if (message.role != .assistant or message.tool_calls.len != calls.len) continue;
+        if (std.mem.eql(u8, message.tool_calls[0].id, calls[0].id)) return index;
+    }
+    return null;
 }
 
 /// Shows `text`, a resumed turn's text from its earlier run, on a host that
@@ -9159,6 +9299,15 @@ fn processQueuedPromptInner(
             break :verify;
         }
     };
+
+    // A question the stop left open is asked again before anything goes to
+    // the model (D116); the crash-loop guard above came first.
+    if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
+            try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+            return;
+        }
+    }
 
     debug_trace.eventf("agent", "prompt_start", finish_trace.ctx, "prompt_bytes={d} model={s}", .{ job.prompt.len, job.model });
     if (job.author == .child) subagent_reports.traceTaken(arena, finish_trace.ctx, job.prompt);
