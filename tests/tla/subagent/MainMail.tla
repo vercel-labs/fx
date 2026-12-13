@@ -63,6 +63,9 @@
 (* earlier turn's end in the log; saved first, the earlier turn's late end *)
 (* would follow the summary that covers it, and a reload would show that   *)
 (* turn twice (`tests/tla/session/HistoryReadBack.tla` LateCommit).        *)
+(* Where the turn saves its compaction on its own stack (Cooperative, the  *)
+(* browser terminal), no queue orders it, so the save waits until no      *)
+(* finish waits, running the host's pulse meanwhile.                      *)
 (*   CommitBeforeCompaction  a compaction is saved only after every finish *)
 (*                  pushed before it is committed                          *)
 (*                                                                         *)
@@ -96,6 +99,7 @@ CONSTANTS
   MaxTurns,  \* how many turns main may run
   Joins,     \* TRUE where turns take mail (the app, fx ask); FALSE in ACP
   Commits,   \* TRUE where the host commits a finished turn in a later step (the app)
+  Cooperative, \* TRUE where the turn saves its compaction on its own stack (the browser terminal)
   Handoff,   \* TRUE where mail waits in the host's hand-off before the worker's queue (the app)
   HangUps,   \* TRUE where the terminal may hang up while a tool question asks it (fx ask's subagent host)
   Bug        \* "none" is the design; the others are fx before it or planted
@@ -112,11 +116,13 @@ Bugs == {"none",
          "unbounded_wait",     \* the worker waits for mail in the hand-off with no bound
          "wait_behind",        \* the worker keeps waiting for mail that older work keeps out of the turn
          "hangup_next_turn",   \* the loop starts the next turn after the terminal hung up
-         "compact_first"}      \* the loop saves a compaction before an earlier finish's commit
+         "compact_first",      \* the loop saves a compaction before an earlier finish's commit
+         "publish_at_once"}    \* the browser terminal saves a compaction with a finish still waiting
 
 ASSUME /\ Bug \in Bugs
        /\ Joins \in BOOLEAN
        /\ Commits \in BOOLEAN
+       /\ Cooperative \in BOOLEAN
        /\ Handoff \in BOOLEAN
        /\ MaxTurns \in Nat \ {0}
        /\ HangUps \in BOOLEAN
@@ -431,7 +437,7 @@ Compact ==
   /\ turn # 0
   /\ open
   /\ ~loop.compacting
-  /\ loop' = [loop EXCEPT !.q = Append(@, "compact"), !.compacting = TRUE]
+  /\ loop' = [loop EXCEPT !.q = IF Cooperative THEN @ ELSE Append(@, "compact"), !.compacting = TRUE]
   /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
 \* The main loop saves the compaction (`resolveContextCompaction`,
@@ -439,13 +445,22 @@ Compact ==
 \* drain that stops gives its events back ahead of newer ones
 \* (`event_queue.giveBack`), so every earlier finish is committed first. The
 \* planted bug "compact_first" saves it while an earlier finish still waits.
+\* Where the turn saves it on its own stack (Cooperative, the browser
+\* terminal), no queue orders it: the save runs the host's pulse, which
+\* commits what waits, until no finish waits
+\* (`WorkerRuntime.publishContextCompaction`). The planted bug
+\* "publish_at_once", the browser terminal before that hold, saves it at once.
 SaveCompaction ==
   /\ loop.compacting
-  /\ LET c == CHOOSE i \in DOMAIN loop.q : loop.q[i] = "compact"
-     IN /\ (c = 1 \/ Bug = "compact_first")
-        /\ loop' = [q |-> SubSeq(loop.q, 1, c - 1) \o SubSeq(loop.q, c + 1, Len(loop.q)),
-                    compacting |-> FALSE,
-                    early |-> loop.early \/ c > 1]
+  /\ IF Cooperative
+     THEN LET waiting == "finish" \in Range(loop.q)
+          IN /\ (~waiting \/ Bug = "publish_at_once")
+             /\ loop' = [loop EXCEPT !.compacting = FALSE, !.early = @ \/ waiting]
+     ELSE LET c == CHOOSE i \in DOMAIN loop.q : loop.q[i] = "compact"
+          IN /\ (c = 1 \/ Bug = "compact_first")
+             /\ loop' = [q |-> SubSeq(loop.q, 1, c - 1) \o SubSeq(loop.q, c + 1, Len(loop.q)),
+                         compacting |-> FALSE,
+                         early |-> loop.early \/ c > 1]
   /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
 Next ==
