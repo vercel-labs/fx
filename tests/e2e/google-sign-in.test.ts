@@ -20,6 +20,7 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import {
+  composerContains,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   isComposerLine,
@@ -1023,7 +1024,7 @@ test("fx ask on the Google plan resends a 503 or 504 twice, 2 s and then 4 s lat
 }, TIMEOUT);
 
 tmuxTest(
-  "TUI on the Google plan stops at the monthly allowance with no retry, offers only the API key, and opens /provider google api-key",
+  "TUI on the Google plan stops at the monthly allowance with no retry, offers the API key and no other model, and opens /provider google api-key",
   async () => {
     const home = createIsolatedTestHome("fx-google-tui-monthly-");
     cleanups.push(() => cleanupIsolatedTestHome(home));
@@ -1107,6 +1108,84 @@ tmuxTest(
   },
   60_000,
 );
+
+// The plan's allowance covers every Gemini model, so the way out is another
+// provider: "Switch provider" opens /provider while the request waits, and the
+// switch ends the wait with the prompt back. Google gets nothing more.
+for (const retryAfter of ["30", "86400"] as const) {
+  tmuxTest(
+    `TUI on the Google plan: Switch provider at the monthly allowance (Retry-After ${retryAfter}) sends the prompt to AI Gateway alone`,
+    async () => {
+      const home = createIsolatedTestHome("fx-google-allowance-switch-");
+      cleanups.push(() => cleanupIsolatedTestHome(home));
+      const stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_ALLOWANCE")]);
+      cleanups.push(() => gateway.stop());
+      const google = startFakeGoogleOAuth({ email: "allowance-switch@example.com", sub: "sub-allowance-switch-1" });
+      cleanups.push(() => google.stop());
+      const gemini = startMonthlyAllowanceGemini(retryAfter);
+      const geminiServer = gemini.server;
+      cleanups.push(() => geminiServer.stop(true));
+
+      const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+      expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+      expect((await login.closePromise).code).toBe(0);
+
+      const session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "test-gateway-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+          FX_AUTO_UPGRADE: "0",
+          ...google.env,
+        },
+        stderrPath,
+        width: 110,
+        height: 30,
+      });
+      cleanups.push(() => session.kill());
+
+      await session.waitForComposer(TIMEOUT);
+      const prompt = "Answer after the allowance runs out";
+      await session.sendText(prompt);
+      const question = await session.waitForPane(
+        (value) => value.includes("Monthly Google AI Ultra plan allowance used up. What should fx do?"),
+        TIMEOUT,
+      );
+      expect(question).toContain("Switch provider");
+      expect(question).not.toContain("Switch to another model");
+      expect(gemini.modelRequests()).toBe(1);
+
+      // The second choice: API key, another provider, cancel.
+      await session.sendKeys("2");
+      await session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+      // AI Gateway with the key the environment holds.
+      await session.sendLiteral("vercel api-key");
+      await session.waitForText("/provider vercel api-key", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to", TIMEOUT);
+      await session.waitForPane((value) => composerContains(value, prompt), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("GATEWAY_AFTER_ALLOWANCE", TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("Provider switching is unavailable");
+      expect(gemini.modelRequests()).toBe(1);
+      expect(gateway.requests.filter((request) => request.body.includes(prompt))).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+}
 
 // The last case's draft reads as a `/provider` line itself, so no image
 // goes before it. Enter and Ctrl+U reach fx in one write, so the edit lands

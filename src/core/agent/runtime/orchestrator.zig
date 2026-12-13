@@ -7542,6 +7542,12 @@ fn waitForUser(
         return switch (choice) {
             .switch_model => .switch_model,
             .use_api_key => .use_gemini_api_key,
+            // As for credits: the request waits while the provider picker is
+            // open, and a switch ends it with the prompt back.
+            .switch_provider => {
+                try deps.push_event(deps.ctx, .open_provider_picker);
+                return waitForAnswer(request_recovery);
+            },
             .cancel => .cancelled,
         };
     };
