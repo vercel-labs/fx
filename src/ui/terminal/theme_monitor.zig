@@ -1880,7 +1880,7 @@ test "theme monitor forwards a cursor position report whose row starts like a cl
             }
             const forwarded = switch (monitor.feed(report[report.len - 1], 0)) {
                 .forward => |bytes| bytes,
-                .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+                .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
             };
             try std.testing.expectEqualStrings(report, forwarded.slice());
             try std.testing.expect(!monitor.hasPendingInput());
