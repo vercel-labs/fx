@@ -20,6 +20,7 @@ const auth_client = @import("auth/client.zig");
 const trace = @import("io/trace.zig");
 const process = @import("io/process.zig");
 const Bell = @import("io/bell.zig").Bell;
+const Wiping = @import("io/wiping.zig").Wiping;
 const Host = @import("host.zig").Host;
 
 pub const Phase = core.Phase;
@@ -154,6 +155,10 @@ const empty_list: tools.List = .{};
 pub const Engine = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
+    /// `gpa` for each slot's copy of its server's config, wiping each block
+    /// before it goes back: its headers, client secret, and saved login can
+    /// be credentials (`RULES.md` R4.8).
+    wiping: Wiping,
     host: Host,
     options: Options,
     slots: std.ArrayList(*Slot) = .empty,
@@ -169,7 +174,7 @@ pub const Engine = struct {
     event_count: usize = 0,
 
     pub fn init(e: *Engine, io: std.Io, gpa: std.mem.Allocator, host: Host, options: Options, servers: []const Config) Error!void {
-        e.* = .{ .io = io, .gpa = gpa, .host = host, .options = options, .bell = undefined };
+        e.* = .{ .io = io, .gpa = gpa, .wiping = .{ .child = gpa }, .host = host, .options = options, .bell = undefined };
         e.bell.init(io);
         errdefer e.deinit();
         for (servers) |c| try e.slots.append(gpa, try e.newSlot(c));
@@ -701,7 +706,7 @@ pub const Engine = struct {
     fn newSlot(e: *Engine, c: Config) Error!*Slot {
         const slot = try e.gpa.create(Slot);
         errdefer e.gpa.destroy(slot);
-        slot.* = .{ .engine = e, .arena = .init(e.gpa), .config = undefined, .gate = .init(gateConfig(e.options.gate, c.transport)) };
+        slot.* = .{ .engine = e, .arena = .init(e.wiping.allocator()), .config = undefined, .gate = .init(gateConfig(e.options.gate, c.transport)) };
         errdefer slot.arena.deinit();
         const a = slot.arena.allocator();
         slot.config = .{
@@ -981,6 +986,28 @@ test "a slot copies every auth string, so the host may free its configs" {
         ?[]const u8 => try std.testing.expectEqualStrings("borrowed", @field(slot.config.auth, name).?),
         else => {},
     };
+}
+
+test "a server's slot gives back wiped every block that held its header, its client secret, or its saved login" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var e: Engine = undefined;
+        const headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer SECRET_MARK-header" }};
+        const servers = [_]Config{.{
+            .name = "web",
+            .transport = .{ .http = .{ .url = "http://127.0.0.1:9/mcp", .headers = &headers } },
+            .auth = .{ .client_id = "cid", .client_secret = "SECRET_MARK-secret" },
+        }};
+        try e.init(std.testing.io, scan.allocator(), .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+            .client = .{ .info = .{ .name = "test", .version = "0" } },
+        }, &servers);
+        defer e.deinit();
+        try e.restoreCredential("web", "{\"access\":\"SECRET_MARK-saved\"}");
+    }
+    try scan.expectWiped();
 }
 
 test "the resource is part of a server's config, so a new one restarts it" {

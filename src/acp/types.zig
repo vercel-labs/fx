@@ -339,7 +339,16 @@ pub const AgentCapabilities = struct {
     /// Sends a load's history in pages when the client asks
     /// (`src/acp/history_pages.zig`).
     history_pages: bool = false,
+    /// The client runs terminal auth methods
+    /// (`clientCapabilities.auth.terminal`, or `_meta.terminal-auth` in
+    /// clients that predate that field).
+    terminal_auth: bool = false,
 };
+
+/// The sign-in a client runs in a terminal. Its args follow the base
+/// invocation, so a client that appends them runs `fx acp login`, and one
+/// that replaces the args runs `fx login`.
+pub const terminal_auth_method_id = "terminal-login";
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
     const mcp_servers = if (capabilities.mcp_servers) "true" else "false";
@@ -362,7 +371,15 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
     try writeJsonStr(build_options.app_version, w);
     try w.writeAll("},");
-    try w.writeAll("\"authMethods\":[]}");
+    try w.writeAll("\"authMethods\":");
+    if (capabilities.terminal_auth) {
+        try w.writeAll("[{\"id\":\"");
+        try w.writeAll(terminal_auth_method_id);
+        try w.writeAll("\",\"name\":\"Log in from the terminal\",\"description\":\"Run fx login in a terminal to choose a provider and sign in.\",\"type\":\"terminal\",\"args\":[\"login\"]}]");
+    } else {
+        try w.writeAll("[]");
+    }
+    try w.writeByte('}');
 }
 
 pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason, protocol: PromptProtocol) !void {
@@ -707,6 +724,32 @@ test "writeInitializeResponse contains required fields" {
     try std.testing.expectEqual(@as(usize, 0), session_capabilities.get("systemPrompt").?.object.count());
     const fx_meta = agent_capabilities.get("_meta").?.object.get("fx").?.object;
     try std.testing.expect(fx_meta.get("steering").?.bool);
+}
+
+test "writeInitializeResponse offers the terminal login a client can run" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .terminal_auth = true });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+    const methods = parsed.value.object.get("authMethods").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), methods.len);
+    const method = methods[0].object;
+    try std.testing.expectEqualStrings(terminal_auth_method_id, method.get("id").?.string);
+    try std.testing.expectEqualStrings("terminal", method.get("type").?.string);
+    try std.testing.expectEqualStrings("login", method.get("args").?.array.items[0].string);
+    try std.testing.expect(method.get("name").?.string.len > 0);
+}
+
+test "writeInitializeResponse offers no auth method to a client that runs no terminal auth" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeInitializeResponse(&out.writer, .{ .image_prompts = true });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("authMethods").?.array.items.len);
 }
 
 test "writeInitializeResponse withholds MCP transports a host rejects" {

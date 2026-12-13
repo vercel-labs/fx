@@ -23,6 +23,7 @@ import { savedSession, savedText, savedToolResults } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   shellQuote,
   startDynamicFakeGateway,
@@ -935,6 +936,90 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(results).toHaveLength(1);
       expect(results[0].status).toBe("success");
       expect(results[0].output).toContain("AGAIN_GREEN_6610");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "a waiting answer to the first of two open questions survives a kill while the second one shows again",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-two-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const firstQuestion = "TWO_FIRST_8124 which color?";
+      const secondQuestion = "TWO_SECOND_8124 how many?";
+      const answeredBodies: string[] = [];
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("TWO_GREEN_8124") && body.includes("TWO_SEVEN_8124")) {
+          answeredBodies.push(body);
+          return fakeGatewayFinalText("CONTROL_TWO_OK");
+        }
+        if (body.includes("Ask both, then quit")) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "two_q1", toolName: "ask_user_question", input: { questions: [{ question: firstQuestion, options: [{ label: "Red" }, { label: "TWO_GREEN_8124" }] }] } },
+            { type: "tool-call", toolCallId: "two_q2", toolName: "ask_user_question", input: { questions: [{ question: secondQuestion, options: [{ label: "One" }, { label: "TWO_SEVEN_8124" }] }] } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+      const asking = (question: string) => (wait: ControlWait) => wait.questions?.[0]?.question === question;
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask both, then quit" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      await waitForWaitJson(first, sessionId, dir, asking(firstQuestion));
+      dropCommand(first, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+
+      // The first question's answer waits in inbox/; the resumed turn takes it
+      // and asks only the second, which dies with fx.
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-first-answer", { op: "answer_question", call_id: "two_q1", answers: ["TWO_GREEN_8124"] });
+      await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect((await waitForAck(second, sessionId, dir, "cmd-first-answer")).status).toBe("applied");
+      await waitForWaitJson(second, sessionId, dir, asking(secondQuestion));
+      const pid = active!.processPid();
+      process.kill(pid, "SIGKILL");
+      await waitFor("the killed fx to exit", () => (processAlive(pid) ? null : true));
+      await active!.kill();
+      active = null;
+
+      // The first answer is in the session: only the second question shows again.
+      const third = new Controller(root, "third");
+      const thirdStderr = await launch(`--resume ${shellQuote(sessionId)}`, third, "third");
+      const wait = await waitForWaitJson(third, sessionId, dir, () => true);
+      expect(wait.questions?.[0]?.question).toBe(secondQuestion);
+      dropCommand(third, sessionId, dir, "cmd-second-answer", { op: "answer_question", wait_id: wait.wait_id, answers: ["TWO_SEVEN_8124"] });
+      expect((await waitForAck(third, sessionId, dir, "cmd-second-answer")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_TWO_OK", TIMEOUT);
+      expect(answeredBodies).toHaveLength(1);
+      expect(answeredBodies[0]).not.toContain("may have partly run");
+      expect(readFileSync(thirdStderr, "utf8")).toBe("");
     },
     TIMEOUT * 4,
   );

@@ -854,6 +854,40 @@ scenario("an old saved record with shell-N ids still resumes into the restart no
   await second.quit();
 });
 
+// A record from an fx that named monitors after their label holds ids such as
+// `1-415-867-5309-call-back`. It still resumes into the restart note, and no
+// such id reaches the trace.
+scenario("a saved record with label ids resumes into the restart note, and the trace holds none of them", async (profile) => {
+  const first = await profile.launch({ env: TRACED });
+  await first.prompt("Seed session.", "SEEDED");
+  const id = first.current()!;
+  await first.quit();
+
+  mkdirSync(join(profile.home, ".fx", "monitors", id), { recursive: true, mode: 0o700 });
+  writeFileSync(recordPath(profile, id), JSON.stringify({
+    monitors: [
+      { id: "1-415-867-5309-call-back", label: PHONE_PROMPT, every: "1d", prompt: PHONE_PROMPT },
+      { id: "secret-token-sk-live", label: SECRET_COMMAND, command: QUIET },
+    ],
+  }));
+  writeFileSync(join(profile.home, ".fx", "monitors", id, "secret-token-sk-live.log"), "old output\n");
+
+  profile.script("were running in this session before it closed", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "again" }),
+    () => fakeGatewayFinalText("LABEL_IDS_RESTARTED"),
+  ]);
+  const second = await profile.launch({ args: ["--resume", id], env: { FX_TRACE_SCOPES: undefined } as unknown as Record<string, string> });
+  await second.session.waitForText("LABEL_IDS_RESTARTED", 30_000);
+  const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("were running in this session before it closed"))!;
+  expect(restarted).toContain("call back about the refund");
+  expect(monitorTrace(profile, "event=restart_noted count=2")).toHaveLength(1);
+  // Label ids do not skew mon-N numbering, so the new monitor starts at mon-1.
+  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  await second.quit();
+  const trace = readFileSync(profile.wiring, "utf8");
+  expect(TRACE_SECRETS.filter((secret) => trace.includes(secret))).toEqual([]);
+});
+
 scenario("a stream that spans several event windows leaves every line in the file", async (profile) => {
   // A hundred kilobytes a second for fourteen seconds, past the ten second
   // gap between events. A shell run keeps 64 KiB of output not yet read, so a
@@ -1149,6 +1183,62 @@ for (const [denyName, perm] of [
     }
   }, TIMEOUT);
 }
+
+// A monitor's id reaches fx's trace (FX_TRACE_LOG), which a person may share,
+// so it holds no text of the monitor's label, command, or prompt. The label
+// shows only on the person's own screen.
+const PHONE_PROMPT = "+1 415 867 5309 call back about the refund";
+const SECRET_COMMAND = "SECRET_TOKEN=sk_live_9f8e7d6c5b sleep 300";
+// Each piece of the prompt and the command that a slug or a cut could keep.
+const TRACE_SECRETS = ["867-5309", "867 5309", "8675309", "415-867", "sk_live", "sk-live", "9f8e7d6c5b", "secret-token", "SECRET_TOKEN", "call-back", "call back"];
+
+function stopIdOf(result: string): string {
+  return /action=stop and id=([^.\s\\"]+)/.exec(result)?.[1] ?? "";
+}
+
+scenario("a monitor's id in the trace holds no label, command, or prompt text, and the screen still shows the label", async (profile) => {
+  profile.script("Start both.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1d", prompt: PHONE_PROMPT }),
+    () => fakeGatewayToolCall("c1", "monitor", { action: "start", command: SECRET_COMMAND }),
+    () => fakeGatewayToolCall("l1", "monitor", { action: "list" }),
+    () => fakeGatewayFinalText("BOTH_STARTED"),
+  ]);
+  profile.script("Stop both.", [
+    () => fakeGatewayToolCall("x1", "monitor", { action: "stop", id: stopIdOf(toolResult(profile, "r1")) }),
+    () => fakeGatewayToolCall("x2", "monitor", { action: "stop", id: stopIdOf(toolResult(profile, "c1")) }),
+    () => fakeGatewayFinalText("BOTH_STOPPED"),
+  ]);
+  // No scope filter: every trace scope writes to the file.
+  const shell = await profile.launch({ env: { FX_TRACE_SCOPES: undefined } as unknown as Record<string, string> });
+  await shell.session.resizeWindow(120, 30, 150);
+  await shell.session.sendText("Start both.");
+  await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+  await shell.session.waitForText("2 monitors", 30_000);
+  expect(stopIdOf(toolResult(profile, "r1"))).not.toBe("");
+  expect(stopIdOf(toolResult(profile, "c1"))).not.toBe("");
+
+  // The person's /monitor list shows each label.
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const listed = (await shell.session.capturePane()).replace(/\s+/g, " ");
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("2 monitors", 30_000);
+
+  await shell.session.sendText("Stop both.");
+  await shell.session.waitForReplyAndTurnEnd("BOTH_STOPPED", 30_000);
+  await shell.session.sendText("/monitor list");
+  await shell.session.waitForText("No monitors are running.", 30_000);
+  await shell.session.sendKeys("Escape");
+  await shell.quit();
+
+  const trace = readFileSync(profile.wiring, "utf8");
+  // The trace saw the monitors start and stop, by id.
+  expect(trace).toContain("event=start kind=reminder id=");
+  expect(trace).toContain("event=stop id=");
+  expect(TRACE_SECRETS.filter((secret) => trace.includes(secret))).toEqual([]);
+  expect(listed).toContain("+1 415 867 5309");
+  expect(listed).toContain("SECRET_TOKEN=sk_live");
+});
 
 scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop action, and empty state", async (profile) => {
   const pidFile = join(profile.workspace, "mon1.pid");
