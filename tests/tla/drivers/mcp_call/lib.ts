@@ -11,8 +11,11 @@ export const MODEL_DIR = join(TLA_ROOT, "mcp_call");
 export const CORE_SOURCE = join(REPO_ROOT, "src", "core", "tool_bridge", "core.zig");
 export const HARNESS_SOURCE = join(import.meta.dirname, "harness.zig");
 /// The configs TLC checks McpCall.tla with: every safety law and fault with
-/// two entries, the queue with three, and the liveness law.
-export const MODEL_CONFIGS = ["MCMcpCall.cfg", "MCQueue.cfg", "MCDrained.cfg"];
+/// two entries, the queue with three, the liveness law, commands in two
+/// sessions, and context requests in two sessions. The drivers walk the
+/// first two and the sessions: the core takes no context request yet
+/// (design/FINISH.md F2b).
+export const MODEL_CONFIGS = ["MCMcpCall.cfg", "MCQueue.cfg", "MCDrained.cfg", "MCSessions.cfg", "MCContext.cfg"];
 /// The core's limits for one harness: MaxInFlight and MaxEntries of the
 /// config whose runs the harness takes part in.
 export type Limits = { capacity: number; entries: number };
@@ -33,26 +36,27 @@ export function limitsOf(cfgText: string): Limits {
 export const PINNED_JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 export const PINNED_TLC_VERSION = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)";
 
-export type Registered = { owner: string; token: string; agent: string };
+export type Registered = { owner: string; token: string; agent: string; session: string };
 export type Entry = { id: number; owner: string; stage: string };
-export type Effect = { kind: string; id?: number; owner?: string; reason?: string; outcome?: string; what?: string };
-export type CoreState = { open: boolean; next: number; registered: Registered[]; turning: string[]; entries: Entry[] };
+export type Effect = { kind: string; id?: number; owner?: string; reason?: string; outcome?: string; what?: string; op?: string; session?: string; agent?: string };
+export type CoreState = { open: boolean; next: number; registered: Registered[]; turning: string[]; entries: Entry[]; statuses: Record<string, number> };
 export type Shown = CoreState & { out: Effect[] };
 export type Act =
   | { name: "Init" | "Stopped" | "Crash" }
   | { name: "Started"; token: string }
-  | { name: "OwnerAdded"; owner: string; token: string; agent: string }
+  | { name: "OwnerAdded"; owner: string; token: string; agent: string; session: string }
   | { name: "OwnerRemoved"; owner: string }
   | { name: "TurnStarted" | "TurnEnded"; agent: string }
   | { name: "Request"; token: string; version: number }
   | { name: "Authorized"; id: number; decision: string }
   | { name: "CallFinished"; id: number; outcome: string }
   | { name: "ReplyDone"; id: number; delivered: boolean }
-  | { name: "ClientGone" | "QueueTimeout" | "TurnWaitTimeout"; id: number };
+  | { name: "ClientGone" | "QueueTimeout" | "TurnWaitTimeout"; id: number }
+  | { name: "ContextRequest"; token: string; version: number; op: string };
 export type Event =
   | { event: "stopped" | "crash" }
   | { event: "started"; token: string }
-  | { event: "owner_added"; owner: string; token: string; agent: string }
+  | { event: "owner_added"; owner: string; token: string; agent: string; session: string }
   | { event: "owner_removed"; owner: string }
   | { event: "turn_started" | "turn_ended"; agent: string }
   | { event: "request"; token: string; version: number }
@@ -90,15 +94,21 @@ const sorted = <T>(items: T[]): T[] => [...items].sort((a, b) => (canonical(a) <
 /// What a state shows, with every set in one order: the model prints sets,
 /// the harness prints lists, and both are compared as sets.
 export function shownOf(state: Record<string, unknown>): Shown {
-  const { open, next, registered, turning, entries, out } = state as Shown;
-  return { open, next, registered: sorted(registered), turning: sorted(turning), entries: sorted(entries), out: sorted(out) };
+  const { open, next, registered, turning, entries, out, statuses } = state as Shown;
+  return { open, next, registered: sorted(registered), turning: sorted(turning), entries: sorted(entries), out: sorted(out), statuses };
 }
 
 /// The core variables of a state, without the step's effects and event:
 /// what the next step depends on.
 export function coreOf(state: Record<string, unknown>): CoreState {
-  const { open, next, registered, turning, entries } = shownOf(state);
-  return { open, next, registered, turning, entries };
+  const { open, next, registered, turning, entries, statuses } = shownOf(state);
+  return { open, next, registered, turning, entries, statuses };
+}
+
+/// The core takes no context request yet (design/FINISH.md F2b), so it
+/// shows no status: no owner holds one.
+function withoutContext(state: Omit<CoreState, "statuses"> & { out: Effect[] }): Shown {
+  return { ...state, statuses: { main: 0, child: 0 } };
 }
 
 /// A JSON value as TLA+: objects are records, arrays are sequences.
@@ -218,7 +228,7 @@ export class Harness {
       state: { open: boolean; next: number; registered: Registered[]; turning: string[]; entries: Entry[] };
       out: Effect[];
     };
-    return shownOf({ ...parsed.state, out: parsed.out });
+    return shownOf(withoutContext({ ...parsed.state, out: parsed.out }));
   }
 
   async send(event: Event): Promise<Shown> {
@@ -250,7 +260,7 @@ export function eventFor(act: Act): Event {
   switch (act.name) {
     case "Started": return { event: "started", token: act.token };
     case "Stopped": return { event: "stopped" };
-    case "OwnerAdded": return { event: "owner_added", owner: act.owner, token: act.token, agent: act.agent };
+    case "OwnerAdded": return { event: "owner_added", owner: act.owner, token: act.token, agent: act.agent, session: act.session };
     case "OwnerRemoved": return { event: "owner_removed", owner: act.owner };
     case "TurnStarted": return { event: "turn_started", agent: act.agent };
     case "TurnEnded": return { event: "turn_ended", agent: act.agent };
@@ -262,6 +272,7 @@ export function eventFor(act: Act): Event {
     case "QueueTimeout": return { event: "queue_timeout", id: act.id };
     case "TurnWaitTimeout": return { event: "turn_wait_timeout", id: act.id };
     case "Crash": return { event: "crash" };
+    case "ContextRequest": throw new Error("the core takes no context request yet (design/FINISH.md F2b)");
     case "Init": throw new Error("Init is not an event");
   }
 }
@@ -271,7 +282,7 @@ export function actFor(event: Event): Act {
   switch (event.event) {
     case "started": return { name: "Started", token: event.token };
     case "stopped": return { name: "Stopped" };
-    case "owner_added": return { name: "OwnerAdded", owner: event.owner, token: event.token, agent: event.agent };
+    case "owner_added": return { name: "OwnerAdded", owner: event.owner, token: event.token, agent: event.agent, session: event.session };
     case "owner_removed": return { name: "OwnerRemoved", owner: event.owner };
     case "turn_started": return { name: "TurnStarted", agent: event.agent };
     case "turn_ended": return { name: "TurnEnded", agent: event.agent };

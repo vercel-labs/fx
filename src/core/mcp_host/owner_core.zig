@@ -134,6 +134,8 @@ pub const Event = union(enum) {
     /// The session said goodbye, then closes. Its keys disconnect at once.
     bye: ClientId,
     need: struct { client: ClientId, key: Key },
+    /// `fx mcp list` asks what the owner runs for one key; nothing changes.
+    peek: struct { client: ClientId, id: u32, key: Key },
     call: CallRequest,
     cancel: struct { client: ClientId, id: u32 },
     respond: struct { client: ClientId, id: u32, values: []const u8 = "" },
@@ -211,6 +213,9 @@ pub const Effect = union(enum) {
     /// so its server stops now instead of outliving its last session.
     disconnect: struct { key: Key },
     need: struct { key: Key },
+    /// The shell answers a peek from the engine's status; `held` says the
+    /// owner has a slot for the key, so the engine has something to say.
+    peek: struct { to: ClientId, id: u32, key: Key, held: bool },
     /// The shell calls `Engine.call` and reports `issued` or `issue_failed`.
     call: struct { call: CallId, key: Key, tool: []const u8 = "", arguments: ?[]const u8 = null },
     cancel: struct { handle: engine.Handle },
@@ -246,6 +251,7 @@ pub fn step(state: *State, event: Event, out: *Output) void {
         .gone => |client| onGone(state, client, out),
         .bye => |client| onGone(state, client, out),
         .need => |need| onNeed(state, need.client, need.key, out),
+        .peek => |peek| onPeek(state, peek.client, peek.id, peek.key, out),
         .call => |call| onCall(state, call, out),
         .cancel => |cancel| onCancel(state, cancel.client, cancel.id, out),
         .respond => |respond| onRespond(state, respond.client, respond.id, respond.values, out),
@@ -388,6 +394,13 @@ fn onUnregister(state: *State, id: ClientId, key: Key, out: *Output) void {
 fn onNeed(state: *State, client: ClientId, key: Key, out: *Output) void {
     if (!registered(state, client, key)) return out.push(.{ .refuse = .{ .to = client, .reason = .not_registered, .key = key } });
     out.push(.{ .need = .{ .key = key } });
+}
+
+/// A peek reads the table and changes nothing in it: it never makes a slot,
+/// so it can never start a server.
+fn onPeek(state: *State, client: ClientId, id: u32, key: Key, out: *Output) void {
+    _ = clientOrRefuse(state, client, out) orelse return;
+    out.push(.{ .peek = .{ .to = client, .id = id, .key = key, .held = slotFor(state, key) != null } });
 }
 
 fn onCall(state: *State, request: CallRequest, out: *Output) void {
@@ -1077,6 +1090,32 @@ test "a 25th call is refused for that call alone, and the client keeps its calls
     try testing.expectEqual(@as(usize, 1), output.len);
     try testing.expect(!hasEffect(output.effects(), .refuse));
     try testing.expectEqualSlices(u8, &key_b, &output.effects()[0].need.key);
+}
+
+test "a peek answers whether the owner holds the key and leaves every byte of the table as it was" {
+    var s: State = .{};
+    var output: Output = .{};
+    hello(&s, 1);
+    register(&s, 1, key_a, true, true, &output);
+    hello(&s, 2);
+    var before: [@sizeOf(State)]u8 = undefined;
+    @memcpy(&before, std.mem.asBytes(&s));
+
+    for ([_]struct { key: Key, held: bool }{ .{ .key = key_a, .held = true }, .{ .key = key_b, .held = false } }) |case| {
+        output = .{};
+        step(&s, .{ .peek = .{ .client = @fromBackingInt(2), .id = 9, .key = case.key } }, &output);
+        try testing.expectEqual(@as(usize, 1), output.len);
+        const peek = output.effects()[0].peek;
+        try testing.expectEqual(@as(u32, 2), @backingInt(peek.to));
+        try testing.expectEqual(@as(u32, 9), peek.id);
+        try testing.expectEqual(case.key, peek.key);
+        try testing.expectEqual(case.held, peek.held);
+    }
+    // A client the owner never numbered is refused, as for any other request.
+    output = .{};
+    step(&s, .{ .peek = .{ .client = @fromBackingInt(7), .id = 1, .key = key_a } }, &output);
+    try testing.expectEqual(Refuse.unknown_client, output.effects()[0].refuse.reason);
+    try testing.expectEqualSlices(u8, &before, std.mem.asBytes(&s));
 }
 
 test "a second registration for the same key adds no second slot, and an unregistered need is refused" {

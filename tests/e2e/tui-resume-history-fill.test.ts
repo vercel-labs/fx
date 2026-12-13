@@ -6,9 +6,13 @@
 // budget (FrameBudget), and a fill that finishes (Completes). Set
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { BUSY_REDRAW_MESSAGE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
-import { tmuxAvailable } from "./tmux-helpers";
+import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
 /// minutes, and the resize one reports numbers rather than checking them.
@@ -24,45 +28,472 @@ function expectFacts(result: Awaited<ReturnType<typeof resumeWithLiveTurn>>, lin
     .toEqual({ shown: true, hidden: 0, first_hidden: "" });
 }
 
+describe("the harness reads fx's exit status only once the relay wrote it whole", () => {
+  test("an exit file that holds no whole status yet is no status, never a clean exit", () => {
+    const folder = mkdtempSync(join(tmpdir(), "fx-exit-status-"));
+    try {
+      const exitFile = join(folder, "exit");
+      expect(exitStatus(exitFile)).toBeUndefined();
+      for (const partial of ["", "-", " ", "1\n2"]) {
+        writeFileSync(exitFile, partial);
+        expect({ partial, status: exitStatus(exitFile) }).toEqual({ partial, status: undefined });
+      }
+      for (const [text, status] of [["0", 0], ["1", 1], ["130", 130], ["-2", -2]] as const) {
+        writeFileSync(exitFile, text);
+        expect(exitStatus(exitFile)).toBe(status);
+      }
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the harness reads only what fx traces after the stop", () => {
-  // A cut and its recovering commit from before the stop must not satisfy the
+  // A refused write and its commit from before the stop must not satisfy the
   // wait for a write the stopped terminal refused, nor move where the frames
   // planned while it is stopped are counted from.
-  const cut = (at: string) =>
-    `${at} [frame_commit] wire_frame bytes=136721 accepted_bytes=22721 applied_scroll_rows=197 cleanup=none err=WouldBlock\n` +
-    `${at} [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=197 remaining_semantic_rows=1212\n`;
-  const beforeStop = "1 [scroll] document_append_plan raw_bytes=131045\n" + cut("2") + "3 [scroll] transcript_transition_commit state=stable start=11980\n";
+  // The lines fx traces: its tty writer's own `terminal_state` line follows
+  // each change to what it owes the terminal (`OwedBytes.noteState`).
+  const owed = (at: string) =>
+    `${at} [terminal] frame owed bytes=114000\n` +
+    `${at} [terminal] terminal_state owed_bytes=114000 blocked=true\n` +
+    `${at} [frame_commit] wire_frame bytes=136721 accepted_bytes=22721 applied_scroll_rows=1413 cleanup=none err=WouldBlock owed_bytes=114000\n` +
+    `${at} [scroll] transcript_transition_commit state=stable start=11980 visual_offset=11980 history_visual_offset=1413\n`;
+  const blockedZero = (at: string) =>
+    `${at} [terminal] terminal_state owed_bytes=0 blocked=true\n` +
+    `${at} [frame_commit] wire_frame bytes=4078 accepted_bytes=0 applied_scroll_rows=0 cleanup=none err=WouldBlock\n` +
+    `${at} [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=0 remaining_semantic_rows=0\n`;
+  const drained = (at: string) =>
+    `${at} [terminal] terminal_state owed_bytes=0 blocked=false\n` +
+    `${at} [terminal] owed bytes drained\n`;
+  const beforeStop = "1 [scroll] document_append_plan raw_bytes=131045\n" + owed("2") + drained("3");
 
-  test("a cut from before the stop is not a refusal after it", () => {
+  test("a refused write from before the stop is not a refusal after it", () => {
     expect(refusalAfterStop(beforeStop + "4 [terminal] progress owed bytes=71\n", beforeStop.length)).toBeNull();
   });
 
-  test("a recovering commit after the stop needs a refused write after the stop", () => {
-    const trace = beforeStop + "4 [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=0\n";
+  test("a commit after the stop needs a refused write after the stop", () => {
+    const trace = beforeStop + "4 [scroll] transcript_transition_commit state=stable start=11980\n";
     expect(refusalAfterStop(trace, beforeStop.length)).toBeNull();
   });
 
-  test("a cut after the stop is found at its recovering commit", () => {
-    const trace = beforeStop + cut("4") + "5 [terminal] progress owed bytes=71\n";
+  test("an owed frame write after the stop is found at its commit", () => {
+    const trace = beforeStop + owed("4") + "5 [terminal] progress owed bytes=71\n";
+    const commit = trace.lastIndexOf("transcript_transition_commit state=");
+    expect(commit).toBeGreaterThan(beforeStop.length);
+    expect(refusalAfterStop(trace, beforeStop.length)).toBe(commit);
+  });
+
+  test("a zero-byte refusal after the stop is found at its recovering commit", () => {
+    const trace = beforeStop + blockedZero("4") + "5 [terminal] progress owed bytes=71\n";
     const commit = trace.lastIndexOf("transcript_transition_commit state=recovering");
     expect(commit).toBeGreaterThan(beforeStop.length);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(commit);
   });
 
-  test("a recovering commit after the stop that comes before its refused write is not a refusal", () => {
+  test("a commit after the stop that comes before its refused write is not a refusal", () => {
     // The refused write's own frame has not committed yet.
     const trace = beforeStop +
-      "4 [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=0\n" +
-      "5 [frame_commit] wire_frame bytes=4078 accepted_bytes=3585 applied_scroll_rows=0 cleanup=none err=WouldBlock\n";
+      "4 [scroll] transcript_transition_commit state=stable start=11980\n" +
+      "5 [frame_commit] wire_frame bytes=4078 accepted_bytes=3585 applied_scroll_rows=0 cleanup=none err=WouldBlock owed_bytes=493\n";
     expect(refusalAfterStop(trace, beforeStop.length)).toBeNull();
   });
 
-  test("two cuts after the stop are found at the second one's recovering commit", () => {
-    const trace = beforeStop + cut("4") + cut("5") + "6 [terminal] progress owed bytes=71\n";
-    const first = trace.indexOf("transcript_transition_commit state=recovering", beforeStop.length);
-    const last = trace.lastIndexOf("transcript_transition_commit state=recovering");
+  test("two refusals after the stop are found at the second one's commit", () => {
+    const trace = beforeStop + owed("4") + owed("5") + "6 [terminal] progress owed bytes=71\n";
+    const first = trace.indexOf("transcript_transition_commit state=", beforeStop.length);
+    const last = trace.lastIndexOf("transcript_transition_commit state=");
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+
+  // The reader stops only where fx owes the terminal nothing and is not
+  // blocked on it: stopped then, fx writes nothing more, so no refusal follows.
+  test("fx owes the terminal from a cut until its tty writer says it owes nothing", () => {
+    expect(owesTerminal(beforeStop)).toBe(false);
+    expect(owesTerminal(beforeStop + owed("4"))).toBe(true);
+    const partly = beforeStop + owed("4") + "5 [terminal] terminal_state owed_bytes=111952 blocked=false\n5 [terminal] owed bytes sent bytes=2048 remaining=111952\n";
+    expect(owesTerminal(partly)).toBe(true);
+    expect(owesTerminal(partly + drained("6"))).toBe(false);
+  });
+
+  test("a write that took no byte blocks fx, though it owes nothing", () => {
+    expect(owesTerminal(beforeStop + blockedZero("4"))).toBe(true);
+    expect(owesTerminal(beforeStop + blockedZero("4") + "5 [terminal] terminal_state owed_bytes=0 blocked=false\n")).toBe(false);
+  });
+
+  test("a status report owed under a scope the run does not trace still shows", () => {
+    // `[program_status] report owed bytes=29` is not traced here; the tty
+    // writer's own line is.
+    expect(owesTerminal(beforeStop + "4 [terminal] terminal_state owed_bytes=29 blocked=true\n")).toBe(true);
+  });
+
+  test("a cut frame's owed cleanup is owed too", () => {
+    const cleanup = "4 [frame_commit] wire_frame bytes=4078 accepted_bytes=3585 applied_scroll_rows=0 cleanup=owed err=WouldBlock\n4 [terminal] terminal_state owed_bytes=48 blocked=true\n";
+    expect(owesTerminal(beforeStop + cleanup)).toBe(true);
+    expect(owesTerminal(beforeStop + cleanup + drained("5"))).toBe(false);
+  });
+
+  test("the reader is never stopped on a trace without the terminal scope", async () => {
+    expect(() => requireTerminalScope("scroll,input,session")).toThrow('does not trace fx\'s "terminal" scope');
+    expect(() => requireTerminalScope("scroll,terminal_progress")).toThrow();
+    expect(() => requireTerminalScope("scroll, terminal ,frame_commit")).not.toThrow();
+    // A process of the test's own stands in for the tmux server: the helper
+    // must refuse before it signals anything.
+    const stand_in = Bun.spawn(["sleep", "30"]);
+    try {
+      await expect(stopBusyReader(stand_in.pid, () => "", "scroll,input,session")).rejects.toThrow('does not trace fx\'s "terminal" scope');
+      expect(stand_in.exitCode).toBeNull();
+    } finally {
+      stand_in.kill();
+      await stand_in.exited;
+    }
+  });
+
+  test("an open reply gets one more row each time fx commits a frame, until a write is refused", async () => {
+    let trace = "1 [scroll] transcript_transition_commit state=stable start=1\n";
+    let rows = 0;
+    const more = () => {
+      rows++;
+      trace += rows < 3
+        ? `${rows + 1} [scroll] transcript_transition_commit state=stable start=1\n`
+        : `${rows + 1} [frame_commit] wire_frame bytes=4078 accepted_bytes=1024 cleanup=none err=WouldBlock owed_bytes=3054\n${rows + 1} [scroll] transcript_transition_commit state=stable start=1\n`;
+    };
+    const refusedAt = await refusalOfStoppedTerminal(() => trace, 0, more, 5_000, 1);
+    expect(rows).toBe(3);
+    expect(refusedAt).toBe(trace.lastIndexOf("transcript_transition_commit state="));
+  });
+
+  test("no row goes out while fx has not committed the last one", async () => {
+    const trace = "1 [scroll] transcript_transition_commit state=stable start=1\n";
+    let rows = 0;
+    await expect(refusalOfStoppedTerminal(() => trace, 0, () => rows++, 100, 1)).rejects.toThrow("a write the stopped terminal refused");
+    expect(rows).toBe(1);
+  });
+});
+
+describe("the harness reads tmux only while fx owes the terminal nothing", () => {
+  // The turn's end is one synchronized frame: it clears the status row and
+  // writes the reply's end, then repaints the rows above it. A busy terminal
+  // took only its first 1024 bytes, which end inside a reply row, and fx owed
+  // the rest for 15 ms. The pane already showed the turn's end then.
+  const turnEnded = (pane: string) => pane.includes(DONE) && turnSettled(pane);
+  const pane = [
+    "  reply row 03976 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    "  reply row 03977 alpha beta gamma delta alpha beta gamma delta alph",
+    "  reply row 03978 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    `  ${DONE}`,
+    "",
+    "┃",
+  ].join("\n");
+  const drained = "1 [terminal] terminal_state owed_bytes=0 blocked=false\n1 [terminal] owed bytes drained\n";
+  const cutTurnEnd = drained +
+    "2 [terminal] frame owed bytes=2688\n" +
+    "2 [terminal] terminal_state owed_bytes=2688 blocked=true\n" +
+    "2 [frame_commit] wire_frame bytes=3712 accepted_bytes=1024 applied_scroll_rows=1 cleanup=none err=WouldBlock owed_bytes=2688\n";
+
+  test("a turn's end in a cut frame does not count as painted, though the pane shows it", () => {
+    expect(turnEnded(pane)).toBe(true);
+    expect(paintedRead(pane, drained, cutTurnEnd, turnEnded)).toBe(false);
+    expect(paintedRead(pane, cutTurnEnd, cutTurnEnd, turnEnded)).toBe(false);
+  });
+
+  test("a cut whose cleanup is owed and drains while tmux answers does not count", () => {
+    // A cut that falls back to an owed cleanup (no frame tail) traces
+    // `cleanup=owed`, not `frame owed bytes=`; fx's tty writer still traces
+    // the cleanup it owes, and then the drain.
+    const after = drained +
+      "2 [frame_commit] wire_frame bytes=3712 accepted_bytes=1024 applied_scroll_rows=1 cleanup=owed err=WouldBlock\n" +
+      "2 [terminal] terminal_state owed_bytes=48 blocked=true\n" +
+      "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
+    expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
+    expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
+  });
+
+  test("a frame cut and drained while tmux answered does not count either", () => {
+    const after = cutTurnEnd + "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
+    expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
+    expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
+  });
+});
+
+describe("the harness counts the tails of the frames a busy terminal cut", () => {
+  // A resize's replay that a busy terminal took 37,096 bytes of: fx owes the
+  // rest and plans no frame until all of it went out (FlowLedger.tla
+  // OneFrameOwed). A tail goes out before any other owed byte, so the owed
+  // bytes sent after it add up to its size first.
+  const resetCut =
+    "1 [scroll] transcript_transition_plan source_state=reset target_visual_offset=11993 target_total_visual_rows=12017 planned_rows=0\n" +
+    "1 [terminal] frame owed bytes=729794\n" +
+    "1 [terminal] terminal_state owed_bytes=729794 blocked=true\n" +
+    "1 [frame_commit] wire_frame bytes=766890 accepted_bytes=37096 applied_scroll_rows=11993 cleanup=none err=WouldBlock owed_bytes=729794\n";
+  const sent = (at: string, bytes: number, remaining: number) => `${at} [terminal] owed bytes sent bytes=${bytes} remaining=${remaining}\n`;
+  const plan = (at: string) =>
+    `${at} [scroll] transcript_transition_plan source_state=stable source_start=11993 target_start=11993 source_visual_offset=11993\n`;
+
+  test("a cut replay whose tail went out before the next frame", () => {
+    const trace = resetCut + sent("2", 700000, 29794) + sent("3", 29794, 0) + plan("4");
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 1, frames_while_owed: 0, tail_left: 0 });
+  });
+
+  test("a frame planned before the tail's last byte went out", () => {
+    const trace = resetCut + sent("2", 700000, 29794) + plan("3") + sent("4", 29794, 0);
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 1, frames_while_owed: 1, tail_left: 0 });
+  });
+
+  test("control bytes owed after the tail do not hold the next frame", () => {
+    // A progress report written while the tail was owed waits behind it; the
+    // tail is out once its own bytes are, though the report is still owed.
+    const trace = resetCut + "2 [terminal] progress owed bytes=71\n" + sent("3", 729794, 71) + plan("4") + sent("5", 71, 0);
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 1, frames_while_owed: 0, tail_left: 0 });
+  });
+
+  test("a cut frame that is no reset frame owes a tail too, and one fx ended with stays counted", () => {
+    const trace = plan("1") + "1 [terminal] frame owed bytes=2688\n" + sent("2", 1000, 1688);
+    expect(owedFrameTails(trace)).toEqual({ resets_cut: 0, frames_while_owed: 0, tail_left: 1688 });
+    expect(owedFrameTails(trace + "3 [terminal] owed frame bytes dropped bytes=1688 reason=deinit\n").tail_left).toBe(0);
+  });
+});
+
+describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, from a replayed tape", () => {
+  // A busy terminal resized while a frame's owed tail went out: the rest of
+  // that frame lands on the new size, and fx's cursor probe, owed behind it,
+  // follows before the resize's replay shows the live view again.
+  const SYNC_START = "\x1b[?2026h";
+  const SYNC_END = "\x1b[?2026l";
+  const CURSOR_PROBE = "\x1b[?2026h\x1b7\x1b[1G\x1b[?6n\x1b[2G\x1b[?6n\x1b8\x1b[?2026l";
+  const screen = (rows: string[]) => `${SYNC_START}\x1b[H\x1b[2J${rows.join("\r\n")}${SYNC_END}`;
+  const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
+  const PROGRESS_REPORT = "\x1b]9;4;";
+  const TAPE_START_MS = 1_000_000;
+  function record(kind: number, payload: Buffer, deltaMs = 1): Buffer {
+    const head = Buffer.alloc(9);
+    head.writeInt32LE(deltaMs, 0);
+    head.writeUInt8(kind, 4);
+    head.writeUInt32LE(payload.length, 5);
+    return Buffer.concat([head, payload]);
+  }
+  function resizeRecord(): Buffer {
+    const resize = Buffer.alloc(4);
+    resize.writeUInt16LE(30, 0);
+    resize.writeUInt16LE(6, 2);
+    return record(3, resize);
+  }
+  function withTape<T>(records: Buffer[], read: (tape: string, dir: string) => T): T {
+    const dir = mkdtempSync(join(tmpdir(), "fx-live-shown-"));
+    try {
+      const header = Buffer.alloc(5 + 2 + 2 + 8 + 1);
+      header.write("FXTP\x01", 0, "latin1");
+      header.writeUInt16LE(40, 5);
+      header.writeUInt16LE(6, 7);
+      header.writeBigInt64LE(BigInt(TAPE_START_MS), 9);
+      const tape = join(dir, "t.fxtape");
+      writeFileSync(tape, Buffer.concat([header, ...records]));
+      return read(tape, dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  function factsOfRecords(records: Buffer[]) {
+    return withTape(records, (tape, dir) => frameFacts(tape, join(dir, "frames")));
+  }
+  function factsOf(afterTheStraddle: string, straddledEnd = `\r\nold size row${SYNC_END}`) {
+    return factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jold size row`)),
+      resizeRecord(),
+      record(1, Buffer.from(straddledEnd)),
+      record(1, Buffer.from(afterTheStraddle)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+    ]);
+  }
+  // A busy terminal can take the first bytes of a sequence in one write and
+  // the rest in the next, so a frame starts and ends in fx's output stream,
+  // not in one write.
+  const cutAt = (text: string, fromEnd: number) => [text.slice(0, text.length - fromEnd), text.slice(text.length - fromEnd)];
+
+  test("a frame whose end is split across two writes is closed, so a later resize straddles nothing", () => {
+    const [head, tail] = cutAt(screen(["history", "no prompt here"]), 3);
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(head!)),
+      record(1, Buffer.from(tail!)),
+      resizeRecord(),
+      record(1, Buffer.from(screen(["history", "still no prompt after the resize"]))),
+    ])).toMatchObject({ hidden: 2, straddled: 0 });
+  });
+
+  test("a frame whose start is split across two writes is open, so a resize inside it straddles it", () => {
+    const [before, start] = cutAt(`\r\n${SYNC_START}`, 3);
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(before!)),
+      record(1, Buffer.from(`${start}\x1b[H\x1b[2Jold size row`)),
+      resizeRecord(),
+      record(1, Buffer.from(`\r\nold size row${SYNC_END}`)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+    ])).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+  });
+
+  test("a frame whose start is split across a resize straddles it", () => {
+    for (const cut of [1, 3, 5, SYNC_START.length - 1]) {
+      expect(factsOfRecords([
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+        record(1, Buffer.from(SYNC_START.slice(0, cut))),
+        resizeRecord(),
+        record(1, Buffer.from(`${SYNC_START.slice(cut)}\x1b[H\x1b[2Jold size row${SYNC_END}`)),
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+      ])).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+    }
+  });
+
+  test("a frame whose start is split across a resize straddles it, also when its body takes more writes", () => {
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(SYNC_START.slice(0, 3))),
+      resizeRecord(),
+      record(1, Buffer.from(`${SYNC_START.slice(3)}\x1b[H\x1b[2Jold size row`)),
+      record(1, Buffer.from(`\r\nold size row${SYNC_END}`)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+    ])).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+  });
+
+  test("a resize just before a frame's first byte does not straddle it", () => {
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      resizeRecord(),
+      record(1, Buffer.from(screen(["history", "no prompt here"]))),
+    ])).toMatchObject({ shown: true, hidden: 1, straddled: 0 });
+  });
+
+  test("a cut frame's cleanup split between its RECOVERY_START and its SYNC_END ends no frame", () => {
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jcut frame`)),
+      record(1, Buffer.from(RECOVERY_START)),
+      record(1, Buffer.from(`${SYNC_END}\x1b[?25h`)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+    ])).toMatchObject({ shown: true, hidden: 0, straddled: 0 });
+  });
+
+  test("a cut frame's cleanup whose RECOVERY_START is split across writes ends no frame", () => {
+    for (let cut = 1; cut < RECOVERY_START.length; cut++) {
+      const cleanup = `${RECOVERY_START}${SYNC_END}\x1b[?25h`;
+      expect(factsOfRecords([
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+        record(1, Buffer.from(`${SYNC_START}\x1b[H\x1b[2Jcut frame${cleanup.slice(0, cut)}`)),
+        record(1, Buffer.from(cleanup.slice(cut))),
+        record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      ])).toMatchObject({ shown: true, hidden: 0, straddled: 0 });
+    }
+  });
+
+  test("a progress report split across writes counts once, at the time of the write that finishes it", () => {
+    // Writes at 1, 2, 3 and 4 ms after the tape's start: a report finished
+    // at 2 ms, one split from 2 to 3 ms, and one whole at 4 ms. The frames
+    // and a cut frame's cleanup around them are not reports.
+    const report = `${PROGRESS_REPORT}1;50\x1b\\`;
+    const records = [
+      record(1, Buffer.from(`${SYNC_START}x${report.slice(0, 2)}`)),
+      record(1, Buffer.from(`${report.slice(2)}${SYNC_END}y${report.slice(0, 4)}`)),
+      record(1, Buffer.from(`${report.slice(4)}${RECOVERY_START}${SYNC_END}`)),
+      record(1, Buffer.from(`${SYNC_START}z${report}${SYNC_END}`)),
+    ];
+    withTape(records, (tape) => {
+      expect(progressSent(tape, TAPE_START_MS, TAPE_START_MS + 4)).toBe(3);
+      expect(progressSent(tape, TAPE_START_MS + 3, TAPE_START_MS + 4)).toBe(2);
+      expect(progressSent(tape, TAPE_START_MS + 4, TAPE_START_MS + 4)).toBe(1);
+      expect(progressSent(tape, TAPE_START_MS, TAPE_START_MS + 1)).toBe(0);
+    });
+  });
+
+  test("random streams, cut into random writes with resizes between them, match a whole-stream reference (20000 cases)", () => {
+    let seed = 5374;
+    const rand = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+      return (seed >>> 16) % n;
+    };
+    // How often the cases reach each edge, so a weak generator cannot pass.
+    const seen = { straddled: 0, cleanup: 0, resizeInsideMark: 0, resizeAtFrameEnd: 0, recoveryBeforeStart: 0 };
+    const marks = { sync_start: SYNC_START, sync_end: SYNC_END, recovery_start: RECOVERY_START, progress: PROGRESS_REPORT } as const;
+    const pieces = [SYNC_START, SYNC_END, RECOVERY_START, PROGRESS_REPORT, "\x1b", "[", "?", "2026", "x", "\x18", "]8;;", "\r\n", "\xfc"];
+    const rank = { resize: 0, write: 1, mark: 2 } as const;
+    for (let c = 0; c < 20000; c++) {
+      let stream = "";
+      for (let i = rand(14); i > 0; i--) stream += pieces[rand(pieces.length)];
+      // Records in order: writes of 0..13 bytes, with a resize before any of
+      // them, as fx records them; `owner[i]` is the record of stream byte i.
+      const records: { index: number; deltaMs: number; kind: number; payload: Buffer }[] = [];
+      const expected: OutputEvent[] = [];
+      const owner: number[] = [];
+      const resizes: number[] = [];
+      for (let at = 0; at < stream.length || rand(3) === 0;) {
+        if (rand(4) === 0) {
+          records.push({ index: records.length + 1, deltaMs: 1, kind: 3, payload: Buffer.alloc(4) });
+          expected.push({ type: "resize", at, record: records.length });
+          resizes.push(at);
+          if (at >= stream.length) break;
+          continue;
+        }
+        const bytes = stream.slice(at, at + rand(14));
+        records.push({ index: records.length + 1, deltaMs: 1, kind: 1, payload: Buffer.from(bytes, "latin1") });
+        expected.push({ type: "write", at, end: at + bytes.length, record: records.length });
+        for (let i = 0; i < bytes.length; i++) owner.push(records.length);
+        at += bytes.length;
+        if (at >= stream.length && bytes.length === 0) break;
+      }
+      for (const [mark, bytes] of Object.entries(marks) as [keyof typeof marks, string][]) {
+        for (let i = stream.indexOf(bytes); i !== -1; i = stream.indexOf(bytes, i + bytes.length)) {
+          expected.push({ type: "mark", mark, at: i, record: owner[i + bytes.length - 1]! });
+        }
+      }
+      expected.sort((x, y) => x.at - y.at || rank[x.type] - rank[y.type]);
+      expect(outputEvents(records)).toEqual(expected);
+
+      // The frames, from the whole stream: each SYNC_END ends the frame that
+      // the first SYNC_START after the frame before it opened.
+      const frames: { record: number; straddled: boolean; cleanup: boolean }[] = [];
+      let from = 0;
+      for (let end = stream.indexOf(SYNC_END); end !== -1; end = stream.indexOf(SYNC_END, end + SYNC_END.length)) {
+        const body = stream.slice(from, end);
+        const start = body.indexOf(SYNC_START);
+        const opened = start === -1 ? -1 : from + start;
+        const last = end + SYNC_END.length;
+        const recovery = stream.indexOf(RECOVERY_START, opened === -1 ? from : opened);
+        const frame = {
+          record: owner[last - 1]!,
+          straddled: opened !== -1 && resizes.some((resize) => opened < resize && resize < last),
+          cleanup: recovery !== -1 && recovery < end,
+        };
+        frames.push(frame);
+        if (frame.straddled) seen.straddled++;
+        if (frame.cleanup) seen.cleanup++;
+        if (opened !== -1 && resizes.some((resize) => resize >= end && resize < last)) seen.resizeAtFrameEnd++;
+        const early = stream.indexOf(RECOVERY_START, from);
+        if (opened !== -1 && early !== -1 && early < opened) seen.recoveryBeforeStart++;
+        from = last;
+      }
+      for (const event of expected) {
+        if (event.type !== "mark") continue;
+        const length = marks[event.mark].length;
+        if (resizes.some((resize) => event.at < resize && resize < event.at + length)) seen.resizeInsideMark++;
+      }
+      expect(endedFrames(outputEvents(records))).toEqual(frames);
+    }
+    for (const count of Object.values(seen)) expect(count).toBeGreaterThan(100);
+  });
+
+  test("the cursor probe paints nothing, so it ends no frame", () => {
+    expect(factsOf(CURSOR_PROBE)).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+  });
+
+  test("a whole frame in the same write after the straddled frame's end is checked", () => {
+    const later = `\r\nold size row${SYNC_END}${screen(["history", "no prompt here"])}`;
+    expect(factsOf(CURSOR_PROBE, later)).toMatchObject({ shown: true, hidden: 1, straddled: 1 });
+  });
+
+  test("a write that changes one cell ends a frame, which must show the live view", () => {
+    expect(factsOf(`${SYNC_START}\x1b[1;1Hx${SYNC_END}`)).toMatchObject({ shown: true, hidden: 1, straddled: 1 });
   });
 });
 
@@ -102,21 +533,40 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   }, TIMEOUT * 6);
 
   test("Esc and a second prompt during the fill: both prompts land once, after the history", async () => {
-    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true });
+    // A small budget keeps the fill going until Esc's "Cancelled" lands, so
+    // the rewrite meets rows the fill still owes. With the default budget a
+    // fast build wrote every row first and never met them.
+    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true, sliceBytes: 4096 });
     expectFacts(result, 3000);
     expect(result.second_rows).toBe(1);
+    expect(result.anchor_kept_rewrites).toBeGreaterThan(0);
   }, TIMEOUT * 6);
 
-  test("a busy terminal stopped at fx's start: the cut inside the history append is owed, and the fill finishes once, in order", async () => {
-    // fx's writes do not wait (FXC-3067). Nothing reads the terminal, so the
-    // first history slice is cut inside its append and its cleanup is
-    // refused too; both stay owed until the terminal takes bytes again.
+  test("Esc during the fill at 21 columns: the shorter \"Cancelled\" never leaves a blank row under the footer", async () => {
+    // From #4818's review: at 100 columns "Cancelling…" and "Cancelled" both
+    // take one row, so the case above never meets the row a shorter line
+    // frees. At 21 columns "Cancelling…" takes 3 rows and "Cancelled" 2, and
+    // with no prompt after it the footer stayed raised over a blank row
+    // until the fill ended.
+    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", prompt: "Read the files.", cols: 21, escOnly: true, sliceBytes: 4096 });
+    expectFacts(result, 3000);
+    expect(result.anchor_kept_rewrites).toBeGreaterThan(0);
+    expect({ blank_bottom: result.frames.blank_bottom, first_blank_bottom: result.frames.first_blank_bottom })
+      .toEqual({ blank_bottom: 0, first_blank_bottom: "" });
+  }, TIMEOUT * 6);
+
+  test("a busy terminal stopped at fx's start: the unsent tail of the partial frame is owed, drains in order, and the fill finishes once", async () => {
+    // fx's writes do not wait (O_NONBLOCK). Nothing reads the terminal, so a
+    // partial frame keeps its exact unsent tail and drains via POLLOUT once
+    // the terminal takes bytes again, without re-sending or planning new frames
+    // while stopped.
     const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", busyTerminal: true, stopReader: "at_start" });
     expect(result.stop?.owed_at_stop).toBe(true);
-    expect(result.partial_frames.inside_append).toBeGreaterThan(0);
-    expect(result.partial_frames.cleanup_owed).toBeGreaterThan(0);
-    // fx builds no frame for a terminal that cannot take bytes: a frame
-    // while it is stopped runs only when the poll shows room, and takes some.
+    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
+    expect(result.partial_frames.owed_bytes_sent).toBeGreaterThan(0);
+    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    // While stopped with owed bytes, fx builds no new frame and takes no empty write.
+    expect(result.stop!.frames_while_stopped).toBe(0);
     expect(result.stop!.frames_taking_nothing).toBe(0);
     expect(result.stop!.cpu_seconds).toBeLessThan(1);
     expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
@@ -124,35 +574,39 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.key_shown).toBe(true);
   }, TIMEOUT * 6);
 
-  test("a busy terminal stopped while the turn runs: the turn's rows land while fx recovers, and the recovery ends stable", async () => {
-    // The turn's tool rows and the first lines of its reply land after a
-    // frame the terminal took only part of, so the frame that recovers from
-    // the cut finds rows it never planned for.
+  test("a busy terminal stopped while the turn runs: the turn's rows coalesce into the next frame after the owed tail drains", async () => {
+    // The turn's tool rows and the first lines of its reply arrive while the
+    // terminal is stopped and a frame tail is owed; once the owed tail drains,
+    // the next frame paints them cleanly on top of the post-tail shadow.
+    // The stop must come while the history is still being written, or no
+    // write is refused: in 16 KiB slices, 6,000 lines were written whole
+    // before the turn started on the macOS arm64 PGSO build. 4 KiB slices make
+    // the fill four times longer, so it outlasts the turn's start.
     const result = await resumeWithLiveTurn({
       lines: 6000,
       send: "launch",
       busyTerminal: true,
-      sliceBytes: 16 * 1024,
+      sliceBytes: 4 * 1024,
       stopReader: "after_turn_starts",
       toolWhileStopped: true,
       textWhileStopped: "reply line one\nreply line two\nreply line three\n",
     });
     expect(result.stop?.owed_at_stop).toBe(true);
-    expect(result.partial_frames.live_while_recovering).toBeGreaterThan(0);
+    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
+    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    expect(result.stop!.frames_while_stopped).toBe(0);
     expect(result.stop!.frames_taking_nothing).toBe(0);
     expect(result.stop!.cpu_seconds).toBeLessThan(1);
     expect(result.scrollback).toEqual({ history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.scrollback_text).toContain("reply line one");
+    expect(result.scrollback_text).toContain("reply line two");
+    expect(result.scrollback_text).toContain("reply line three");
     expect(result.prompt_rows).toBe(1);
     expect(result.key_shown).toBe(true);
   }, TIMEOUT * 8);
 
   for (const replyRows of [1500, 4000]) {
-    test(`a busy terminal stopped while a reply of ${replyRows} rows streams: the cut inside its live append is recovered, and every reply row lands once, in order`, async () => {
-      // FXC-3246: the frame after the cut started its append where the cut
-      // frame's append had started, so it wrote the rows the cut had
-      // scrolled into scrollback a second time, and fx ended with "invalid
-      // frame scroll plan". The reply is several times the terminal's
-      // buffer, so the cut falls inside its append.
+    test(`a busy terminal stopped while a reply of ${replyRows} rows streams: the owed tail drains in order, and every reply row lands once`, async () => {
       const result = await resumeWithLiveTurn({
         lines: 20,
         send: "launch",
@@ -160,10 +614,10 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
         stopReader: "after_turn_starts",
         replyWhileStopped: replyRows,
       });
-      // A cut always comes; whether one falls inside the 1500 rows' append
-      // depends on how much tmux buffers, so only the 4000 rows must have one.
-      expect(result.partial_frames.cut).toBeGreaterThan(0);
-      if (replyRows >= 4000) expect(result.partial_frames.inside_append).toBeGreaterThan(0);
+      expect(result.partial_frames.would_block).toBeGreaterThan(0);
+      expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
+      expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+      expect(result.stop!.frames_while_stopped).toBe(0);
       expect(result.stop!.frames_taking_nothing).toBe(0);
       expect(result.stop!.cpu_seconds).toBeLessThan(1);
       expect(result.reply).toEqual({ history_rows: replyRows, repeats: 0, out_of_order: 0, first_missing: [] });
@@ -181,10 +635,10 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   // variation selector, and flags; combining marks; and East Asian
   // Ambiguous characters, which a terminal draws one cell or two by its own
   // setting. Rows of one paragraph can rewrap while the reply grows, so the
-  // reply ends before the run waits for them. Each row must reach tmux's
-  // grid whole wherever the cut falls in it (FXC-3248, FXC-3228). A reply in
-  // Japanese needs a prompt in Japanese, or fx's response-language check
-  // drops it and asks again.
+  // reply ends before the run waits for them. Because partial writes keep the
+  // exact unsent byte tail, every character and row reaches tmux's grid whole
+  // without splitting UTF-8 or escape sequences. A reply in Japanese needs a
+  // prompt in Japanese, or fx's response-language check drops it and asks again.
   const wideRows: { what: string; text: string; prompt?: string }[] = [
     { what: "wide CJK that ends at the last column", text: "日本語テスト".repeat(6) + "日本語テス", prompt: "3つのファイルを読んでください。" },
     { what: "emoji joined by ZWJ, with a variation selector, and flags", text: "👩‍💻 ❤️ 🇯🇵 ".repeat(8) },
@@ -203,7 +657,9 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
         replyRowText: text,
         replyEndsBeforeFill: true,
       });
-      expect(result.partial_frames.cut).toBeGreaterThan(0);
+      expect(result.partial_frames.would_block).toBeGreaterThan(0);
+      expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
+      expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
       expect(result.stop!.frames_taking_nothing).toBe(0);
       expect(result.language_retries).toBe(0);
       expect(result.reply).toEqual({ history_rows: 600, repeats: 0, out_of_order: 0, first_missing: [] });
@@ -212,10 +668,10 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     }, TIMEOUT * 6);
   }
 
-  test("a screen cleared outside fx after it recovered from a cut: the next key's cursor check sees the clear", async () => {
-    // While its terminal holds a cut frame, fx starts no cursor check and
-    // ignores the answer to one it started before, since the cursor is not
-    // where the footer says. Once the recovery commits, checks count again.
+  test("a screen cleared outside fx after owed bytes drain: the next key's cursor check sees the clear", async () => {
+    // While owed bytes wait to drain, fx starts no cursor check and ignores
+    // any answer to one started earlier, since the cursor is not where the
+    // committed footer says yet. Once the owed bytes drain, checks count again.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
@@ -223,7 +679,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
       stopReader: "at_start",
       clearAfterRecovery: true,
     });
-    expect(result.native_clear?.cuts_before_clear).toBeGreaterThan(0);
+    expect(result.native_clear?.owed_before_clear).toBeGreaterThan(0);
     expect(result.native_clear!.recovering_at_clear).toBe(false);
     expect(result.native_clear!.checks_after_clear[0]).toBe("mismatch");
     expect(result.native_clear!.recovery_requested).toBe(true);
@@ -235,11 +691,17 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // terminal needs only the newest, so a report that waits whole gives way
     // to the next one, and the queue of bytes fx owes stays small however
     // long the stall (`tests/tla/flow_ledger/OwedQueue.tla` ProgressBounded).
+    // The stop needs a write the terminal refuses. Since a cut frame's tail is
+    // owed instead of repainted (#4942), the turn's small frames alone may not
+    // fill the stopped terminal within the wait (the Linux arm64 PGSO build did
+    // not), so a reply streams right after the stop and its rows make the
+    // refusal certain. The reply stays open, so the turn keeps reporting.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
       busyTerminal: true,
       stopReader: "after_turn_starts",
+      replyWhileStopped: 1500,
       progressWhileStopped: { reports: 11 },
     });
     expect(result.progress!.owed_reports).toBeGreaterThanOrEqual(11);
@@ -251,25 +713,30 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.key_shown).toBe(true);
   }, TIMEOUT * 10);
 
-  test("a busy terminal stopped while fx resizes: fx ends, saying the terminal could not take the redraw", async () => {
-    // A resize redraws the whole flow in one frame. A busy terminal takes only
-    // part of it, and the next frame would redraw it all again from the start,
-    // so fx ends instead of trying forever (FXC-3067 recovers only fill and
-    // live frames).
+  test("a busy terminal stopped while fx resizes: the owed tail drains, the resize redraw finishes cleanly, and every row lands once", async () => {
+    // A resize arrives while the terminal is stopped and a frame tail is owed.
+    // fx drains the old tail first, then plans and drains the resize reset
+    // frame in order instead of failing with TerminalRedrawCut.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
       busyTerminal: true,
       stopReader: "at_start",
       resizeWhileStopped: { cols: 90, rows: 36 },
-      expectExit: true,
     });
-    expect(result.exit?.ended).toBe(true);
-    expect(result.exit!.reset_cuts).toBeGreaterThan(0);
-    expect(result.exit!.stderr).toStartWith(`fx: ${BUSY_REDRAW_MESSAGE}\n`);
+    expect(result.reset_frames.planned).toBeGreaterThan(0);
+    expect(result.reset_frames.committed).toBe(true);
+    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
+    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    expect(result.stop!.frames_while_stopped).toBe(0);
+    expect(result.stop!.frames_taking_nothing).toBe(0);
+    expect(result.stop!.cpu_seconds).toBeLessThan(1);
+    expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.prompt_rows).toBe(1);
+    expect(result.key_shown).toBe(true);
   }, TIMEOUT * 6);
 
-  test("a theme change on a busy terminal: fx ends, saying the terminal could not take the redraw", async () => {
+  test("a theme change on a busy terminal: the theme redraw drains in order and finishes cleanly", async () => {
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
@@ -279,12 +746,68 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
         await terminal.waitForComposer(TIMEOUT);
         steps.switchTheme();
       },
-      expectExit: true,
     });
-    expect(result.exit?.ended).toBe(true);
-    expect(result.exit!.reset_cuts).toBeGreaterThan(0);
-    expect(result.exit!.stderr).toStartWith(`fx: ${BUSY_REDRAW_MESSAGE}\n`);
+    expect(result.reset_frames.planned).toBeGreaterThan(0);
+    expect(result.reset_frames.committed).toBe(true);
+    expect(result.partial_frames.owed_frames).toBeGreaterThan(0);
+    expect(result.partial_frames.owed_drained).toBeGreaterThan(0);
+    expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.prompt_rows).toBe(1);
+    expect(result.key_shown).toBe(true);
   }, TIMEOUT * 6);
+
+  test.skipIf(!Bun.which("python3"))("a terminal that reads nothing while a resize redraw goes out: fx keeps running on little CPU, plans no frame, and the redraw lands whole once it reads again", async () => {
+    // A terminal on a slow link stops reading fx's output while keys still
+    // reach fx. The resize's redraw is cut, fx owes its tail, plans no frame
+    // on top of it (`tests/tla/flow_ledger/FlowLedger.tla` OneFrameOwed), and
+    // sends it once the terminal reads again (RedrawDrain). Two progress
+    // reports of the running turn, 5 s apart, mark the time it reads nothing.
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      heldRedraw: { progressReports: 2 },
+    });
+    expect(result.held_redraw!.resets_cut).toBeGreaterThan(0);
+    expect(result.held_redraw!.frames_while_owed).toBe(0);
+    expect(result.held_redraw!.progress_reports).toBeGreaterThanOrEqual(2);
+    expect(result.held_redraw!.cpu_seconds).toBeLessThan(result.held_redraw!.held_seconds * 0.05);
+    expect(result.owed_tails).toMatchObject({ frames_while_owed: 0, tail_left: 0 });
+    expect(result.reset_frames.committed).toBe(true);
+    expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.prompt_rows).toBe(1);
+    expect(result.key_shown).toBe(true);
+  }, TIMEOUT * 6);
+
+  test.skipIf(!Bun.which("python3"))("Ctrl+C while a terminal that reads nothing is owed a resize redraw: fx reads both presses and ends at once, cleanly", async () => {
+    // The terminal never reads again. fx still reads keys, so the person's
+    // Ctrl+C pair ends it, without waiting for the redraw it owes: on macOS,
+    // whose pty queues that output, restoring the terminal's mode once
+    // waited for it to drain (FXC-3566).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      heldRedraw: { quit: true },
+    });
+    expect(result.quit).toMatchObject({ ended: true, owed_at_quit: true, status: 0, stderr: "", frames_while_owed: 0 });
+    expect(result.quit!.seconds_to_end).toBeLessThan(2);
+  }, TIMEOUT * 4);
+
+  test.skipIf(!Bun.which("python3"))("Ctrl+Z while a terminal that reads nothing is owed a redraw: fx stops at once and redraws after it continues", async () => {
+    // fx runs under job control, as under a login shell, and the terminal
+    // never reads before fx stops. Ctrl+Z still stops it at once: on macOS,
+    // whose pty queues that output, restoring the terminal's mode once
+    // waited for it to drain (FXC-3566, FXC-3570).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      heldRedraw: { suspend: true },
+    });
+    expect(result.suspend).toMatchObject({ owed_at_suspend: true, resumed_before_continue: false, ended: true, status: 0, stderr: "" });
+    expect(result.suspend!.seconds_to_stop).toBeLessThan(2);
+  }, TIMEOUT * 4);
 
   test("a resize during the fill keeps its one-frame replay: every row lands once, in order", async () => {
     const result = await resumeWithLiveTurn({

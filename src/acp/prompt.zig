@@ -14,6 +14,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 const host = @import("../core/hosts/host.zig");
 const host_target = @import("../core/hosts/target.zig");
 const session_title_generation = @import("../core/session/session_title_generation.zig");
+const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
@@ -80,6 +81,7 @@ const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
+const link_rows = @import("../core/shared/link_rows.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const command_output_text = @import("command_output_text.zig");
 const CommandOutputText = command_output_text.CommandOutputText;
@@ -124,7 +126,6 @@ const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 const ToolExecutionResult = agent_runtime.ToolExecutionResult;
-const McpHasToolFn = tool_mcp_runtime.HasToolFn;
 
 pub const TerminalOutcome = union(enum) {
     stop_reason: acp_types.StopReason,
@@ -215,8 +216,10 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .message = manualCompactFailureMessage(err),
         } },
         // The turn's Google account signed out and no account is active.
+        // Choosing one is a sign-in, so the client can offer it, as every
+        // missing sign-in is answered (`server.missingSignInError`).
         error.GoogleNoActiveAccount => .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
+            .code = ErrorCode.authentication_required,
             .message = credentials.no_active_google_account_message,
         } },
         else => err,
@@ -225,7 +228,7 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
 
 test "a turn whose Google account signed out with no account active ends with that message" {
     const outcome = try promptExecutionFailure(error.GoogleNoActiveAccount);
-    try std.testing.expectEqual(ErrorCode.invalid_request, outcome.rpc_error.code);
+    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
     try std.testing.expectEqualStrings(credentials.no_active_google_account_message, outcome.rpc_error.message);
 }
 
@@ -423,11 +426,13 @@ const AgentTextEnd = enum {
 
     /// How the text ends once `text` follows text that ended at `end`. Text
     /// streams in chunks, so a chunk of line breaks alone adds to the line
-    /// breaks before it. Line breaks before any text show nothing.
+    /// breaks before it. Line breaks before any text show nothing. A `\r\n`
+    /// counts as one line break, and a lone `\r` changes nothing.
     fn after(end: AgentTextEnd, text: []const u8) AgentTextEnd {
         if (text.len == 0) return end;
-        const breaks = text.len - std.mem.trimEnd(u8, text, "\n").len;
-        if (breaks == text.len) return switch (end) {
+        const rest = std.mem.trimEnd(u8, text, "\r\n");
+        const breaks = std.mem.count(u8, text[rest.len..], "\n");
+        if (rest.len == 0) return if (breaks == 0) end else switch (end) {
             .none => .none,
             .open_line => if (breaks == 1) .line_break else .blank_line,
             .line_break, .blank_line => .blank_line,
@@ -448,6 +453,17 @@ const AgentTextEnd = enum {
         };
     }
 };
+
+/// How much of a notice's text to keep so that it ends with at most a blank
+/// line, with `\r\n` as one line break.
+fn keptForBlankLine(text: []const u8) usize {
+    var end = std.mem.trimEnd(u8, text, "\r\n").len;
+    var breaks: usize = 0;
+    while (end < text.len and breaks < AgentTextEnd.blank_line_breaks) : (end += 1) {
+        if (text[end] == '\n') breaks += 1;
+    }
+    return end;
+}
 
 /// What a turn reads of the session's model route.
 const RouteView = struct {
@@ -490,7 +506,7 @@ const ModelRoute = struct {
     resolver: gateway_provider.CapabilityResolver,
 
     /// Copies the active session's route. Call with `subagent_authority_mutex` held.
-    fn take(alloc: Allocator, state: *const server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
+    fn take(alloc: Allocator, state: *server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
         const model = try alloc.dupe(u8, active.model);
         errdefer alloc.free(model);
         const api_key = try alloc.dupe(u8, active.api_key);
@@ -577,9 +593,13 @@ const AcpContext = struct {
     history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    /// Mode and permission policy captured at prompt dispatch so mid-turn
-    /// session/set_mode changes never mutate a running turn.
+    /// Mode captured at prompt dispatch.
     captured_mode: ?[]const u8 = null,
+    /// The permission mode of a context that brings its own: a subagent's
+    /// admission, or an `fx mcp call` request's. Null for a prompt's own
+    /// context, which reads the session's live mode (`permissionMode`), so
+    /// a change the client makes during the turn applies at its next tool
+    /// step.
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
     observer: ?*observation.Observer = null,
@@ -711,6 +731,16 @@ const AcpContext = struct {
         return &self.message_id;
     }
 
+    /// fx's own text that stays in the conversation, such as why a turn
+    /// failed or stopped, starts a line of its own in the agent text. For a
+    /// client that shows notices, the line break before it can go out with a
+    /// notice, as before the Ultrafast notice, so the agent text's line can
+    /// still be open.
+    fn sendOwnText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        if (text.len > 0 and text[0] != '\n' and self.text_end == .open_line) try self.sendAgentText(message_id, "\n");
+        try self.sendAgentText(message_id, text);
+    }
+
     fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
         try self.sendAgentTextPart(message_id, text, .text);
     }
@@ -723,7 +753,7 @@ const AcpContext = struct {
     fn sendAgentTextPart(self: *AcpContext, message_id: []const u8, text: []const u8, part: enum { text, notice }) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        const content = std.mem.trimStart(u8, plain, "\n");
+        const content = std.mem.trimStart(u8, plain, "\r\n");
         const leading = plain[0 .. plain.len - content.len];
         // Line breaks alone start no paragraph: they only add to how the text
         // ends. fx sets the line breaks around its notice itself, so the
@@ -744,7 +774,7 @@ const AcpContext = struct {
             .notice => if (content.len == 0)
                 plain[0..@min(plain.len, self.text_end.paragraphBreak().len)]
             else
-                content[0..@min(content.len, std.mem.trimEnd(u8, content, "\n").len + AgentTextEnd.blank_line_breaks)],
+                content[0..keptForBlankLine(content)],
         };
         const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
         defer if (lead.len > 0) self.alloc.free(chunk);
@@ -810,7 +840,7 @@ const AcpContext = struct {
     /// stopped; only the stop reason differs.
     fn refuseAfterContentFilter(self: *AcpContext) void {
         self.applyRefusalStopReason();
-        self.sendAgentText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
+        self.sendOwnText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
             debug_trace.logf("acp", "content filter refusal text not sent err={s}", .{@errorName(err)});
         };
     }
@@ -832,6 +862,34 @@ const AcpContext = struct {
         };
     }
 
+    /// The identity of MCP tool `name`: from the catalog, else from the
+    /// session's record of the tools it called, which outlives a tool that
+    /// went away, as session/load reads it. Every card and every result of
+    /// a call names its tool by this one rule (R1.4). Lives in `arena`.
+    fn knownMcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
+        if (try self.mcpToolIdentity(arena, name)) |identity| return identity;
+        const session = if (self.state.active_session) |*active| active else return null;
+        return session.tool_identities.lookup(arena, name);
+    }
+
+    /// The names of the MCP tool `call` runs (`knownMcpToolIdentity`). Null
+    /// for any other call. Lives in `arena`.
+    fn executionMcpToolName(self: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpToolName {
+        const target = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
+        const identity = try self.knownMcpToolIdentity(arena, target) orelse return null;
+        return .{ .server = identity.server, .tool = identity.tool };
+    }
+
+    /// Records the names of the MCP tool `call` ran once the call ended: a
+    /// server starts on its first call, so its list may only be known now,
+    /// and a later call of a tool that went away, and session/load, read
+    /// them from the session's record. A failure costs only those lines.
+    fn rememberRanMcpTool(self: *AcpContext, arena: Allocator, call: ToolCall) void {
+        const target = (toolbox.mcpToolTarget(arena, call.name, call.arguments_json) catch return) orelse return;
+        const identity = (self.mcpToolIdentity(arena, target) catch return) orelse return;
+        self.rememberToolIdentity(target, identity);
+    }
+
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
         {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
@@ -841,8 +899,9 @@ const AcpContext = struct {
         const registry = self.toolRegistry();
         // A toolbox run shows as the tool it runs.
         const shown = try tool_call_presentation.shownCall(arena, call);
-        const mcp_identity = if (registry.lookup(shown.name) == null) try self.mcpToolIdentity(arena, shown.name) else null;
-        if (mcp_identity) |identity| self.rememberToolIdentity(shown.name, identity);
+        const mcp_target = try tool_call_presentation.mcpTarget(registry, arena, shown);
+        const mcp_identity = if (mcp_target) |target| try self.knownMcpToolIdentity(arena, target) else null;
+        if (mcp_identity) |identity| self.rememberToolIdentity(mcp_target.?, identity);
         const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
         const name = acpToolName(shown.name);
         const kind = mapToolKind(name);
@@ -1071,12 +1130,7 @@ const AcpContext = struct {
     }
 
     fn sendToolCallCompletedWithCommandResult(self: *AcpContext, tool_call_id: []const u8, result_text: ?[]const u8, command_result_json: ?[]const u8) !void {
-        try self.finishCommandOutput(tool_call_id);
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .completed, result_text, command_result_json);
-        try self.sendUpdate(out.writer.buffered());
-        self.markCardFinished(tool_call_id);
+        try self.sendToolCallFinal(tool_call_id, .completed, result_text, command_result_json);
     }
 
     fn sendToolCallError(self: *AcpContext, tool_call_id: []const u8, err_text: []const u8) !void {
@@ -1084,12 +1138,30 @@ const AcpContext = struct {
     }
 
     fn sendToolCallErrorWithCommandResult(self: *AcpContext, tool_call_id: []const u8, err_text: []const u8, command_result_json: ?[]const u8) !void {
+        try self.sendToolCallFinal(tool_call_id, .failed, err_text, command_result_json);
+    }
+
+    /// A call's final update. Its text is the tool's whole output, which a
+    /// client often shows in place of the output it streamed, so it loses
+    /// its escapes as the streamed output does (`stripAnsiAlloc`).
+    fn sendToolCallFinal(self: *AcpContext, tool_call_id: []const u8, status: acp_types.ToolCallStatus, text: ?[]const u8, command_result_json: ?[]const u8) !void {
         try self.finishCommandOutput(tool_call_id);
+        const plain = if (text) |value| try stripAnsiAlloc(self.alloc, value) else null;
+        defer if (plain) |value| if (value.ptr != text.?.ptr) self.alloc.free(value);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .failed, err_text, command_result_json);
+        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, status, plain, command_result_json);
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
+    }
+
+    /// The permission mode this context's actions run under now: its own
+    /// when it brings one, else the session's live mode. A session that is no
+    /// longer active gets ask. Takes `subagent_authority_mutex`, so a caller
+    /// that holds it reads `captured_permission_mode orelse
+    /// session.permission_mode` itself, as `toolContext` does.
+    fn permissionMode(self: *const AcpContext) PermissionMode {
+        return self.captured_permission_mode orelse server.livePermissionMode(self.state, self.session_id) orelse .ask;
     }
 
     /// Copies the route this turn sends as `alloc`'s, in one step under the
@@ -1424,6 +1496,24 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+test "an ACP server's end collects the fx mcp call bridge's stop, so no task of the bridge's is left" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = try initTestAcpState(arena_state.allocator(), "/tmp/workspace", .ask);
+    // The open session's command still runs after its shell call returned, as
+    // a background terminal's does, so the session's end at the server's end
+    // ends the bridge's last registration (`endMcpCallAgent`).
+    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", null);
+    mcp_call_bridge.unfollow(registration);
+
+    state.deinit();
+    const left = mcp_call_bridge.closerLeftForTest();
+    // Collects what a failing end left, so the next test starts clean.
+    _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000);
+    try std.testing.expect(!left);
+}
+
 /// Stands in for a client that answers a host tool request and sends
 /// `session/cancel` before the prompt thread wakes, in the order it names.
 const AnswerAndCancel = struct {
@@ -1747,64 +1837,73 @@ const AcpElicitationResponderContext = struct {
     }
 };
 
-const Osc8Link = struct {
-    uri: []const u8,
-    end: usize,
-};
-
-/// Parses an OSC-8 hyperlink sequence (`ESC ]8;params;uri ST`) starting at
-/// `index`. An empty uri marks the end of a hyperlink span.
-fn parseOsc8Link(text: []const u8, index: usize) ?Osc8Link {
-    if (!std.mem.startsWith(u8, text[index..], "\x1b]8;")) return null;
-    const end = display_width.ansiSequenceEnd(text, index);
-    var body_end = end;
-    if (body_end > index and text[body_end - 1] == 0x07) {
-        body_end -= 1;
-    } else if (body_end >= index + 2 and text[body_end - 2] == 0x1b and text[body_end - 1] == '\\') {
-        body_end -= 2;
-    }
-    const body_start = index + "\x1b]8;".len;
-    if (body_end < body_start) return null;
-    const body = text[body_start..body_end];
-    const separator = std.mem.findScalar(u8, body, ';') orelse return null;
-    return .{ .uri = body[separator + 1 ..], .end = end };
-}
-
 /// Removes ANSI escape sequences so ACP clients receive Markdown-compatible
 /// text. OSC-8 hyperlinks become Markdown links so their targets survive the
-/// conversion. Returns the original slice when no escape byte is present;
+/// conversion; a link whose address fx's own Markdown would not link
+/// (`text_utils.isLinkAddressText`), such as one with a control byte, keeps
+/// only its text. Returns the original slice when no escape byte is present;
 /// callers free the result only when it differs from the input.
-fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.findScalar(u8, text, 0x1b) == null) return text;
+pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
+    return (try stripAnsiPrefixAlloc(alloc, text, std.math.maxInt(usize))).text;
+}
+
+/// What `stripAnsiPrefixAlloc` keeps of a text, and whether it left text out.
+pub const StrippedPrefix = struct { text: []const u8, cut: bool };
+
+/// `stripAnsiAlloc`, kept to the first `max_bytes` bytes of the text it shows,
+/// cut before a character that would pass them. The escapes come out before
+/// the cut, so the cut never splits one, and a link the cut leaves open closes
+/// with its target, so text that fx puts after the result, such as a cut
+/// marker, is never read as part of an escape or a link. `cut` is true when
+/// shown text was left out; escapes left out are not counted. Returns a prefix
+/// of `text` when it holds no escape byte; callers free the result only when
+/// it does not start where `text` does.
+pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize) !StrippedPrefix {
+    if (std.mem.findScalar(u8, text, 0x1b) == null) {
+        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes);
+        return .{ .text = prefix, .cut = prefix.len < text.len };
+    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var open_link_uri: ?[]const u8 = null;
+    var kept: usize = 0;
+    var cut = false;
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
-            if (parseOsc8Link(text, index)) |link| {
-                if (link.uri.len > 0) {
-                    if (open_link_uri == null) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            // An OSC 8 is read as the terminal reads it (`link_rows`): one
+            // that never ends or has no second `;` links nothing.
+            if (link_rows.linkAddress(text[index..end])) |address| {
+                if (address.len > 0) {
+                    if (open_link_uri == null and text_utils.isLinkAddressText(address)) {
                         try out.append(alloc, '[');
-                        open_link_uri = link.uri;
+                        open_link_uri = address;
                     }
                 } else if (open_link_uri) |uri| {
                     try appendMarkdownLinkClose(alloc, &out, uri);
                     open_link_uri = null;
                 }
-                index = link.end;
-            } else {
-                index = display_width.ansiSequenceEnd(text, index);
             }
+            index = end;
         } else {
-            try out.append(alloc, text[index]);
+            // A character's first byte admits the whole character, so the
+            // cut falls between two characters.
+            const byte = text[index];
+            const units: usize = if (byte & 0xc0 == 0x80) 1 else std.unicode.utf8ByteSequenceLength(byte) catch 1;
+            if (units > max_bytes - kept) {
+                cut = true;
+                break;
+            }
+            try out.append(alloc, byte);
+            kept += 1;
             index += 1;
         }
     }
-    // A link left open by a chunk boundary still closes with its target so
-    // the emitted Markdown stays balanced.
+    // A link left open by a chunk boundary or the cut still closes with its
+    // target so the emitted Markdown stays balanced.
     if (open_link_uri) |uri| try appendMarkdownLinkClose(alloc, &out, uri);
-    return try out.toOwnedSlice(alloc);
+    return .{ .text = try out.toOwnedSlice(alloc), .cut = cut };
 }
 
 fn appendMarkdownLinkClose(alloc: Allocator, out: *std.ArrayList(u8), uri: []const u8) !void {
@@ -1865,11 +1964,12 @@ const TurnSignIn = struct {
     }
 };
 
-/// Runs a prompt turn under the mode and permission policy captured at
-/// dispatch. Mid-turn session/set_mode changes only affect later prompts.
-/// `usage_total` gets the usage of every turn the prompt runs, its own and
-/// each report turn after it, as each ends: the response reports the whole
-/// prompt's usage (`publishPromptOutcome` in `server.zig`).
+/// Runs a prompt turn under the mode captured at dispatch. Each tool step
+/// takes the session's permission mode as it is then, so a change during the
+/// turn applies at its next tool step. `usage_total` gets the usage of every
+/// turn the prompt runs, its own and each report turn after it, as each ends:
+/// the response reports the whole prompt's usage (`publishPromptOutcome` in
+/// `server.zig`).
 pub fn handlePrompt(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1881,59 +1981,85 @@ pub fn handlePrompt(
     return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
-fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
-    const id = maybe_id orelse return;
-    if (!session.sink.keeps(.inputs)) return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+/// A prompt that runs one of fx's own commands instead of a turn. ACP
+/// clients list them from `output_contracts.StatusSnapshot.native_acp_commands`.
+pub const PromptCommand = enum { compact, rename };
+
+/// What the server found a prompt to be before its worker started.
+pub const Preclassified = union(enum) {
+    turn,
+    command: PromptCommand,
+};
+
+/// Pure, I/O-free check for a prompt that holds only `/compact`, or
+/// `/rename` with or without a title. Rejects any prompt with non-text
+/// content blocks (images, resources, resource links, etc.) or
+/// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
+/// fast-paths out without JSON parsing when neither command's name nor a
+/// `\u` escape, which could spell one, appears in `params_raw`, so the
+/// reader thread never touches the filesystem or decodes attachments
+/// (`RULES.md` R2.1, R2.4). A session whose store keeps no title takes
+/// `/rename` as prompt text, and a libfx kernel `/compact`.
+pub fn promptCommand(
+    state: *const server.ServerState,
+    session: *const server.ActiveSessionState,
+    alloc: Allocator,
+    params_raw: ?[]const u8,
+) Allocator.Error!?PromptCommand {
+    if (comptime host_target.is_wasm) return null;
+    const raw = params_raw orelse return null;
+    if (std.mem.find(u8, raw, "compact") == null and
+        std.mem.find(u8, raw, "rename") == null and
+        std.mem.find(u8, raw, "\\u") == null) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
+        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
+        hasRerunMeta(obj)) return null;
+    const prompt_arr = obj.get("prompt") orelse return null;
+    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return null;
+
+    var command: ?PromptCommand = null;
+    for (prompt_arr.array.items) |block| {
+        if (block != .object) return null;
+        const kind = block.object.get("type") orelse return null;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return null;
+        const content = block.object.get("text") orelse return null;
+        if (content != .string) return null;
+        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (command != null) return null;
+        command = commandOfText(trimmed) orelse return null;
+    }
+    const found = command orelse return null;
+    return switch (found) {
+        .compact => if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) null else found,
+        .rename => if (session.sink.keeps(.title)) found else null,
     };
 }
 
-/// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
-/// with non-text content blocks (images, resources, resource links, etc.) or
-/// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
-/// fast-paths out without JSON parsing when neither `"compact"` nor a `\u`
-/// escape, which could spell it, appears in `params_raw`, so the reader
-/// thread never touches the filesystem or decodes attachments (`RULES.md`
-/// R2.1, R2.4).
 pub fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
     alloc: Allocator,
     params_raw: ?[]const u8,
 ) Allocator.Error!bool {
-    if (comptime host_target.is_wasm) return false;
-    if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) return false;
-    const raw = params_raw orelse return false;
-    if (std.mem.find(u8, raw, "compact") == null and std.mem.find(u8, raw, "\\u") == null) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const obj = parsed.value.object;
-    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
-        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
-        hasRerunMeta(obj)) return false;
-    const prompt_arr = obj.get("prompt") orelse return false;
-    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
+    return try promptCommand(state, session, alloc, params_raw) == .compact;
+}
 
-    var matched = false;
-    for (prompt_arr.array.items) |block| {
-        if (block != .object) return false;
-        const kind = block.object.get("type") orelse return false;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return false;
-        const content = block.object.get("text") orelse return false;
-        if (content != .string) return false;
-        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        if (matched or !std.mem.eql(u8, trimmed, "/compact")) return false;
-        matched = true;
-    }
-    return matched;
+const rename_command = "/rename";
+
+pub fn commandOfText(trimmed: []const u8) ?PromptCommand {
+    if (std.mem.eql(u8, trimmed, "/compact")) return .compact;
+    if (!std.mem.startsWith(u8, trimmed, rename_command)) return null;
+    const after = trimmed[rename_command.len..];
+    if (after.len == 0 or after[0] == ' ' or after[0] == '\t') return .rename;
+    return null;
 }
 
 /// Whether the prompt carries `_meta.fx.rerun`. It is a list of call ids on
@@ -2020,7 +2146,6 @@ fn handleManualCompact(
         .session_id = session.session_id,
         .user_turn_id = nextPromptTurnId(),
         .captured_mode = captured_mode,
-        .captured_permission_mode = captured_permission_mode,
     };
     defer ctx.deinitPublishedToolCalls();
 
@@ -2050,7 +2175,7 @@ fn handleManualCompact(
 
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
-    const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
+    const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
     // The summary request takes the session's turn settings, as its prompts
     // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
@@ -2111,8 +2236,7 @@ fn handleManualCompact(
         .user_hooks = state.hooksRuntime(),
         .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
-    }, &deps, ctx.user_turn_id, &session.cancel_flag);
-    user_hooks.mode = captured_permission_mode;
+    }, &deps, ctx.user_turn_id, &session.cancel_flag, captured_permission_mode);
     const pre_compact = user_hooks.preCompact(arena, "manual");
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (pre_compact.blocked_notice) |notice| {
@@ -2136,7 +2260,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, session.turn_settings.auto_compact_percent, session.model),
+            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -2164,6 +2288,187 @@ fn handleManualCompact(
     }
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     return noContextToCompactOutcome(session);
+}
+
+/// `/rename <title>` names the session `title`. A bare `/rename` asks the
+/// title model, with the session's sign-in, for a title from the newest
+/// messages, waiting at most `session_title_generation.default_timeout_ms`
+/// or until the client cancels. A title is saved as the person's own and
+/// goes to the client in a `session_info_update`. When the model gives
+/// none, the session keeps its title and a warning note says why.
+fn handleRename(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+    captured_mode: []const u8,
+    captured_permission_mode: PermissionMode,
+    prompt_text: []const u8,
+) !TerminalOutcome {
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = state,
+        .session_id = session.session_id,
+        .user_turn_id = nextPromptTurnId(),
+        .captured_mode = captured_mode,
+        .captured_permission_mode = captured_permission_mode,
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    const command_text = std.mem.trim(u8, prompt_text, " \t\r\n");
+    if (!std.mem.startsWith(u8, command_text, rename_command)) {
+        return .{ .rpc_error = .{ .code = ErrorCode.invalid_params, .message = "usage: /rename [title]" } };
+    }
+    const after_name = command_text[rename_command.len..];
+    var generated: ?[]u8 = null;
+    defer if (generated) |title| alloc.free(title);
+    const raw_title = if (std.mem.trim(u8, after_name, " \t\r\n").len > 0) after_name else named: {
+        switch (try titleFromRecentMessages(state, alloc, session)) {
+            .title => |title| generated = title,
+            .cancelled => return .{ .stop_reason = .cancelled },
+            .kept => |kept| {
+                try sendKeptTitleNote(&ctx, session, kept.why, kept.detail);
+                return .{ .stop_reason = .end_turn };
+            },
+        }
+        break :named generated.?;
+    };
+    const title = session_display_metadata.validateTitle(raw_title) catch |err| {
+        if (generated != null) {
+            try sendKeptTitleNote(&ctx, session, session_title_generation.failureText(.unsanitizable), "");
+            return .{ .stop_reason = .end_turn };
+        }
+        return .{ .rpc_error = .{ .code = ErrorCode.invalid_params, .message = switch (err) {
+            error.EmptyTitle => "usage: /rename [title]",
+            error.TitleTooLong => std.fmt.comptimePrint("Title is too long (at most {d} bytes)", .{session_display_metadata.max_title_bytes}),
+            error.MultilineTitle => "Title must be one line",
+            error.InvalidTitle => "Title must be printable text",
+        } } };
+    };
+    {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        session.sink.rename(title) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            debug_trace.logf("session", "event=title_rename_save_failed surface=acp err={s}", .{@errorName(err)});
+            return .{ .rpc_error = .{
+                .code = ErrorCode.internal_error,
+                .message = sessions.v2StorageFaultMessage("Session title could not be saved", err) orelse "Session title could not be saved",
+            } };
+        };
+    }
+    debug_trace.logf("session", "event=title_rename_apply result=installed surface=acp session={s}", .{session.session_id});
+    try sessions.sendActiveSessionInfoUpdate(state, alloc);
+    const note = try alloc.print("Renamed to \"{s}\".", .{title});
+    defer alloc.free(note);
+    sendRenameNote(&ctx, .info, note);
+    return .{ .stop_reason = .end_turn };
+}
+
+/// `Kept "<title>": <why> (<detail>).`, for a bare `/rename` that gave no title.
+fn sendKeptTitleNote(ctx: *AcpContext, session: *server.ActiveSessionState, why: []const u8, detail: []const u8) !void {
+    const alloc = ctx.alloc;
+    var current = try session_display_metadata.deriveFromHistory(alloc, session.session_rt.agent.history.items);
+    defer current.deinit(alloc);
+    const info = try session.sink.info(alloc);
+    defer if (info) |saved| if (saved.title) |title| alloc.free(title);
+    const title = if (info) |saved| saved.title orelse current.title else current.title;
+    const note = try keptTitleNote(alloc, title, why, detail);
+    defer alloc.free(note);
+    sendRenameNote(ctx, .warning, note);
+}
+
+/// `Kept "<title>": <why> (<detail>).` Caller owns the result. The title can
+/// come from the first prompt and the detail from a provider's reply, so each
+/// loses its escapes on its own, before fx's words follow it, and the strip of
+/// the whole note never reads those words as part of an escape or a link.
+fn keptTitleNote(alloc: Allocator, title: []const u8, why: []const u8, detail: []const u8) ![]u8 {
+    const shown_title = try stripAnsiAlloc(alloc, title);
+    defer if (shown_title.ptr != title.ptr) alloc.free(shown_title);
+    const shown_detail = try stripAnsiAlloc(alloc, detail);
+    defer if (shown_detail.ptr != detail.ptr) alloc.free(shown_detail);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    errdefer note.deinit();
+    try note.writer.print("Kept \"{s}\": {s}", .{ shown_title, why });
+    if (shown_detail.len > 0) try note.writer.print(" ({s})", .{shown_detail});
+    try note.writer.writeAll(".");
+    return note.toOwnedSlice();
+}
+
+// From #6151's review (FXC-4416): a title taken from the first prompt, or a
+// detail from a provider's reply, came before fx's words in the note, and the
+// strip of the whole note read those words into an escape or a link that the
+// title or the detail left open.
+test "a kept-title note keeps fx's words out of the title's and the detail's escapes" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { title: []const u8, detail: []const u8, shown: []const u8 }{
+        // The title's link closes in the title, before fx's words.
+        .{ .title = "\x1b]8;;https://a.example\x1b\\pasted", .detail = "", .shown = "Kept \"[pasted](https://a.example)\": why." },
+        .{ .title = "abc\x1b]8;;htt", .detail = "", .shown = "Kept \"abc\": why." },
+        .{ .title = "plain", .detail = "HTTP 500 \x1b[31", .shown = "Kept \"plain\": why (HTTP 500 )." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f} {f}\n", .{ std.zig.fmtString(case.title), std.zig.fmtString(case.detail) });
+        const note = try keptTitleNote(alloc, case.title, "why", case.detail);
+        defer alloc.free(note);
+        // What `sendNotice` and `sendNoticeAsText` send.
+        const shown = try stripAnsiAlloc(alloc, note);
+        defer if (shown.ptr != note.ptr) alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+    }
+}
+
+fn sendRenameNote(ctx: *AcpContext, severity: NoticeSeverity, note: []const u8) void {
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(severity, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
+    // The title, saved or kept, is unchanged by a note the client never got.
+    sent catch |err| debug_trace.logf("acp", "dropped the rename note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+}
+
+const RecentTitle = union(enum) {
+    /// Owned by the caller's allocator.
+    title: []u8,
+    cancelled,
+    kept: struct { why: []const u8, detail: []const u8 = "" },
+};
+
+fn titleFromRecentMessages(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+) !RecentTitle {
+    const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
+        return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
+    defer alloc.free(excerpt);
+    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| signed_in: {
+        if (server.signInRequiredError(alloc, err, session.provider) == null) return err;
+        break :signed_in false;
+    };
+    if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
+    const call = switch (acpTitleCall(state, session)) {
+        .ready => |ready| ready,
+        .unavailable => |why| return .{ .kept = .{ .why = why } },
+    };
+    const outcome = try session_title_generation.run(alloc, .{
+        .stream_provider = call.stream,
+        .model = call.model,
+        .api_key = session.api_key,
+        .credential_source = session.credential_source,
+        .account_id = session.account_id,
+        .gateway_team = state.gateway_team,
+        .session_id = session.sink.id(),
+        .prompt_excerpt = excerpt,
+        .source = .recent_messages,
+        .cancel_flag = &session.cancel_flag,
+        .shared_sign_in = auth_runtime.SharedSignIn.forSource(session.credential_source, session.account_id, state.gateway_team),
+        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
+    });
+    return switch (outcome) {
+        .generated => |title| .{ .title = title },
+        .unavailable => |failure| if (failure.reason == .cancelled)
+            .cancelled
+        else
+            .{ .kept = .{ .why = session_title_generation.failureText(failure.reason), .detail = failure.detail } },
+    };
 }
 
 const PromptExitScope = struct {
@@ -2225,7 +2530,7 @@ const PromptExitScope = struct {
         if (self.prior_image_catalog) |cat_ptr| {
             if (cat_ptr.*) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
         }
-        if (self.unused_v2_input_id) |id| withdrawUnusedV2Input(self.session, id);
+        if (self.unused_v2_input_id) |id| server.withdrawUnusedV2Input(self.session, id);
     }
 };
 
@@ -2237,7 +2542,7 @@ pub fn handlePromptWithInputId(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
     v2_input_id: ?u64,
-    preclassified_manual_compact: ?bool,
+    preclassified: ?Preclassified,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -2249,25 +2554,22 @@ pub fn handlePromptWithInputId(
         .unused_v2_input_id = v2_input_id,
     };
     defer scope.release();
-    const selected = server.selectCredentialForProvider(state, session.provider) catch |err| {
-        const message = switch (err) {
-            error.GoogleSignInRequired => credentials.google_sign_in_required_message,
-            error.GoogleSessionDamaged => credentials.google_session_damaged_message,
-            else => return err,
-        };
-        return .{ .rpc_error = .{ .code = ErrorCode.invalid_request, .message = message } };
-    };
-    if (!selected) {
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = server.missingCredentialMessage(alloc, session.provider),
-        } };
-    }
-    if (!ultrafastPromptAllowed(state, session)) {
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Ultrafast mode requires a verified compatible Gateway model",
-        } };
+    const classified: Preclassified = preclassified orelse
+        if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
+    // `/rename` sends no turn, so the turn's sign-in and Ultrafast checks do
+    // not hold it up: a typed title needs no model, and a bare one checks
+    // the sign-in for its own title request (`titleFromRecentMessages`).
+    const renames = classified == .command and classified.command == .rename;
+    if (!renames) {
+        const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
+            return .{ .rpc_error = server.signInRequiredError(alloc, err, session.provider) orelse return err };
+        if (!selected) return .{ .rpc_error = server.missingSignInError(alloc, session.provider) };
+        if (!ultrafastPromptAllowed(state, session)) {
+            return .{ .rpc_error = .{
+                .code = ErrorCode.invalid_request,
+                .message = "Ultrafast mode requires a verified compatible Gateway model",
+            } };
+        }
     }
 
     const params = msg.params_raw orelse {
@@ -2346,12 +2648,16 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    const is_manual_compact = preclassified_manual_compact orelse
-        try isManualCompactParams(state, session, alloc, msg.params_raw);
-    if (is_manual_compact) {
-        withdrawUnusedV2Input(session, scope.unused_v2_input_id);
-        scope.unused_v2_input_id = null;
-        return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
+    switch (classified) {
+        .turn => {},
+        .command => |command| {
+            server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
+            scope.unused_v2_input_id = null;
+            return switch (command) {
+                .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
+                .rename => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
+            };
+        },
     }
 
     // The prompt's attached files stay out of the instructions: the runtime
@@ -2367,7 +2673,6 @@ pub fn handlePromptWithInputId(
         .session_id = session.session_id,
         .user_turn_id = nextPromptTurnId(),
         .captured_mode = captured_mode,
-        .captured_permission_mode = captured_permission_mode,
         .current_prompt_input = &prompt_input,
     };
     scope.ctx = &ctx;
@@ -2416,7 +2721,7 @@ pub fn handlePromptWithInputId(
         // model request, whether the store holds the cancel or the host
         // does (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
         if (session.sink.leftTurnCancelled() or prompt_input.resume_cancelled) {
-            try endCancelledResume(alloc, session);
+            try endCancelledResume(alloc, state.alloc, session);
             return .{ .stop_reason = .cancelled };
         }
         var answered_step: ?usize = null;
@@ -2484,8 +2789,9 @@ pub fn handlePromptWithInputId(
             session.model,
             if (found.yielded) .yielded else .interrupted,
         );
-        // The log holds the turn's own pieces; the continuation writes only the notice.
-        try session.sink.store(try session.sink.continueTurn(&entry.execution, found.crashes));
+        // The log holds the turn's own pieces; the continuation writes only the
+        // notice, or the whole turn when it asks an open question again (D118).
+        try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
     } else if (prompt_input.continue_recovery) {
@@ -2748,29 +3054,22 @@ fn maybeStartAcpTitleTask(
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = session.sink.id() orelse return;
-    const bundle = state.cfg.provider_set.select(session.provider);
-    const provider_title_model = bundle.title_model orelse return;
-    // A Token Pass session of a team with Token Pass titles itself with a
-    // Token Pass model.
-    const title_model = if (session.provider == .gateway)
-        token_pass_team.modelForSideCall(.title, session.model, provider_title_model)
-    else
-        provider_title_model;
-    const agent_stream = bundle.agent_stream orelse return;
+    const call = switch (acpTitleCall(state, session)) {
+        .ready => |ready| ready,
+        .unavailable => return,
+    };
     const excerpt = session_title_generation.promptExcerpt(prompt_text) orelse return;
-    // A custom connection may need no key; its adapter checks the one it gets.
-    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) return;
     const task = session_title_generation.Task.create(.{
         .observer = observer,
         .session_id = session_id,
-        .model = title_model,
+        .model = call.model,
         .prompt_excerpt = excerpt,
         .api_key = if (session.api_key.len > 0) session.api_key else null,
         .gateway_team = state.gateway_team,
         .account_id = session.account_id,
         .credential_source = session.credential_source,
         .reads_shared_sign_in = true,
-        .stream_provider = agent_stream,
+        .stream_provider = call.stream,
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
     }) catch return;
     task.spawn() catch |err| {
@@ -2779,6 +3078,34 @@ fn maybeStartAcpTitleTask(
         return;
     };
     session.title_task = task;
+}
+
+/// The model and route a title request for the ACP session takes, or why
+/// none can go.
+const AcpTitleCall = union(enum) {
+    ready: struct {
+        model: []const u8,
+        stream: agent_stream_provider.Provider,
+    },
+    unavailable: []const u8,
+};
+
+fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
+    const no_model: AcpTitleCall = .{ .unavailable = session_title_generation.no_title_model_text };
+    const bundle = state.cfg.provider_set.select(session.provider);
+    const provider_title_model = bundle.title_model orelse return no_model;
+    // A Token Pass session of a team with Token Pass titles itself with a
+    // Token Pass model.
+    const title_model = if (session.provider == .gateway)
+        token_pass_team.modelForSideCall(.title, session.model, provider_title_model)
+    else
+        provider_title_model;
+    const agent_stream = bundle.agent_stream orelse return no_model;
+    // A custom connection may need no key; its adapter checks the one it gets.
+    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
+        return .{ .unavailable = session_title_generation.needs_sign_in_text };
+    }
+    return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
 }
 
 /// Gives the title task a short grace after the turn, then installs the
@@ -2970,7 +3297,7 @@ fn initialDynamicTools(
     const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
     const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
+        permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.state.context_limits,
         .unrestricted,
         &session.cancel_flag,
@@ -3542,12 +3869,15 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .snapshot_root_permission_mode = snapshotSessionPermissionMode,
+        .instruction_read_allowed = if (ctx.state.cfg.allowsNativeTools()) instructionReadAllowed else null,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .resolve_tool_action_display_target = if (ctx.state.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -3564,7 +3894,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .cancel_intent = &session.cancel_intent,
+        .turn_cancel = .{ .marks = &session.turn_marks, .turn = session.prompt_turn },
         .recovery_checkpoint = if (session.sink.keeps(.checkpoints))
             .{
                 .set = SessionCallbacks.requestCheckpoint,
@@ -3599,6 +3929,13 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     };
     if (ctx.state.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
     return deps;
+}
+
+/// The permission mode at this tool step, so a mode the client chose during
+/// the turn applies at its next one (`AcpContext.permissionMode`).
+fn snapshotSessionPermissionMode(raw_ctx: *anyopaque) PermissionMode {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return ctx.permissionMode();
 }
 
 /// Drains steering at a turn boundary. ACP clients steer by sending
@@ -3956,12 +4293,11 @@ test "a tool call a finished turn left open reads as the turn's outcome" {
 
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*active| active else unreachable;
     try ctx.state.cfg.context_registry.appendDefaultTransient(.{
         .workspace_root = ctx.state.workspace_root,
         .access_scope = ctx.state.workspace_access.scope(ctx.state.workspace_root),
         .interactive = false,
-        .permission_mode = ctx.captured_permission_mode orelse session.permission_mode,
+        .permission_mode = ctx.permissionMode(),
         .model = model,
         // ACP's turns have no id here, so its list is read afresh at each
         // step; its reports never join a turn, so a change shows at once.
@@ -3993,7 +4329,7 @@ fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.state.active_session) |session| {
+    if (ctx.state.active_session) |*session| {
         const mode = ctx.captured_mode orelse session.mode;
         if (try ctx.state.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.state), mode, call.name)) |reason| {
             return .{ .result = .{ .failure = reason } };
@@ -4072,6 +4408,13 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
         permission_mode,
         merged_grants,
     );
+}
+
+fn instructionReadAllowed(raw_ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = try ctx.toolContext(arena);
+    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live_authority), arena, path, permission_mode, merged_grants);
 }
 
 const TestReviewTurn = struct {
@@ -4360,13 +4703,12 @@ fn writePermissionOption(
     try writer.writeByte('}');
 }
 
-fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
     });
 }
 
@@ -4382,43 +4724,34 @@ fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: T
     );
 }
 
-fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
     });
 }
 
-fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .{ .stopped = label })) |line| return line;
     const action = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
     });
     return arena.print("{s}: {s}", .{ label, action });
 }
 
-fn lifecycleDynamicMcpToolAvailable(ctx: *AcpContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
-    if (comptime host_target.is_wasm) return false;
-    if (ctx.mcpHost()) |h| {
-        const capabilities = h.catalog.runtimeCapabilities();
-        return dynamicMcpToolAvailable(ctx.toolRegistry(), name, advertised_dynamic_tool_names, capabilities.context, capabilities.has_tool, .unrestricted);
-    }
-    return false;
-}
-
-fn dynamicMcpToolAvailable(registry: tool_dispatch.Registry, name: []const u8, advertised_dynamic_tool_names: []const []const u8, mcp_ctx: ?*anyopaque, has_tool: ?McpHasToolFn, access: tool_mcp_runtime.Access) bool {
-    if (!tool_presentation.isAdvertisedDynamicMcpName(registry, name, advertised_dynamic_tool_names)) return false;
-    const raw_ctx = mcp_ctx orelse return false;
-    const has = has_tool orelse return false;
-    return has(raw_ctx, name, access);
+fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
+        try ctx.toolContext(arena),
+        advertised_dynamic_tool_names,
+    );
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -4481,6 +4814,8 @@ fn executeToolCall(
         request.live_authority,
     );
     tool_ctx.session_grants = execution_request.session_grants;
+    // The result names the MCP tool for the person even when it went away.
+    execution_request.call.mcp_tool = request.call.mcp_tool orelse try ctx.executionMcpToolName(tool_sign_in.allocator(), request.call);
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
@@ -4497,6 +4832,7 @@ fn executeToolCall(
         return err;
     };
 
+    ctx.rememberRanMcpTool(tool_sign_in.allocator(), request.call);
     return completeAuthorizedToolCallTransport(ctx, request, acp_id, result);
 }
 
@@ -4628,14 +4964,36 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
+/// The query and the address are the model's words, so they lose their
+/// escapes (`stripAnsiAlloc`) before the label clips them and adds fx's
+/// "...", which a link or an escape left open would otherwise take.
 fn writeWebSearchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
-    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, progress);
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
+    };
+    const plain_query = try stripAnsiAlloc(alloc, query);
+    defer if (plain_query.ptr != query.ptr) alloc.free(plain_query);
+    const plain: types.WebSearchProgress = switch (progress) {
+        .query_started => .{ .query_started = plain_query },
+        .results_received => |entry| .{ .results_received = .{ .query = plain_query, .result_count = entry.result_count } },
+    };
+    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, plain);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
 
 fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebFetchProgress) !void {
-    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, progress);
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    const plain_url = try stripAnsiAlloc(alloc, url);
+    defer if (plain_url.ptr != url.ptr) alloc.free(plain_url);
+    const plain: types.WebFetchProgress = switch (progress) {
+        .fetching => .{ .fetching = plain_url },
+        .converting => .{ .converting = plain_url },
+    };
+    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, plain);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
@@ -5118,10 +5476,11 @@ fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.A
 }
 
 /// Ends the turn a stop left that its host cancelled, as a cancel ends a
-/// running turn: the steers it accepted and never placed go back to the host
-/// as withdrawn, and it commits as interrupted. Nothing reruns and no model
-/// request goes out.
-fn endCancelledResume(alloc: Allocator, session: *server.ActiveSessionState) !void {
+/// running turn: the steers it accepted and never placed, before the stop and
+/// during this resume, go back to the host as withdrawn, and it commits as
+/// interrupted. Nothing reruns and no model request goes out. `session_alloc`
+/// owns the queued steering.
+fn endCancelledResume(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
     {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -5130,7 +5489,7 @@ fn endCancelledResume(alloc: Allocator, session: *server.ActiveSessionState) !vo
     }
     var turn = session.sink.leftTurn().?;
     turn.interrupted.terminal_reason = .cancelled;
-    try persistAcpHistoryTurn(alloc, session, turn, null, null);
+    try persistAcpHistoryTurn(alloc, session, turn, null, session_alloc);
     session.sink.dropLeftTurn();
     debug_trace.logf("session", "event=libfx_journal_cancelled_turn_ended session={s} sent=none", .{session.session_id});
 }
@@ -5312,19 +5671,20 @@ fn retainAcpGrant(raw_ctx: *anyopaque, tool_name: []const u8, target_path: []con
 
 fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // push_event takes the event, so it frees it on every return.
+    defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
     switch (event) {
         .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
         // A libfx steer cuts a streaming reply short, as in the fx CLI, but
         // waits once the model streams a tool call's arguments.
         .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) {
             server.noteSteeringPhase(ctx.state, update.step_id, switch (update.phase) {
-                .thinking, .generating => .reply,
+                .working, .thinking, .generating => .reply,
                 .running, .waiting_for_subagent => .tools,
             });
         },
         else => {},
     }
-    worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
 }
 
 fn pushRouteRecoveryStatus(
@@ -5344,7 +5704,11 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        .assistant_rendered => return,
+        // Every reply ends with an answer break. A client reads each reply
+        // as its own message, which `.assistant_started` begins, so the break
+        // adds nothing here. After a tool with no row in the middle of a
+        // reply, the text after it brings its own paragraph break.
+        .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
         .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
@@ -5364,7 +5728,12 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     if (notice and ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
         debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
-    const sent = if (notice) ctx.sendNoticeAsText(message_id, text) else ctx.sendAgentText(message_id, text);
+    const sent = if (notice)
+        ctx.sendNoticeAsText(message_id, text)
+    else switch (emission) {
+        .saved_reply, .turn_failure => ctx.sendOwnText(message_id, text),
+        else => ctx.sendAgentText(message_id, text),
+    };
     sent catch |err| {
         debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
@@ -5441,7 +5810,7 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.
-    ctx.sendAgentText(ctx.operationalMessageId(), text) catch |err| {
+    ctx.sendOwnText(ctx.operationalMessageId(), text) catch |err| {
         debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
 }
@@ -5583,7 +5952,7 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
     const message_id = ctx.operationalMessageId();
     if (payload.preview.len == 0) return;
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    ctx.sendAgentText(message_id, payload.preview) catch |err| {
+    ctx.sendOwnText(message_id, payload.preview) catch |err| {
         debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {s}", .{ payload.preview.len, @errorName(err) });
     };
 }
@@ -5611,7 +5980,9 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     // client that shows notices: a failed turn returns only its stop reason,
     // and ACP v1 says an agent must not rely on a notice to report a fatal
     // error (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
-    ctx.sendAgentText(ctx.operationalMessageId(), msg) catch {};
+    ctx.sendOwnText(ctx.operationalMessageId(), msg) catch |err| {
+        debug_trace.logf("acp", "dropped HTTP error text for ACP: bytes={d}: {s}", .{ msg.len, @errorName(err) });
+    };
 }
 
 fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -6264,37 +6635,6 @@ test "ACP elicitation text: fx asks for the host, an MCP server names itself, an
     );
 }
 
-test "ACP lifecycle action preserves dynamic MCP availability boundaries" {
-    const Fixture = struct {
-        calls: usize = 0,
-        available: bool = false,
-
-        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-            self.calls += 1;
-            return self.available;
-        }
-    };
-    const alloc = std.testing.allocator;
-    const advertised = [_][]const u8{"mcp_lookup"};
-    var fixture = Fixture{};
-
-    const missing = dynamicMcpToolAvailable(builtin_tools.registry, "mcp_lookup", &advertised, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
-    try std.testing.expect(!missing);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    const missing_label = try tool_presentation.formatPlainAction(alloc, .{
-        .tool_registry = builtin_tools.registry,
-        .call = .{ .id = "missing", .name = "mcp_lookup", .arguments_json = "{}" },
-        .is_available_dynamic_mcp_tool = missing,
-    });
-    defer alloc.free(missing_label);
-    try std.testing.expectEqualStrings("Working: mcp_lookup", missing_label);
-
-    const builtin = dynamicMcpToolAvailable(builtin_tools.registry, "terminal", &.{"shell"}, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
-    try std.testing.expect(!builtin);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-}
-
 test "a native resume keeps a saved record that sends at once and drops one that would wait for the user" {
     // A request a crash cut off, then the resume of it that crashed too. Both
     // send at once: the host counts crashes, and the guard stops the turn.
@@ -6317,6 +6657,32 @@ test "a native resume keeps a saved record that sends at once and drops one that
 /// Keeps a test's frames off stdout, which the test runner reads as its protocol.
 fn discardFrameForTest(_: ?*anyopaque, _: []const u8) anyerror!void {}
 
+test "a libfx steer cuts short a step that is Working, Thinking, or Generating, and waits for one that runs tools" {
+    const cases = [_]struct { types.TurnPhase, bool }{
+        .{ .working, true },
+        .{ .thinking, true },
+        .{ .generating, true },
+        .{ .running, false },
+        .{ .waiting_for_subagent, false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed phase: {s}\n", .{@tagName(case[0])});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        try session.steering.enqueue(alloc, "use tabs");
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
+        try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
+    }
+}
+
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
@@ -6328,7 +6694,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending
     var mcp_state: mcp_host.Host = undefined;
     try mcp_state.catalog.init(std.testing.allocator, std.testing.io, &mcp_runtime_state, .{});
     defer mcp_state.catalog.deinit();
-    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -7174,6 +7540,80 @@ test "ACP command progress joins characters split per call and stream and escape
     try std.testing.expectEqualStrings("go \xe2\x82\xac\\xf0\\x90", second_text);
 }
 
+/// The text of a parsed `tool_call_update`'s first content, or null when it
+/// has none. Borrows from `update`.
+fn contentText(update: std.json.Value) ?[]const u8 {
+    const content = update.object.get("content") orelse return null;
+    return content.array.items[0].object.get("content").?.object.get("text").?.string;
+}
+
+// From #6151's review (FXC-4417): a web search's query and a fetch's address
+// are the model's words, and their progress updates sent them with their
+// escapes. They lose them before the label clips them, so fx's "..." is never
+// read into a link that the clip left open.
+test "ACP web progress updates show the query and the address without escapes, with fx's ellipsis outside any link" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const Case = struct { progress: union(enum) { search: types.WebSearchProgress, fetch: types.WebFetchProgress }, shown: []const u8 };
+    for ([_]Case{
+        .{ .progress = .{ .search = .{ .query_started = "\x1b[31mred\x1b[0m query" } }, .shown = "Searching red query" },
+        .{ .progress = .{ .search = .{ .results_received = .{ .query = link ++ "docs\x1b]8;;\x1b\\", .result_count = 2 } } }, .shown = "Found 2 results for [docs](https://a.example)" },
+        .{ .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) } }, .shown = "Searching [" ++ text_utils.repeat("q", 116) ++ "..." },
+        .{ .progress = .{ .fetch = .{ .fetching = "https://a.example/\x1b[31mpage" } }, .shown = "Fetching https://a.example/page" },
+        .{ .progress = .{ .fetch = .{ .converting = "https://a.example/\x1b[1mpage\x1b[0m" } }, .shown = "Converting https://a.example/page" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.shown});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        switch (case.progress) {
+            .search => |progress| try writeWebSearchProgressUpdate(alloc, &out.writer, "call_web", progress),
+            .fetch => |progress| try writeWebFetchProgressUpdate(alloc, &out.writer, "call_web", progress),
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.shown, contentText(parsed.value).?);
+    }
+}
+
+// #6151's review (FXC-4417): its final updates had tests only for completed
+// shell output.
+test "ACP final tool updates lose their escapes when they fail, hold only escapes, or hold no text" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    try ctx.sendToolCallErrorWithCommandResult("call_failed", "\x1b[31mfailed\x1b[0m \x1b]8;;https://a.example/\x01x\x07docs\x1b]8;;\x07", null);
+    try ctx.sendToolCallCompletedWithCommandResult("call_escapes", "\x1b[31m\x1b[0m", null);
+    try ctx.sendToolCallCompletedWithCommandResult("call_none", null, null);
+
+    const Want = struct { id: []const u8, status: []const u8, text: ?[]const u8 };
+    const wants = [_]Want{
+        .{ .id = "call_failed", .status = "failed", .text = "failed docs" },
+        .{ .id = "call_escapes", .status = "completed", .text = "" },
+        .{ .id = "call_none", .status = "completed", .text = null },
+    };
+    var frames = std.mem.splitScalar(u8, capture.out.items, '\n');
+    var seen: usize = 0;
+    while (frames.next()) |frame| {
+        if (frame.len == 0) continue;
+        try std.testing.expect(std.mem.find(u8, frame, "\\u001b") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?;
+        const want = wants[seen];
+        try std.testing.expectEqualStrings(want.id, update.object.get("toolCallId").?.string);
+        try std.testing.expectEqualStrings(want.status, update.object.get("status").?.string);
+        if (want.text) |expected| try std.testing.expectEqualStrings(expected, contentText(update).?) else try std.testing.expect(contentText(update) == null);
+        seen += 1;
+    }
+    try std.testing.expectEqual(wants.len, seen);
+}
+
 test "ACP command output from a worker thread keeps its own lock beside the turn's cards" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -7271,6 +7711,34 @@ test "a store notice is a Session Notice where the client shows them, agent text
     try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
 }
 
+test "every held store notice is sent once, in order, each as its own message, then freed" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.client_notices = false;
+    const texts = [_][]const u8{ "fx left out subagent reviewer.", "fx left out subagent tester." };
+    for (texts) |text| try state.store_notices.append(alloc, try alloc.dupe(u8, text));
+    sendHeldStoreNotices(&state, "session_1", true);
+    const frames = capture.bytes.items;
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, frames, "session/update"));
+    const first = std.mem.find(u8, frames, texts[0]) orelse return error.TestUnexpectedResult;
+    const second = std.mem.find(u8, frames, texts[1]) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(first < second);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, texts[0]));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, texts[1]));
+    // Each notice is a message of its own, not a second part of the first.
+    const key = "\"messageId\":\"";
+    const first_id_at = (std.mem.find(u8, frames, key) orelse return error.TestUnexpectedResult) + key.len;
+    const second_id_at = (std.mem.findPos(u8, frames, first_id_at, key) orelse return error.TestUnexpectedResult) + key.len;
+    const first_id = frames[first_id_at..][0 .. std.mem.findScalar(u8, frames[first_id_at..], '"') orelse return error.TestUnexpectedResult];
+    const second_id = frames[second_id_at..][0 .. std.mem.findScalar(u8, frames[second_id_at..], '"') orelse return error.TestUnexpectedResult];
+    try std.testing.expect(!std.mem.eql(u8, first_id, second_id));
+    try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
+}
+
 test "a hook notice is an ACP notice when the client set notices, and agent text when not" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -7325,7 +7793,10 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
     var capture: HookNoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
     state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
-    const notices = [_]agent_runtime.HookNotice{.{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" }};
+    const notices = [_]agent_runtime.HookNotice{
+        .{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" },
+        .{ .tone = .neutral, .text = "Hook lint: checked 3 files" },
+    };
 
     state.client_notices = false;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
@@ -7333,8 +7804,53 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
 
     state.client_notices = true;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    // Each notice once, in order, with its own severity.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Hook guard failed: exited with code 1: oops\"",
+        "\"severity\":\"info\",\"title\":\"Hook lint: checked 3 files\"",
+    });
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
+}
+
+/// Fails unless each of `parts` appears in `frames` once, in this order.
+fn expectInOrder(frames: []const u8, parts: []const []const u8) !void {
+    var from: usize = 0;
+    for (parts) |part| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, part));
+        const at = std.mem.findPos(u8, frames, from, part) orelse return error.TestUnexpectedResult;
+        from = at + part.len;
+    }
+}
+
+test "every startup note is sent once, in order, with its severity, then cleared" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    const notes = [_]server.StartupNote{
+        .{ .text = @constCast("Profile settings.json has an unknown key"), .warning = true },
+        .{ .text = @constCast("Loaded 2 skills"), .warning = false },
+    };
+
+    // A client with no notices gets none, and the notes are cleared.
+    state.client_notices = false;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
+
+    state.client_notices = true;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Profile settings.json has an unknown key\"",
+        "\"severity\":\"info\",\"title\":\"Loaded 2 skills\"",
+    });
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
 }
 
 test "a hook's tone is the ACP notice severity" {
@@ -7379,6 +7895,8 @@ test "fx's notice that a client without notices reads as text is its own paragra
         .{ .before = "answer to remember plums", .after = "", .joined = "answer to remember plums\n\n" ++ notice },
         .{ .before = "a line\n", .after = "", .joined = "a line\n\n" ++ notice },
         .{ .before = "a paragraph\n\n", .after = "", .joined = "a paragraph\n\n" ++ notice },
+        .{ .before = "a paragraph\r\n\r\n", .after = "", .joined = "a paragraph\r\n\r\n" ++ notice },
+        .{ .before = "a line\r\n", .after = "", .joined = "a line\r\n\n" ++ notice },
         .{ .before = "", .after = "", .joined = notice },
         .{ .before = "", .after = "the reply", .joined = notice ++ "\n\nthe reply" },
     };
@@ -7399,10 +7917,13 @@ test "fx's notice that a client without notices reads as text is its own paragra
     // one blank line from the text around it.
     const restarted = "\n\n↻ Restarted the answer\n\n";
     const ultrafast = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
-    const Step = union(enum) { reply: []const u8, system: []const u8, operational: []const u8, restarted: []const u8 };
+    const Step = union(enum) { reply: []const u8, system: []const u8, operational: []const u8, restarted: []const u8, saved: []const u8 };
     const Run = struct { steps: []const Step, joined: []const u8 };
     const runs = [_]Run{
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .system = notice } }, .joined = "a line\n\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\r\n" }, .{ .reply = "\r\n" }, .{ .system = notice } }, .joined = "a line\r\n\r\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\r" }, .{ .system = notice } }, .joined = "a line\n\r\n" ++ notice },
+        .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\r\nthe reply" } }, .joined = notice ++ "\n\r\nthe reply" },
         .{ .steps = &.{ .{ .system = notice }, .{ .system = notice } }, .joined = notice ++ "\n\n" ++ notice },
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\x1b[0m" }, .{ .system = notice }, .{ .reply = "\x1b[1m" }, .{ .reply = "the reply" } }, .joined = "a line\n\n" ++ notice ++ "\n\nthe reply" },
         .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\nthe reply" } }, .joined = notice ++ "\n\nthe reply" },
@@ -7423,6 +7944,7 @@ test "fx's notice that a client without notices reads as text is its own paragra
             .system => |text| try pushSystemNotice(@ptrCast(&ctx), text),
             .operational => |text| try pushText(@ptrCast(&ctx), .{ .operational = text }),
             .restarted => |text| try pushText(@ptrCast(&ctx), .{ .assistant_restarted = text }),
+            .saved => unreachable,
         };
         try std.testing.expectEqualStrings(run.joined, capture.text.items);
     }
@@ -7440,6 +7962,96 @@ test "fx's notice that a client without notices reads as text is its own paragra
     try pushText(@ptrCast(&ctx), .{ .assistant_source = " goes on" });
     try std.testing.expectEqualStrings("the answer goes on", capture.text.items);
     try std.testing.expectEqual(@as(usize, 1), capture.notices);
+
+    // Why the turn stopped stays in the conversation, on a line of its own,
+    // also when the line break before it went out with a notice.
+    const stopped = "The reply reached the output limit before it was complete, so fx stopped the turn.";
+    const own_runs = [_]Run{
+        .{ .steps = &.{ .{ .reply = "The first half" }, .{ .operational = "\n" }, .{ .operational = ultrafast }, .{ .saved = stopped } }, .joined = "The first half\n" ++ stopped },
+        .{ .steps = &.{ .{ .reply = "The first half" }, .{ .saved = "\n" }, .{ .saved = stopped } }, .joined = "The first half\n" ++ stopped },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .saved = stopped } }, .joined = "a line\n" ++ stopped },
+        .{ .steps = &.{.{ .saved = stopped }}, .joined = stopped },
+    };
+    for (own_runs) |run| {
+        capture.text.clearRetainingCapacity();
+        var run_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        for (run.steps) |step| switch (step) {
+            .reply => |text| try pushText(@ptrCast(&run_ctx), .{ .assistant_source = text }),
+            .operational => |text| try pushText(@ptrCast(&run_ctx), .{ .operational = text }),
+            .saved => |text| try pushText(@ptrCast(&run_ctx), .{ .saved_reply = text }),
+            .system, .restarted => unreachable,
+        };
+        try std.testing.expectEqualStrings(run.joined, capture.text.items);
+    }
+}
+
+test "fx's failure text starts a line of its own after open agent text" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const Failure = enum { turn_failure_notice, http_error, content_filter };
+    const Case = struct { failure: Failure, before: []const u8, failure_text: []const u8 };
+    const cases = [_]Case{
+        .{ .failure = .turn_failure_notice, .before = "The first half", .failure_text = "The model stopped." },
+        .{ .failure = .http_error, .before = "The first half", .failure_text = "HTTP 500: boom" },
+        .{ .failure = .content_filter, .before = "The first half", .failure_text = content_filter_refusal_text },
+        .{ .failure = .turn_failure_notice, .before = "a line\n", .failure_text = "The model stopped." },
+        .{ .failure = .http_error, .before = "", .failure_text = "HTTP 500: boom" },
+    };
+    for ([_]bool{ true, false }) |notices| {
+        state.client_notices = notices;
+        for (cases) |case| {
+            errdefer std.debug.print("failed case: {s} after \"{s}\", notices: {}\n", .{ @tagName(case.failure), case.before, notices });
+            capture.text.clearRetainingCapacity();
+            var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+            if (case.before.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.before });
+            switch (case.failure) {
+                .turn_failure_notice => try pushTurnFailureNotice(@ptrCast(&ctx), case.failure_text),
+                .http_error => try pushHttpError(@ptrCast(&ctx), .internal_server_error, "boom", null),
+                .content_filter => ctx.refuseAfterContentFilter(),
+            }
+            const line_end = if (case.before.len > 0 and case.before[case.before.len - 1] != '\n') "\n" else "";
+            const joined = try std.mem.concat(alloc, u8, &.{ case.before, line_end, case.failure_text });
+            defer alloc.free(joined);
+            try std.testing.expectEqualStrings(joined, capture.text.items);
+        }
+    }
+}
+
+test "fx's own text after open agent text adds no second break, sends nothing when empty, and keeps a notice's paragraph" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const Step = union(enum) { reply: []const u8, notice: []const u8, failure: []const u8, http_error, diff: []const u8 };
+    const Run = struct { name: []const u8, notices: bool, steps: []const Step, joined: []const u8 };
+    const runs = [_]Run{
+        .{ .name = "failure text that starts its own line", .notices = true, .steps = &.{ .{ .reply = "The first half" }, .{ .failure = "\nThe model stopped." } }, .joined = "The first half\nThe model stopped." },
+        .{ .name = "empty failure text", .notices = true, .steps = &.{ .{ .reply = "The first half" }, .{ .failure = "" } }, .joined = "The first half" },
+        .{ .name = "failure text after a notice shown as text", .notices = false, .steps = &.{ .{ .reply = "The first half" }, .{ .notice = "a notice" }, .http_error }, .joined = "The first half\n\na notice\n\nHTTP 500: boom" },
+        .{ .name = "a diff after open text", .notices = true, .steps = &.{ .{ .reply = "The first half" }, .{ .diff = "  │ + added line" } }, .joined = "The first half\n  │ + added line" },
+        .{ .name = "a diff after text that ended its line", .notices = true, .steps = &.{ .{ .reply = "a line\n" }, .{ .diff = "  │ + added line" } }, .joined = "a line\n  │ + added line" },
+    };
+    for (runs) |run| {
+        errdefer std.debug.print("failed case: {s}\n", .{run.name});
+        state.client_notices = run.notices;
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        for (run.steps) |step| switch (step) {
+            .reply => |text| try pushText(@ptrCast(&ctx), .{ .assistant_source = text }),
+            .notice => |text| try pushSystemNotice(@ptrCast(&ctx), text),
+            .failure => |text| try pushTurnFailureNotice(@ptrCast(&ctx), text),
+            .http_error => try pushHttpError(@ptrCast(&ctx), .internal_server_error, "boom", null),
+            // pushDiffBlock owns the payload and frees it with c_allocator.
+            .diff => |text| try pushDiffBlock(@ptrCast(&ctx), .{ .preview = try std.heap.c_allocator.dupe(u8, text) }),
+        };
+        try std.testing.expectEqualStrings(run.joined, capture.text.items);
+    }
 }
 
 test "a text part that fails to send leaves how the text ends as it was" {
@@ -7531,6 +8143,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
     try pushSystemNotice(@ptrCast(&ctx), "warning");
     // pushDiffBlock owns the payload and frees it with c_allocator.
     try pushDiffBlock(@ptrCast(&ctx), .{ .preview = try std.heap.c_allocator.dupe(u8, "+ added line") });
+    try pushHttpError(@ptrCast(&ctx), .internal_server_error, "boom", null);
     debug_trace.shutdown();
 
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -7553,7 +8166,8 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
             "[acp] dropped system notice for ACP: bytes=13: BrokenPipe\n" ++
             "[acp] dropped operational notice for ACP: bytes=22: BrokenPipe\n" ++
             "[acp] dropped system notice for ACP: bytes=7: BrokenPipe\n" ++
-            "[acp] dropped diff preview for ACP: bytes=12: BrokenPipe\n",
+            "[acp] dropped diff preview for ACP: bytes=12: BrokenPipe\n" ++
+            "[acp] dropped HTTP error text for ACP: bytes=14: BrokenPipe\n",
         lines.items,
     );
 }
@@ -8114,6 +8728,174 @@ test "stripAnsiAlloc converts OSC-8 hyperlinks with params and BEL terminators" 
     try std.testing.expectEqualStrings("[split chunk](https://example.com)", unterminated);
 }
 
+// From #5970's review (FXC-4269): the hand-written parser took an OSC 8 that
+// never ends for a link's opener, which no terminal does (`link_rows`).
+test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two characters" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, max: usize, shown: []const u8, cut: bool };
+    for ([_]Case{
+        // Escapes count for nothing.
+        .{ .text = "\x1b[31mab\x1b[0mcd", .max = 3, .shown = "abc", .cut = true },
+        // A character that would pass the limit stays out whole.
+        .{ .text = "a\x1b[1m\u{e9}", .max = 2, .shown = "a", .cut = true },
+        // Escapes alone after the limit leave no text out.
+        .{ .text = "ab\x1b[0m", .max = 2, .shown = "ab", .cut = false },
+        // A link the cut leaves open closes with its target.
+        .{ .text = "\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 4, .shown = "[link](https://a.example)", .cut = true },
+        // With no escape, a prefix of the text, cut between two characters.
+        .{ .text = "a\u{e9}", .max = 2, .shown = "a", .cut = true },
+        .{ .text = "abc", .max = 3, .shown = "abc", .cut = false },
+    }) |case| {
+        errdefer std.debug.print("{f} max={d}\n", .{ std.zig.fmtString(case.text), case.max });
+        const result = try stripAnsiPrefixAlloc(alloc, case.text, case.max);
+        defer if (result.text.ptr != case.text.ptr) alloc.free(result.text);
+        try std.testing.expectEqualStrings(case.shown, result.text);
+        try std.testing.expectEqual(case.cut, result.cut);
+    }
+}
+
+test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
+    const alloc = std.testing.allocator;
+    const cut = try stripAnsiAlloc(alloc, "see \x1b]8;;https://example.com");
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings("see ", cut);
+
+    const no_separator = try stripAnsiAlloc(alloc, "\x1b]8;https://example.com\x1b\\docs");
+    defer alloc.free(no_separator);
+    try std.testing.expectEqualStrings("docs", no_separator);
+}
+
+test "stripAnsiAlloc keeps only the text of a link whose address could hide part of it" {
+    // A client shows the Markdown as text, so an address with a control
+    // byte or a character that turns text around makes no link, as fx's own
+    // Markdown makes none (`text_utils.isLinkAddressText`).
+    const alloc = std.testing.allocator;
+    const escape = try stripAnsiAlloc(alloc, "\x1b]8;;a\x1bb\x07c");
+    defer alloc.free(escape);
+    try std.testing.expectEqualStrings("c", escape);
+
+    const control = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example/\x01x\x07docs\x1b]8;;\x07 ready");
+    defer alloc.free(control);
+    try std.testing.expectEqualStrings("docs ready", control);
+
+    const turned = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example/\u{202e}gpj.exe\x1b\\docs\x1b]8;;\x1b\\");
+    defer alloc.free(turned);
+    try std.testing.expectEqualStrings("docs", turned);
+
+    // An opener that makes no link leaves the link already open as it was.
+    const inside = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example\x07a\x1b]8;;b\x01\x07b\x1b]8;;\x07");
+    defer alloc.free(inside);
+    try std.testing.expectEqualStrings("[ab](https://a.example)", inside);
+}
+
+/// The most bytes of an input that `fuzzStripAnsi` reads. A saved input past
+/// it reads as empty.
+const acp_strip_ansi_buffer_bytes = 1024;
+
+/// Checks `stripAnsiAlloc` on fuzzed text, and `link_rows.linkAddress` on
+/// each escape sequence in it (FXC-4316). The text must be every byte that
+/// is no escape, in order, and each link's Markdown: a `[` where a link
+/// whose address fx's Markdown would link opens, and `](address)` where it
+/// closes or the text ends. No escape byte reaches the client.
+fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [acp_strip_ansi_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var open_address: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] != 0x1b) {
+            try expected.append(alloc, text[index]);
+            index += 1;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(text, index);
+        try std.testing.expect(end > index and end <= text.len);
+        const sequence = text[index..end];
+        index = end;
+        const address = link_rows.linkAddress(sequence) orelse {
+            // Null only for no OSC 8, or one with no terminator, or with no
+            // `;` before its terminator.
+            if (std.mem.startsWith(u8, sequence, link_rows.osc8_prefix)) {
+                const terminator_len: usize = if (std.mem.endsWith(u8, sequence, "\x07"))
+                    1
+                else if (std.mem.endsWith(u8, sequence, "\x1b\\"))
+                    2
+                else
+                    0;
+                if (terminator_len > 0 and sequence.len >= link_rows.osc8_prefix.len + terminator_len) {
+                    const payload = sequence[link_rows.osc8_prefix.len .. sequence.len - terminator_len];
+                    try std.testing.expect(std.mem.findScalar(u8, payload, ';') == null);
+                }
+            }
+            continue;
+        };
+        const terminator: []const u8 = if (std.mem.endsWith(u8, sequence, "\x07")) "\x07" else "\x1b\\";
+        const params_end = @intFromPtr(address.ptr) - @intFromPtr(sequence.ptr) - 1;
+        try std.testing.expect(params_end >= link_rows.osc8_prefix.len);
+        const params = sequence[link_rows.osc8_prefix.len..params_end];
+        try std.testing.expect(std.mem.findScalar(u8, params, ';') == null);
+        const rebuilt = try std.mem.concat(alloc, u8, &.{ link_rows.osc8_prefix, params, ";", address, terminator });
+        defer alloc.free(rebuilt);
+        try std.testing.expectEqualStrings(sequence, rebuilt);
+        if (address.len > 0) {
+            if (open_address == null and text_utils.isLinkAddressText(address)) {
+                try expected.append(alloc, '[');
+                open_address = address;
+            }
+        } else if (open_address) |open| {
+            try expected.appendSlice(alloc, "](");
+            try expected.appendSlice(alloc, open);
+            try expected.append(alloc, ')');
+            open_address = null;
+        }
+    }
+    if (open_address) |open| {
+        try expected.appendSlice(alloc, "](");
+        try expected.appendSlice(alloc, open);
+        try expected.append(alloc, ')');
+    }
+
+    const stripped = try stripAnsiAlloc(alloc, text);
+    defer if (stripped.ptr != text.ptr) alloc.free(stripped);
+    if (std.mem.findScalar(u8, text, 0x1b) == null) {
+        try std.testing.expect(stripped.ptr == text.ptr and stripped.len == text.len);
+        return;
+    }
+    try std.testing.expectEqualStrings(expected.items, stripped);
+    try std.testing.expect(std.mem.findScalar(u8, stripped, 0x1b) == null);
+}
+
+test "stripAnsiAlloc keeps the text and links of fuzzed escapes as the terminal reads them" {
+    try std.testing.fuzz({}, fuzzStripAnsi, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "plain **markdown** [text](here)",
+            "\x1b[31mred\x1b[0m and \x1b]8;;https://a.example\x1b\\link\x1b]8;;\x1b\\",
+            "\x1b]8;id=1;https://a.example/b;c\x07docs\x1b]8;;\x07 ready",
+            "\x1b]8;id=1\x07no link",
+            "see \x1b]8;;https://a.example",
+            "\x1b]8;;https://a.example\x1b\\open at the end",
+            "\x1b]8;;https://a.example\x07a\x1b]8;;https://b.example\x07b\x1b]8;;\x07",
+            "\x1b]8;;\x07lone close",
+            "Build failed\x1b(B\x1b[m\n",
+            "\x1b",
+            "\x1b[",
+            "\x1b]8;;a\x1bb\x07c",
+            "\x1b]8;;https://a.example\x07a\x1b]8;;b\x01\x07b\x1b]8;;\x07",
+            "\x1b]8;;https://a.example/\u{202e}gpj.exe\x1b\\docs\x1b]8;;\x1b\\",
+        }) ++ @import("fuzz_corpus").acp_strip_ansi.*),
+    });
+}
+
+test "every saved input of the acp_strip_ansi fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_strip_ansi, acp_strip_ansi_buffer_bytes);
+}
+
 test "ACP pending tool_call updates keep provider ids stable and dedupe" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -8579,12 +9361,6 @@ const AcpRoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) host.SecretStorePresence {
         const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -8667,7 +9443,6 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
     state.cfg.secret_store = .{
         .context = &observed,
         .backend_label = "counting store",
-        .is_disabled_fn = AcpRoutedChildForTest.storeDisabled,
         .presence_fn = AcpRoutedChildForTest.storePresence,
         .load_fn = AcpRoutedChildForTest.storeLoad,
         .store_fn = AcpRoutedChildForTest.storeWrite,
@@ -8967,6 +9742,32 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
 }
 
+test "a prompt's own context follows the session's permission mode, and a captured mode wins" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .yolo);
+    defer state.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var prompt_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id };
+    const deps = agentRuntimeDeps(&prompt_ctx);
+    const snapshot = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(PermissionMode.yolo, snapshot(deps.ctx));
+
+    // The client lowers the mode while the turn runs.
+    state.active_session.?.permission_mode = .ask;
+    try std.testing.expectEqual(PermissionMode.ask, snapshot(deps.ctx));
+    try std.testing.expectEqual(PermissionMode.ask, (try prompt_ctx.toolContext(arena)).permission_mode);
+
+    var child_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id, .captured_permission_mode = .auto };
+    try std.testing.expectEqual(PermissionMode.auto, child_ctx.permissionMode());
+
+    var gone_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "closed_session" };
+    state.active_session.?.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.ask, gone_ctx.permissionMode());
+}
+
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
     var rules = types.PermissionRuleSet{
         .rules = try alloc.alloc(types.PermissionRule, 1),
@@ -9198,7 +9999,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
     })).result;
-    const session = state.active_session orelse return error.TestExpectedEqual;
+    const session = if (state.active_session) |*active| active else return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,

@@ -20,6 +20,7 @@ import { parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from 
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
@@ -261,14 +262,14 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Hold this response.");
       await waitForCondition(() => held.started, "first request start");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
 
       session.sendKeysImmediate(["C-c", "o", "k", "Enter"]);
       await waitForCondition(() => followUp.started, "follow-up request after tool completion");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       const activeGrid = await session.capturePaneGrid();
       expect(activeGrid.join("\n")).toContain("Read probe.txt");
-      expect(activeGrid.join("\n")).toContain("Thinking");
+      expect(activeGrid.join("\n")).toContain("Working");
       expect(gateway.requests[1]!.body).toContain("<turn_aborted>");
       expect(gateway.requests[1]!.body).not.toContain("<user_steering>");
       expect(countOccurrences(readTrace(tracePath), "event=worker_begin")).toBe(2);
@@ -276,7 +277,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("C-o");
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await session.sendKeys("C-c");
       await waitForCondition(() => followUp.cancelled, "follow-up cancellation");
       await waitForCondition(
@@ -292,7 +293,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("Read probe.txt");
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(2);
-      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Thinking");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Working");
       expect(gateway.requests).toHaveLength(4);
       expect(held.cancelCount).toBe(1);
       expect(followUp.cancelCount).toBe(1);
@@ -301,7 +302,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const replay = bunSpawnFxSync(["replay", tapePath]);
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("CANCEL_NEXT_PROMPT_COMPLETE");
-      expect(replay.stdout.toString()).not.toContain("Thinking");
+      expect(replay.stdout.toString()).not.toContain("Working");
     },
     TIMEOUT * 2,
   );
@@ -854,7 +855,7 @@ while :; do sleep 1; done
 
       expect(session.paneStatus().status).toBe(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      expect(readTrace(tracePath)).toContain("stage name=complete");
+      expect(readTrace(tracePath)).toContain("stage name=save_and_stop");
       await waitForCondition(() => !processExists(commandPid), "held command termination");
     },
     TIMEOUT * 2,
@@ -950,6 +951,86 @@ while :; do sleep 1; done
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(1);
       expect(scrollback).not.toContain("Cancelling");
       expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a cancelled streamed search row stays cancelled when its start reaches the screen later",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-late-tool-start-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      const releasePath = join(root, "grep-release");
+      const pattern = "LATE_START_NEEDLE";
+      const callId = "late_start_grep";
+      const input = { pattern, head_limit: 5 };
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+
+      // The call's streamed row comes after the first text. Its start waits
+      // until the screen has taken the many small pieces of text after it,
+      // which takes about two seconds, so the cancel comes between the two.
+      gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "lead", delta: "Searching the workspace.\n\n" },
+          { type: "tool-input-start", id: callId, toolName: "grep_files" },
+          { type: "tool-input-delta", id: callId, delta: JSON.stringify(input) },
+          { type: "tool-input-end", id: callId },
+          { type: "tool-call", toolCallId: callId, toolName: "grep_files", input },
+          ...Array.from({ length: 600 }, () => ({ type: "text-delta", id: "tail", delta: "go on. " })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+      ]);
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        stderrPath,
+        width: 120,
+        height: 40,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-late-tool-start-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity,worker`,
+          FX_TRACE_LOG: tracePath,
+          // The search holds its result until this file exists.
+          FX_TEST_GREP_RELEASE: releasePath,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("Search for the needle.");
+      await waitForTrace(tracePath, "lifecycle_reduced kind=provisional turn_id=1", TIMEOUT);
+      await waitForTrace(tracePath, `event=execution_start turn_id=1 step_id=1 call_id=${callId}`, TIMEOUT);
+      expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
+
+      await session.sendKeys("C-c");
+      // The long text can push the row above the pane.
+      const scrollback = () => session!.captureFullScrollback();
+      const cancelDeadline = Date.now() + TIMEOUT;
+      while (!(await scrollback()).includes("What can fx do differently?")) {
+        if (Date.now() > cancelDeadline) throw new Error("Timed out waiting for the cancelled row.");
+        await Bun.sleep(50);
+      }
+      const shownRows = rowsNaming(await scrollback(), pattern);
+      expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
+      writeFileSync(releasePath, "");
+      // The call's start reaches the transcript after the cancel.
+      await waitForTrace(tracePath, "lifecycle_reduced kind=authoritative_started turn_id=1", TIMEOUT);
+      await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
+      await expectRowsUnchanged(session, pattern, shownRows, scrollback);
+      expect(await scrollback()).not.toContain("● grep_files");
+      expect(readTrace(tracePath)).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
     },
@@ -1214,10 +1295,11 @@ async function expectRowsUnchanged(
   session: TmuxSession,
   needle: string,
   shownRows: string[],
+  capture: () => Promise<string> = () => session.capturePane(),
 ): Promise<void> {
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
-    expect(rowsNaming(await session.capturePane(), needle)).toEqual(shownRows);
+    expect(rowsNaming(await capture(), needle)).toEqual(shownRows);
     await Bun.sleep(100);
   }
 }

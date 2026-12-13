@@ -1,5 +1,4 @@
 const std = @import("std");
-const experiments = @import("../config/experiments.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
@@ -10,8 +9,10 @@ const google_session = @import("google_session.zig");
 const grok_oauth = @import("grok_oauth.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
+const native_keychain = @import("../hosts/native_keychain.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
 const oauth = @import("oauth.zig");
@@ -274,9 +275,33 @@ pub fn catalogAccessForCredentialAndAccount(
     };
 }
 
-/// Current native product copy. Store mechanics and availability come from the
-/// injected host port; Core retains the stable user-facing source name.
-pub const stored_key_backend_label = if (builtin.target.os.tag == .macos) "macOS Keychain" else "profile file";
+pub const keychain_backend_label = "macOS Keychain";
+pub const profile_file_backend_label = "profile file";
+
+/// Platform default backend label for struct defaults where no runtime env is read.
+pub const stored_key_backend_label = if (builtin.target.os.tag == .macos) keychain_backend_label else profile_file_backend_label;
+
+pub fn storedKeyBackendLabel() []const u8 {
+    return storedKeyBackendLabelFor(native_keychain.mayUseKeychain());
+}
+
+pub fn storedKeyBackendLabelFor(uses_keychain: bool) []const u8 {
+    return if (uses_keychain) keychain_backend_label else profile_file_backend_label;
+}
+
+pub fn unreadableStoreMessage() []const u8 {
+    return if (native_keychain.mayUseKeychain())
+        "fx could not read the stored API key from " ++ keychain_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY."
+    else
+        "fx could not read the stored API key from " ++ profile_file_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
+}
+
+const keychain_prompt_limit_text = std.fmt.comptimePrint("{d}", .{native_keychain.max_prompt_value_bytes});
+
+pub const keychain_gateway_key_unsupported_message =
+    "That API key can't be saved in the " ++ keychain_backend_label ++ " this way: it takes at most " ++ keychain_prompt_limit_text ++ " bytes on one line. Set AI_GATEWAY_API_KEY, or set FX_DISABLE_KEYCHAIN=1 to keep it in ~/.fx/. Nothing was stored.";
+pub const keychain_gemini_key_unsupported_message =
+    "That Gemini API key can't be saved in the " ++ keychain_backend_label ++ " this way: it takes at most " ++ keychain_prompt_limit_text ++ " bytes on one line. Set GEMINI_API_KEY, or set FX_DISABLE_KEYCHAIN=1 to keep it in ~/.fx/. Nothing was stored.";
 
 /// Both modes resolve the same source set; the mode selects only whether an expired
 /// fx login session is refreshed first.
@@ -299,7 +324,9 @@ pub const missing_chatgpt_credential_message = "fx needs a Codex subscription lo
 pub const missing_chatgpt_interactive_credential_message = "Codex needs a subscription login. Run /login, open Connections, then choose Codex subscription.";
 pub const missing_grok_credential_message = "fx needs a Grok subscription login for this model. Run fx login grok.";
 pub const missing_grok_interactive_credential_message = "Grok needs a subscription login. Run /login, open Connections, then choose Grok subscription.";
-pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run fx login google, fx login google --api-key, or set GEMINI_API_KEY.";
+pub const google_login_options = "fx login google, fx login google --api-key, or set GEMINI_API_KEY";
+pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run " ++ google_login_options ++ ".";
+pub const missing_google_interactive_credential_message = "Run /provider google to sign in with your Google AI Ultra plan or enter a Gemini API key, or set GEMINI_API_KEY.";
 pub const google_sign_in_required_message = "Sign in with Google again: run fx login google.";
 pub const no_active_google_account_message = "No Google account is active. Run fx login google to choose the Google account to use.";
 pub const no_active_google_account_interactive_message = "No Google account is active. Run /login google to choose the Google account to use.";
@@ -312,7 +339,7 @@ pub const google_session_damaged_message = "Your saved Google sign-in is damaged
 /// account is active when accounts are saved but none is, else
 /// `missing_google_credential_message`.
 pub fn missingGoogleCredentialMessage(alloc: std.mem.Allocator) []const u8 {
-    if (experiments.on(.google) and google_oauth.savedWithoutActive(alloc)) return no_active_google_account_message;
+    if (google_oauth.savedWithoutActive(alloc)) return no_active_google_account_message;
     return missing_google_credential_message;
 }
 
@@ -321,18 +348,23 @@ pub const missing_google_interactive_message = "Google authentication is unavail
 /// The TUI's text for a Google model with no usable credential, as
 /// `missingGoogleCredentialMessage` decides it.
 pub fn missingGoogleInteractiveMessage(alloc: std.mem.Allocator) []const u8 {
-    if (experiments.on(.google) and google_oauth.savedWithoutActive(alloc)) return no_active_google_account_interactive_message;
+    if (google_oauth.savedWithoutActive(alloc)) return no_active_google_account_interactive_message;
     return missing_google_interactive_message;
 }
 
-pub const unreadable_store_message = "fx could not read the stored API key from " ++ stored_key_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
 pub const host_managed_auth_message = "Authentication is managed by the host.";
 
 test "public credential guidance spells fx lowercase" {
     try std.testing.expect(std.mem.startsWith(u8, missing_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, missing_interactive_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, missing_google_credential_message, "fx needs"));
-    try std.testing.expect(std.mem.startsWith(u8, unreadable_store_message, "fx could"));
+    try std.testing.expect(std.mem.startsWith(u8, unreadableStoreMessage(), "fx could"));
+    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "macOS Keychain") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "AI_GATEWAY_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "FX_DISABLE_KEYCHAIN=1") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "macOS Keychain") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "GEMINI_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "FX_DISABLE_KEYCHAIN=1") != null);
 }
 
 test "auth mode accepts only local and host-managed process values" {
@@ -538,12 +570,17 @@ pub fn resolvePreferring(
     mode: LoadMode,
     preferred: ?Source,
 ) !Resolution {
+    // The setting beats every saved or environment source, and nothing
+    // stands in for it when it cannot be used.
+    if (gateway_endpoint.isSet()) {
+        const credential = loadGatewayEndpointCredential(alloc) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            debug_trace.logf("auth", "gateway endpoint load failed err={t}", .{err});
+            return .{ .failure = .{ .source = gateway_endpoint_source, .err = err } };
+        };
+        return .{ .credential = credential };
+    }
     if (preferred) |source| {
-        if (source == .stored_key and secret_store.isDisabled()) {
-            debug_trace.logf("auth", "explicit source unavailable source={t} reason=disabled", .{source});
-            return .{};
-        }
-
         const chosen = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "explicit source load failed source={t} err={t}", .{ source, err });
@@ -572,8 +609,6 @@ pub fn resolvePreferring(
         break :blk null;
     };
     if (fx_login) |credential| return .{ .credential = credential };
-
-    if (secret_store.isDisabled()) return .{ .fx_login_status = fx_login_status, .failure = failure };
 
     var status: StoredKeyReadStatus = .not_found;
     const stored = loadSource(alloc, transport, secret_store, .stored_key) catch |err| blk: {
@@ -675,6 +710,7 @@ pub fn loadSource(
     secret_store: host.SecretStore,
     source: Source,
 ) !?Credential {
+    if (isGatewaySource(source) and gateway_endpoint.isSet()) return try loadGatewayEndpointCredential(alloc);
     return switch (source) {
         .vercel_oidc_token => loadEnvCredential(alloc, "VERCEL_OIDC_TOKEN", source),
         .ai_gateway_api_key => loadEnvCredential(alloc, "AI_GATEWAY_API_KEY", source),
@@ -686,6 +722,27 @@ pub fn loadSource(
         .google_subscription => loadGoogleCredential(alloc, transport, .if_needed, null),
         .host_managed, .configured => null,
     };
+}
+
+/// The source the `gateway_endpoint` key loads as. It holds an API key for
+/// the Gateway, never refreshes and names no team, as an
+/// `AI_GATEWAY_API_KEY` key does; while the setting is there, no other key
+/// loads as this source.
+pub const gateway_endpoint_source: Source = .ai_gateway_api_key;
+
+/// A source that signs in to AI Gateway.
+pub fn isGatewaySource(source: Source) bool {
+    return switch (source) {
+        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key => true,
+        .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => false,
+    };
+}
+
+/// The key `gateway_endpoint` names, as the Gateway credential, while the
+/// setting is there; its error while it cannot be used.
+fn loadGatewayEndpointCredential(alloc: std.mem.Allocator) !Credential {
+    const key = (try gateway_endpoint.loadKey(alloc)) orelse return error.GatewayEndpointInvalid;
+    return .{ .token = key, .source = gateway_endpoint_source };
 }
 
 pub fn sourceExists(
@@ -723,23 +780,19 @@ pub fn sourceExists(
                 break :blk false;
             },
         },
-        .stored_key => blk: {
-            if (secret_store.isDisabled()) break :blk false;
-            break :blk switch (secret_store.presence()) {
-                .present => true,
-                .missing => false,
-                .unavailable => {
-                    debug_trace.logf(
-                        "auth",
-                        "source probe failed source=stored_key err=StoredKeyUnreadable",
-                        .{},
-                    );
-                    return error.StoredKeyUnreadable;
-                },
-            };
+        .stored_key => switch (secret_store.presence()) {
+            .present => true,
+            .missing => false,
+            .unavailable => {
+                debug_trace.logf(
+                    "auth",
+                    "source probe failed source=stored_key err=StoredKeyUnreadable",
+                    .{},
+                );
+                return error.StoredKeyUnreadable;
+            },
         },
         .gemini_api_key => blk: {
-            if (!experiments.on(.google)) break :blk false;
             if (nonEmptyEnvValue("GEMINI_API_KEY") != null) break :blk true;
             break :blk switch (gemini_api_key.presence()) {
                 .present => true,
@@ -754,7 +807,7 @@ pub fn sourceExists(
                 },
             };
         },
-        .google_subscription => if (!experiments.on(.google)) false else google_oauth.sourceExists(alloc) catch |err| switch (err) {
+        .google_subscription => google_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
                 debug_trace.logf("auth", "source probe failed source=google err={t}", .{err});
@@ -779,19 +832,14 @@ pub fn sourcePresence(
         else
             .missing,
         .fx_login => oauth_session.presence(),
-        .stored_key => if (secret_store.isDisabled())
-            .missing
-        else
-            secret_store.presence(),
+        .stored_key => secret_store.presence(),
         .chatgpt_subscription => chatgpt_session.presence(),
         .grok_subscription => grok_session.presence(),
-        .gemini_api_key => if (!experiments.on(.google))
-            .missing
-        else if (nonEmptyEnvValue("GEMINI_API_KEY") != null)
+        .gemini_api_key => if (nonEmptyEnvValue("GEMINI_API_KEY") != null)
             .present
         else
             gemini_api_key.presence(),
-        .google_subscription => if (!experiments.on(.google)) .missing else google_session.presence(),
+        .google_subscription => google_session.presence(),
         .host_managed, .configured => .missing,
     };
 }
@@ -803,6 +851,76 @@ pub fn credentialPresence(alloc: std.mem.Allocator, secret_store: host.SecretSto
     const presence = sourcePresence(secret_store, source);
     if (source == .google_subscription and presence == .present and google_oauth.savedWithoutActive(alloc)) return .missing;
     return presence;
+}
+
+pub fn geminiApiKeyEnvPresent() bool {
+    return nonEmptyEnvValue("GEMINI_API_KEY") != null;
+}
+
+/// Whether reading `provider`'s credential with `preferred` can find a saved
+/// one, from presence alone: no secret is read and nothing asks the person,
+/// so a run can answer before its read ends. False only when each source the
+/// read would try is missing; storage that cannot tell may hold one.
+pub fn savedCredentialMayExist(
+    secret_store: host.SecretStore,
+    provider: model_provider.ProviderId,
+    preferred: ?Source,
+) bool {
+    const sources: []const Source = switch (provider) {
+        .gateway => if (effectivePreferred(.gateway, preferred)) |source| &.{source} else &.{ .fx_login, .stored_key },
+        .google => if (effectivePreferred(.google, preferred)) |source| &.{source} else &.{ .google_subscription, .gemini_api_key },
+        .codex, .grok, .configured => return true,
+    };
+    for (sources) |source| {
+        switch (source) {
+            .fx_login, .stored_key, .google_subscription, .gemini_api_key => if (sourcePresence(secret_store, source) != .missing) return true,
+            else => return true,
+        }
+    }
+    return false;
+}
+
+test "a saved credential may exist unless each source the read tries is missing" {
+    const Store = struct {
+        fn presence(raw: ?*anyopaque) host.SecretStorePresence {
+            const value: *const host.SecretStorePresence = @ptrCast(@alignCast(raw.?));
+            return value.*;
+        }
+    };
+    var stored: host.SecretStorePresence = .missing;
+    var store = host.unavailable_secret_store;
+    store.context = &stored;
+    store.presence_fn = Store.presence;
+    // Tests keep the fx login and Google login in a profile that holds none.
+    var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(std.testing.allocator);
+    defer home.deinit();
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, null));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .fx_login));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .stored_key));
+    // A ChatGPT preference reads as none for the Gateway.
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .chatgpt_subscription));
+    stored = .present;
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, null));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .fx_login));
+    stored = .unavailable;
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, .stored_key));
+    try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .gateway, .ai_gateway_api_key));
+
+    // Google checks google_subscription and gemini_api_key.
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, null));
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, .google_subscription));
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, .gemini_api_key));
+    var fake_google: google_session.FakeGoogleKeychain = .{
+        .alloc = std.testing.allocator,
+        .value = try std.testing.allocator.dupe(u8, "{}"),
+    };
+    defer fake_google.deinit();
+    fake_google.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+    try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .google, null));
+    try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .google, .google_subscription));
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, .gemini_api_key));
 }
 
 /// Shared admission for reading a saved OAuth credential.
@@ -846,13 +964,11 @@ fn loadStoredKeyCredential(
     alloc: std.mem.Allocator,
     secret_store: host.SecretStore,
 ) !?Credential {
-    if (secret_store.isDisabled()) return null;
     const value = (try secret_store.load(alloc)) orelse return null;
     return .{ .token = value, .source = .stored_key };
 }
 
 fn loadGeminiApiKeyCredential(alloc: std.mem.Allocator) !?Credential {
-    if (!experiments.on(.google)) return null;
     if (try loadEnvCredential(alloc, "GEMINI_API_KEY", .gemini_api_key)) |env_credential| {
         return env_credential;
     }
@@ -914,7 +1030,6 @@ fn loadGoogleCredential(
     mode: google_oauth.RefreshMode,
     expected_account: ?[]const u8,
 ) !?Credential {
-    if (!experiments.on(.google)) return null;
     try requireSourceStorage(.google_subscription);
     var access = (try google_oauth.loadAccess(alloc, transport, mode, expected_account)) orelse return null;
     defer access.deinit(alloc);
@@ -970,6 +1085,7 @@ fn loadStoredFxLoginCredential(alloc: std.mem.Allocator) !?Credential {
 /// never calls the issuer, even for an expired one. Null for every other
 /// source and when nothing is stored. The caller owns the result.
 pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
+    if (isGatewaySource(source) and gateway_endpoint.isSet()) return null;
     return switch (source) {
         .fx_login => loadStoredFxLoginCredential(alloc),
         .chatgpt_subscription => loadStoredChatGptCredential(alloc),
@@ -1313,9 +1429,12 @@ fn credentialRefreshAfterMs(expires_at_ms: i64, refreshed_at_ms: ?i64) i64 {
 pub fn sourceLabel(source: Source) []const u8 {
     return switch (source) {
         .vercel_oidc_token => "VERCEL_OIDC_TOKEN",
-        .ai_gateway_api_key => "AI_GATEWAY_API_KEY",
+        .ai_gateway_api_key => if (gateway_endpoint.isSet()) gateway_endpoint.source_label else "AI_GATEWAY_API_KEY",
         .fx_login => "fx login",
-        .stored_key => "stored API key (" ++ stored_key_backend_label ++ ")",
+        .stored_key => if (native_keychain.mayUseKeychain())
+            "stored API key (" ++ keychain_backend_label ++ ")"
+        else
+            "stored API key (" ++ profile_file_backend_label ++ ")",
         .chatgpt_subscription => "Codex subscription",
         .grok_subscription => "Grok subscription",
         .gemini_api_key => "Gemini API key",
@@ -1338,12 +1457,37 @@ pub fn sourceRefreshable(source: Source) bool {
     };
 }
 
+/// Whether a Gateway request must not carry a credential of `source`: while
+/// the gateway endpoint setting is there, only the key it names, which loads
+/// as `gateway_endpoint_source`, goes to the Gateway. A sign-in saved
+/// meanwhile, such as a login's team, waits until the setting is removed.
+pub fn gatewayEndpointRefuses(source: ?Source) bool {
+    return gateway_endpoint.isSet() and source != gateway_endpoint_source;
+}
+
+/// Whether fx reads `source` again after the provider refused it with 401: a
+/// source it can refresh, and the gateway endpoint's key, which the gateway's
+/// owner can replace in the key file at any time.
+pub fn sourceRenewsAfterRejection(source: Source) bool {
+    return sourceRefreshable(source) or (source == gateway_endpoint_source and gateway_endpoint.isSet());
+}
+
 test "stored key label discloses the backend that answered" {
-    try std.testing.expect(std.mem.find(u8, sourceLabel(.stored_key), stored_key_backend_label) != null);
-    try std.testing.expect(std.mem.find(u8, unreadable_store_message, stored_key_backend_label) != null);
+    const label = storedKeyBackendLabel();
+    try std.testing.expect(std.mem.find(u8, sourceLabel(.stored_key), label) != null);
+    try std.testing.expect(std.mem.find(u8, unreadableStoreMessage(), label) != null);
     for ([_]Source{ .vercel_oidc_token, .ai_gateway_api_key, .fx_login }) |source| {
         try std.testing.expect(!std.mem.eql(u8, sourceLabel(source), sourceLabel(.stored_key)));
     }
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expectEqualStrings("profile file", storedKeyBackendLabel());
+    try std.testing.expectEqualStrings("stored API key (profile file)", sourceLabel(.stored_key));
+    try std.testing.expect(std.mem.find(u8, unreadableStoreMessage(), "profile file") != null);
 }
 
 test "missing credential messages use surface commands in preferred order" {
@@ -1560,7 +1704,6 @@ const CredentialTestEnv = struct {
 
 const SecretStoreFixture = struct {
     value: ?[]const u8 = null,
-    disabled: bool = false,
     unreadable: bool = false,
     load_calls: usize = 0,
     presence_calls: usize = 0,
@@ -1569,17 +1712,11 @@ const SecretStoreFixture = struct {
         return .{
             .context = self,
             .backend_label = "test credential store",
-            .is_disabled_fn = isDisabled,
             .presence_fn = presence,
             .load_fn = load,
             .store_fn = store,
             .store_interactive_fn = storeInteractive,
         };
-    }
-
-    fn isDisabled(raw_context: ?*anyopaque) bool {
-        const self: *@This() = @ptrCast(@alignCast(raw_context.?));
-        return self.disabled;
     }
 
     fn presence(raw_context: ?*anyopaque) host.SecretStorePresence {
@@ -1707,19 +1844,36 @@ test "no remembered choice resolves exactly as plain precedence" {
     try std.testing.expectEqualStrings(plain.credential.?.token, preferred.credential.?.token);
 }
 
-test "a disabled stored key is reported as never attempted, not as absent" {
+test "stored key resolution reads ~/.fx/api-key when FX_DISABLE_KEYCHAIN=1" {
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
     const alloc = std.testing.allocator;
-    const env = try CredentialTestEnv.install(alloc, &.{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+    });
     defer env.deinit();
-    var store_fixture = SecretStoreFixture{ .disabled = true };
+
+    const sentinel = "fxsentinel-k1-credentials-file";
+    try native_secret_store.provider.store(alloc, sentinel);
+    try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(native_secret_store.provider, .stored_key));
+    try std.testing.expect(try sourceExists(alloc, native_secret_store.provider, .stored_key));
 
     for ([_]LoadMode{ .stored, .refresh_if_needed }) |mode| {
-        var resolution = try resolve(alloc, oauth_transport.unavailable_provider, store_fixture.provider(), mode);
+        var resolution = try resolve(alloc, oauth_transport.unavailable_provider, native_secret_store.provider, mode);
         defer if (resolution.credential) |*credential| credential.deinit(alloc);
-        try std.testing.expect(resolution.credential == null);
-        try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
+        const cred = resolution.credential orelse return error.TestExpectedCredential;
+        try std.testing.expectEqual(Source.stored_key, cred.source);
+        try std.testing.expectEqualStrings(sentinel, cred.token);
     }
-    try std.testing.expectEqual(@as(usize, 0), store_fixture.load_calls);
+
+    var preferred = try resolvePreferring(alloc, oauth_transport.unavailable_provider, native_secret_store.provider, .stored, .stored_key);
+    defer if (preferred.credential) |*credential| credential.deinit(alloc);
+    const preferred_cred = preferred.credential orelse return error.TestExpectedCredential;
+    try std.testing.expectEqual(Source.stored_key, preferred_cred.source);
+    try std.testing.expectEqualStrings(sentinel, preferred_cred.token);
 }
 
 test "credential resolution loads a stored key only through the injected host port" {
@@ -1875,7 +2029,9 @@ const ExpiredFxLoginFixture = struct {
 };
 
 const FxLoginRefreshProbe = struct {
-    token_disposition: oauth_transport.Disposition,
+    /// The token request's HTTP status, which sets its disposition as every
+    /// transport does: `accepted` only for a 200.
+    token_status: u16 = 200,
     token_body: []const u8,
     auth_path_to_make_read_only: ?[]const u8 = null,
     /// Replaced by a folder during the token request, so neither saving the
@@ -1919,13 +2075,11 @@ const FxLoginRefreshProbe = struct {
             },
             else => return error.UnexpectedOAuthRequest,
         };
-        const disposition: oauth_transport.Disposition = if (self.calls == 0)
-            .accepted
-        else
-            self.token_disposition;
+        const status: u16 = if (self.calls == 0) 200 else self.token_status;
         self.calls += 1;
         return .{
-            .disposition = disposition,
+            .disposition = if (status == 200) .accepted else .rejected,
+            .status = status,
             .body = try alloc.dupe(u8, response_body),
         };
     }
@@ -2024,7 +2178,7 @@ fn expectReplaceRejected(fixture: *const SavedLoginFixture, saved: []const u8, r
     const alloc = fixture.alloc;
     const before = try fixture.readSaved();
     defer alloc.free(before);
-    var refresh = FxLoginRefreshProbe{ .token_disposition = .accepted, .token_body = rotated_fx_login_body };
+    var refresh = FxLoginRefreshProbe{ .token_body = rotated_fx_login_body };
     var credential = (try refreshFxLoginCredential(alloc, refresh.provider(), rejected)) orelse return error.TestUnexpectedResult;
     defer credential.deinit(alloc);
     const after = try fixture.readSaved();
@@ -2309,12 +2463,72 @@ test "a forced Codex or Grok refresh rotates only a rejected or expired saved lo
     });
 }
 
+/// A Codex or Grok token endpoint that refuses every refresh with `status`
+/// and an `invalid_grant` body, and counts the refreshes it gets.
+const RefusingSubscriptionIssuer = struct {
+    status: u16,
+    token_calls: usize = 0,
+
+    fn provider(self: *RefusingSubscriptionIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RefusingSubscriptionIssuer = @ptrCast(@alignCast(raw.?));
+        if (request.method == .get) return error.UnexpectedOAuthRequest;
+        self.token_calls += 1;
+        return .{ .disposition = .rejected, .status = self.status, .body = try alloc.dupe(u8, "{\"error\":\"invalid_grant\"}") };
+    }
+};
+
+/// Refreshes the saved Codex or Grok login through `transport`, whatever it holds.
+fn forceSubscriptionRefresh(alloc: std.mem.Allocator, which: Subscription, transport: oauth_transport.Provider) !?Credential {
+    return switch (which) {
+        .codex => refreshChatGptCredential(alloc, transport, null),
+        .grok => refreshGrokCredential(alloc, transport, null),
+    };
+}
+
+test "a Codex or Grok refresh refused with a 429 or a 5xx keeps the saved login, whatever its body says" {
+    const alloc = std.testing.allocator;
+    for ([_]Subscription{ .codex, .grok }) |which| {
+        const request_failed: anyerror = switch (which) {
+            .codex => error.ChatGptOAuthRequestFailed,
+            .grok => error.GrokOAuthRequestFailed,
+        };
+        for ([_]u16{ 429, 502 }) |status| {
+            var fixture = try savedSubscriptionLogin(alloc, which, "saved-access", io_mod.milliTimestamp() + hour_ms);
+            defer fixture.deinit();
+            const saved = try fixture.readSaved();
+            defer alloc.free(saved);
+            var issuer: RefusingSubscriptionIssuer = .{ .status = status };
+            try std.testing.expectError(request_failed, forceSubscriptionRefresh(alloc, which, issuer.provider()));
+            try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+            const kept = try fixture.readSaved();
+            defer alloc.free(kept);
+            try std.testing.expectEqualStrings(saved, kept);
+        }
+    }
+}
+
+test "a Codex or Grok refresh refused with a 400 that says invalid_grant ends the saved login" {
+    const alloc = std.testing.allocator;
+    for ([_]Subscription{ .codex, .grok }) |which| {
+        var fixture = try savedSubscriptionLogin(alloc, which, "saved-access", io_mod.milliTimestamp() + hour_ms);
+        defer fixture.deinit();
+        var issuer: RefusingSubscriptionIssuer = .{ .status = 400 };
+        try std.testing.expectError(error.CredentialRefreshRejected, forceSubscriptionRefresh(alloc, which, issuer.provider()));
+        try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+        try std.testing.expectError(error.FileNotFound, fixture.readSaved());
+    }
+}
+
 test "an invalid fx login refresh retires the rejected session" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .rejected,
+        .token_status = 400,
         .token_body = "{\"error\":\"invalid_grant\"}",
     };
 
@@ -2329,12 +2543,37 @@ test "an invalid fx login refresh retires the rejected session" {
     try std.testing.expect(persisted == null);
 }
 
+test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, whatever its body says" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 429, 502 }) |status| {
+        var fixture = try ExpiredFxLoginFixture.install(alloc);
+        defer fixture.deinit();
+        const saved = try fixture.readSaved();
+        defer alloc.free(saved);
+        var refresh = FxLoginRefreshProbe{
+            .token_status = status,
+            .token_body = "{\"error\":\"invalid_grant\"}",
+        };
+
+        sign_in_trace.reset();
+        defer sign_in_trace.reset();
+        try std.testing.expectError(
+            error.OAuthRequestFailed,
+            refreshFxLoginCredential(alloc, refresh.provider(), null),
+        );
+        try std.testing.expectEqual(@as(usize, 2), refresh.calls);
+        const kept = try fixture.readSaved();
+        defer alloc.free(kept);
+        try std.testing.expectEqualStrings(saved, kept);
+        try expectIssuerFailure("step=token err=OAuthRequestFailed", "login_deleted=false");
+    }
+}
+
 test "an fx login refresh without a rotated refresh token retires the session" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{\"access_token\":\"new-access\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
     };
 
@@ -2359,7 +2598,6 @@ test "a malformed successful fx login refresh retires the session" {
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{}",
     };
 
@@ -2379,7 +2617,6 @@ test "an fx login refresh retires the consumed token when durable replacement fa
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
         .auth_path_to_make_read_only = fixture.auth_path,
     };
@@ -2403,7 +2640,6 @@ test "an fx login refresh whose save and delete both fail says the login was not
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
         .auth_path_to_make_folder = fixture.auth_path,
     };
@@ -2434,14 +2670,14 @@ fn expectIssuerFailure(step_and_error: []const u8, deleted: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 1), issuer_failures);
 }
 
-test "a disabled store still reports why the fx login was silent" {
+test "an empty stored key store still reports why the fx login was silent" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
-    var store_fixture = SecretStoreFixture{ .disabled = true };
+    var store_fixture = SecretStoreFixture{};
 
-    // The store is switched off, so resolution ends at the login. Its failure is
-    // still the useful diagnostic and must survive the early return.
+    // No stored key exists, so resolution ends after probing it. The login failure
+    // is still the useful diagnostic and must survive.
     var resolution = try resolve(
         alloc,
         oauth_transport.unavailable_provider,
@@ -2452,7 +2688,9 @@ test "a disabled store still reports why the fx login was silent" {
 
     try std.testing.expect(resolution.credential == null);
     try std.testing.expectEqual(FxLoginReadStatus.unavailable, resolution.fx_login_status);
-    try std.testing.expectEqual(StoredKeyReadStatus.not_attempted, resolution.stored_key_status);
+    try std.testing.expectEqual(StoredKeyReadStatus.not_found, resolution.stored_key_status);
+    try std.testing.expect(resolution.failure != null);
+    try std.testing.expectEqual(Source.fx_login, resolution.failure.?.source);
 }
 
 /// Answers an fx login refresh. A cancel arrives while the token request is
@@ -2625,39 +2863,6 @@ test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolat
         try std.testing.expect(access.accountId() == null);
         try std.testing.expect(access.publicFallbackAfterRejection() == null);
     }
-}
-
-test "with experimental.google off, GEMINI_API_KEY and a saved Gemini key are no credential and stay on disk" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
-    defer alloc.free(home);
-    const env = try CredentialTestEnv.install(alloc, &.{
-        .{ "HOME", home },
-        .{ "GEMINI_API_KEY", "env-gemini-key" },
-    });
-    defer env.deinit();
-    try gemini_api_key.save(alloc, "stored-gemini-key");
-
-    experiments.forceForTest(.google, false);
-    defer experiments.forceForTest(.google, true);
-    for ([_]Source{ .gemini_api_key, .google_subscription }) |source| {
-        try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, source)));
-        try std.testing.expectEqual(host.SecretStorePresence.missing, sourcePresence(host.unavailable_secret_store, source));
-        try std.testing.expect((try loadSource(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, source)) == null);
-    }
-    var resolved = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
-    defer if (resolved.credential) |*credential| credential.deinit(alloc);
-    try std.testing.expect(resolved.credential == null);
-    var automatic = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .gateway, .gemini_api_key);
-    defer if (automatic.credential) |*credential| credential.deinit(alloc);
-    try std.testing.expect(automatic.credential == null);
-
-    experiments.forceForTest(.google, true);
-    const kept = (try gemini_api_key.load(alloc)).?;
-    defer alloc.free(kept);
-    try std.testing.expectEqualStrings("stored-gemini-key", kept);
 }
 
 /// A transport that a cancel already stopped: every request ends as a cancel.
@@ -2896,4 +3101,72 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(host.unavailable_secret_store, .google_subscription));
     try std.testing.expectEqual(host.SecretStorePresence.missing, credentialPresence(alloc, host.unavailable_secret_store, .google_subscription));
     try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, .google_subscription)));
+}
+
+test "the gateway endpoint setting beats every Gateway source and has no stand-in when it cannot be used" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const key_file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    try key_file.writeStreamingAll(io_mod.getIo(), "vck_endpoint\n");
+    key_file.close(io_mod.getIo());
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "env-key" },
+        .{ "VERCEL_OIDC_TOKEN", "oidc-token" },
+    });
+    defer env.deinit();
+    var store = SecretStoreFixture{ .value = "stored-key" };
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+
+    // The key file's key, whatever source is saved or in the environment.
+    for ([_]?Source{ null, .fx_login, .stored_key, .ai_gateway_api_key, .vercel_oidc_token }) |preferred| {
+        var resolution = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, preferred);
+        defer if (resolution.credential) |*credential| credential.deinit(alloc);
+        try std.testing.expectEqualStrings("vck_endpoint", resolution.credential.?.token);
+        try std.testing.expectEqual(gateway_endpoint_source, resolution.credential.?.source);
+    }
+    // A session that loads one Gateway source by name gets the key too, and
+    // no saved sign-in is read for it.
+    for ([_]Source{ .fx_login, .stored_key, .ai_gateway_api_key, .vercel_oidc_token }) |source| {
+        var credential = (try loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), source)).?;
+        defer credential.deinit(alloc);
+        try std.testing.expectEqualStrings("vck_endpoint", credential.token);
+        try std.testing.expect(try loadStoredSource(alloc, source) == null);
+    }
+    try std.testing.expectEqualStrings("gateway endpoint", sourceLabel(gateway_endpoint_source));
+    // Only the key goes to the Gateway; any other sign-in waits.
+    try std.testing.expect(!gatewayEndpointRefuses(gateway_endpoint_source));
+    for ([_]?Source{ .fx_login, .stored_key, .vercel_oidc_token, null }) |other| try std.testing.expect(gatewayEndpointRefuses(other));
+    // Other providers keep their own credentials.
+    try std.testing.expect(try loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), .chatgpt_subscription) == null);
+
+    // A key file others can read is refused, and nothing stands in for it.
+    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", .fromMode(0o644), .{});
+    const refused = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, null);
+    try std.testing.expect(refused.credential == null);
+    try std.testing.expectEqual(@as(anyerror, error.GatewayEndpointKeyFileInsecure), refused.failure.?.err);
+    try std.testing.expectError(error.GatewayEndpointKeyFileInsecure, loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), .fx_login));
+
+    // A setting fx cannot use is the same.
+    gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointBaseUrlInvalid };
+    const unusable = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, .stored_key);
+    try std.testing.expect(unusable.credential == null);
+    try std.testing.expectEqual(@as(anyerror, error.GatewayEndpointBaseUrlInvalid), unusable.failure.?.err);
+
+    // Without the setting, the environment's key is the Gateway credential again.
+    gateway_endpoint.resetForTest();
+    var restored = try resolveForProvider(alloc, oauth_transport.unavailable_provider, store.provider(), .refresh_if_needed, .gateway, .ai_gateway_api_key);
+    defer if (restored.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expectEqualStrings("env-key", restored.credential.?.token);
+    try std.testing.expectEqualStrings("AI_GATEWAY_API_KEY", sourceLabel(.ai_gateway_api_key));
+    try std.testing.expect(!gatewayEndpointRefuses(.fx_login));
 }

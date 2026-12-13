@@ -3,6 +3,7 @@ const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const tool_repair = @import("../tool_repair/tool_repair.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const core_permissions = @import("../permissions/permissions.zig");
@@ -28,6 +29,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const host = @import("../hosts/host.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
@@ -347,6 +349,10 @@ pub const DispatchContext = struct {
     /// `ToolCall.carried_by`: the tool the model called when this is the call
     /// a `toolbox {run}` carries. Null for a direct call.
     tool_call_carried_by: ?[]const u8 = null,
+    /// `ToolCall.mcp_tool`: the names a host gave the MCP tool this call
+    /// runs, from its catalog or the session's record, so the person's line
+    /// names it after the tool went away. Borrowed for this call only.
+    tool_call_mcp_tool: ?core_types.McpToolName = null,
     web_search_progress_ctx: ?*anyopaque = null,
     on_web_search_progress: ?WebSearchProgressFn = null,
     web_fetch_progress_ctx: ?*anyopaque = null,
@@ -390,6 +396,7 @@ pub const DispatchContext = struct {
     command_result_json_sink: ?*?[]const u8 = null,
     result_commit_sink: ?*?result_commit.Token = null,
     display_output_sink: ?*?[]u8 = null,
+    status_detail_sink: ?*?[]u8 = null,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -457,6 +464,8 @@ pub const LabelArgKind = enum {
     server,
     selector,
     session_id,
+    /// A monitor's `id`, which names the monitor, not a shell session.
+    id,
     open,
     run,
     search,
@@ -626,6 +635,9 @@ pub const Tool = struct {
     /// it out before the call is stored or admitted, so admission and decode
     /// read the same arguments.
     infer_action_fn: ?InferActionFn = null,
+    /// The tool's own rules for validate-then-repair at intake, beyond what
+    /// its schema says (`tool_input_repair.zig`).
+    input_rules: tool_repair.ToolRules = .{},
     process_local_fn: ?ProcessLocalFn = null,
     cancel_if_requested_after_call: bool = false,
     run_command_compatibility: ?RunCommandCompatibility = null,
@@ -654,6 +666,16 @@ pub fn recordFailureDisplayOutput(ctx: DispatchContext, text: ?[]u8) void {
         sink.* = plain;
     } else {
         ctx.allocator.free(plain);
+    }
+}
+
+pub fn recordFailureStatusDetail(ctx: DispatchContext, text: ?[]u8) void {
+    const detail = text orelse return;
+    if (ctx.status_detail_sink) |sink| {
+        if (sink.*) |old| ctx.allocator.free(old);
+        sink.* = detail;
+    } else {
+        ctx.allocator.free(detail);
     }
 }
 
@@ -686,11 +708,17 @@ pub fn unsupportedToolOutputTexts(
             .{model_context_encoding.scalar(hint)},
         );
     }
-    return model_context_encoding.formatModelAndDisplay(
+    const texts = try model_context_encoding.formatModelAndDisplay(
         alloc,
         "Unsupported tool: {f}",
         .{model_context_encoding.scalar(name)},
     );
+    // A person reads an MCP tool in words, never its alias.
+    if (!core_types.isMcpToolName(name)) return texts;
+    errdefer texts.deinit(alloc);
+    const shown = try mcp_tool_words.missingText(alloc, name, null);
+    if (texts.display) |old| alloc.free(old);
+    return .{ .model = texts.model, .display = shown };
 }
 
 pub const ProgressLabelKind = enum {
@@ -829,7 +857,9 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .path => tool_args.optionalStringArg(args, "path"),
         .pattern => tool_args.optionalStringArg(args, "pattern"),
         .url => tool_args.optionalStringArg(args, "url"),
-        .command => tool_args.optionalStringArg(args, "command"),
+        // The shell and the monitor tool drop a null placeholder such as
+        // "null" before they run, so a row names no command for it.
+        .command => tool_args.nullablePlaceholderStringArg(args, "command"),
         .description => tool_args.optionalStringArg(args, "description"),
         .source => tool_args.optionalStringArg(args, "source"),
         .resource => tool_args.optionalStringArg(args, "resource"),
@@ -837,7 +867,9 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .query => tool_args.optionalStringArg(args, "query"),
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
-        .session_id => tool_args.optionalStringArg(args, "session_id"),
+        // The shell drops a null placeholder session_id before it runs.
+        .session_id => tool_args.nullablePlaceholderStringArg(args, "session_id"),
+        .id => tool_args.optionalStringArg(args, "id"),
         .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),
@@ -1003,7 +1035,7 @@ pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.Too
                 call_ctx.execution_authority = .ordinary;
             }
 
-            if (core_permissions.isFilesystemMutationTool(input.tool.name)) {
+            if (file_mutation_contract.isToolName(input.tool.name)) {
                 var execution_decision = permission_gate.decideOrdinary(input.tool, input.value, call_ctx);
                 defer execution_decision.deinit(call_ctx.allocator);
                 switch (execution_decision.action) {
@@ -1091,6 +1123,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     var captured_model_content_kind: ModelContentKind = .ordinary;
     var captured_command_result_json: ?[]const u8 = null;
     var captured_display_output: ?[]u8 = null;
+    var captured_status_detail: ?[]u8 = null;
     var call_ctx = ctx;
     if (call_ctx.inner_usage_sink == null) call_ctx.inner_usage_sink = &captured_usage;
     if (call_ctx.web_search_completion_sink == null) call_ctx.web_search_completion_sink = &captured_web_search_completion;
@@ -1102,6 +1135,9 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     const own_display_sink = call_ctx.display_output_sink == null;
     if (own_display_sink) call_ctx.display_output_sink = &captured_display_output;
     errdefer if (own_display_sink) if (captured_display_output) |plain| ctx.allocator.free(plain);
+    const own_status_detail_sink = call_ctx.status_detail_sink == null;
+    if (own_status_detail_sink) call_ctx.status_detail_sink = &captured_status_detail;
+    errdefer if (own_status_detail_sink) if (captured_status_detail) |detail| ctx.allocator.free(detail);
 
     const admission = try admitToolCall(call_ctx, registry, call);
     switch (admission) {
@@ -1127,6 +1163,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
             const tool_result_memory = if (admitted.context.tool_result_memory_sink) |slot| slot.* else captured_tool_result_memory;
             const command_result_json = if (admitted.context.command_result_json_sink) |slot| slot.* else captured_command_result_json;
             const display_output = if (own_display_sink) captured_display_output else null;
+            const status_detail = if (own_status_detail_sink) captured_status_detail else null;
             const output = result.intoAuthorized();
             return .{
                 .status = output.status,
@@ -1136,6 +1173,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
                     .ordinary,
                 .body = output.body,
                 .images = output.images,
+                .status_detail = status_detail,
                 .inner_usage = inner_usage,
                 .web_search_completion = web_search_completion,
                 .web_fetch_completion = web_fetch_completion,
@@ -1496,6 +1534,10 @@ test "toolLabelValue reads the label field named by registered metadata" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("zig build", toolLabelValue(labeled_tool, parsed.value.object).?);
     try std.testing.expect(toolLabelValue(mock_tool, parsed.value.object) == null);
+
+    var placeholder = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"command\":\" null \"}", .{});
+    defer placeholder.deinit();
+    try std.testing.expect(toolLabelValue(labeled_tool, placeholder.value.object) == null);
 }
 
 test "validateRegisteredToolCall distinguishes unregistered valid and rejected calls without execution" {
@@ -1880,6 +1922,10 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     try std.testing.expectEqualStrings("Unsupported tool: bash", has_bash);
 
     const no_shell = (try unsupportedToolOutputTexts(arena, without_shell, "bash")).model;
+    // An MCP tool fx doesn't know: the model hears its alias, the person reads it in words.
+    const mcp = try unsupportedToolOutputTexts(arena, without_shell, "mcp_fixture_nosuch");
+    try std.testing.expectEqualStrings("Unsupported tool: mcp_fixture_nosuch", mcp.model);
+    try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", mcp.display.?);
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
 }
 

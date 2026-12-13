@@ -369,6 +369,11 @@ pub fn run(
         return error.ProviderFailed;
     }
     defer turn.workerRuntime().finishProcessing();
+    // The run's worker runs only this work, and its begin spent the worker's
+    // own cancel: a stop that came first still holds the work's flag, so
+    // the turn begins stopped (R2.4). The child's session keeps the stop
+    // by the slot's flag (`watchChildCancel`).
+    if (cancel.load(.seq_cst)) turn.workerRuntime().requestCancel();
     var context = Context{
         .config = routed_config,
         .turn = turn,
@@ -661,6 +666,10 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .resolve_model_capabilities = resolveModelCapabilities,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
+        .admit_model_request = admitChildModelRequest,
+        .deliver_model_request = deliverChildModelRequest,
+        .withdraw_model_request = withdrawChildModelRequest,
+        .confirm_model_request = confirmChildModelRequest,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
@@ -671,13 +680,15 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
+        .instruction_read_allowed = instructionReadAllowed,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
         .resolve_command_placement = resolveCommandPlacement,
         .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -698,19 +709,21 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
-        .cancel_intent = watchChildCancel(context),
+        .turn_cancel = watchChildCancel(context),
     };
 }
 
-/// A stop or a cancel of the child's work sets the flag of the worker that
-/// runs its turn (`WorkerRuntime.noteDurableCancel`), and the child's own
-/// session writes the cancel's durable mark by it, in the child's log
-/// (D108). A hosted run's child agent saves its turns, and wires its own.
-fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
+/// The child's own session writes the cancel's durable mark, in the child's
+/// log, by its work's record (D108): a stop or a cancel that came before the
+/// turn began asked for the mark of the work's turn, and the slot that holds
+/// the record outlives the session. A hosted run's child agent saves its
+/// turns, and wires its own.
+fn watchChildCancel(context: *Context) ?agent_runtime.AgentRuntimeDeps.TurnCancel {
     const child = context.turn.child orelse return null;
-    const worker = context.turn.workerRuntime();
-    child.watchCancel(&worker.cancel_intent);
-    return &worker.cancel_intent;
+    const marks = context.turn.turn_marks orelse return null;
+    child.watchTurns(marks);
+    child.turnBegins(context.turn.host_turn);
+    return .{ .marks = marks, .turn = context.turn.host_turn };
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -828,7 +841,20 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .cancel = &cancel,
         .subagent_id = 1,
     };
+    // The work's slot holds its cancels (`managed_owner.zig` Slot.turn_marks).
+    const session_adapter = @import("../session/session_adapter.zig");
+    var work_marks: session_adapter.TurnMarks = .{};
+    turn.turn_marks = &work_marks;
+    turn.host_turn = 3;
     const deps = runtimeDeps(&context);
+    // The child's session and the turn's request read the work's record,
+    // never the worker's in the turn's context: that is freed before the
+    // child's session closes. Both read the work's turn, which a stop that
+    // came before the turn began already named (D108).
+    try std.testing.expectEqual(@as(?*const session_adapter.TurnMarks, &work_marks), deps.turn_cancel.?.marks);
+    try std.testing.expectEqual(@as(u64, 3), deps.turn_cancel.?.turn);
+    try std.testing.expectEqual(@as(?*session_adapter.TurnMarks, &work_marks), child.turn_marks.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 3), child.writer_turn.load(.seq_cst));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
@@ -862,6 +888,26 @@ fn takeChildSteeringBoundary(
     const context: *Context = @ptrCast(@alignCast(raw));
     if (context.cancel.load(.seq_cst)) return if (kind == .cancelled) .interrupt else .none;
     return context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
+}
+
+fn admitChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().admitModelRequest(turn_id);
+}
+
+fn deliverChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().deliverModelRequest(turn_id);
+}
+
+fn withdrawChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().withdrawModelRequest(turn_id);
+}
+
+fn confirmChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().confirmModelRequest(turn_id);
 }
 
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
@@ -958,7 +1004,9 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, me
         .workspace_root = tool_ctx.workspace_root,
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
-        .permission_mode = context.admission.permission_mode,
+        // The mode the child's tool calls resolve now, as its hooks report
+        // it, so a change during the turn reaches the model at its next step.
+        .permission_mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena) orelse context.admission.permission_mode,
         .model = model,
     }, arena, messages);
 }
@@ -1101,6 +1149,22 @@ fn requestToolPermission(
     );
 }
 
+/// The agent loop has resolved the child's live authority, mode, and grants
+/// for this read (`InstructionReadCheck`); admission judges it as the child's
+/// own `read_file`.
+fn instructionReadAllowed(
+    raw: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    mode: types.PermissionMode,
+    grants: []const types.PermissionGrant,
+    live: ?agent_runtime.LiveToolAuthority,
+) !bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = admissionContext(context, &.{}, null);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live), arena, path, mode, grants);
+}
+
 fn requestPreparedFileMutationPermission(
     raw: *anyopaque,
     arena: Allocator,
@@ -1128,7 +1192,7 @@ fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, f
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = context.config.tool_context.tool_registry,
-        .call = call,
+        .call = try tool_runtime.withMcpToolName(context.toolContext(), arena, call),
         .workspace_root = context.config.tool_context.workspace_root,
         .display_target = file_path,
         .command_placement = call.command_placement,
@@ -1152,9 +1216,29 @@ fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCa
     return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
 }
 
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Used Fixture to echo".
+fn describeToolActionCompleted(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .completed)) |line| return line;
+    return describeToolAction(raw, arena, call, file_path, dynamic_names);
+}
+
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Didn't use Fixture to echo · denied".
 fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .{ .ended = label })) |line| return line;
     const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !?types.McpPermission {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {
@@ -1234,7 +1318,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
         .assistant_started => {},
-        .assistant_source => {},
+        .assistant_source, .answer_break => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
         .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
@@ -1251,7 +1335,7 @@ fn pushLiveToolLifecycle(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     noteCallActivity(context, event);
-    context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
+    context.turn.appendLiveEvent(.{ .tool_lifecycle = &event });
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
@@ -1267,6 +1351,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
+                .mcp_tool = started.mcp_tool,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
@@ -1289,7 +1374,7 @@ fn pushLiveDiff(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    context.turn.appendLiveEvent(.{ .diff_block = payload });
+    context.turn.appendLiveEvent(.{ .diff_block = &payload });
 }
 
 fn pushLiveCommandOutputComplete(
@@ -1307,7 +1392,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .route_recovery_status = status });
+    context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
 fn captureHttpError(
@@ -1805,12 +1890,6 @@ const RoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStorePresence {
         const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -2056,7 +2135,6 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .secret_store = .{
                 .context = &observed,
                 .backend_label = "counting store",
-                .is_disabled_fn = RoutedChildForTest.storeDisabled,
                 .presence_fn = RoutedChildForTest.storePresence,
                 .load_fn = RoutedChildForTest.storeLoad,
                 .store_fn = RoutedChildForTest.storeWrite,

@@ -98,13 +98,19 @@ pub const Doc = struct {
         if (d.records.items.len > max_records) _ = d.records.orderedRemove(0);
     }
 
-    /// Drops the record of `key`; false when there was none.
+    /// Drops every record of `key`; false when there was none. A file that
+    /// names a key twice still reads: unreadable, it would never be written
+    /// over, and its record would outlive every logout.
     pub fn clear(d: *Doc, key: KeyHex) bool {
-        for (d.records.items, 0..) |r, i| if (std.mem.eql(u8, &r.key, &key)) {
-            _ = d.records.orderedRemove(i);
-            return true;
-        };
-        return false;
+        var kept: usize = 0;
+        for (d.records.items) |r| {
+            if (std.mem.eql(u8, &r.key, &key)) continue;
+            d.records.items[kept] = r;
+            kept += 1;
+        }
+        const cleared = kept < d.records.items.len;
+        d.records.shrinkRetainingCapacity(kept);
+        return cleared;
     }
 
     pub fn encode(d: *const Doc, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -112,7 +118,7 @@ pub const Doc = struct {
         for (d.records.items, 0..) |*r, i| {
             if (i > 0) try w.writeByte(',');
             try w.print("{{\"key\":\"{s}\",\"kind\":\"{s}\",\"code\":", .{ &r.key, @tagName(r.kind) });
-            if (r.code_len > 0) try std.json.Stringify.value(r.code[0..r.code_len], .{}, w) else try w.writeAll("null");
+            try text_utils.writeJsonCompact(if (r.code_len > 0) @as(?[]const u8, r.code[0..r.code_len]) else null, w);
             try w.print(",\"status\":{d},\"at_ms\":{d}}}", .{ r.status, r.at_ms });
         }
         try w.writeAll("]}");
@@ -223,6 +229,32 @@ test "the records round-trip, a key has one, a clear takes it, and past the cap 
     try testing.expect(full.find(testKey(max_records + 2)) != null);
 }
 
+test "a file that names a key twice still reads, and a clear takes every record of the key" {
+    const alloc = testing.allocator;
+    const key = text_utils.repeat("a", 64);
+    const other = text_utils.repeat("b", 64);
+    const twice = "{\"version\":1,\"dropped\":[" ++
+        "{\"key\":\"" ++ key ++ "\",\"kind\":\"refresh_refused\",\"code\":\"invalid_grant\",\"status\":400,\"at_ms\":1}," ++
+        "{\"key\":\"" ++ other ++ "\",\"kind\":\"login_refused\",\"status\":401,\"at_ms\":2}," ++
+        "{\"key\":\"" ++ key ++ "\",\"kind\":\"refresh_refused\",\"code\":\"invalid_client\",\"status\":401,\"at_ms\":3}]}";
+    // Read as unreadable, it could never be written over (`credentials.zig`), and the record would outlive a logout.
+    var doc = try Doc.parse(alloc, twice);
+    defer doc.deinit(alloc);
+    try testing.expectEqual(@as(usize, 3), doc.records.items.len);
+    try testing.expect(doc.clear(key[0..64].*));
+    try testing.expect(doc.find(key[0..64].*) == null);
+    try testing.expect(!doc.clear(key[0..64].*));
+    try testing.expectEqual(@as(usize, 1), doc.records.items.len);
+    try testing.expect(doc.find(other[0..64].*) != null);
+    // A put leaves one record of its key.
+    var again = try Doc.parse(alloc, twice);
+    defer again.deinit(alloc);
+    try again.put(alloc, Record.of(key[0..64].*, .{ .kind = .login_refused, .at_ms = 4 }).?);
+    var n: usize = 0;
+    for (again.records.items) |r| n += @intFromBool(std.mem.eql(u8, &r.key, key));
+    try testing.expectEqual(@as(usize, 1), n);
+}
+
 test "a damaged file, or a newer fx's, reads as unreadable" {
     const alloc = testing.allocator;
     const key = text_utils.repeat("a", 64);
@@ -263,6 +295,14 @@ fn fuzzParse(_: void, smith: *testing.Smith) anyerror!void {
     var again = try Doc.parse(alloc, out.written());
     defer again.deinit(alloc);
     try testing.expectEqual(doc.records.items.len, again.records.items.len);
+    // A clear leaves no record of its key, however many the file named.
+    if (doc.records.items.len > 0) {
+        const key = doc.records.items[0].key;
+        var cleared = try Doc.parse(alloc, out.written());
+        defer cleared.deinit(alloc);
+        _ = cleared.clear(key);
+        try testing.expect(cleared.find(key) == null);
+    }
     for (doc.records.items, again.records.items) |*want, *got| {
         try testing.expectEqualSlices(u8, &want.key, &got.key);
         try testing.expectEqual(want.kind, got.kind);

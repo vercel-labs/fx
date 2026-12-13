@@ -77,11 +77,23 @@ pub const Store = struct {
     home: []const u8,
     backend: Backend,
 
+    pub fn selectBackend(
+        os_tag: std.Target.Os.Tag,
+        disable_switch: ?[]const u8,
+        default_keychain_available: bool,
+    ) Backend {
+        return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch) and default_keychain_available)
+            .keychain
+        else
+            .file;
+    }
+
     /// The Keychain on macOS unless it is turned off or unusable, else the file.
     pub fn detect(alloc: Allocator, home: []const u8) Store {
-        const keychain = builtin.target.os.tag == .macos and !native_keychain.isDisabled() and
+        const disable_switch = io_mod.getenv("FX_DISABLE_KEYCHAIN");
+        const available = native_keychain.mayUseKeychainFor(builtin.target.os.tag, disable_switch) and
             (native_keychain.userDefaultKeychainAvailable(alloc) catch false);
-        return .{ .home = home, .backend = if (keychain) .keychain else .file };
+        return .{ .home = home, .backend = selectBackend(builtin.target.os.tag, disable_switch, available) };
     }
 
     /// Where the store is, for a message about one that can't be read.
@@ -115,7 +127,7 @@ pub const Store = struct {
             error.DurablePathUnsafe => "it isn't a plain file",
             error.NoSpaceLeft, error.DiskQuota => "the disk is full",
             error.ReadOnlyFileSystem => "its disk is read-only",
-            error.KeychainReadFailed, error.KeychainWriteFailed, error.KeychainDeleteFailed => "the Keychain refused it or didn't answer",
+            error.KeychainReadFailed, error.KeychainReadTimedOut, error.KeychainReplyTooLarge, error.KeychainWriteFailed, error.KeychainDeleteFailed => "the Keychain refused it or didn't answer",
             else => @errorName(err),
         };
     }
@@ -186,15 +198,13 @@ pub const Store = struct {
         defer locked.release();
         var doc = try s.read(alloc, &locked);
         defer doc.deinit(alloc);
-        if (doc.find(key)) |i| {
-            const entry = &doc.entries.items[i];
-            const copy = try alloc.dupe(u8, credential);
-            secret.zeroAndFree(alloc, entry.credential);
-            entry.credential = copy;
-        } else {
-            try doc.entries.ensureUnusedCapacity(alloc, 1);
-            doc.entries.appendAssumeCapacity(try Entry.of(alloc, key, credential));
-        }
+        var entry = try Entry.of(alloc, key, credential);
+        doc.entries.ensureUnusedCapacity(alloc, 1) catch |err| {
+            entry.deinit(alloc);
+            return err;
+        };
+        _ = doc.clear(alloc, key);
+        doc.entries.appendAssumeCapacity(entry);
         try s.write(alloc, &locked, doc);
         clearDropped(alloc, &locked.dir, key);
     }
@@ -208,35 +218,31 @@ pub const Store = struct {
         defer doc.deinit(alloc);
         // A logout or a removed server ends the story of the last login too.
         clearDropped(alloc, &locked.dir, key);
-        const i = doc.find(key) orelse return false;
-        var entry = doc.entries.orderedRemove(i);
-        entry.deinit(alloc);
+        if (!doc.clear(alloc, key)) return false;
         try s.write(alloc, &locked, doc);
         return true;
     }
 
     /// Deletes the credential saved under `key` only if it is `own`, the
     /// digest of the one this process had, so one another fx saved since
-    /// stays. False when none was deleted. When no login is saved under
-    /// `key` after it, `why` the login was dropped is recorded in the same
-    /// step (`dropped_logins`, `tests/tla/mcp_host/SharedLogins.tla`
-    /// `DroppedOnlyWhileNoLogin`); a reason that drops no login records
-    /// nothing.
+    /// stays. Readers see the first entry of a key, so that is the one
+    /// compared, and every entry of the key goes. False when none was deleted. When it deletes this process's
+    /// own, `why` the login was dropped is recorded in the same step
+    /// (`dropped_logins`, `tests/tla/mcp_host/SharedLogins.tla`
+    /// `DroppedOnlyWhileNoLogin`). Nothing is recorded when the login was
+    /// gone already, as after a logout, so the logout stays one
+    /// (`LogoutLeavesNoRecord`), nor for a reason that drops no login.
     pub fn removeIfSame(s: Store, alloc: Allocator, key: Key, own: [32]u8, why: login_words.Reason) !bool {
         var locked = try s.lock();
         defer locked.release();
         var doc = try s.read(alloc, &locked);
         defer doc.deinit(alloc);
-        var removed = false;
-        if (doc.find(key)) |i| {
-            if (!std.mem.eql(u8, &digest(doc.entries.items[i].credential), &own)) return false;
-            var entry = doc.entries.orderedRemove(i);
-            entry.deinit(alloc);
-            try s.write(alloc, &locked, doc);
-            removed = true;
-        }
+        const i = doc.find(key) orelse return false;
+        if (!std.mem.eql(u8, &digest(doc.entries.items[i].credential), &own)) return false;
+        _ = doc.clear(alloc, key);
+        try s.write(alloc, &locked, doc);
         if (dropped_logins.Record.of(dropped_logins.keyHex(keyDigest(key)), why)) |record| recordDropped(alloc, &locked.dir, record);
-        return removed;
+        return true;
     }
 
     /// The refresh lock of the login saved under `key`, or null while another
@@ -358,11 +364,10 @@ pub const Store = struct {
     }
 
     fn write(s: Store, alloc: Allocator, locked: *Locked, doc: Doc) !void {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The document grows around the credentials, so each block its growth gives back, and the last, are wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         try doc.encode(&out.writer);
         locked.restamp();
         switch (s.backend) {
@@ -516,7 +521,10 @@ fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(alloc, &file, max_store_bytes);
+    // The read buffer grows around the credentials, and is freed when the file is too large.
+    // Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    return try io_mod.readFileToEnd(wiping.allocator(), &file, max_store_bytes);
 }
 
 const Entry = struct {
@@ -571,6 +579,24 @@ const Doc = struct {
         return null;
     }
 
+    /// Drops every entry of `key`; false when there was none. A file that
+    /// names a key twice still reads, and readers see only its first entry,
+    /// so a later one must not outlive a save, a logout or a drop.
+    fn clear(d: *Doc, alloc: Allocator, key: Key) bool {
+        var kept: usize = 0;
+        for (d.entries.items) |*e| {
+            if (key.matches(e.*)) {
+                e.deinit(alloc);
+                continue;
+            }
+            d.entries.items[kept] = e.*;
+            kept += 1;
+        }
+        const cleared = kept < d.entries.items.len;
+        d.entries.shrinkRetainingCapacity(kept);
+        return cleared;
+    }
+
     fn parse(alloc: Allocator, bytes: []const u8) !Doc {
         // An older fx's `imported_v1` flag is ignored. The name, address,
         // mod and credential read only from JSON strings, as fx writes them.
@@ -580,7 +606,10 @@ const Doc = struct {
             version: u32,
             servers: []const struct { name: json_decode.Text, url: json_decode.Text, workspace: ?[]const u8 = null, mod_name: ?json_decode.Text = null, credential: json_decode.Text },
         };
-        var arena: std.heap.ArenaAllocator = .init(alloc);
+        // The parse decodes each escaped credential into the arena, and a parse that fails
+        // keeps those copies until the arena goes, so its blocks are wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
         const saved = try json_decode.parseFromSliceLeaky(Saved, arena.allocator(), bytes, .{ .ignore_unknown_fields = true });
         if (saved.version != 1 and saved.version != 2) return error.UnsupportedVersion;
@@ -784,6 +813,15 @@ test "the store is the one no older fx opens" {
     try testing.expectEqualStrings("FX_MCP_OAUTH_CREDENTIALS_V3", native_keychain.mcp_host_credentials_service_name);
     try testing.expectEqualStrings("the Keychain item FX_MCP_OAUTH_CREDENTIALS_V3", (Store{ .home = "/Users/example", .backend = .keychain }).place());
     try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place());
+}
+
+test "MCP credential backend selection uses file when FX_DISABLE_KEYCHAIN is on" {
+    try testing.expectEqual(Backend.keychain, Store.selectBackend(.macos, null, true));
+    try testing.expectEqual(Backend.keychain, Store.selectBackend(.macos, "0", true));
+    try testing.expectEqual(Backend.file, Store.selectBackend(.macos, "1", true));
+    try testing.expectEqual(Backend.file, Store.selectBackend(.macos, "true", true));
+    try testing.expectEqual(Backend.file, Store.selectBackend(.macos, null, false));
+    try testing.expectEqual(Backend.file, Store.selectBackend(.linux, null, true));
 }
 
 /// A document that parses is saved as version 2 and reads back the same, so
@@ -1082,6 +1120,59 @@ const test_path = ".fx/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ fil
 
 const dropped_test_path = ".fx/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ dropped_logins.file_name;
 
+test "a store file that names a key twice keeps no copy alive: a put leaves one entry, and a remove or a drop takes every one" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer alloc.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    const key: Key = .{ .name = "datadog", .url = "https://mcp.datadoghq.com/mcp" };
+    const other: Key = .{ .name = "plain", .url = "https://mcp.plain.com/mcp" };
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_000_000_000 };
+    // The file is readable, so fx writes it; a second entry of a key must not outlive what is done to the first.
+    const twice = "{\"version\":2,\"servers\":[" ++
+        "{\"name\":\"datadog\",\"url\":\"https://mcp.datadoghq.com/mcp\",\"credential\":\"first\"}," ++
+        "{\"name\":\"plain\",\"url\":\"https://mcp.plain.com/mcp\",\"credential\":\"p1\"}," ++
+        "{\"name\":\"datadog\",\"url\":\"https://mcp.datadoghq.com/mcp\",\"credential\":\"second\"}]}";
+    try store.put(alloc, other, "p1");
+    const Check = struct {
+        fn saved(st: Store, k: Key, want: ?[]const u8) !void {
+            const got = try st.lookup(testing.allocator, k);
+            defer if (got) |c| secret.zeroAndFree(testing.allocator, c);
+            if (want) |w| try testing.expectEqualStrings(w, got orelse return error.TestUnexpectedResult) else try testing.expect(got == null);
+        }
+    };
+
+    // A logout takes every entry of the key.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try testing.expect(try store.remove(alloc, key));
+    try Check.saved(store, key, null);
+    try Check.saved(store, other, "p1");
+
+    // A drop of the login readers see, the first, takes every entry of the key.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try testing.expect(try store.removeIfSame(alloc, key, digest("first"), refused));
+    try Check.saved(store, key, null);
+    _ = try store.remove(alloc, key);
+
+    // The hidden second is no login of this fx's: readers see the first, which stays.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try testing.expect(!try store.removeIfSame(alloc, key, digest("second"), refused));
+    try Check.saved(store, key, "first");
+
+    // A save leaves one entry of the key: one remove after it leaves none.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try store.put(alloc, key, "new");
+    try Check.saved(store, key, "new");
+    const bytes = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
+    defer alloc.free(bytes);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "mcp.datadoghq.com"));
+    try testing.expect(try store.remove(alloc, key));
+    try Check.saved(store, key, null);
+    try Check.saved(store, other, "p1");
+}
+
 test "a dropped login's reason is kept in a private file while no login is saved, and a save, a logout or a remove clears it" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1129,9 +1220,19 @@ test "a dropped login's reason is kept in a private file while no login is saved
         defer saved.deinit(alloc);
         try testing.expect(saved.dropped.find(dropped_logins.keyHex(keyDigest(key))) == null);
     }
-    // With none saved, a drop records why; a logout or a removed server clears it, saved login or not.
+    // A logout removed the login before this fx's refused refresh came back: the drop records nothing,
+    // so the logout stays a logout (`tests/tla/mcp_host/SharedLogins.tla` LogoutLeavesNoRecord).
     _ = try store.remove(alloc, key);
     try testing.expect(!try store.removeIfSame(alloc, key, digest(credential), refused));
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expect(saved.droppedReason(key) == null);
+        try testing.expect(saved.dropped.find(dropped_logins.keyHex(keyDigest(key))) == null);
+    }
+    // A logout or a removed server clears a record, saved login or not.
+    try store.put(alloc, key, credential);
+    try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
     {
         var saved = try store.snapshot(alloc);
         defer saved.deinit(alloc);
@@ -1145,7 +1246,8 @@ test "a dropped login's reason is kept in a private file while no login is saved
     }
     // One read of the record, for a fx that has just seen no login saved: the credentials aren't read,
     // so a store that can't be read doesn't hide the record.
-    _ = try store.removeIfSame(alloc, key, digest(credential), refused);
+    try store.put(alloc, key, credential);
+    try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
     const stored = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
     defer alloc.free(stored);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "not json" });
@@ -1154,7 +1256,8 @@ test "a dropped login's reason is kept in a private file while no login is saved
     try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = stored });
     _ = try store.remove(alloc, key);
     // A reason that drops no login records nothing.
-    _ = try store.removeIfSame(alloc, key, digest(credential), .{ .kind = .more_scopes, .at_ms = 1 });
+    try store.put(alloc, key, credential);
+    try testing.expect(try store.removeIfSame(alloc, key, digest(credential), .{ .kind = .more_scopes, .at_ms = 1 }));
     {
         var saved = try store.snapshot(alloc);
         defer saved.deinit(alloc);
@@ -1293,4 +1396,87 @@ test "mod credentials stay separate per mod_name, and old entries without mod_na
     try testing.expectEqualStrings("{\"access\":\"b\"}", snap.get(beta_key).?);
     try testing.expect(!std.mem.eql(u8, &refreshLockName(profile_key), &refreshLockName(alpha_key)));
     try testing.expect(!std.mem.eql(u8, &refreshLockName(alpha_key), &refreshLockName(beta_key)));
+}
+
+// --- Wiped store reads, writes and parses (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
+// A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
+// does not overwrite the block.
+
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const wipe_needle = "SECRET_MARK_mcp_store";
+const wipe_key: Key = .{ .name = "linear", .url = "https://mcp.linear.app/mcp" };
+const wipe_padding: [10_000]u8 = @splat('x');
+
+test "reading the store file gives back no block that still holds a credential" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The padding comes after the credential, so the read buffer grows after it holds it.
+    const credential = wipe_needle ++ wipe_padding;
+    try store.put(testing.allocator, wipe_key, credential);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    const got = (try store.lookup(scan.allocator(), wipe_key)).?;
+    const read_back = std.mem.eql(u8, credential, got);
+    secret.zeroAndFree(scan.allocator(), got);
+    try testing.expect(read_back);
+    try scan.expectWiped();
+}
+
+test "writing the store gives back no block that still holds a credential" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The newline is escaped, so the writer writes the needle, then grows for the padding.
+    const credential = wipe_needle ++ "\n" ++ wipe_padding;
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    try store.put(scan.allocator(), wipe_key, credential);
+    try scan.expectWiped();
+
+    const got = (try store.lookup(testing.allocator, wipe_key)).?;
+    defer secret.zeroAndFree(testing.allocator, got);
+    try testing.expectEqualStrings(credential, got);
+}
+
+test "a store file whose parse fails after an escaped credential gives back no block that still holds it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The file never holds the needle: its first letter is escaped, so only the parse's
+    // decoded copy does. The document ends before it closes, so the parse fails after it.
+    const cut = "{\"version\":2,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"\\u0053" ++ wipe_needle[1..] ++ "\"}";
+    var dir = try store.openDir();
+    defer dir.close();
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = cut, .flags = .{ .permissions = .fromMode(0o600) } });
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    try testing.expectError(error.CredentialStoreUnreadable, store.lookup(scan.allocator(), wipe_key));
+    try scan.expectWiped();
+}
+
+test "a store file too long to read gives back no block that still holds a credential" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The credential comes first, so the read buffer holds it before the file runs past the limit.
+    const too_long = try testing.allocator.alloc(u8, max_store_bytes);
+    defer testing.allocator.free(too_long);
+    @memset(too_long, 'x');
+    @memcpy(too_long[0..wipe_needle.len], wipe_needle);
+    var dir = try store.openDir();
+    defer dir.close();
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = too_long, .flags = .{ .permissions = .fromMode(0o600) } });
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    try testing.expectError(error.StreamTooLong, store.lookup(scan.allocator(), wipe_key));
+    try scan.expectWiped();
 }

@@ -19,12 +19,20 @@ const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 
 const submission_state = @import("../session/submission_state.zig");
+const composer_menu = @import("composer_menu.zig");
 const wait = @import("../wait/wait.zig");
+const status_note = @import("../output/status_note.zig");
 pub const PendingPhase = submission_state.PendingPhase;
 const PendingPhaseError = submission_state.PendingPhaseError;
 pub const PendingPromptDraft = submission_state.PendingPromptDraft;
 pub const PendingSubmission = submission_state.PendingSubmission;
+pub const PromptView = submission_state.PromptView;
 pub const PendingSkillRefresh = submission_state.PendingSkillRefresh;
+pub const PendingMcpReload = submission_state.PendingMcpReload;
+
+/// What a prompt that stopped waiting for an MCP reload says, so the person
+/// knows its turn does not have the change yet.
+const mcp_reload_skipped_notice = "The MCP config is still loading, so this prompt uses the servers fx had.";
 pub const State = submission_state.State;
 
 fn buildPendingPromptDraft(
@@ -107,7 +115,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             admit_context_compaction(app, agent) catch |err| {
                 settle_pending_compaction(agent, if (err == error.WorkerBusy) .{ .outcome = .busy } else compaction_activity.failure(err, .preparation, false));
                 clear_context_compaction(app, agent, "admission_failed");
-                agent.submission.retry_after_auth = false;
                 debug_trace.logf("input", "manual compaction admission failed err={s}", .{@errorName(err)});
                 app.shell.render_requests.request(.footer);
             };
@@ -119,7 +126,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .rejected => {
                     settle_pending_compaction(agent, compaction_activity.failure(error.CompactionAuthenticationRejected, .preparation, false));
                     clear_context_compaction(app, agent, "auth_rejected");
-                    agent.submission.retry_after_auth = false;
                     return;
                 },
                 .current => {},
@@ -162,7 +168,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const pending = agent.submission.pending orelse return;
             if (pending.phase != .awaiting_auth) return;
             const dropped = discardSubmissions(app, agent, "auth_retry_cancelled");
-            app_session_runtime.Runtime(App).noteUnsentPrompts(app, dropped);
+            app_session_runtime.Runtime(App).noteDroppedPrompts(app, .{ .unsent = dropped });
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
         }
@@ -278,7 +284,8 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Sends the `fx "<prompt>"` prompt once the first frame is on screen,
         /// through the same path as typing it and pressing Enter. The prompt
-        /// belongs to the first instance, so it waits while another is shown.
+        /// belongs to the first instance, so it waits while another is shown,
+        /// and while a menu holds the composer as its search box (D112).
         pub fn collectLaunchPromptFacts(app: *App, max_prompt_history: usize) !void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             const agent = agents.screenAgentOf(app);
@@ -288,19 +295,61 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.pending_live_session_policy != null) return;
             }
+            // Menus that hold the composer include the picker the launch
+            // opened, and the agent list Ctrl+X opens in its place.
+            const menu_holds_composer = composer_menu.Menus(App).active(app, agent) != null;
+            const step = submission_state.launchPromptStep(agent.submission.launch_prompt_waits, menu_holds_composer);
+            if (step == .wait) return;
             agent.submission.launch_prompt = null;
+            agent.submission.launch_prompt_waits = false;
             defer app.alloc.free(prompt);
-            if (app.input_runtime.edit_state.input.items.len != 0) {
-                debug_trace.logf(
-                    "input",
-                    "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}",
-                    .{prompt.len},
-                );
-                return;
-            }
+            if (step == .to_composer) return placeLaunchPromptInComposer(app, prompt);
+            if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
             debug_trace.logf("input", "event=launch_prompt_submit prompt_bytes={d}", .{prompt.len});
             try app.input_runtime.edit_state.setText(app.alloc, prompt);
             try submit(app, max_prompt_history);
+        }
+
+        /// The picker the launch opened closed without opening a session
+        /// (D112): the prompt waits in the composer, unsent. A composer that
+        /// holds the person's own text keeps it, and a notice says the
+        /// prompt was not sent (R3.8).
+        fn placeLaunchPromptInComposer(app: *App, prompt: []const u8) !void {
+            if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
+            debug_trace.logf("input", "event=launch_prompt_to_composer prompt_bytes={d}", .{prompt.len});
+            try app.input_runtime.edit_state.setText(app.alloc, prompt);
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// The composer holds the person's own text, such as keys typed
+        /// before fx started, so the launch prompt is neither sent nor put
+        /// over it, and a notice says so (R3.8).
+        fn noteComposerHeldText(app: *App, prompt: []const u8) !void {
+            debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
+            return app.writeDomainNotice(.{
+                .topic = "session",
+                .tone = .warning,
+                .body = "the first prompt of the launch was not sent: the composer held text",
+            }, true);
+        }
+
+        /// The first instance closes while its launch prompt still waits,
+        /// because a menu held its composer or another instance was shown:
+        /// the prompt is freed, and the instance that takes over says it was
+        /// not sent (R3.8).
+        pub fn dropLaunchPromptOnFirstClose(app: *App) void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            if (app.main_agent.submission.launch_prompt == null) return;
+            discardLaunchPrompt(app, "first_instance_closed");
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            app.writeDomainNotice(.{
+                .topic = "session",
+                .tone = .warning,
+                .body = "the first prompt of the launch was not sent: its instance was closed",
+            }, true) catch |err| {
+                debug_trace.logf("input", "event=launch_prompt_notice_dropped reason=first_instance_closed err={s}", .{@errorName(err)});
+            };
         }
 
         /// Frees a launch prompt that was never sent, such as when fx exits
@@ -310,6 +359,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const agent = &app.main_agent;
             const prompt = agent.submission.launch_prompt orelse return;
             agent.submission.launch_prompt = null;
+            agent.submission.launch_prompt_waits = false;
             debug_trace.logf(
                 "input",
                 "event=launch_prompt_dropped reason={s} prompt_bytes={d}",
@@ -319,10 +369,34 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         pub fn collectPendingSubmissionFacts(app: *App, agent: *AppAgent) void {
+            collectWaitingPrompt(app, agent, .on_screen);
+        }
+
+        /// Moves the waiting prompt of an agent that another one hides on as far as it can go without its screen:
+        /// from its adoption on, once it passed its credential check, through Token Pass, the skill refresh, the
+        /// hook check, and the worker's queue with the prompts held behind it. The rest waits until it shows again.
+        pub fn collectHiddenPendingSubmissionFacts(app: *App, agent: *AppAgent) void {
+            collectWaitingPrompt(app, agent, .off_screen);
+        }
+
+        /// Clears the passed credential check of `agent`'s waiting prompt when its agent leaves the screen and the
+        /// check holds only on screen, as a configured connection's does, so the prompt checks its credential
+        /// again when it shows. It holds by the switch, not by a later hidden tick, which a pending scrollback
+        /// handoff can hold back (R4.8).
+        pub fn noteLeftScreen(app: *App, agent: *AppAgent) void {
+            clearStaleCredentialCheck(app, agent, .off_screen);
+        }
+
+        fn collectWaitingPrompt(app: *App, agent: *AppAgent, view: PromptView) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
-            collect_context_compaction(app, agent);
+            // First, before any wait returns, so no passed check outlives the credential it was for.
+            clearStaleCredentialCheck(app, agent, view);
+            // A compaction checks the credential before it starts, which runs only on screen.
+            if (view == .on_screen) collect_context_compaction(app, agent);
             var pending = if (agent.submission.pending) |*value| value else return;
             if (pending.phase == .awaiting_adoption) {
+                // The card goes where the person reads it.
+                if (view == .off_screen) return;
                 adoptPendingSubmission(app, agent) catch |err| {
                     debug_trace.eventf(
                         "input",
@@ -353,6 +427,9 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (pending.phase != .adopted) return;
 
             if (!pending.credential_admitted) {
+                // The check chooses the app's credential for this agent's provider and can ask the person to sign
+                // in, so it runs only on screen.
+                if (view == .off_screen) return;
                 if (comptime @hasDecl(App, "collectPendingPromptCredential")) {
                     const readiness = App.collectPendingPromptCredential(app, agent) catch |err| {
                         finishPendingSubmissionFailure(app, agent, err);
@@ -435,6 +512,14 @@ pub fn SubmitRuntime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
+            // Last, right before the turn starts: a changed MCP config loads off this thread, and the prompt waits for
+            // it, so its turn has the servers the config names. Past the limit it goes with the servers fx has.
+            if (comptime @hasDecl(App, "collectPendingMcpReload")) {
+                if (App.collectPendingMcpReload(app) == .pending and mcpReloadStillHolds(app, pending)) {
+                    noteWait(pending, .loading_mcp_config);
+                    return;
+                }
+            }
             if (comptime !@hasDecl(App, "finalizePendingSubmission")) {
                 finishPendingSubmissionFailure(app, agent, error.PendingFinalizationUnsupported);
                 return;
@@ -472,6 +557,30 @@ pub fn SubmitRuntime(comptime App: type) type {
             );
         }
 
+        /// Clears the waiting prompt's passed credential check when it no longer holds in `view`, so the check
+        /// runs again on screen before the prompt is queued. The worker gets the app's credential when the prompt
+        /// is queued (R4.8).
+        fn clearStaleCredentialCheck(app: *App, agent: *AppAgent, view: PromptView) void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            const pending = if (agent.submission.pending) |*value| value else return;
+            if (!pending.credential_admitted or credentialCheckHolds(app, agent, view)) return;
+            pending.credential_admitted = false;
+            debug_trace.eventf(
+                "input",
+                "pending_prompt_credential_check_cleared",
+                .{ .turn_id = pending.draft.turn_id },
+                "view={s}",
+                .{@tagName(view)},
+            );
+        }
+
+        /// Whether the waiting prompt's passed credential check still holds for the credential the worker will
+        /// get with it (R4.8). An App with no credentials of its own always holds it.
+        fn credentialCheckHolds(app: *App, agent: *AppAgent, view: PromptView) bool {
+            if (comptime !@hasDecl(App, "waitingPromptCredentialHolds")) return true;
+            return App.waitingPromptCredentialHolds(app, agent, view);
+        }
+
         /// Sends the prompts held behind the pending prompt to the worker, in the order the person sent them. The
         /// caller has just queued the pending prompt, so each one lands behind it.
         fn admitHeldPrompts(app: *App, agent: *AppAgent) void {
@@ -480,7 +589,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             for (held.items, 0..) |*draft, index| {
                 admitHeldPrompt(app, agent, draft) catch |err| {
                     const not_sent = held.items[index..];
-                    discardHeldDrafts(app, not_sent, "admission_failed");
+                    discardHeldDrafts(app, agent, not_sent, "admission_failed");
                     writeHeldPromptsNotSentNotice(app, not_sent.len, err);
                     return;
                 };
@@ -495,10 +604,12 @@ pub fn SubmitRuntime(comptime App: type) type {
             try App.admitHeldPrompt(app, agent, draft);
         }
 
-        /// Frees held prompts the worker never got. Their image snapshot files go too, unless Up history names
-        /// them. Traces each prompt's kind and size, never its text (R3.8); the caller tells the person.
-        fn discardHeldDrafts(app: *App, drafts: []PendingPromptDraft, reason: []const u8) void {
+        /// Frees held prompts the worker never got and withdraws their records. Their image snapshot files go
+        /// too, unless Up history names them. Traces each prompt's kind and size, never its text (R3.8); the
+        /// caller tells the person.
+        fn discardHeldDrafts(app: *App, agent: *AppAgent, drafts: []PendingPromptDraft, reason: []const u8) void {
             for (drafts) |*draft| {
+                withdrawDraftRecord(agent, draft);
                 debug_trace.eventf(
                     "input",
                     "held_prompt_dropped",
@@ -561,14 +672,20 @@ pub fn SubmitRuntime(comptime App: type) type {
                     pending.draft.turn_id,
                     pending.draft.images,
                 )) {
-                    if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnId") and
-                        @hasDecl(@TypeOf(agent.worker), "requestCancel"))
+                    const Worker = @TypeOf(agent.worker);
+                    if (comptime @hasDecl(Worker, "cancelRunningTurn") or
+                        (@hasDecl(Worker, "activeTurnId") and @hasDecl(Worker, "requestCancel")))
                     {
-                        if (agent.worker.activeTurnId() == pending.draft.turn_id) {
-                            // The person withdrew the prompt the running turn
-                            // took: its log keeps the cancel (D108).
-                            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
+                        // The person withdrew the prompt the running turn
+                        // took: that turn, and no later one, is cancelled,
+                        // and its log keeps the cancel (D108).
+                        const cancelled = if (comptime @hasDecl(Worker, "cancelRunningTurn"))
+                            agent.worker.cancelRunningTurn(pending.draft.turn_id, .kept_in_log, .turn)
+                        else if (agent.worker.activeTurnId() == pending.draft.turn_id) blk: {
                             agent.worker.requestCancel();
+                            break :blk true;
+                        } else false;
+                        if (cancelled) {
                             debug_trace.eventf(
                                 "input",
                                 "pending_prompt_active_cancel_requested",
@@ -614,10 +731,9 @@ pub fn SubmitRuntime(comptime App: type) type {
             clearPendingSubmissionWithSnapshots(app, agent, reason, snapshot_cleanup);
         }
 
-        /// Frees the pending prompt and the prompts held behind it, as at shutdown. The worker never had them,
-        /// so they live only in memory and are lost, as a pending prompt is (R3.4). Returns how many it dropped
-        /// that the worker never had, so the caller says they were not sent (R3.8); a queued prompt is the
-        /// worker's.
+        /// Frees the pending prompt and the prompts held behind it, as at shutdown, and withdraws the records of
+        /// the ones the worker never had, so no resume gives them back. Returns how many it dropped that the
+        /// worker never had, so the caller says they were not sent (R3.8); a queued prompt is the worker's.
         pub fn discardSubmissions(app: *App, agent: *AppAgent, reason: []const u8) usize {
             var dropped: usize = 0;
             if (comptime agents.hasAgentField(App, "submission")) {
@@ -625,7 +741,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     if (pending.phase != .queued) dropped += 1;
                 }
                 dropped += agent.submission.held.items.len;
-                discardHeldDrafts(app, agent.submission.held.items, reason);
+                discardHeldDrafts(app, agent, agent.submission.held.items, reason);
                 agent.submission.held.clearAndFree(app.alloc);
             }
             clearPendingSubmission(app, agent, reason);
@@ -633,8 +749,8 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Returns how many prompts it dropped that the worker never had: the
-        /// pending prompt and the ones held behind it. No session log keeps
-        /// such a prompt, so the caller says they were not sent (R3.8).
+        /// pending prompt and the ones held behind it. Their records are
+        /// withdrawn, so the caller says they were not sent (R3.8).
         pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) usize {
             if (comptime agents.hasAgentField(App, "submission")) {
                 clear_context_compaction(app, agent, "session_transition");
@@ -684,7 +800,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
 
             const held_count = agent.submission.held.items.len;
-            discardHeldDrafts(app, agent.submission.held.items, "session_transition");
+            discardHeldDrafts(app, agent, agent.submission.held.items, "session_transition");
             agent.submission.held.clearAndFree(app.alloc);
             agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
             clearPendingSubmissionWithSnapshots(
@@ -724,6 +840,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .{ reason, @tagName(pending.phase) },
             );
             const owned_hold = pending.ownsTurnStartHold();
+            // A queued prompt and its record are the worker's, which withdraws the record if the prompt leaves.
+            if (pending.phase != .queued) withdrawDraftRecord(agent, &pending.draft);
             pending.deinit(app.alloc);
             if (!owned_hold) return;
             if (!promoteHeldPrompt(app, agent)) agent.worker.releaseTurnStartHold();
@@ -741,6 +859,25 @@ pub fn SubmitRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
             debug_trace.eventf("input", "held_prompt_promoted", .{ .turn_id = draft.turn_id }, "held={d}", .{held.items.len});
             return true;
+        }
+
+        /// The draft's prompt left the composer, so the session log keeps it from now on (R3.4), through the
+        /// worker's own writer, until the worker takes it with this id or it leaves before that
+        /// (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, OneRecord).
+        fn recordDraftAccepted(agent: *AppAgent, draft: *PendingPromptDraft) void {
+            if (comptime !agents.hasAgentField(App, "worker")) return;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "acceptUserInput")) return;
+            draft.input_id = agent.worker.acceptUserInput(draft.turn_id, draft.prompt, draft.images);
+        }
+
+        /// The draft leaves before the worker took it, so its record leaves the session log too, and no resume
+        /// gives it back (`tests/tla/submit_gate/SubmitRecord.tla` LeftNeverRestored).
+        fn withdrawDraftRecord(agent: *AppAgent, draft: *PendingPromptDraft) void {
+            const input_id = draft.input_id orelse return;
+            draft.input_id = null;
+            if (comptime !agents.hasAgentField(App, "worker")) return;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "withdrawAcceptedInput")) return;
+            agent.worker.withdrawAcceptedInput(input_id);
         }
 
         /// Notes what the waiting prompt waits for now, on the clock the
@@ -766,6 +903,34 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "generation={d} waited_ms={d} limit_ms={d} reason=refresh_not_finished sent_with=current_catalog",
                 .{ pending.skill_refresh_generation orelse 0, now_ms - started_ms, submission_state.skill_refresh_wait_ms },
             );
+            return false;
+        }
+
+        /// Whether a prompt keeps waiting for the MCP reload that still runs.
+        /// Past the limit, the prompt goes with the servers fx has: the reload
+        /// changes them after its turn, and a notice says so. A reload that is
+        /// changing the host right then holds the prompt until it is done, so
+        /// no turn starts on servers that change under it.
+        fn mcpReloadStillHolds(app: *App, pending: *PendingSubmission) bool {
+            const now_ms = awakeNowMs(app);
+            // One clock for both waits: a prompt that waited for its skill refresh counts this wait from then, so the
+            // two together hold it no longer than the limit.
+            if (pending.mcp_reload_wait_started_ms == null) {
+                pending.mcp_reload_wait_started_ms = pending.skill_refresh_wait_started_ms orelse now_ms;
+            }
+            const started_ms = pending.mcp_reload_wait_started_ms.?;
+            if (submission_state.waitsForMcpReload(started_ms, now_ms)) return true;
+            if (!App.holdMcpReloadPastTurn(app)) return true;
+            debug_trace.eventf(
+                "input",
+                "pending_prompt_mcp_reload_skipped",
+                .{ .turn_id = pending.draft.turn_id },
+                "waited_ms={d} limit_ms={d} reason=reload_not_finished sent_with=current_servers",
+                .{ now_ms - started_ms, submission_state.mcp_reload_wait_ms },
+            );
+            app.writeDomainNotice(.{ .topic = "mcp", .tone = .neutral, .body = mcp_reload_skipped_notice }, true) catch |err| {
+                debug_trace.logf("input", "pending_prompt_mcp_reload_notice_failed err={s}", .{@errorName(err)});
+            };
             return false;
         }
 
@@ -856,7 +1021,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             // A host that never upgrades itself has no restart to wait for.
             const restart_waits = comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart");
             const restart: app_upgrade_runtime.PromptRestart = if (comptime restart_waits)
-                (if (submitsQuit(app) or submitsNothing(app)) .go else app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app))
+                (if (submitsQuit(app) or composerSendsNothing(app)) .go else app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app))
             else
                 .go;
             // The held turns go on only after this submit has queued the
@@ -906,7 +1071,15 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "submission")) {
                 if (agents.screenAgentOf(app).submission.compaction_pending and composerOnEnter(app, agents.screenAgentOf(app), expanded.text) != .local_command) return;
                 if (agents.screenAgentOf(app).submission.pending) |pending| {
-                    const enter = submission_state.pendingEnter(pending.phase, composerOnEnter(app, agents.screenAgentOf(app), expanded.text));
+                    const composer = composerOnEnter(app, agents.screenAgentOf(app), expanded.text);
+                    // The Enter sends nothing, so its blanks and an image
+                    // staged without a placeholder leave, as they do below
+                    // when no prompt waits.
+                    if (composer == .empty) {
+                        try clearComposerKeepingImagePrefix(app, agents.screenAgentOf(app), null);
+                        app.shell.render_requests.request(.footer);
+                    }
+                    const enter = submission_state.pendingEnter(pending.phase, composer);
                     const trace_ctx: debug_trace.TraceContext = .{ .turn_id = pending.draft.turn_id };
                     switch (enter) {
                         .run_local_command => debug_trace.eventf("input", "pending_prompt_local_command_routed", trace_ctx, "phase={s}", .{@tagName(pending.phase)}),
@@ -937,11 +1110,11 @@ pub fn SubmitRuntime(comptime App: type) type {
                 return;
             }
 
-            const trimmed = std.mem.trim(u8, expanded.text, " \t\r\n");
-
-            // Nothing to send: no turn is readied for it.
-            if (trimmed.len == 0 and agents.screenAgentOf(app).pending_images.items.len == 0) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            // Nothing to send: no turn is readied for it. Each image the
+            // composer shows is a placeholder in its text, so an image staged
+            // without one is not the person's and leaves with the rest.
+            if (composerSendsNothing(app)) {
+                try clearComposerKeepingImagePrefix(app, agents.screenAgentOf(app), null);
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -969,18 +1142,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             else
                 false;
 
-            if (trimmed.len == 0) {
-                const admission = try enqueuePromptForSubmit(app, agents.screenAgentOf(app), "", &.{});
-                if (try composerKeepsPrompt(app, admission)) return;
-                if (own_turn) app.openSubagentTurnWork();
-                releasePendingImages(app, agents.screenAgentOf(app));
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                if (acceptedPromptNeedsImmediateFooter(app, agents.screenAgentOf(app))) {
-                    app.shell.render_requests.request(.footer);
-                }
-                return;
-            }
-
             const first_image_id = if (comptime @hasDecl(App, "peekNextImageId"))
                 app.peekNextImageId(agents.screenAgentOf(app))
             else
@@ -995,7 +1156,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                     error.InvalidImageId, error.ImageIdOverflow => return err,
                     error.UnsupportedImageType => try app.alloc.dupe(u8, "unsupported image type"),
                     error.FileNotFound => try app.alloc.dupe(u8, "image file not found"),
-                    error.ImageTooLarge => try app.alloc.dupe(u8, image_attachments.image_too_large_notice),
                     else => try app.alloc.print("failed to attach image: {s}", .{@errorName(err)}),
                 };
                 defer app.alloc.free(message);
@@ -1099,7 +1259,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     display_skill_tokens,
                 );
             if (try composerKeepsPrompt(app, admission)) return;
-            if (own_turn) app.openSubagentTurnWork();
+            if (own_turn) app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
             commitStableExtractedImageIds(app, agents.screenAgentOf(app), extracted.images);
             commitRemappedImageIds(app, agents.screenAgentOf(app), visual_text.next_image_id);
             if (visual_text.text.len > 0) {
@@ -1152,13 +1312,15 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .new_session, .resume_session, .fork_session, .clear_screen, .reset_session => {},
                 else => return false,
             }
+            // The composer is cleared first, so the key the notice names is
+            // the one the footer shows after it: ↓ once the composer is idle.
+            try clearComposerKeepingImagePrefix(app, agent, image_prefix);
             var name_buf: [32]u8 = undefined;
             var body_buf: [192]u8 = undefined;
             const home = homeHint(app, &name_buf);
             const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch
                 "This command works on an fx instance's screen, not a subagent's.";
             try app.writeDomainNotice(.{ .topic = "subagent", .tone = .neutral, .body = body }, true);
-            try clearComposerKeepingImagePrefix(app, agent, image_prefix);
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -1217,12 +1379,13 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// What Enter sends from the composer, whose text with its pastes expanded is `expanded_text`. A known
         /// slash command that needs no prompt credential runs even while a prompt waits to start. Images alone
-        /// are a prompt, so an Enter on them never retries a sign-in.
+        /// are a prompt, since each shows as its placeholder, so an Enter on them never retries a sign-in; a
+        /// composer that sends nothing is empty (`composerSendsNothing`).
         fn composerOnEnter(app: *App, agent: *AppAgent, expanded_text: []const u8) submission_state.Composer {
             if (enteredCommand(app, agent, expanded_text)) |entered| {
                 return if (requiresPromptCredential(entered.command, entered.submission)) .credential_command else .local_command;
             }
-            if (app.input_runtime.edit_state.input.items.len == 0 and agent.pending_images.items.len == 0) return .empty;
+            if (composerSendsNothing(app)) return .empty;
             return .prompt;
         }
 
@@ -1263,6 +1426,22 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.slashRegistry().lookup(text[0..command_end]);
         }
 
+        pub const ExternalPromptResult = enum {
+            applied,
+            busy,
+            rejected,
+        };
+
+        /// Enqueues `text` on `agent` from an external control channel without
+        /// modifying the interactive composer draft.
+        pub fn submitExternalPrompt(app: *App, agent: *AppAgent, text: []const u8) !ExternalPromptResult {
+            return switch (try enqueuePromptForSubmit(app, agent, text, &.{})) {
+                .pending, .held, .enqueued => .applied,
+                .held_list_full => .busy,
+                .rejected => .rejected,
+            };
+        }
+
         /// Sends `text` as the user's next prompt, the way Enter sends plain
         /// composer text: a turn that is already running queues it, and a
         /// prompt that waits to start holds it behind. The
@@ -1270,11 +1449,11 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// notice rather than vanishing. Only `/sandbox setup` calls this.
         pub fn submitUserPrompt(app: *App, text: []const u8) !void {
             if (app.subagentOnScreen()) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "subagent",
                     .tone = .neutral,
                     .body = "This command works on main's screen. Go back to main to run it.",
-                }, true);
+                });
                 return;
             }
             switch (try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{})) {
@@ -1295,11 +1474,25 @@ pub fn SubmitRuntime(comptime App: type) type {
             return command_specs.matchesSlashExact(app.slashRegistry(), text, .quit);
         }
 
-        /// Whether Enter sends nothing: an empty composer with no images, so
-        /// a waiting upgrade restart stays as it is.
-        fn submitsNothing(app: *App) bool {
-            if (std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n").len > 0) return false;
-            return agents.screenAgentOf(app).pending_images.items.len == 0;
+        /// Whether Enter sends nothing: the composer's text, its pastes
+        /// expanded, is blank. Each image the composer shows is a
+        /// placeholder in that text, so an image staged without one does not
+        /// count. `submit` sends nothing then, `composerOnEnter` calls it
+        /// empty, and a waiting upgrade restart stays as it is.
+        fn composerSendsNothing(app: *const App) bool {
+            return paste_blocks.expandsToBlank(app.input_runtime.edit_state.input.items, app.input_runtime.entities.pasted_blocks.items);
+        }
+
+        /// When Enter on the composer sends nothing (`composerSendsNothing`),
+        /// clears its blanks and an image staged without a placeholder, as
+        /// `submit` does, and returns true. An Enter that answers something
+        /// else on an empty composer, such as a request that waits for the
+        /// user, asks this first.
+        pub fn clearComposerThatSendsNothing(app: *App, agent: *AppAgent) !bool {
+            if (!composerSendsNothing(app)) return false;
+            try clearComposerKeepingImagePrefix(app, agent, null);
+            app.shell.render_requests.request(.footer);
+            return true;
         }
 
         fn shouldRouteUnknownSlashCommand(app: *App, text: []const u8) bool {
@@ -1385,15 +1578,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             const command_copy = try app.alloc.dupe(u8, command_text);
             defer app.alloc.free(command_copy);
             try clearComposerKeepingImagePrefix(app, agent, retained_prefix);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            if (retained_prefix == null and agent.pending_images.items.len > 0) {
-                debug_trace.logf(
-                    "input",
-                    "draft images dropped count={d} reason=local_command",
-                    .{agent.pending_images.items.len},
-                );
-                app.clearPendingImages(agent);
-            }
             app.shell.render_requests.request(.footer);
             defer if (retained_prefix != null) {
                 if (agent.pending_images.items.len == 0) {
@@ -1409,16 +1593,15 @@ pub fn SubmitRuntime(comptime App: type) type {
             try App.handleCommand(app, command_copy);
         }
 
-        /// Clears the composer, then puts back `image_prefix`, the image
-        /// placeholders typed before a command, with their image tokens, so
-        /// those images stay for the next prompt. `image_prefix` may point
-        /// into the composer's own text. Nothing changes when it fails.
+        /// Clears the composer's text with its pasted blocks and its images,
+        /// which are one draft (R3.9), then puts back `image_prefix`, the
+        /// image placeholders typed before a command, with their image
+        /// tokens, so those images stay for the next prompt. Every other
+        /// image leaves with its placeholder, as an edit that deletes a
+        /// placeholder discards its image. `image_prefix` may point into the
+        /// composer's own text. Nothing changes when it fails.
         fn clearComposerKeepingImagePrefix(app: *App, agent: *AppAgent, image_prefix: ?[]const u8) !void {
-            const prefix = image_prefix orelse {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                return;
-            };
-            const prefix_copy = try app.alloc.dupe(u8, prefix);
+            const prefix_copy = try app.alloc.dupe(u8, image_prefix orelse "");
             defer app.alloc.free(prefix_copy);
             var retained_image_tokens = try projectRetainedImageTokens(app, agent, prefix_copy.len);
             defer retained_image_tokens.deinit(app.alloc);
@@ -1426,8 +1609,31 @@ pub fn SubmitRuntime(comptime App: type) type {
             try app.input_runtime.entities.image_tokens.ensureTotalCapacity(app.alloc, retained_image_tokens.items.len);
 
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+            discardImagesNotRetained(app, agent, retained_image_tokens.items);
             app.input_runtime.edit_state.insertSliceAssumeCapacity(prefix_copy);
             app.input_runtime.entities.image_tokens.appendSliceAssumeCapacity(retained_image_tokens.items);
+        }
+
+        /// Discards each staged image that no token in `retained` shows, and
+        /// its snapshot unless a retained image uses the same file. The
+        /// retained images keep their order.
+        fn discardImagesNotRetained(app: *App, agent: *AppAgent, retained: []const entity_spans.ImageTokenSpan) void {
+            const images = agent.pending_images.items;
+            var kept: usize = 0;
+            for (images, 0..) |image, index| {
+                for (retained) |token| {
+                    if (token.id == image.id) break;
+                } else continue;
+                std.mem.swap(types.ImageAttachment, &images[kept], &images[index]);
+                kept += 1;
+            }
+            const dropped = images[kept..];
+            if (dropped.len == 0) return;
+            debug_trace.logf("input", "draft images dropped count={d} kept={d} reason=left_composer", .{ dropped.len, kept });
+            image_attachments.deleteUnreferencedImageSnapshots(dropped, images[0..kept]);
+            for (dropped) |image| types.freeImageAttachment(app.alloc, image);
+            agent.pending_images.shrinkRetainingCapacity(kept);
         }
 
         fn projectRetainedImageTokens(
@@ -1464,7 +1670,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn resolvedSlashSubmission(app: *App, agent: *AppAgent, text: []const u8) []const u8 {
             if (completion_rt.visibleSlashCompletionCount(app, agent) == 0) return text;
-            return resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.slash_completion_index);
+            return command_specs.resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.draft.slash_completion_index);
         }
 
         fn enqueuePromptForSubmit(
@@ -1473,10 +1679,10 @@ pub fn SubmitRuntime(comptime App: type) type {
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
         ) !PromptAdmission {
-            // Sending a prompt loads an MCP config changed outside this
-            // session, then clears the MCP notices the user has seen. What a
-            // load just brought, such as a server that needs a login, hasn't
-            // been seen yet, so it stays on the status line.
+            // Sending a prompt starts a reload of an MCP config changed
+            // outside this session, then clears the MCP notices the user has
+            // seen. What the reload brings, such as a server that needs a
+            // login, hasn't been seen yet, so it stays on the status line.
             const mcp_loaded = if (comptime @hasDecl(App, "refreshMcpHostForPrompt")) app.refreshMcpHostForPrompt(agent) else false;
             if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "dismissHostStatus")) {
                 if (!mcp_loaded) app.mcp.dismissHostStatus();
@@ -1531,14 +1737,19 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (!agent.worker.tryHoldTurnStart()) return .unavailable;
             errdefer agent.worker.releaseTurnStartHold();
 
-            const draft = try buildPendingPromptDraft(
+            var draft = try buildPendingPromptDraft(
                 app.alloc,
                 debug_trace.nextTurnId(),
                 prompt,
                 agent.pending_images.items,
                 skill_tokens,
             );
+            recordDraftAccepted(agent, &draft);
             agent.submission.pending = PendingSubmission.init(draft);
+            // Taken here, before the composer empties, which forgets the draft refresh.
+            if (comptime @hasDecl(App, "takeDraftSkillRefresh")) {
+                agent.submission.pending.?.skill_refresh_generation = App.takeDraftSkillRefresh(app);
+            }
             noteWait(&agent.submission.pending.?, .starting_turn);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
@@ -1546,8 +1757,13 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "input",
                 "pending_prompt_installed",
                 .{ .turn_id = draft.turn_id },
-                "prompt_bytes={d} images={d} skill_spans={d}",
-                .{ draft.prompt.len, draft.images.len, draft.skill_display_spans.len },
+                "prompt_bytes={d} images={d} skill_spans={d} draft_skill_refresh={d}",
+                .{
+                    draft.prompt.len,
+                    draft.images.len,
+                    draft.skill_display_spans.len,
+                    agent.submission.pending.?.skill_refresh_generation orelse 0,
+                },
             );
             return .installed;
         }
@@ -1567,13 +1783,14 @@ pub fn SubmitRuntime(comptime App: type) type {
                 return .held_list_full;
             }
             try held.ensureUnusedCapacity(app.alloc, 1);
-            const draft = try buildPendingPromptDraft(
+            var draft = try buildPendingPromptDraft(
                 app.alloc,
                 debug_trace.nextTurnId(),
                 prompt,
                 agent.pending_images.items,
                 skill_tokens,
             );
+            recordDraftAccepted(agent, &draft);
             held.appendAssumeCapacity(draft);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
@@ -1593,6 +1810,18 @@ pub fn SubmitRuntime(comptime App: type) type {
             const body = std.mem.print(&body_buf, "{d} prompts already wait behind one that has not started, so this one {s}", .{ submission_state.held_prompt_cap, outcome }) catch
                 "Too many prompts already wait behind one that has not started.";
             try app.writeDomainNotice(.{ .topic = "prompt", .tone = .neutral, .body = body }, true);
+        }
+
+        /// The turn the prompt that `admission` admitted runs as, so the work
+        /// it opens names the turn a stop of it stops; null when it was refused.
+        fn admittedTurnId(agent: *AppAgent, admission: PromptAdmission) ?u64 {
+            if (comptime !agents.hasAgentField(App, "submission") or !agents.hasAgentField(App, "last_prompt_turn_id")) return null;
+            return switch (admission) {
+                .rejected, .held_list_full => null,
+                .pending => if (agent.submission.pending) |pending| pending.draft.turn_id else null,
+                .held => if (agent.submission.held.items.len > 0) agent.submission.held.items[agent.submission.held.items.len - 1].turn_id else null,
+                .enqueued => agent.last_prompt_turn_id,
+            };
         }
 
         /// Whether Enter keeps the composer's text: the prompt was refused. A full held list says why.
@@ -2253,13 +2482,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return std.math.add(usize, output_cursor, source_offset - source_cursor) catch null;
         }
 
-        fn resolveSlashSubmission(registry: command_specs.SlashRegistry, text: []const u8, selected_index: usize) []const u8 {
-            const count = command_specs.slashCompletionCount(registry, text);
-            if (count == 0) return text;
-            const idx = selected_index % count;
-            return command_specs.nthSlashCompletion(registry, text, idx) orelse text;
-        }
-
         const Span = struct {
             start: usize,
             end: usize,
@@ -2712,6 +2934,7 @@ const PendingLifecycleFake = struct {
             active_turn_id: u64 = 0,
             delete_count: usize = 0,
             cancel_count: usize = 0,
+            log: FakeAcceptLog = .{},
 
             pub fn tryHoldTurnStart(self: *@This()) bool {
                 if (self.held) return false;
@@ -2752,6 +2975,14 @@ const PendingLifecycleFake = struct {
             pub fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
                 self.queued_turn_id = null;
             }
+
+            pub fn acceptUserInput(self: *@This(), turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
+                return self.log.accept(turn_id, text, images);
+            }
+
+            pub fn withdrawAcceptedInput(self: *@This(), input_id: u64) void {
+                self.log.records[input_id - 1].withdrawn += 1;
+            }
         } = .{},
         session: struct {
             returned_stale_note_turn: ?u64 = null,
@@ -2769,11 +3000,34 @@ const PendingLifecycleFake = struct {
     finalization_count: usize = 0,
     finalization_error: bool = false,
     notice_count: usize = 0,
+    /// Whether an MCP reload still runs, and whether it is changing the host right now, so a prompt cannot close
+    /// its gate.
+    mcp_reload: PendingMcpReload = .current,
+    mcp_reload_changing: bool = false,
+    mcp_reload_checks: usize = 0,
+    /// How many prompts closed the reload's gate for their turn.
+    mcp_reload_held_past_turn: usize = 0,
     credential_checks: usize = 0,
+    /// Whether the credential the app holds serves the agent's provider; a credential check chooses one that does.
+    credential_holds: bool = true,
+    /// The agent runs on a configured connection, whose passed check holds only on screen and only while the
+    /// credential is its own connection's, as `app_auth_runtime.credentialCheckHolds` says.
+    configured: bool = false,
+    hook_gate: struct {
+        pending: bool = false,
+
+        pub fn isPending(self: *const @This()) bool {
+            return self.pending;
+        }
+    } = .{},
     skill_refresh: enum { pending, current, failed } = .current,
     credential: CredentialReadiness = .current,
     token_pass: enum { pending, current } = .current,
     skill_refresh_checks: usize = 0,
+    /// The refreshes a prompt asked for itself, and the one that ran while the
+    /// prompt was written, which the next installed prompt takes.
+    skill_refresh_requests: usize = 0,
+    draft_skill_refresh: ?u64 = null,
     /// The awake clock `SubmitRuntime` reads for the skill refresh limit;
     /// null reads the real one.
     awake_now_ms: ?i64 = null,
@@ -2805,6 +3059,7 @@ const PendingLifecycleFake = struct {
         draft: *const PendingPromptDraft,
     ) !void {
         if (self.held_admission_fails_at == self.held_admission_count) return error.InjectedHeldAdmissionFailure;
+        self.agent().worker.log.noteHanded(draft.input_id);
         self.held_admissions[self.held_admission_count] = .{
             .turn_id = draft.turn_id,
             .after_finalization = self.agent().worker.queued_turn_id != null,
@@ -2845,6 +3100,7 @@ const PendingLifecycleFake = struct {
     ) !void {
         self.finalization_count += 1;
         if (self.finalization_error) return error.InjectedFinalizationFailure;
+        self.agent().worker.log.noteHanded(draft.input_id);
         self.agent().worker.queued_turn_id = draft.turn_id;
     }
 
@@ -2853,11 +3109,18 @@ const PendingLifecycleFake = struct {
         _: anytype,
     ) !CredentialReadiness {
         self.credential_checks += 1;
+        // A check that passes chose a credential for the agent's own provider.
+        if (self.credential == .current) self.credential_holds = true;
         return self.credential;
     }
 
     pub fn collectPendingTokenPass(self: *PendingLifecycleFake, _: anytype) @TypeOf(self.token_pass) {
         return self.token_pass;
+    }
+
+    pub fn waitingPromptCredentialHolds(self: *PendingLifecycleFake, _: anytype, view: submission_state.PromptView) bool {
+        if (self.configured) return view == .on_screen and self.credential_holds;
+        return self.credential_holds;
     }
 
     pub fn collectPendingSkillRefresh(
@@ -2866,6 +3129,7 @@ const PendingLifecycleFake = struct {
     ) !PendingSkillRefresh {
         self.skill_refresh_checks += 1;
         if (pending.skill_refresh_generation == null) {
+            self.skill_refresh_requests += 1;
             pending.skill_refresh_generation = 1;
         }
         return switch (self.skill_refresh) {
@@ -2873,6 +3137,22 @@ const PendingLifecycleFake = struct {
             .current => .current,
             .failed => error.InjectedSkillRefreshFailure,
         };
+    }
+
+    pub fn collectPendingMcpReload(self: *PendingLifecycleFake) PendingMcpReload {
+        self.mcp_reload_checks += 1;
+        return self.mcp_reload;
+    }
+
+    pub fn holdMcpReloadPastTurn(self: *PendingLifecycleFake) bool {
+        if (self.mcp_reload_changing) return false;
+        self.mcp_reload_held_past_turn += 1;
+        return true;
+    }
+
+    pub fn takeDraftSkillRefresh(self: *PendingLifecycleFake) ?u64 {
+        defer self.draft_skill_refresh = null;
+        return self.draft_skill_refresh;
     }
 
     pub fn awakeNowMs(self: *PendingLifecycleFake) i64 {
@@ -2891,6 +3171,51 @@ const PendingLifecycleFake = struct {
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
+    }
+};
+
+/// The session log the fake worker's writer keeps: one record for each prompt `acceptUserInput` took, by id from
+/// 1, and what became of it. `saves` off keeps none, as a session that saves no log.
+const FakeAcceptLog = struct {
+    const Record = struct {
+        turn_id: u64,
+        text_bytes: usize,
+        images: usize,
+        withdrawn: usize = 0,
+        /// How many times the worker got the prompt with this id.
+        handed: usize = 0,
+    };
+
+    saves: bool = true,
+    records: [80]Record = undefined,
+    len: usize = 0,
+
+    fn accept(self: *FakeAcceptLog, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
+        if (!self.saves) return null;
+        self.records[self.len] = .{ .turn_id = turn_id, .text_bytes = text.len, .images = images.len };
+        self.len += 1;
+        return self.len;
+    }
+
+    fn noteHanded(self: *FakeAcceptLog, input_id: ?u64) void {
+        const id = input_id orelse return;
+        self.records[id - 1].handed += 1;
+    }
+
+    fn all(self: *const FakeAcceptLog) []const Record {
+        return self.records[0..self.len];
+    }
+
+    /// The turn ids of the records that are neither withdrawn nor handed to the worker, in log order: what a
+    /// resume gives back.
+    fn open(self: *const FakeAcceptLog, buf: []u64) []const u64 {
+        var count: usize = 0;
+        for (self.all()) |record| {
+            if (record.withdrawn > 0 or record.handed > 0) continue;
+            buf[count] = record.turn_id;
+            count += 1;
+        }
+        return buf[0..count];
     }
 };
 
@@ -3047,6 +3372,143 @@ test "pending submission goes with the current skill catalog when its refresh pa
         trace,
         "[input] event=pending_prompt_skill_refresh_skipped turn_id=503 generation=1 waited_ms=5000 limit_ms=5000 reason=refresh_not_finished sent_with=current_catalog\n",
     ) != null);
+}
+
+test "a waiting prompt waits for the MCP reload that runs, names the wait, and its turn starts once the reload lands" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 504);
+    defer app.deinit();
+    app.mcp_reload = .pending;
+    app.awake_now_ms = 1_000;
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expect(app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+    const waiting = app.agent().submission.wait().?;
+    try std.testing.expectEqual(wait.Name.loading_mcp_config, waiting.name);
+    try std.testing.expectEqual(@as(?i64, 1_000), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
+    // The same wait on the next tick keeps its start, so its seconds go on.
+    app.awake_now_ms = 2_000;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(waiting, app.agent().submission.wait().?);
+
+    // The reload lands before the limit: the turn starts with its servers, and nothing is said.
+    app.mcp_reload = .current;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+}
+
+test "a prompt that waits for an MCP reload goes with the servers fx has at the limit, says so, and waits while the reload changes them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(alloc, 505);
+    defer app.deinit();
+    app.mcp_reload = .pending;
+    const started_ms: i64 = 1_000;
+    app.awake_now_ms = started_ms;
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
+
+    // One millisecond before the limit, the prompt still waits.
+    app.awake_now_ms = started_ms + submission_state.mcp_reload_wait_ms - 1;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
+
+    // At the limit the reload is changing the host right then: the prompt waits for that, and says nothing.
+    app.awake_now_ms = started_ms + submission_state.mcp_reload_wait_ms;
+    app.mcp_reload_changing = true;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expect(app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+    try std.testing.expectEqual(wait.Name.loading_mcp_config, app.agent().submission.wait().?.name);
+
+    // Then it still reads a busy pin: the prompt closes the gate for its turn, goes, and says so once.
+    app.mcp_reload_changing = false;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer trace_file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(
+        u8,
+        trace,
+        "[input] event=pending_prompt_mcp_reload_skipped turn_id=505 waited_ms=5000 limit_ms=5000 reason=reload_not_finished sent_with=current_servers\n",
+    ) != null);
+}
+
+test "a prompt that waited its limit for its skill refresh does not wait for the MCP reload again" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 507);
+    defer app.deinit();
+    // The same busy pins hold both: the skill refresh and the MCP reload.
+    app.skill_refresh = .pending;
+    app.mcp_reload = .pending;
+    const started_ms: i64 = 1_000;
+    app.awake_now_ms = started_ms;
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(wait.Name.loading_skills, app.agent().submission.wait().?.name);
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_checks);
+
+    // At the limit the skill refresh is skipped, and the MCP wait counts from the same start, so the prompt goes now.
+    app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
+    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
+    try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
+}
+
+test "Ctrl+C while a prompt waits for an MCP reload withdraws the prompt and leaves the reload to land" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 506);
+    defer app.deinit();
+    app.mcp_reload = .pending;
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(wait.Name.loading_mcp_config, app.agent().submission.wait().?.name);
+    const checks = app.mcp_reload_checks;
+
+    // Ctrl+C cancels a waiting prompt this way, as during Loading skills. Esc does not, there as here.
+    try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+    // No turn starts, and the gate is left as it was, so the reload changes the host while no turn runs.
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
+    try std.testing.expectEqual(checks, app.mcp_reload_checks);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 }
 
 test "post-ack finalization failure leaves notice and consumes pending owner" {
@@ -3301,6 +3763,36 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
 }
 
+test "a prompt sent after its skill refresh ran while it was written waits on that refresh and asks for none" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .draft_skill_refresh = 9 };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "written first", &.{}));
+    try std.testing.expectEqual(@as(?u64, 9), app.agent().submission.pending.?.skill_refresh_generation);
+    try std.testing.expectEqual(@as(?u64, null), app.draft_skill_refresh);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_checks);
+    try std.testing.expectEqual(@as(usize, 0), app.skill_refresh_requests);
+}
+
+test "a prompt sent with no skill refresh from its writing asks for one of its own" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "pasted and sent", &.{}));
+    try std.testing.expectEqual(@as(?u64, null), app.agent().submission.pending.?.skill_refresh_generation);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_requests);
+}
+
 test "a waiting prompt says what it waits for at each step, and each wait starts when it begins" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
@@ -3345,6 +3837,46 @@ test "a waiting prompt says what it waits for at each step, and each wait starts
     try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(wait.Name.starting_turn, app.agent().submission.wait().?.name);
     try std.testing.expect(app.agent().submission.wait().?.started_ms >= previous.started_ms);
+}
+
+test "a hidden prompt names the same waits as one on screen, and keeps its wait while its check waits for its screen" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 653);
+    defer app.deinit();
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    app.token_pass = .pending;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expect(app.agent().submission.pending.?.credential_admitted);
+
+    // Off screen, each step it can take names its wait as it does on screen.
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(wait.Name.checking_token_pass, app.agent().submission.wait().?.name);
+    app.token_pass = .current;
+    app.skill_refresh = .pending;
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    const loading = app.agent().submission.wait().?;
+    try std.testing.expectEqual(wait.Name.loading_skills, loading.name);
+
+    // A configured check holds only on screen. Leaving the screen clears it, and the prompt keeps the wait it
+    // had, with its start, so its row names it at once when it shows again.
+    app.configured = true;
+    Runtime.noteLeftScreen(&app, (&app).agent());
+    try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(loading, app.agent().submission.wait().?);
+    try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+
+    // On screen the check runs again, and the same wait goes on from its start.
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(loading, app.agent().submission.wait().?);
+
+    // Off screen again, with a check that holds there, the prompt goes to the worker and waits for its turn.
+    app.configured = false;
+    app.skill_refresh = .current;
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(wait.Name.starting_turn, app.agent().submission.wait().?.name);
 }
 
 test "a prompt held for a sign-in publishes no wait, since the sign-in shows its own state" {
@@ -3612,6 +4144,179 @@ test "a prompt that waited for a sign-in records that it went on" {
     try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
 }
 
+/// A fake whose prompt has its frame and passed its credential check, and waits for its skill refresh.
+fn promptWaitingForSkillRefresh(turn_id: u64) !PendingLifecycleFake {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, turn_id);
+    app.skill_refresh = .pending;
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expect(app.agent().submission.pending.?.credential_admitted);
+    try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+    app.skill_refresh = .current;
+    return app;
+}
+
+test "a configured prompt waiting on screen checks its credential again when a change on that screen replaced it" {
+    // A source choice, `/auth` Automatic, or an adoption replaced the credential while the prompt waited on its own
+    // screen: it must not be queued with that credential, nor fail for want of its own (R4.8).
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(702);
+    defer app.deinit();
+    app.configured = true;
+    app.credential_holds = false;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expect(app.credential_holds);
+}
+
+test "a waiting prompt whose credential another agent's check replaced checks it again before it is queued" {
+    // The person showed another agent, whose check chose a credential for another provider, and came back: the
+    // prompt must not go out with that credential (R4.8).
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(701);
+    defer app.deinit();
+    app.credential_holds = false;
+
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+}
+
+test "off screen, a waiting prompt past its credential check goes on to the worker" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(702);
+    defer app.deinit();
+    _ = try holdPrompt(&app, "held behind it");
+
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(?u64, 702), app.agent().worker.queued_turn_id);
+    try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
+    try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+}
+
+test "off screen, a waiting prompt whose credential no longer serves its provider waits for its screen" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(703);
+    defer app.deinit();
+    app.credential_holds = false;
+
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
+    try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+    try std.testing.expectEqual(@as(?u64, null), app.agent().worker.queued_turn_id);
+
+    // Shown again, the prompt checks its credential, which chooses one for its own provider, and goes on.
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+}
+
+test "off screen, a waiting prompt checks no credential and is adopted only on its screen" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+
+    var adopted = try pendingLifecycleFake(std.testing.allocator, 704);
+    defer adopted.deinit();
+    Runtime.noteCommittedFrame(&adopted, (&adopted).agent());
+    Runtime.collectHiddenPendingSubmissionFacts(&adopted, (&adopted).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), adopted.credential_checks);
+
+    var awaiting_adoption = try pendingLifecycleFake(std.testing.allocator, 705);
+    defer awaiting_adoption.deinit();
+    awaiting_adoption.adoption_failures_remaining = 1;
+    Runtime.noteCommittedFrame(&awaiting_adoption, (&awaiting_adoption).agent());
+    Runtime.collectHiddenPendingSubmissionFacts(&awaiting_adoption, (&awaiting_adoption).agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_adoption, awaiting_adoption.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), awaiting_adoption.adoption_count);
+
+    var awaiting_frame = try pendingLifecycleFake(std.testing.allocator, 706);
+    defer awaiting_frame.deinit();
+    Runtime.collectHiddenPendingSubmissionFacts(&awaiting_frame, (&awaiting_frame).agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_frame, awaiting_frame.agent().submission.pending.?.phase);
+}
+
+test "a prompt hidden while it waits for a hook check checks its credential again when shown" {
+    // Another agent's check chose a credential for another provider, or for another configured connection,
+    // while this prompt waited hidden; it must not go out with that credential (R4.8).
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    for ([_]bool{ false, true }) |configured| {
+        var app = try pendingLifecycleFake(std.testing.allocator, 790);
+        defer app.deinit();
+        app.configured = configured;
+        app.hook_gate.pending = true;
+        Runtime.noteCommittedFrame(&app, (&app).agent());
+        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+        try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
+        try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+
+        app.credential_holds = false;
+        Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+        try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
+
+        app.hook_gate.pending = false;
+        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+        try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+        try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    }
+}
+
+test "a hidden prompt held for a sign-in clears its stale check, and a cancelled sign-in drops it with the prompts behind it" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(793);
+    defer app.deinit();
+    _ = try holdPrompt(&app, "held behind it");
+    // A failed provider preparation holds an admitted prompt for a sign-in (`holdPromptAfterPreparationFailure`).
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+    Runtime.requestPromptRetryAfterAuth(app.agent());
+    app.credential_holds = false;
+
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
+    try std.testing.expectEqual(PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+
+    Runtime.cancelPromptRetryAfterAuth(&app, (&app).agent());
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+    try std.testing.expect(!app.agent().submission.retry_after_auth);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("Your last 2 prompts had not started, so they were not sent.", app.lastNotice());
+
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(?u64, null), app.agent().worker.queued_turn_id);
+}
+
+test "a configured prompt's passed check is cleared when its agent leaves the screen, before any hidden tick" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(791);
+    defer app.deinit();
+    app.configured = true;
+
+    Runtime.noteLeftScreen(&app, (&app).agent());
+
+    try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+}
+
+test "a built-in provider's passed check stays when its agent leaves the screen while the credential serves it" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(792);
+    defer app.deinit();
+
+    Runtime.noteLeftScreen(&app, (&app).agent());
+
+    try std.testing.expect(app.agent().submission.pending.?.credential_admitted);
+}
+
 test "Ctrl+C on a queued prompt gives back the stale shell handles note it carried (D93)" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     for ([_]bool{ true, false }) |carried| {
@@ -3687,4 +4392,170 @@ test "pending terminal cleanup deletes snapshots until a worker claims the turn"
     try Runtime.acceptPresentedPrompt(&claimed, (&claimed).agent(), 904);
     var retained = try std.Io.Dir.openFileAbsolute(std.testing.io, claimed_path, .{});
     retained.close(std.testing.io);
+}
+
+/// An idle fake whose prompt `text` was just sent, so it waits as the pending prompt with its record.
+fn recordedPendingFake(alloc: std.mem.Allocator, text: []const u8) !PendingLifecycleFake {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = alloc };
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), text, &.{}));
+    return app;
+}
+
+test "FXC-4084: a waiting prompt and the prompts held behind it are recorded when they leave the composer, and the worker takes each with its one record" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try recordedPendingFake(std.testing.allocator, "first");
+    defer app.deinit();
+    const second = try holdPrompt(&app, "second");
+    const third = try holdPrompt(&app, "third");
+    const first = app.agent().submission.pending.?.draft.turn_id;
+
+    // `tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash: before the worker has any, a resume would give
+    // back all three, in the order they were sent.
+    var buf: [8]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{ first, second, third }, app.agent().worker.log.open(&buf));
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    // OneRecord: three records, each handed to the worker once and never withdrawn.
+    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.log.len);
+    for (app.agent().worker.log.all()) |record| {
+        try std.testing.expectEqual(@as(usize, 1), record.handed);
+        try std.testing.expectEqual(@as(usize, 0), record.withdrawn);
+    }
+
+    // The worker owns the queued prompt and its record now: a cancel there is the worker's to withdraw.
+    try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.records[0].withdrawn);
+}
+
+test "FXC-4084: Ctrl+C on a waiting prompt withdraws its record, and the prompt held behind it keeps its own" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try recordedPendingFake(std.testing.allocator, "first");
+    defer app.deinit();
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    const second = try holdPrompt(&app, "second");
+
+    try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
+    const log = &app.agent().worker.log;
+    try std.testing.expectEqual(@as(usize, 1), log.records[0].withdrawn);
+    try std.testing.expectEqual(@as(usize, 0), log.records[1].withdrawn);
+    try std.testing.expectEqual(second, app.agent().submission.pending.?.draft.turn_id);
+    try std.testing.expectEqual(@as(?u64, 2), app.agent().submission.pending.?.draft.input_id);
+    var buf: [8]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{second}, log.open(&buf));
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 1), log.records[1].handed);
+    try std.testing.expectEqual(@as(usize, 2), log.len);
+}
+
+test "FXC-4084: every drop of prompts the worker never had withdraws each record once, so no resume gives them back" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    const Drop = enum { session_change, exit, close, sign_in_cancelled, queue_failed };
+    for (std.enums.values(Drop)) |drop| {
+        var app = try recordedPendingFake(std.testing.allocator, "first");
+        defer app.deinit();
+        Runtime.noteCommittedFrame(&app, (&app).agent());
+        _ = try holdPrompt(&app, "second");
+        _ = try holdPrompt(&app, "third");
+        switch (drop) {
+            .session_change => try std.testing.expectEqual(@as(usize, 3), Runtime.clearPendingSubmissionForSessionTransition(&app, (&app).agent())),
+            .exit => try std.testing.expectEqual(@as(usize, 3), Runtime.discardSubmissions(&app, (&app).agent(), "shutdown")),
+            .close => try std.testing.expectEqual(@as(usize, 3), Runtime.discardSubmissions(&app, (&app).agent(), "agent_closed")),
+            .sign_in_cancelled => {
+                app.agent().submission.pending.?.phase = .awaiting_auth;
+                Runtime.cancelPromptRetryAfterAuth(&app, (&app).agent());
+            },
+            .queue_failed => {
+                // The worker refused the waiting prompt, so its record is still the gate's; the held prompts
+                // then go on, each with its own.
+                app.finalization_error = true;
+                Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+                app.finalization_error = false;
+                try std.testing.expectEqual(@as(usize, 1), app.agent().worker.log.records[0].withdrawn);
+                _ = Runtime.discardSubmissions(&app, (&app).agent(), "shutdown");
+            },
+        }
+        for (app.agent().worker.log.all()) |record| {
+            try std.testing.expectEqual(@as(usize, 1), record.withdrawn);
+            try std.testing.expectEqual(@as(usize, 0), record.handed);
+        }
+        try std.testing.expectEqual(@as(usize, 3), app.agent().worker.log.len);
+    }
+}
+
+test "FXC-4084: held prompts the worker refuses withdraw their records, and the ones it took keep theirs" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try recordedPendingFake(std.testing.allocator, "first");
+    defer app.deinit();
+    _ = try holdPrompt(&app, "second");
+    _ = try holdPrompt(&app, "third");
+    _ = try holdPrompt(&app, "fourth");
+    app.held_admission_fails_at = 1;
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    const records = app.agent().worker.log.all();
+    try std.testing.expectEqual(@as(usize, 4), records.len);
+    for (records[0..2]) |record| {
+        try std.testing.expectEqual(@as(usize, 1), record.handed);
+        try std.testing.expectEqual(@as(usize, 0), record.withdrawn);
+    }
+    for (records[2..]) |record| {
+        try std.testing.expectEqual(@as(usize, 0), record.handed);
+        try std.testing.expectEqual(@as(usize, 1), record.withdrawn);
+    }
+}
+
+test "FXC-4084: past the held prompt cap the prompt that stays in the composer gets no record" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try recordedPendingFake(std.testing.allocator, "first");
+    defer app.deinit();
+    for (0..submission_state.held_prompt_cap) |_| _ = try holdPrompt(&app, "held");
+    try std.testing.expectEqual(Runtime.PromptAdmission.held_list_full, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "one too many", &.{}));
+    try std.testing.expectEqual(1 + submission_state.held_prompt_cap, app.agent().worker.log.len);
+}
+
+test "FXC-4084: a held prompt's record keeps its whole text, however long, and names its images" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snapshot_path = try writePendingSnapshotFixture(&tmp, "held-record.bin");
+    defer alloc.free(snapshot_path);
+
+    var app = try recordedPendingFake(alloc, "first");
+    defer app.deinit();
+    const paste: [200 * 1024]u8 = @splat('p');
+    _ = try holdPrompt(&app, &paste);
+    try app.agent().pending_images.append(alloc, .{ .id = 2, .path = @constCast("/tmp/held.png"), .media_type = @constCast("image/png"), .snapshot_path = snapshot_path });
+    _ = try holdPrompt(&app, "[Image #2]");
+    app.agent().pending_images.clearRetainingCapacity();
+
+    const records = app.agent().worker.log.all();
+    try std.testing.expectEqual(@as(usize, 3), records.len);
+    try std.testing.expectEqual(paste.len, records[1].text_bytes);
+    try std.testing.expectEqual(@as(usize, 0), records[1].images);
+    try std.testing.expectEqual(@as(usize, 1), records[2].images);
+}
+
+test "FXC-4084: a session that saves no log records nothing, and its waiting prompts still reach the worker" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    app.agent().worker.log.saves = false;
+    try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "first", &.{}));
+    _ = try holdPrompt(&app, "second");
+    try std.testing.expectEqual(@as(?u64, null), app.agent().submission.pending.?.draft.input_id);
+    try std.testing.expectEqual(@as(?u64, null), app.agent().submission.held.items[0].input_id);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.len);
 }

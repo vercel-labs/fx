@@ -205,7 +205,6 @@ function loginB(home: string, baseUrl: string): Run {
 function newHome(): string {
   const home = mkdtempSync(join(tmpdir(), "fx-tla-google-account-"));
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ experimental: { google: true } })}\n`, { mode: 0o600 });
   // Account A, whose live access token Gemini refuses once, so fx refreshes it.
   writeRecord(home, [accountRecord("sub-a", 0, Math.floor(Date.now() / 1000) + 3600)], "sub-a");
   return home;
