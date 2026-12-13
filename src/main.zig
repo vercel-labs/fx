@@ -20681,7 +20681,7 @@ test "a paste event or Ctrl+V the person makes while a turn hides the sign-in pi
                 try std.testing.expectEqualStrings("sk-test", app.auth.api_key_input.items);
                 if (asked_after_open) {
                     try std.testing.expectEqualStrings(switch (arrival) {
-                        .terminal_image => "keep my draft[Image #1]",
+                        .terminal_image => "keep my draft[Image #1] ",
                         .paste_event_text => "keep my draftclip text",
                     }, app.input_runtime.edit_state.input.items);
                 } else {
