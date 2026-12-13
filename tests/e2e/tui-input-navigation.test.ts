@@ -1795,7 +1795,7 @@ tmuxTest(
     const body = localGateway.requests[0]!.body;
     expect(body.match(/"type":"file"/g) ?? []).toHaveLength(2);
     expect(body.split(originalBase64).length - 1).toBe(2);
-    expect(body).toContain("[Image #2][Image #3] inspect both yanks");
+    expect(body).toContain("[Image #2] [Image #3] inspect both yanks");
     expect(body).not.toContain(source);
     expect(body).not.toContain(workspace);
     expect(body).not.toContain("file://");
@@ -1869,7 +1869,6 @@ tmuxTest(
     const fullScrollback = await active.captureFullScrollback();
     expect(fullScrollback).toContain("* images: 1 pending");
     expect(fullScrollback).toContain("favicon.png (image/png)");
-    expect(fullScrollback).toContain("cleared pending images");
     expect(fullScrollback).not.toContain("ImageContextAdapterFailed");
     expectCleanStderr();
     expect(active.isAlive()).toBe(true);

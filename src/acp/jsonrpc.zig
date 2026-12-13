@@ -52,9 +52,10 @@ fn writeOneLine(w: *std.Io.Writer, json: []const u8) !void {
 pub const ErrorCode = struct {
     pub const parse_error: i64 = -32700;
     pub const invalid_request: i64 = -32600;
-    pub const authentication_required: i64 = -32000;
     pub const method_not_found: i64 = -32601;
     pub const invalid_params: i64 = -32602;
+    /// A request that needs a sign-in before it can run.
+    pub const authentication_required: i64 = -32000;
     /// A turn stopped at the crash-loop guard (`recovery.crash_loop_notice`).
     pub const crash_loop: i64 = -32001;
     pub const internal_error: i64 = -32603;

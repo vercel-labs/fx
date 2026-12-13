@@ -371,18 +371,27 @@ test("Google editor offers terminal sign-in only to a capable client and reads t
   cleanups.push(() => cleanupIsolatedTestHome(home));
   const google = startFakeGoogleOAuth({ email: "editor@example.com", sub: "editor" });
   cleanups.push(() => google.stop());
+  const open = { cwd: home, mcpServers: [] };
   const legacy = googleEditor(home, google.env);
-  const denied = await legacy.call("initialize", { protocolVersion: 1, clientCapabilities: { terminal: true } });
-  expect(denied.error.code).toBe(-32600);
+  const legacyInit = await legacy.call("initialize", { protocolVersion: 1, clientCapabilities: { terminal: true } });
+  expect(legacyInit.error).toBeUndefined();
+  expect(legacyInit.result.authMethods).toEqual([]);
+  expect((await legacy.call("session/new", open)).error.code).toBe(-32000);
+  const expectedMethods = [
+    { type: "terminal", id: "google", name: "Sign in with Google (AI Ultra)", args: ["login", "google"] },
+    { type: "terminal", id: "google-api-key", name: "Gemini API key", args: ["login", "google", "--api-key"] },
+  ];
   const editor = googleEditor(home, google.env);
   const init = await editor.call("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } });
   expect(init.error).toBeUndefined();
-  expect(init.result.authMethods).toEqual([
-    { type: "terminal", id: "google", name: "Sign in with Google (AI Ultra)", args: ["login", "google"] },
-    { type: "terminal", id: "google-api-key", name: "Gemini API key", args: ["login", "google", "--api-key"] },
-  ]);
-  const open = { cwd: home, mcpServers: [] };
+  expect(init.result.authMethods).toEqual(expectedMethods);
+  const metaEditor = googleEditor(home, google.env);
+  const metaInit = await metaEditor.call("initialize", { protocolVersion: 1, clientCapabilities: { _meta: { "terminal-auth": true } } });
+  expect(metaInit.error).toBeUndefined();
+  expect(metaInit.result.authMethods).toEqual(expectedMethods);
   expect((await editor.call("session/new", open)).error.code).toBe(-32000);
+  expect((await editor.call("authenticate", { methodId: "google" })).error.code).toBe(-32000);
+  expect((await editor.call("authenticate", { methodId: "terminal-login" })).error.code).toBe(-32602);
   const login = spawnFxLoginGoogle({ HOME: home, ...google.env }, { args: [...editor.args, ...init.result.authMethods[0].args] });
   expect((await fetch(await login.urlPromise)).status).toBe(200);
   expect((await login.closePromise).code).toBe(0);
@@ -390,6 +399,12 @@ test("Google editor offers terminal sign-in only to a capable client and reads t
   expect(session.error).toBeUndefined();
   expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "provider", currentValue: "google" }));
   expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "model", currentValue: "gemini-4-hydrogen" }));
+  const authed = await metaEditor.call("authenticate", { methodId: "google" });
+  expect(authed.error).toBeUndefined();
+  expect(authed.result).toEqual({});
+  const metaSession = await metaEditor.call("session/new", open);
+  expect(metaSession.error).toBeUndefined();
+  expect(metaSession.result.configOptions).toContainEqual(expect.objectContaining({ id: "provider", currentValue: "google" }));
 }, TIMEOUT);
 
 test("Google editor reads only the active session's monthly allowance on demand", async () => {

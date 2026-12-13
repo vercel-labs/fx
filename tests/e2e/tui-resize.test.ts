@@ -2139,7 +2139,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
-    "the MCP servers that connect at launch show in the status line, not on an activity row, and the footer stays on the last row of a full screen",
+    "the MCP servers that connect at launch show nowhere, and the footer stays on the last row of a full screen",
     async () => {
       const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
       const home = join(root, "home");
@@ -2177,9 +2177,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.kill();
       session = null;
 
-      // A server that is slow to start keeps the status line's count up
-      // until it is ready. Before, an activity row above the composer said
-      // it, and its removal left the footer two rows up with blank rows under it.
+      // A server that is slow to start shows nowhere while it connects: a
+      // healthy server needs nothing from the person. Before, an activity row
+      // above the composer said it, and its removal left the footer two rows
+      // up with blank rows under it; then the status line counted it.
       writeFileSync(
         join(home, ".fx", "mcp.json"),
         JSON.stringify({
@@ -2187,11 +2188,12 @@ describe.skipIf(SKIP)("tui: resize", () => {
             slow: {
               command: process.execPath,
               args: [join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs")],
-              env: { FX_MCP_DISCOVER_DELAY_MS: "3000" },
+              env: { FX_MCP_DISCOVER_DELAY_MS: "3000", FX_MCP_WIRE_LOG: join(root, "wire.jsonl") },
             },
           },
         }),
       );
+      const listed = () => existsSync(join(root, "wire.jsonl")) && readFileSync(join(root, "wire.jsonl"), "utf8").includes('"method":"tools/list"');
       session = await createResizeSession({
         cmd: `${shellQuote(FX_BIN)} --continue`,
         cwd: workspace,
@@ -2202,16 +2204,17 @@ describe.skipIf(SKIP)("tui: resize", () => {
         remainOnExit: true,
       });
       const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
-      const connecting = await session.waitForPane((text) => text.includes("MCP: connecting 1") && text.includes(markers.at(-1)!), 15_000);
-      expect(lastRow(connecting)).toContain("MCP: connecting 1");
-      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
-      const settled = (await session.waitForPane(
-        (text) => !text.includes("MCP: connecting") && lastRow(text).trim() !== "",
-        15_000,
-      )).replace(/\n$/, "").split("\n");
-      expect(settled).toHaveLength(30);
-      expect(findFooterBlocks(settled)).toHaveLength(1);
-      expect(settled.join("\n")).toContain(markers.at(-1)!);
+      await session.waitForPane((text) => text.includes(markers.at(-1)!) && lastRow(text).trim() !== "", 15_000);
+      // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
+      let wrong = "";
+      await session.waitForPane((pane) => {
+        const rows = pane.replace(/\n$/, "").split("\n");
+        const fine = !/MCP: connecting|Connecting \d+ MCP server/.test(pane) && rows.length === 30 &&
+          rows.at(-1)!.trim() !== "" && findFooterBlocks(rows).length === 1 && pane.includes(markers.at(-1)!);
+        if (!fine && wrong === "") wrong = pane;
+        return listed();
+      }, 15_000);
+      expect(wrong).toBe("");
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },
@@ -3686,9 +3689,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
         minimumHistoryLines: MINIMUM_RESIZE_HISTORY_LINES,
       });
       await session.waitForComposer(10_000);
-      const beforeMarker = "mode set to auto";
-      const afterMarker = "mode set to ask";
-      await session.sendText("/permissions auto");
+      // Two errors that stay in the transcript mark it (a setting's change shows only in the status line).
+      const beforeMarker = "image file not found";
+      const afterMarker = "unsupported image type";
+      await session.sendText("/image /no/such/fx-resize-marker.png");
       await session.waitForText(beforeMarker, 10_000);
 
       await session.sendLiteral("/");
@@ -3724,7 +3728,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       writeFileSync(join(root, "scrollback-after-grow.txt"), growStage);
 
       await session.sendKeys("C-u");
-      await session.sendText("/permissions ask");
+      await session.sendText(`/image ${tracePath}`);
       await session.waitForText(afterMarker, 10_000);
       const finalStage = await session.captureFullScrollback();
       const markerRows = semanticMarkerRows(finalStage, [
@@ -3740,7 +3744,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(
         finalStage
           .split("\n")
-          .some((line) => line.trimStart().startsWith("/permissions")),
+          .some((line) => line.trimStart().startsWith("/image")),
       ).toBe(false);
       writeFileSync(join(root, "scrollback-final.txt"), finalStage);
       writeFileSync(join(root, "pane-final.txt"), `${await session.capturePane()}\n`);

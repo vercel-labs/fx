@@ -9,7 +9,6 @@ const worker_runtime = @import("../../worker_runtime.zig");
 const session_runtime = @import("../../../session/session.zig");
 const continuation = @import("../../../continuation/continuation.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
-const result_store = @import("../../../session/result_store.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const image_attachments = @import("../../../images/image_attachments.zig");
 const io_mod = @import("../../../shared/io.zig");
@@ -20,6 +19,7 @@ const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const tooling_tool_admission = @import("../../../tooling/tool_admission.zig");
 const tool_result_errors = @import("../../../tooling/tool_result_errors.zig");
+const tool_result_limits = @import("../../../tooling/tool_result_limits.zig");
 const workspace_access = @import("../../../workspace/workspace_access.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
@@ -3877,8 +3877,9 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     try std.testing.expectEqual(@as(usize, 0), second_saved.context_notes[0].sources.len);
     try std.testing.expect(std.mem.startsWith(u8, second_saved.context_notes[0].text, "<scoped-rules-reminder from=\"nested/AGENTS.md\" scope=\"nested\">"));
 
-    // Turn 3: after the file changes, the next call that reaches it delivers
-    // the current rules in a new note that replaces the earlier copy.
+    // Turn 3: after the file changes, the turn's own message carries the
+    // current rules in a note that replaces the earlier copy, and the call
+    // that reaches the folder does not deliver them again.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/nested/AGENTS.md", .data = "NOTE_SCOPE_RULE_EDITED" });
     var both_turns: std.ArrayList(types.HistoryTurn) = .empty;
     defer both_turns.deinit(alloc);
@@ -3897,14 +3898,14 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     job.history = both_turns.items;
     try runFakePrompt(&third_gateway, &third_hooks, fixture.config(), job);
     try std.testing.expectEqual(@as(usize, 3), third_gateway.request_bodies.items.len);
-    try expectBodyNotContains(&third_gateway, 0, "NOTE_SCOPE_RULE_EDITED");
+    try expectRulesOnTurnMessage(alloc, third_gateway.request_bodies.items[0], "NOTE_SCOPE_RULE_EDITED");
+    try expectRulesOnTurnMessage(alloc, third_gateway.request_bodies.items[0], "The rules below replace the earlier copy from the same file.");
     // The saved reminder rides on the same tool result again; the changed
-    // file is delivered in full, with no reminder for its old copy.
+    // file is delivered once, with no reminder for its old copy.
     for (third_gateway.request_bodies.items) |body| {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "<scoped-rules-reminder"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "NOTE_SCOPE_RULE_EDITED"));
     }
-    try expectRulesOnLastToolResult(alloc, third_gateway.request_bodies.items[1], "NOTE_SCOPE_RULE_EDITED");
-    try expectRulesOnLastToolResult(alloc, third_gateway.request_bodies.items[1], "The rules below replace the earlier copy from the same file.");
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], third_gateway.request_bodies.items[1]);
 
     // A model no live probe covered gets the rules the same way.
@@ -3965,9 +3966,20 @@ test "an edit to the file a symlinked AGENTS.md names is delivered on a later tu
     job.history = first_hooks.history_turns.items;
     try runFakePrompt(&second_gateway, &second_hooks, fixture.config(), job);
     try std.testing.expectEqual(@as(usize, 2), second_gateway.request_bodies.items.len);
-    try expectRulesOnLastToolResult(alloc, second_gateway.request_bodies.items[1], "LINKED_RULE_V2");
-    try expectRulesOnLastToolResult(alloc, second_gateway.request_bodies.items[1], "The rules below replace the earlier copy from the same file.");
+    try expectRulesOnTurnMessage(alloc, second_gateway.request_bodies.items[0], "LINKED_RULE_V2");
+    try expectRulesOnTurnMessage(alloc, second_gateway.request_bodies.items[0], "The rules below replace the earlier copy from the same file.");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second_gateway.request_bodies.items[1], "LINKED_RULE_V2"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, second_gateway.request_bodies.items[1], "<scoped-rules-reminder"));
+}
+
+/// Expects `text` in the last user message of a Gateway request body: the
+/// turn's own message, where a rule update rides.
+fn expectRulesOnTurnMessage(alloc: std.mem.Allocator, body: []const u8, text: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const texts = try userMessageTexts(arena_state.allocator(), body);
+    try std.testing.expect(texts.items.len > 0);
+    try std.testing.expect(std.mem.find(u8, texts.items[texts.items.len - 1], text) != null);
 }
 
 /// The text of each user message in a Gateway request body, in order.
@@ -6231,7 +6243,7 @@ test "bounded provider-executed results preserve raw typed status" {
     try failure.appendNTimes(
         alloc,
         'x',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     try failure.appendSlice(alloc, "\"}}}");
 
@@ -6241,7 +6253,7 @@ test "bounded provider-executed results preserve raw typed status" {
     try success.appendNTimes(
         alloc,
         'y',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     try success.appendSlice(alloc, "\"}");
 
@@ -8817,8 +8829,8 @@ test "a question's answers stored behind a preview are marked for the review onl
     const invalid = "(ask_user_question: invalid arguments; provide {questions})";
     const stored: types.ToolResultMemory = .{
         .output_handle = "answers-1",
-        .output_bytes = result_store.large_result_threshold_bytes + 128,
-        .stored_output_bytes = result_store.large_result_threshold_bytes + 128,
+        .output_bytes = tool_result_limits.default_max_tool_result_bytes + 128,
+        .stored_output_bytes = tool_result_limits.default_max_tool_result_bytes + 128,
         .truncated = true,
     };
     // Fx keeps a short result whole but still saves it with a handle.

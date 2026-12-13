@@ -298,6 +298,21 @@ test "a kept sign-out is revoked as the engine's sign-out sends it" {
     });
     try testing.expectEqualStrings("token=at&token_type_hint=access_token&client_id=cid", public.payload.?);
     try testing.expect(public.authorization == null);
+
+    // A `client_secret_post` client sends its secret in the body, not in a header.
+    var post: FakeTransport = .{};
+    defer post.deinit();
+    try revoke(testing.allocator, post.provider(), .{
+        .refresh_token = "rt",
+        .token_type_hint = "refresh_token",
+        .revocation_endpoint = "https://auth.example.com/revoke",
+        .client_id = "cid",
+        .client_secret = "c&s",
+        .client_auth = "client_secret_post",
+        .server_url = "https://mcp.example.com/mcp",
+    });
+    try testing.expectEqualStrings("token=rt&token_type_hint=refresh_token&client_id=cid&client_secret=c%26s", post.payload.?);
+    try testing.expect(post.authorization == null);
 }
 
 test "a kept sign-out's revocation gives back no block that still holds its token" {
@@ -318,6 +333,23 @@ test "a kept sign-out's revocation gives back no block that still holds its toke
     });
     try testing.expect(std.mem.startsWith(u8, fake.payload.?, "token=" ++ needle));
     try scan.expectWiped();
+
+    // A `client_secret_post` client's secret, long enough that the writer
+    // grows while it holds the secret's start.
+    var post: FakeTransport = .{};
+    defer post.deinit();
+    var post_scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    try revoke(post_scan.allocator(), post.provider(), .{
+        .refresh_token = "rt",
+        .token_type_hint = "refresh_token",
+        .revocation_endpoint = "https://auth.example.com/revoke",
+        .client_id = "cid",
+        .client_secret = needle ++ padding,
+        .client_auth = "client_secret_post",
+        .server_url = "https://mcp.example.com/mcp",
+    });
+    try testing.expect(std.mem.find(u8, post.payload.?, "&client_secret=" ++ needle) != null);
+    try post_scan.expectWiped();
 }
 
 test "any 2xx confirms a kept revocation, as it confirms the logout's own" {

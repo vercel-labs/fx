@@ -1048,7 +1048,7 @@ function createRuntime(options) {
     wake() { stdin.wake(); },
     closeStdin() { closeSteering(); stdin.close(); },
     openSteering() {
-      if (stdin.closed || exitCode !== null) return;
+      if (aborted || stdin.closed || exitCode !== null) return;
       clearSteering();
       steeringOpen = true;
     },
@@ -1072,8 +1072,11 @@ function createRuntime(options) {
       aborted = true;
       if (outputError === undefined) outputError = error;
       coreOutput?.close();
-      abortHostEffects();
+      // An abort listener in a host effect then finds no turn to steer, hand
+      // off, or yield (`sdk/tests/test-wasm-abort-effects.mjs`).
+      closeSteering();
       stdin.close();
+      abortHostEffects();
       markExited(130);
     },
     markExited,

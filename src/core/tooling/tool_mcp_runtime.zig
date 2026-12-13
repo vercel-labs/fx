@@ -303,10 +303,14 @@ pub const CallResult = struct {
     model_output: []const u8,
     images: []types.ToolImage = &.{},
     status: CallStatus = .success,
+    /// Pre-cut cause computed from the full server error when `model_output`
+    /// was truncated to fit `max_tool_result_bytes`. Owned.
+    status_detail: ?[]const u8 = null,
 
     pub fn deinit(self: *CallResult, alloc: Allocator) void {
         alloc.free(self.model_output);
         types.freeToolImages(alloc, self.images);
+        if (self.status_detail) |detail| alloc.free(detail);
         self.* = undefined;
     }
 
@@ -316,9 +320,16 @@ pub const CallResult = struct {
         return images;
     }
 
+    pub fn takeStatusDetail(self: *CallResult) ?[]u8 {
+        const detail = self.status_detail orelse return null;
+        self.status_detail = null;
+        return @constCast(detail);
+    }
+
     pub fn takeModelOutput(self: *CallResult, alloc: Allocator) []const u8 {
         const model_output = self.model_output;
         types.freeToolImages(alloc, self.images);
+        if (self.status_detail) |detail| alloc.free(detail);
         self.* = undefined;
         return model_output;
     }

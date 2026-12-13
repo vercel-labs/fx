@@ -38,6 +38,7 @@ const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const types = @import("../shared/types.zig");
 const wait = @import("../wait/wait.zig");
+const status_note = @import("../output/status_note.zig");
 
 fn oauthAuthEnabled(comptime App: type) bool {
     return runtime_profile.allows(App, .native_auth) or
@@ -648,6 +649,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn runLogoutCommand(app: *App, agent: *AppAgent, target: []const u8) !void {
+            // A sign-out counts even when it leaves the credential in use as
+            // it was, such as one of fx on a local connection.
+            noteProviderChoice(app);
             if (try rejectPendingPreparation(app)) return;
             if (try rejectFinishingSignInRefresh(app)) return;
             if (hostManagesAuth(app)) {
@@ -1057,11 +1061,11 @@ pub fn Runtime(comptime App: type) type {
             // flight; it reads the new credential when it continues.
             const turn_busy = agent.stream.active and !requestWaitsForSignIn(app, agent);
             if (!auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) return false;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "provider",
                 .tone = .neutral,
                 .body = provider_busy_message,
-            }, true);
+            });
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -1649,11 +1653,11 @@ pub fn Runtime(comptime App: type) type {
             switch (app.auth.beginApiKeySave(app.alloc, keySaveTicket(app, agent, view.api_key_target))) {
                 .started => app.shell.render_requests.request(.footer),
                 .empty => {},
-                .busy => try app.writeDomainNotice(.{
+                .busy => try status_note.showOn(app, .{
                     .topic = "auth",
                     .tone = .warning,
                     .body = "Still saving the previous API key. Nothing was stored for this one; try again in a moment.",
-                }, true),
+                }),
             }
         }
 
@@ -1673,8 +1677,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The person's provider choices so far and what `agent` runs on: its
-        /// identity, its provider, and the auth runtime's `routingStamp`. A
-        /// background model change, such as Token Pass's start model, keeps it.
+        /// identity, its provider, the auth runtime's `routingStamp`, and the
+        /// stamp of the credential that provider uses (`credentialStampFor`). A background model change, such as Token Pass's
+        /// start model, keeps it.
         fn keySaveContext(app: *App, agent: *AppAgent) ?auth_runtime.KeySaveContext {
             if (comptime !@hasField(App, "provider_selection")) return null;
             var hasher = std.hash.Wyhash.init(app.auth.routingStamp());
@@ -1684,6 +1689,7 @@ pub fn Runtime(comptime App: type) type {
             hasher.update(provider.label());
             return .{
                 .choice_generation = app.provider_selection.choice_generation,
+                .credential_stamp = app.auth.credentialStampFor(provider),
                 .routing_stamp = hasher.final(),
             };
         }
@@ -1944,6 +1950,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginChatGptSignIn(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .codex })) return;
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openChatGptSignInPickerFromRoot(app.alloc);
@@ -1959,6 +1966,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginGrokSignIn(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .grok })) return;
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGrokSignInPickerFromRoot(app.alloc);
@@ -2002,6 +2010,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginGoogleSignIn(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .google })) return;
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGoogleSignInPickerFromRoot(app.alloc);
@@ -2357,19 +2366,19 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 },
                 .source_choice => if (pendingPromptBlocksPreparation(app, agent)) {
-                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = credential_busy_message }, true);
+                    try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                     return true;
                 },
                 .api_key_save => {
                     if (pendingPromptBlocksPreparation(app, agent)) {
-                        try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = credential_busy_message }, true);
+                        try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                         return true;
                     }
                     // The prompt may wait for this key, as for a sign-in.
                     if (promptAwaitsSignIn(agent)) return false;
                 },
                 .team_choice => if (pendingPromptBlocksPreparation(app, agent)) {
-                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = provider_busy_message }, true);
+                    try status_note.showOn(app, .{ .topic = "provider", .tone = .neutral, .body = provider_busy_message });
                     return true;
                 },
             }
@@ -2433,11 +2442,11 @@ pub fn Runtime(comptime App: type) type {
         fn rejectPendingPreparation(app: *App) !bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationPending")) return false;
             if (!app.auth.providerPreparationPending()) return false;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "provider",
                 .tone = .neutral,
                 .body = "Provider preparation is still in progress. ctrl+c cancels.",
-            }, true);
+            });
             return true;
         }
 
@@ -2447,11 +2456,11 @@ pub fn Runtime(comptime App: type) type {
         fn rejectFinishingSignInRefresh(app: *App) !bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "signInRefreshFinishing")) return false;
             if (!app.auth.signInRefreshFinishing()) return false;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "auth",
                 .tone = .neutral,
                 .body = "A sign-in refresh is still finishing. Try again in a moment.",
-            }, true);
+            });
             return true;
         }
 
@@ -2649,7 +2658,9 @@ pub fn Runtime(comptime App: type) type {
             /// A session exists but its teams could not be listed. The reason
             /// has already been reported.
             unavailable,
-            /// Credential preparation failed; no source may be activated.
+            /// Credential preparation failed, and the reason has already
+            /// been reported, so no sign-in begins. The picker still switches
+            /// to an ambient OIDC token that is not the credential in use.
             blocked,
         };
 
@@ -3213,6 +3224,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginSignIn(app: *App, agent: *AppAgent, from_root: bool) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .gateway })) return;
             try app.flushBeforeBlockingExternalWork();
 
@@ -4173,7 +4185,7 @@ const BusySignInApp = struct {
         prompt_agent.submission.retry_after_auth = false;
     }
 
-    fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
         self.notice_count += 1;
     }
 
@@ -5044,7 +5056,7 @@ const TestApp = struct {
         try self.transcript.appendSlice(self.alloc, text);
     }
 
-    fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
         self.notice_write_count += 1;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
@@ -6160,7 +6172,7 @@ test "compaction credential failure preserves the first ordinary recovery notice
         notice_write_count: usize = 0,
         transcript: std.ArrayList(u8) = .empty,
 
-        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             try std.testing.expectEqualStrings("auth", notice.topic);
             try self.transcript.appendSlice(self.alloc, notice.body);
             self.notice_write_count += 1;
@@ -6349,7 +6361,7 @@ const StartupCredentialApp = struct {
         return self.notice_buf[0..self.notice_len];
     }
 
-    fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
         self.notices += 1;
         const n = @min(notice.body.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..n], notice.body[0..n]);
@@ -6802,7 +6814,7 @@ test "gemini API key save switches to Google and persists preference despite dam
             self.transcript.deinit(self.alloc);
         }
 
-        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             try self.transcript.appendSlice(self.alloc, notice.body);
             try self.transcript.append(self.alloc, '\n');
         }
@@ -6981,7 +6993,7 @@ const ConfiguredSwitchApp = struct {
         self.transcript.deinit(self.alloc);
     }
 
-    fn writeDomainNotice(self: *ConfiguredSwitchApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *ConfiguredSwitchApp, notice: types.SemanticNotice, _: bool) !void {
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
     }
@@ -7095,7 +7107,7 @@ test "every provider, credential, team, and sign-in choice advances the provider
 
     // A key save started before any of these only stores its key
     // (`auth_runtime.Runtime.takeApiKeySaveResult`).
-    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in };
+    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in, fx_sign_in, chatgpt_sign_in, grok_sign_in };
     var missed: usize = 0;
     for (std.enums.values(Choice)) |choice| {
         const before = app.provider_selection.choice_generation;
@@ -7106,6 +7118,10 @@ test "every provider, credential, team, and sign-in choice advances the provider
             .team_apply => _ = try rt.applyTeamChoice(&app, app.agent(), 0),
             .gateway_sign_in => try rt.beginSignInForProviderPicker(&app, app.agent()),
             .google_sign_in => try rt.beginGoogleSignInForProviderPicker(&app, app.agent()),
+            // The sign-ins a failed request opens.
+            .fx_sign_in => try rt.beginSignIn(&app, app.agent(), false),
+            .chatgpt_sign_in => try rt.beginChatGptSignIn(&app, app.agent()),
+            .grok_sign_in => try rt.beginGrokSignIn(&app, app.agent()),
         }
         if (app.provider_selection.choice_generation == before) {
             std.debug.print("choice {t} left the generation at {d}\n", .{ choice, before });

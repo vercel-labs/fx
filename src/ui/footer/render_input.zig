@@ -7,6 +7,7 @@ const activity_status = @import("../../core/output/activity_status.zig");
 const wait = @import("../../core/wait/wait.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const session_catalog = @import("../../core/session/session_catalog.zig");
@@ -546,6 +547,7 @@ pub const RenderContext = struct {
     },
     skills_menu: SkillsMenuProjection = .{},
     mcp_host_menu: mcp_host_menu_presentation.Projection = .{},
+    monitor_menu: monitor_menu_presentation.Projection = .{},
     help_menu: HelpMenuProjection = .{},
     settings_menu: SettingsMenuProjection = .{},
     model_menu: ModelMenuProjection = .{},
@@ -570,6 +572,11 @@ pub const RenderContext = struct {
     hook_status: []const u8 = "",
     /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
     trace_status: []const u8 = "",
+    /// A short note that goes away by itself, such as "Copied to clipboard." (`status_note.zig`), shown with the
+    /// other statuses.
+    status_note: []const u8 = "",
+    /// Whether the note says something failed, so it shows in the warning style.
+    status_note_warns: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
