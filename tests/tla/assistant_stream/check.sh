@@ -39,6 +39,8 @@ StreamTail mutant-boundary-flush BoundaryAfterQueue
 StreamTail mutant-reject-commits NoRejectedCommit
 StreamTail mutant-no-age-cap BoundedStall
 StreamTail mutant-cut-replays RevealNeverShrinks
+StreamTail mutant-burst-when-fits SmoothReveal
+StreamTail mutant-burst-paced BurstShowsAtOnce
 StreamTail simulate-ideal simulate $sim
 StreamTail simulate-nonideal simulate $sim
 StreamTail simulate-paced simulate $sim

@@ -64,7 +64,9 @@ scenario("the panel shows the mode, each configured rule, and how to change them
   const shell = await profile.launch({ env: { FX_PERMISSION_MODE: "auto" } });
   await shell.permissions();
   await shell.command("/permissions ask");
-  expect(await shell.session.captureFullScrollback()).toContain("* permissions: mode set to ask");
+  // The change confirms in the status line, and the transcript holds no notice of it.
+  await shell.session.waitForText("permissions: mode set to ask", 5_000);
+  expect(await shell.session.captureFullScrollback()).not.toContain("* permissions: mode set to ask");
   await shell.permissions();
   expect(await shell.quit()).toBeNull();
   expect(shell.stderrText()).toBe("");

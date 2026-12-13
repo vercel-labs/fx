@@ -185,6 +185,11 @@ const RowStarts = struct {
 /// much work a wrap does without reading a clock (`RULES.md` R7.3).
 threadlocal var test_wrap_steps: usize = 0;
 
+/// Tests turn this off to wrap a run of tabs past a row's end one tab at a
+/// time, as the wrap did before it stepped over the run (FXC-4034), so a test
+/// can compare the two.
+threadlocal var test_skip_tab_runs: bool = true;
+
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
 /// `row_limit` rows are those of the whole wrap: a wrap changes only the row
@@ -364,7 +369,7 @@ fn wrapAssistantTextWithBaseGutter(
             // over the run at once (FXC-4034). Its bytes still count as work
             // (R2.1). A source map would record each of them, so a wrap with
             // one, which only prose has, steps one by one.
-            if (literal_command and source_map == null and col >= cols) {
+            if (literal_command and source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
                 const run_end = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
                 try build_checkpoint.consume(checkpoint, run_end - i);
                 i = run_end;
@@ -3003,6 +3008,91 @@ test "a pending key stops a literal wrap in a long run of tabs past the row's en
     try std.testing.expectEqual(@as(usize, 1), probe.polls);
 }
 
+/// Fails unless each literal wrap of `text` at `cols` columns gives the same
+/// bytes, and the prefix the same `has_more`, with the tab-run skip as one
+/// tab at a time.
+fn expectTabRunSkipKeepsWraps(alloc: Allocator, text: []const u8, cols: u16) !void {
+    const Wrap = enum { command, tool, prefix_1, prefix_2, prefix_5 };
+    for (std.enums.values(Wrap)) |wrap| {
+        var outputs: [2][]u8 = undefined;
+        var has_more: [2]bool = .{ false, false };
+        var made: usize = 0;
+        defer for (outputs[0..made]) |out| alloc.free(out);
+        for ([_]bool{ true, false }, 0..) |skip, index| {
+            test_skip_tab_runs = skip;
+            defer test_skip_tab_runs = true;
+            outputs[index] = switch (wrap) {
+                .command => try wrapLiteralCommandOutput(alloc, text, cols),
+                .tool => try wrapLiteralToolOutput(alloc, text, cols),
+                .prefix_1, .prefix_2, .prefix_5 => prefix: {
+                    const rows: usize = switch (wrap) {
+                        .prefix_1 => 1,
+                        .prefix_2 => 2,
+                        else => 5,
+                    };
+                    const prefix = try wrapLiteralCommandOutputPrefix(alloc, text, cols, rows);
+                    has_more[index] = prefix.has_more;
+                    break :prefix prefix.bytes;
+                },
+            };
+            made += 1;
+        }
+        errdefer std.debug.print("{t} wrap at {d} columns of {f}\nwith the skip {f}\ntab by tab    {f}\n", .{
+            wrap, cols, std.zig.fmtString(text), std.zig.fmtString(outputs[0]), std.zig.fmtString(outputs[1]),
+        });
+        try std.testing.expectEqualStrings(outputs[1], outputs[0]);
+        try std.testing.expectEqual(has_more[1], has_more[0]);
+    }
+}
+
+// From gate2's check of #5818 (FXC-4102): a skip that starts one column early,
+// or that skips with no column check, dropped the end of rows, and no test
+// compared its rows with the wrap's one tab at a time. The runs here start at
+// each column near the row's end and reach and pass it.
+test "a literal wrap gives the same rows with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const tails = [_][]const u8{ "", "xyz abc", "\u{65e5}\u{301}", "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\nabc\t\tdef" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // Every width up to 18, and wider ones. A tab stop falls on the row's
+    // last but one column at 2, 10, 18, 26, 34, and 82 columns.
+    var widths: [22]u16 = undefined;
+    for (widths[0..18], 1..) |*width, value| width.* = @intCast(value);
+    widths[18..].* = .{ 26, 34, 82, 121 };
+    for (widths) |cols| {
+        // Leads that put the run's first tab at every column from 10 before
+        // the row's end to one row on, and at the row's start.
+        var lead: usize = 0;
+        while (lead <= @as(usize, cols) + 2) : (lead += 1) {
+            if (lead > 2 and lead + 10 < cols) continue;
+            // Enough tabs to reach the row's end from the lead, and two more.
+            const reach = (@as(usize, cols) -| lead) / 8 + 1;
+            for (1..reach + 3) |tab_count| for (tails) |tail| {
+                text.clearRetainingCapacity();
+                try text.appendNTimes(alloc, 'a', lead);
+                try text.appendNTimes(alloc, '\t', tab_count);
+                try text.appendSlice(alloc, tail);
+                try expectTabRunSkipKeepsWraps(alloc, text.items, cols);
+            };
+        }
+    }
+}
+
+test "seeded texts with tab runs wrap the same with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const long_run = @import("../../core/shared/text_utils.zig").repeat("\t", 12);
+    const pieces = [_][]const u8{ "a", "xyz", "abcdefghijk", " ", "\t", "\t\t\t", long_run, "\n", "\r", "\u{65e5}", "\u{301}", "\x1b[31m", "\x1b[0m", "\x1b]8;;https://e.com\x1b\\", "\x1b]8;;\x1b\\", "\x07" };
+    var prng = std.Random.DefaultPrng.init(0x5818);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..2000) |_| {
+        text.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 24)) |_| try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        try expectTabRunSkipKeepsWraps(alloc, text.items, random.intRangeAtMost(u16, 1, 48));
+    }
+}
+
 // From #5531's deep review (FXC-3858): its probe's cases at their own widths.
 test "a command output prefix is the full wrap's first rows in the deep review's cases" {
     const alloc = std.testing.allocator;
@@ -3432,7 +3522,8 @@ test "a break keeps a control byte after the zero-width characters it drops" {
 
 /// Fails when a row of `wrapped` puts a zero-width character on a blank
 /// before its text, such as the gutter, since tmux joins it to that blank.
-fn expectNoMarkOnRowBlanks(wrapped: []const u8, cols: u16) !void {
+/// The Markdown rows' tests use it too.
+pub fn expectNoMarkOnRowBlanks(wrapped: []const u8, cols: u16) !void {
     const vt_emulator = @import("../../core/terminal/engine.zig");
     var rows = std.mem.splitScalar(u8, wrapped, '\n');
     while (rows.next()) |row| {
@@ -3463,6 +3554,334 @@ fn expectOpenDrawsAsClosed(text: []const u8, cols: u16) !void {
         try std.testing.expectEqualStrings(std.mem.trimEnd(u8, closed_row, " "), std.mem.trimEnd(u8, open_row, " "));
     }
     try std.testing.expectEqual(@as(?[]const u8, null), open_rows.next());
+}
+
+// From #5687's deep review (FXC-4046): 125 hand-written cases missed a link
+// bug that a seeded sweep of generated texts found at once. These checks run
+// on generated texts at small widths, in a seeded test and in the
+// `prose_wrap` fuzz target (R3.2).
+
+/// What a piece of a generated text draws: cells of its own, only blanks,
+/// marks, only escapes, or a line break, with the marker the next line
+/// starts with.
+const ProseWrapPieceKind = enum { cells, blank, mark, escape, line_break };
+
+/// The pieces that the prose wrap's generated texts are made of, one for
+/// each choice: words, wide characters, blanks, marks, styles, links, a link
+/// of only a mark, line breaks, and the markers a line can start with, as
+/// Markdown writes them.
+const prose_wrap_pieces = [_]struct { bytes: []const u8, kind: ProseWrapPieceKind }{
+    .{ .bytes = "a", .kind = .cells },
+    .{ .bytes = "bc", .kind = .cells },
+    .{ .bytes = "def", .kind = .cells },
+    .{ .bytes = "ghij", .kind = .cells },
+    .{ .bytes = "klmnopq", .kind = .cells },
+    .{ .bytes = "\u{65e5}", .kind = .cells },
+    .{ .bytes = "\u{6f22}x", .kind = .cells },
+    .{ .bytes = "\x1b[1mbc\x1b[22m", .kind = .cells },
+    .{ .bytes = "\x1b]8;;https://a.example\x1b\\def\x1b]8;;\x1b\\", .kind = .cells },
+    .{ .bytes = " ", .kind = .blank },
+    .{ .bytes = "  ", .kind = .blank },
+    .{ .bytes = "\t", .kind = .blank },
+    .{ .bytes = "\u{301}", .kind = .mark },
+    .{ .bytes = "\u{302}", .kind = .mark },
+    .{ .bytes = "\u{200b}", .kind = .mark },
+    .{ .bytes = "\x1b]8;;https://a.example\x1b\\\u{301}\x1b]8;;\x1b\\", .kind = .mark },
+    .{ .bytes = "\x1b[1m", .kind = .escape },
+    .{ .bytes = "\x1b[22m", .kind = .escape },
+    .{ .bytes = "\x1b[31m", .kind = .escape },
+    .{ .bytes = "\x1b[39m", .kind = .escape },
+    .{ .bytes = "\x1b[0m", .kind = .escape },
+    .{ .bytes = "\x1b]8;;https://a.example\x1b\\", .kind = .escape },
+    .{ .bytes = "\x1b]8;;\x1b\\", .kind = .escape },
+    .{ .bytes = "\n", .kind = .line_break },
+    .{ .bytes = "\n\x1b[2m\u{2022} \x1b[22m", .kind = .line_break },
+    .{ .bytes = "\n\x1b[2m\u{2502} \x1b[22m", .kind = .line_break },
+    .{ .bytes = "\n\x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m", .kind = .line_break },
+    .{ .bytes = "\n\x1b[2m[1] \x1b[22m", .kind = .line_break },
+    .{ .bytes = "\n  ", .kind = .line_break },
+};
+
+/// The marks in `prose_wrap_pieces`, which the text without marks leaves out.
+const prose_wrap_marks = [_][]const u8{ "\u{301}", "\u{302}", "\u{200b}" };
+
+/// The length of the mark of `prose_wrap_marks` that `bytes` starts with,
+/// or 0 when it starts with none.
+fn proseWrapMarkLen(bytes: []const u8) usize {
+    for (prose_wrap_marks) |mark| if (std.mem.startsWith(u8, bytes, mark)) return mark.len;
+    return 0;
+}
+
+/// The texts that one list of choices picks: `text`, one piece for each
+/// choice; `markless`, the same without its marks; and `trimmed`, the same
+/// without the blanks and marks that end a line with a mark. A line that
+/// ends with blanks alone keeps them, since a blank that does not fit its
+/// row still makes a row (FXC-4127). Each text ends with a reset and a
+/// link's close, so none leaves a style or a link open.
+const ProseWrapTexts = struct {
+    text: std.ArrayList(u8) = .empty,
+    markless: std.ArrayList(u8) = .empty,
+    trimmed: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *ProseWrapTexts, alloc: Allocator) void {
+        self.text.deinit(alloc);
+        self.markless.deinit(alloc);
+        self.trimmed.deinit(alloc);
+    }
+
+    fn build(self: *ProseWrapTexts, alloc: Allocator, choices: []const u8) !void {
+        // The pieces after a line's last cell, and their escapes alone,
+        // which the trimmed text keeps when the line ends there with a mark.
+        var held: std.ArrayList(u8) = .empty;
+        defer held.deinit(alloc);
+        var held_escapes: std.ArrayList(u8) = .empty;
+        defer held_escapes.deinit(alloc);
+        var held_ends_in_mark = false;
+        // What the line holds before its first cell or tab: nothing yet,
+        // spaces, or spaces and then a mark. A tab after spaces and a mark
+        // keeps a prose indent that the same tab without the mark ends
+        // (FXC-4129), so the texts leave that tab out until it is fixed.
+        var lead: enum { start, spaces, spaces_and_mark, done } = .start;
+        // Whether the line drew a character yet, and a space after one,
+        // where the wrap can break. A wrap that moves the text after that
+        // space down keeps the width that a tab in it had where it was
+        // (FXC-4143), and an open line ends a word at a tab where the
+        // orphan rule does not (FXC-4144), so the texts leave out a tab
+        // after such a space until both are fixed. A marker's own space is
+        // no break.
+        var line_draws = false;
+        var line_breaks = false;
+        for (choices) |choice| {
+            const piece = prose_wrap_pieces[choice % prose_wrap_pieces.len];
+            switch (piece.kind) {
+                .cells => {
+                    lead = .done;
+                    line_draws = true;
+                },
+                .blank => if (piece.bytes[0] == '\t') {
+                    if (lead == .spaces_and_mark or line_breaks) continue;
+                    lead = .done;
+                } else {
+                    if (lead == .start) lead = .spaces;
+                    if (line_draws) line_breaks = true;
+                },
+                .mark => lead = if (lead == .start or lead == .done) .done else .spaces_and_mark,
+                .escape => {},
+                .line_break => {
+                    const marker = piece.bytes[1..];
+                    const marker_draws = std.mem.trim(u8, marker, " ").len > 0;
+                    lead = if (marker.len == 0) .start else if (marker_draws) .done else .spaces;
+                    line_draws = marker_draws;
+                    line_breaks = false;
+                },
+            }
+            try self.text.appendSlice(alloc, piece.bytes);
+            var rest = piece.bytes;
+            while (rest.len > 0) {
+                const mark_len = proseWrapMarkLen(rest);
+                if (mark_len == 0) try self.markless.append(alloc, rest[0]);
+                rest = rest[@max(mark_len, 1)..];
+            }
+            switch (piece.kind) {
+                .cells => {
+                    try self.trimmed.appendSlice(alloc, held.items);
+                    try self.trimmed.appendSlice(alloc, piece.bytes);
+                    held.clearRetainingCapacity();
+                    held_escapes.clearRetainingCapacity();
+                    held_ends_in_mark = false;
+                },
+                .blank => {
+                    try held.appendSlice(alloc, piece.bytes);
+                    held_ends_in_mark = false;
+                },
+                .mark => {
+                    try held.appendSlice(alloc, piece.bytes);
+                    held_ends_in_mark = true;
+                },
+                .escape => {
+                    try held.appendSlice(alloc, piece.bytes);
+                    try held_escapes.appendSlice(alloc, piece.bytes);
+                },
+                .line_break => {
+                    try self.trimmed.appendSlice(alloc, if (held_ends_in_mark) held_escapes.items else held.items);
+                    try self.trimmed.appendSlice(alloc, piece.bytes);
+                    held.clearRetainingCapacity();
+                    held_escapes.clearRetainingCapacity();
+                    held_ends_in_mark = false;
+                },
+            }
+        }
+        try self.trimmed.appendSlice(alloc, if (held_ends_in_mark) held_escapes.items else held.items);
+        const end = "\x1b[0m\x1b]8;;\x1b\\";
+        try self.text.appendSlice(alloc, end);
+        try self.markless.appendSlice(alloc, end);
+        try self.trimmed.appendSlice(alloc, end);
+    }
+};
+
+/// The letters of `text` outside its escapes, in order.
+fn proseWrapLetters(alloc: Allocator, text: []const u8) ![]u8 {
+    var letters: std.ArrayList(u8) = .empty;
+    errdefer letters.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
+            continue;
+        }
+        if (std.ascii.isLower(text[index])) try letters.append(alloc, text[index]);
+        index += 1;
+    }
+    return letters.toOwnedSlice(alloc);
+}
+
+/// Fails unless `text` as an open last line draws what it draws once closed,
+/// which is `closed`: the rows before its last line byte for byte, and on
+/// each row of its last line the start of the closed row's cells, since an
+/// open line leaves out the words that a later word could still move. Past
+/// the closed rows, it can draw only rows of an indent and a rail.
+fn expectOpenDrawsClosedRows(alloc: Allocator, text: []const u8, cols: u16, closed: []const u8) !void {
+    const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .open);
+    defer alloc.free(open.bytes);
+    errdefer std.debug.print("open rows {f}\n", .{std.zig.fmtString(open.bytes)});
+    const finalized = open.finalized_prefix_bytes;
+    try std.testing.expect(finalized <= closed.len);
+    try std.testing.expectEqualStrings(closed[0..finalized], open.bytes[0..finalized]);
+    var closed_rows = std.mem.splitScalar(u8, closed[finalized..], '\n');
+    var open_rows = std.mem.splitScalar(u8, open.bytes[finalized..], '\n');
+    while (open_rows.next()) |open_row| {
+        const open_cells = try proseWrapCells(alloc, open_row);
+        defer alloc.free(open_cells);
+        const closed_row = closed_rows.next() orelse {
+            // A space that ends an open row starts the row where the line's
+            // next word goes, which draws only the row's indent and rail yet,
+            // and the marks after that space, which the closed line drops
+            // (FXC-4130).
+            var rest = open_cells;
+            while (rest.len > 0) {
+                const drawn_len = if (std.mem.startsWith(u8, rest, "\u{2502}")) "\u{2502}".len else if (rest[0] == ' ') 1 else proseWrapMarkLen(rest);
+                if (drawn_len == 0) return error.TestUnexpectedResult;
+                rest = rest[drawn_len..];
+            }
+            continue;
+        };
+        const closed_cells = try proseWrapCells(alloc, closed_row);
+        defer alloc.free(closed_cells);
+        try std.testing.expect(std.mem.startsWith(u8, closed_cells, std.mem.trimEnd(u8, open_cells, " ")));
+    }
+}
+
+/// `row` without its escapes.
+fn proseWrapCells(alloc: Allocator, row: []const u8) ![]u8 {
+    var cells: std.ArrayList(u8) = .empty;
+    errdefer cells.deinit(alloc);
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, row, index, 0x1b)) |escape| {
+        try cells.appendSlice(alloc, row[index..escape]);
+        index = @max(display_width.ansiSequenceEnd(row, escape), escape + 1);
+    }
+    try cells.appendSlice(alloc, row[index..]);
+    return cells.toOwnedSlice(alloc);
+}
+
+/// Fails unless the wrap of the text that `choices` pick, at `cols`, keeps
+/// the prose wrap's rules: no row is wider than `cols`, no letter is lost,
+/// each row closes the links it opens and, after a gutter, its styles, the
+/// text as an open last line draws the closed rows, and neither the marks
+/// nor the blanks and marks that end a line with a mark make a row that the
+/// text without them does not have.
+fn expectProseWrapRules(alloc: Allocator, choices: []const u8, cols: u16) !void {
+    var texts: ProseWrapTexts = .{};
+    defer texts.deinit(alloc);
+    try texts.build(alloc, choices);
+    const text = texts.text.items;
+    errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
+    errdefer std.debug.print("choices {any}\n", .{choices});
+
+    const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+    defer alloc.free(wrapped);
+    errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(wrapped)});
+    var rows = std.mem.splitScalar(u8, wrapped, '\n');
+    while (rows.next()) |row| {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= cols);
+        if (gutterWidth(cols) > 0) {
+            var style: assistant_pacer.SgrState = .{};
+            var index: usize = 0;
+            while (std.mem.findScalarPos(u8, row, index, 0x1b)) |escape| {
+                const end = @max(display_width.ansiSequenceEnd(row, escape), escape + 1);
+                const sequence = row[escape..end];
+                if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') style.apply(sequence);
+                index = end;
+            }
+            try std.testing.expect(!style.isActive());
+        }
+    }
+    try expectRowsCloseLinks(wrapped);
+
+    const letters = try proseWrapLetters(alloc, text);
+    defer alloc.free(letters);
+    const drawn_letters = try proseWrapLetters(alloc, wrapped);
+    defer alloc.free(drawn_letters);
+    try std.testing.expectEqualStrings(letters, drawn_letters);
+
+    try expectOpenDrawsClosedRows(alloc, text, cols, wrapped);
+
+    const markless_wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, texts.markless.items, cols, null);
+    defer alloc.free(markless_wrapped);
+    errdefer std.debug.print("rows without marks {f}\n", .{std.zig.fmtString(markless_wrapped)});
+    try std.testing.expect(std.mem.count(u8, wrapped, "\n") <= std.mem.count(u8, markless_wrapped, "\n"));
+
+    const trimmed_wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, texts.trimmed.items, cols, null);
+    defer alloc.free(trimmed_wrapped);
+    errdefer std.debug.print("rows without the marks that end lines {f}\n", .{std.zig.fmtString(trimmed_wrapped)});
+    try std.testing.expect(std.mem.count(u8, wrapped, "\n") <= std.mem.count(u8, trimmed_wrapped, "\n"));
+}
+
+test "the prose wrap keeps its rules for seeded texts of words, blanks, marks, styles, and links" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5687);
+    const random = prng.random();
+    var choices: [40]u8 = undefined;
+    for (0..600) |_| {
+        const len = random.intRangeAtMost(usize, 1, choices.len);
+        random.bytes(choices[0..len]);
+        for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 24 }) |cols| try expectProseWrapRules(alloc, choices[0..len], cols);
+    }
+}
+
+/// The most bytes the `prose_wrap` fuzz target reads: a width, then the
+/// choices of the text's pieces.
+const max_prose_wrap_fuzz_bytes = 64;
+
+test "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links" {
+    try std.testing.fuzz({}, fuzzProseWrap, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x03\x08\x00\x04",
+            "\x04\x15\x0a\x00\x05\x08\x06",
+            "\x05\x16\x0a\x08\x01\x03\x08\x04",
+            "\x02\x12\x03\x00\x13\x08\x04\x11",
+            "\x07\x03\x0d\x04\x0e\x08\x05\x0b\x01\x08\x06",
+            "\x01\x18\x0a\x02\x03\x14\x09\x04",
+            // `ghij ghij def` at 11 columns: the closed line moves its second
+            // to last word down with its last (`orphanWrapAtSpace`), so the
+            // open line holds that word back.
+            "\x0a\x03\x09\x03\x09\x02",
+        }) ++ @import("fuzz_corpus").prose_wrap.*),
+    });
+}
+
+test "every saved input of the prose_wrap fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").prose_wrap, max_prose_wrap_fuzz_bytes);
+}
+
+/// Reads fuzzed bytes as a width from 1 to 24 columns and the choices of a
+/// text's pieces, and checks the prose wrap's rules on that text.
+fn fuzzProseWrap(_: void, smith: *std.testing.Smith) !void {
+    var input: [max_prose_wrap_fuzz_bytes]u8 = undefined;
+    const bytes = input[0..smith.slice(&input)];
+    if (bytes.len == 0) return;
+    try expectProseWrapRules(std.testing.allocator, bytes[1..], 1 + bytes[0] % 24);
 }
 
 const MarksCase = struct { text: []const u8, cols: u16, want: []const u8 };
@@ -3680,24 +4099,32 @@ test "a pending key stops the wrap at a long rest-of-line scan" {
 fn expectRowsCloseLinks(wrapped: []const u8) !void {
     var rows = std.mem.splitScalar(u8, wrapped, '\n');
     while (rows.next()) |row| {
-        var link_open = false;
-        var index: usize = 0;
-        while (index < row.len) {
-            if (row[index] != 0x1b) {
-                index += 1;
-                continue;
-            }
-            const end = display_width.ansiSequenceEnd(row, index);
-            const sequence = row[index..end];
-            // An OSC 8 sequence with an empty target closes the link.
-            if (std.mem.startsWith(u8, sequence, "\x1b]8;")) {
-                const params_end = std.mem.findScalarPos(u8, sequence, 4, ';') orelse sequence.len;
-                const target = std.mem.trimEnd(u8, sequence[@min(params_end + 1, sequence.len)..], "\x1b\\\x07");
-                link_open = target.len > 0;
-            }
-            index = end;
-        }
-        try std.testing.expect(!link_open);
+        var link: ?[]const u8 = null;
+        link_rows.updateLink(row, &link);
+        try std.testing.expect(link == null);
+    }
+}
+
+// FXC-4120: the check reads OSC 8 with `link_rows`, the one parser (R1.8).
+// The hand parser it replaced trimmed the terminator's bytes off a link's
+// target, so it read a link to `\` as a close.
+test "the check that each row closes its links fails on a row that ends inside a link" {
+    for ([_][]const u8{
+        "a\x1b]8;;https://e.x\x1b\\b",
+        "a\x1b]8;;https://e.x\x07b",
+        "a\x1b]8;id=1;https://e.x\x1b\\b\x1b]8;id=1;\x1b\\\nc\x1b]8;;https://e.x\x07d",
+        "a\x1b]8;;\\\x1b\\b",
+    }) |wrapped| {
+        errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(wrapped)});
+        try std.testing.expectError(error.TestUnexpectedResult, expectRowsCloseLinks(wrapped));
+    }
+    for ([_][]const u8{
+        "a\x1b]8;;https://e.x\x1b\\b\x1b]8;;\x1b\\",
+        "a\x1b]8;;https://e.x\x07b\x1b]8;;\x07\nc",
+        "a\x1b]8;id=1;https://e.x\x1b\\b\x1b]8;id=1;\x1b\\\n\x1b]8;;\\\x1b\\c\x1b]8;;\x1b\\",
+    }) |wrapped| {
+        errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(wrapped)});
+        try expectRowsCloseLinks(wrapped);
     }
 }
 
@@ -3765,6 +4192,43 @@ test "a mark that only tabs come before at a line's text start goes with them" {
     const tab = try wrapTranscriptAssistantTextInterruptible(alloc, "\tabc", 12, null);
     defer alloc.free(tab);
     try std.testing.expectEqualStrings("        abc", tab);
+}
+
+// From #5857's deep review (FXC-4188): when a line's marker wraps, the wrap
+// finds the blanks and marks that start its text where that text starts
+// (FXC-4053). There the rule above drops a mark that only tabs come before,
+// such as in `\t\u0301abc`. Without it, as in #5857's own tree, the mark drew
+// on the gutter or on the tab's blank cells and took a row of its own.
+test "a mark that only tabs come before at a wrapped marker's text start goes with them" {
+    const alloc = std.testing.allocator;
+    const rail = "\x1b[2m\u{2502} \x1b[22m";
+    for ([_][]const u8{
+        rail ++ rail,
+        rail,
+        "\x1b[2m\u{2022} \x1b[22m",
+        // A footnote's continuation indent.
+        "\x1b[2m    \x1b[22m",
+    }) |marker| for ([_][]const u8{ "\u{301}", "\u{200b}" }) |mark| {
+        const text = try std.mem.concat(alloc, u8, &.{ marker, "\t", mark, "abc" });
+        defer alloc.free(text);
+        const without = try std.mem.concat(alloc, u8, &.{ marker, "abc" });
+        defer alloc.free(without);
+        for (1..9) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
+            const closed = try wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+            defer alloc.free(closed);
+            errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(closed)});
+            try expectNoMarkOnRowBlanks(closed, cols);
+            const want = try wrapTranscriptAssistantTextInterruptible(alloc, without, cols, null);
+            defer alloc.free(want);
+            try std.testing.expect(std.mem.count(u8, closed, "\n") <= std.mem.count(u8, want, "\n"));
+            const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .open);
+            defer alloc.free(open.bytes);
+            errdefer std.debug.print("open rows {f}\n", .{std.zig.fmtString(open.bytes)});
+            try expectNoMarkOnRowBlanks(open.bytes, cols);
+        }
+    };
 }
 
 // From #5687's gate (FXC-4024): no test removed the escape step of the scan
