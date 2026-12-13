@@ -19033,12 +19033,16 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     try initSwitchSaveNoticeTestApp(&app);
 
     // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
+    // Turns 39 and 40's notices wait below it (#6032's deep review).
     app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
+    for ([_]u64{ 39, 40 }) |turn| try std.testing.expect(app.agent().closing_cancel_notices.park(.{ .turn = agents.NoticeTurn.of(turn).?, .shown_on = .line }));
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
-    // The closed session's close keeps its cancel; the new session's
+    // The closed session's close keeps its cancels; the new session's
     // transcript has no line to change (`tests/tla/recovery/Resume.tla`
-    // ShownCancelKept).
+    // ShownCancelKept, `tests/tla/turn_cancel/TurnCancel.tla`
+    // NoticeOnItsScreen).
     try std.testing.expect(app.agent().cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().closing_cancel_notices.len);
 }
 
 test "a cancelled turn's end that the session saves keeps its cancel, and another turn's end does not (D108)" {
