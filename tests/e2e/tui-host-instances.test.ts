@@ -1671,10 +1671,8 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B"), 15_000);
         await session.waitForComposer(15_000);
 
-        session.sendLiteralImmediate("/theme ZZCLOSED");
-        session.sendKeysImmediate(["Enter"]);
-        session.sendLiteralImmediate("/close");
-        session.sendKeysImmediate(["Enter"]);
+        // One tmux command, so fx reads both commands before a frame can paint the notice on the instance.
+        session.sendKeysImmediate(["/theme ZZCLOSED", "Enter", "/close", "Enter"]);
         await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
         expect(await session.captureFullScrollback()).not.toContain("no theme named ZZCLOSED");
