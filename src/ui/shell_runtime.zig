@@ -523,6 +523,8 @@ pub const TerminalState = struct {
         // its markers and first bytes wait in fx, the rest in the tty.
         while (true) {
             if (self.typeahead.waiting()) return self.typeahead.handOn(out);
+            const escapes_before = self.typeahead.escapes_dropped;
+            defer self.traceDroppedEscapes(escapes_before);
             if (self.typeahead.holding()) {
                 const n = try self.readTty(self.typeahead.holdSpace());
                 if (n == 0) return 0;
@@ -536,6 +538,13 @@ pub const TerminalState = struct {
             // hands on nothing: its end marker or the next bytes follow.
             if (kept > 0) return kept;
         }
+    }
+
+    /// Says how many escape bytes the last read dropped from the type-ahead
+    /// (R3.8), never which.
+    fn traceDroppedEscapes(self: *const TerminalState, escapes_before: usize) void {
+        const dropped = self.typeahead.escapes_dropped - escapes_before;
+        if (dropped > 0) debug_trace.logf("input", "event=typeahead_escapes_dropped bytes={d} reason=could_end_paste", .{dropped});
     }
 
     fn readTty(self: TerminalState, out: []u8) !usize {
@@ -1101,6 +1110,77 @@ test "a queued count fx cannot read converts nothing and says so in the trace" {
     const text = try io_mod.readFileToEnd(alloc, &file, 8192);
     defer alloc.free(text);
     try std.testing.expect(std.mem.find(u8, text, "event=typeahead_unconverted reason=queue_unreadable") != null);
+}
+
+test "the polls see type-ahead that waits in fx while the tty is empty" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    const output = try testNonblockingPipe();
+    defer closeTestPipe(output);
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+    try writeTestBytes(pty.master, "hi\r");
+    try waitTestInput(pty.slave);
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+
+    // The first read takes the whole type-ahead from the tty, so from then on
+    // only fx holds what is left of the paste.
+    const expected = "\x1b[200~hi\x1b[201~";
+    var got: [expected.len]u8 = undefined;
+    var len: usize = 0;
+    while (len < expected.len) {
+        try std.testing.expect((try terminal.pollInput(0)).readable);
+        len += try terminal.read(got[len..][0..1]);
+        if (len == expected.len) break;
+        try std.testing.expect(!try testByteWaits(pty.slave));
+        try std.testing.expect(terminal.inputWaiting());
+        try std.testing.expect((try terminal.peekInput()).readable);
+        try std.testing.expect((try terminal.pollInputOrWritable(0, output[1])).readable);
+    }
+    try std.testing.expectEqualStrings(expected, &got);
+    try std.testing.expect(!(try terminal.pollInput(0)).readable);
+    try std.testing.expect(!(try terminal.peekInput()).readable);
+    try std.testing.expect(!(try terminal.pollInputOrWritable(0, output[1])).readable);
+}
+
+test "escape bytes dropped from the type-ahead are counted in the trace" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+    try writeTestBytes(pty.master, "a\x1b[201~b\x1b\r");
+    try waitTestInput(pty.slave);
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    const expected = "\x1b[200~a[201~b\x1b[201~";
+    var got: [expected.len]u8 = undefined;
+    var len: usize = 0;
+    while (len < expected.len) len += try terminal.read(got[len..]);
+    try std.testing.expectEqualStrings(expected, &got);
+    debug_trace.resetForTest();
+
+    const zio = io_mod.getIo();
+    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    defer file.close(zio);
+    const text = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "event=typeahead_escapes_dropped bytes=2 reason=could_end_paste") != null);
+    // The trace gives the count, never the typed text.
+    try std.testing.expect(std.mem.find(u8, text, "[201~") == null);
 }
 
 fn testNonblockingPipe() ![2]std.posix.fd_t {
