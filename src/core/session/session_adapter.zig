@@ -13188,6 +13188,44 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
     try testing.expect(s.turn_open);
 }
 
+test "on a full disk, the cancel's mark goes alone into the log's reserve, and compaction records that wait stay out of it (D117)" {
+    if (!sm.reserve_supported) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    defer sm.testDiskFull(false);
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.watchTurns(&marks);
+    s.turnBegins(1);
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // A compaction record waits for the next write's batch.
+    try BlobHost.putRecord(s.host, "compactor/record", "{}");
+
+    // The disk fills: a piece larger than the reserve is refused before it
+    // touches the log, and the session takes no more writes (D40).
+    sm.testDiskFull(true);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const large = try a.alloc(u8, 100 * 1024);
+    @memset(large, 'x');
+    const steps = try a.dupe(types.ToolExecutionStep, &.{.{ .assistant = large }});
+    _ = s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = steps }, .{}) catch {};
+    try testing.expect(s.handle.failedCause() != null);
+    try testing.expect(s.turn_open);
+
+    // The cancel's mark lands all the same, without the record, whose blob
+    // the failed session cannot store, and the turn can never resume.
+    marks.request(1);
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(marks.isFinal(1));
+}
+
 test "a cancel that came before its turn's first write goes into that write, and the turn is final with it (D108)" {
     var t: TestHome = undefined;
     try t.init();

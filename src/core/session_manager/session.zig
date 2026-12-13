@@ -3795,6 +3795,30 @@ const session_tests = struct {
         try testing.expectEqualSlices(schema.Kind, &.{ .item, .turn_cancelling }, kinds[kinds.len - 2 ..]);
     }
 
+    test "a sync that failed leaves the log's bytes unknown, so a later refusal on the full disk takes no mark after it (D40, D117)" {
+        if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        // A batch that needs its sync lands, and its sync fails.
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.Io, s.append(&.{.{ .set = .{ .key = .usage, .value = "{}" } }}));
+        // Then the disk fills, and the next piece is refused.
+        t.fault.disk_full = true;
+        const large = try largeItem(200 * 1024);
+        defer gpa.free(large.data);
+        try testing.expectError(error.Io, s.append(&.{large.event}));
+        try testing.expectError(error.Io, s.append(&.{.turn_cancelling}));
+        crash(&t, s);
+        const kinds = try t.kinds(id);
+        defer gpa.free(kinds);
+        try testing.expect(std.mem.findScalar(schema.Kind, kinds, .turn_cancelling) == null);
+    }
+
     test "a write the full disk tore leaves the log's end unknown, so the session takes no mark after it (D40, D117)" {
         if (!hooks) return error.SkipZigTest;
         var t: TestEnv = undefined;

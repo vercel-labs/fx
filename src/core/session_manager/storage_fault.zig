@@ -41,6 +41,9 @@ pub const Fault = struct {
     /// past them fails with `NoSpace` (`tests/tla/turn_cancel/TurnCancel.tla`
     /// DiskFills).
     disk_full: bool = false,
+    /// What every reserve fails with, as a file system that turns it down
+    /// for a reason other than space does; null for real behavior.
+    reserve_error: ?storage.Error = null,
     /// How far each file's blocks reach past its length, by inode, as the
     /// reserves that landed left them (`storage.reserve`).
     held: std.ArrayList(Held) = .empty,

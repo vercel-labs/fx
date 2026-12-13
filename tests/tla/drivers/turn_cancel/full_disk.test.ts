@@ -160,9 +160,21 @@ async function launch(root: string, name: string, env: Record<string, string>, p
     const id = readdirSync(sessions).find((entry) => !entry.startsWith(".") && existsSync(join(sessions, entry, "log.jsonl")));
     return id ? join(sessions, id, "log.jsonl") : "";
   };
-  await app.waitForComposer(TIMEOUT);
-  await app.sendText(prompt);
-  await requested;
+  // The caller ends the session only once this returns it, so a launch that
+  // fails here ends its own.
+  try {
+    await app.waitForComposer(TIMEOUT);
+    await app.sendText(prompt);
+    await Promise.race([
+      requested,
+      Bun.sleep(TIMEOUT).then(() => {
+        throw new Error("timed out waiting for the prompt's request");
+      }),
+    ]);
+  } catch (err) {
+    await app.kill();
+    throw err;
+  }
   return { app, log: () => readFileSync(logPath(), "utf8"), logPath, inside, pid, trace };
 }
 

@@ -347,7 +347,11 @@ pub const Storage = struct {
     /// disk cannot hold them.
     pub fn reserve(s: Storage, file: File, offset: u64, len: u64) Error!Reserve {
         try s.alive();
-        if (hooks) if (s.fault) |f| if (f.refusesReserve(s, file, offset, len)) return error.NoSpace;
+        if (builtin.is_test and test_disk_full.load(.acquire)) return error.NoSpace;
+        if (hooks) if (s.fault) |f| {
+            if (f.reserve_error) |err| return err;
+            if (f.refusesReserve(s, file, offset, len)) return error.NoSpace;
+        };
         const result = switch (comptime reserve_system) {
             .linux => try fallocateKeepSize(file.handle.handle, offset, len),
             .darwin => try preallocate(file.handle.handle, offset, len),
@@ -530,6 +534,12 @@ const reserve_system: enum { linux, darwin, none } = switch (builtin.target.os.t
 
 /// Whether `Storage.reserve` can hold blocks on this system.
 pub const reserve_supported = reserve_system != .none;
+
+/// Tests only: a full disk for tests that build the session manager without
+/// its fault hooks, such as fx's own: every reserve fails with `NoSpace`, so
+/// a log refuses each batch that needs more blocks than it holds, and the
+/// cancel mark still lands in what it holds (D117).
+pub var test_disk_full: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {};
 
 /// `fallocate` with `FALLOC_FL_KEEP_SIZE`: ext4 and XFS hold the blocks as
 /// unwritten extents and keep a pool of their own for the later write's

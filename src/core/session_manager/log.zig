@@ -1087,6 +1087,24 @@ test "on a full disk, a log refuses a batch that would reach into its reserve be
     try testing.expectEqual(@as(u64, 3), opened.log.lineCount());
 }
 
+test "a file system that turns the reserve down for a reason other than space gets no reserve, and the log writes as before (D117)" {
+    if (!hooks) return error.SkipZigTest;
+    var t = TestLog.init(1);
+    defer t.deinit();
+    const s = t.storageFor();
+    var log = try Log.create(s, t.dir(), "log.jsonl", .{});
+    defer log.close();
+    t.fault.reserve_error = error.Io;
+    try appendItems(&log, 1);
+    try testing.expect(!log.reserving);
+    try testing.expectEqual(@as(u64, 0), log.reserved_end);
+    // It does not ask again.
+    t.fault.reserve_error = error.NoSpace;
+    try appendItems(&log, 1);
+    try log.sync();
+    try testing.expectEqual(@as(u64, 2), log.lineCount());
+}
+
 test "a log gives back its reserve when the session is done with it, and keeps its lines (D117)" {
     if (!storage.reserve_supported) return error.SkipZigTest;
     var t = TestLog.init(1);
