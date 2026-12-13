@@ -5403,7 +5403,7 @@ fn readAskMcpAnswers(
         // shows is dropped, and a pasted line chooses nothing. A free-text
         // answer takes pasted text.
         const choice = entry.options.len > 0;
-        if (choice) dropWaitingDecisionInput("before a choice");
+        if (choice) _ = dropWaitingDecisionInput("before a choice");
         try ctx.writeStderr("\n");
         try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
@@ -5440,7 +5440,14 @@ fn readAskMcpAnswers(
         // The rest of a paste, such as its end marker after the line's end,
         // is read now, so the tracker sees it before anything else reads
         // the terminal, and no later prompt takes it.
-        if (pasted) dropWaitingDecisionInput("rest of a paste");
+        const rest_dropped = if (pasted) dropWaitingDecisionInput("rest of a paste") else 0;
+        if (!choice and rest_dropped > 0) {
+            // A free-text answer is one line: the rest of the paste would
+            // answer the next question or decision, so it is dropped, and
+            // the person is told (R3.8). Never its bytes in the trace.
+            debug_trace.logf("cli_ask", "free-text answer took the first line of a paste: rest_bytes={d} dropped", .{rest_dropped});
+            try ctx.writeStderr("Only the first line of the paste was used.\n");
+        }
         if (choice and pasted) {
             // The question ends with no answer, as when input ends: nothing
             // is chosen. Never its bytes: they may be a secret someone pasted.
@@ -6288,7 +6295,7 @@ fn promptRealPermissionApproval(
 
     // Only keys typed after the prompt showed approve: what waits now came
     // before it (vercel-labs/fx/160).
-    dropWaitingDecisionInput("before the approval prompt");
+    _ = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
     try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
@@ -6322,7 +6329,7 @@ fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
         // A paste never approves by itself: the line counts as the default
         // "N". Never its bytes: they may be a secret someone pasted.
         debug_trace.logf("cli_ask", "approval line came in a paste: bytes={d} counts as no", .{answer.len});
-        dropWaitingDecisionInput("rest of a paste");
+        _ = dropWaitingDecisionInput("rest of a paste");
         return "";
     };
     return line;
@@ -6341,21 +6348,23 @@ const decision_drop_max_bytes = 64 * 1024;
 /// the input left unfinished is read too, and it never waits, so no timer
 /// decides anything: input that comes later is a delivery of its own. The
 /// terminal's mode goes back on every path. Never its bytes in the trace.
-fn dropWaitingDecisionInput(reason: []const u8) void {
-    if (comptime host_target.is_wasm) return;
+/// Returns how many bytes it dropped that were no paste marker.
+fn dropWaitingDecisionInput(reason: []const u8) usize {
+    if (comptime host_target.is_wasm) return 0;
     const fd = std.posix.STDIN_FILENO;
-    const own = io_mod.tcgetattr(fd) catch return;
+    const own = io_mod.tcgetattr(fd) catch return 0;
     var reading = own;
     reading.lflag.ICANON = false;
     reading.lflag.ECHO = false;
     reading.cc[@backingInt(std.posix.V.MIN)] = 0;
     reading.cc[@backingInt(std.posix.V.TIME)] = 0;
-    io_mod.tcsetattr(fd, .NOW, reading) catch return;
+    io_mod.tcsetattr(fd, .NOW, reading) catch return 0;
     defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
         debug_trace.logf("cli_ask", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
     };
     const marks = &ask_presentation.paste_marks.fx_ask_stdin;
     var dropped: usize = 0;
+    var text_bytes: usize = 0;
     while (dropped < decision_drop_max_bytes) {
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
         const ready = std.posix.poll(&fds, 0) catch break;
@@ -6363,11 +6372,14 @@ fn dropWaitingDecisionInput(reason: []const u8) void {
         var bytes: [4096]u8 = undefined;
         const n = std.posix.read(fd, &bytes) catch break;
         if (n == 0) break;
-        _ = marks.feedAll(bytes[0..n]);
+        for (bytes[0..n]) |byte| {
+            if (marks.feed(byte) != .marker) text_bytes += 1;
+        }
         dropped += n;
     }
     if (dropped > 0) debug_trace.logf("cli_ask", "decision input dropped bytes={d} reason={s}", .{ dropped, reason });
     if (marks.inside) debug_trace.logf("cli_ask", "a paste is still open: its lines decide nothing until its end marker", .{});
+    return text_bytes;
 }
 
 /// Turns bracketed paste mode on for fx ask's whole run on a terminal, so a
