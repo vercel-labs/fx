@@ -1875,12 +1875,6 @@ fn diagnosticCauseForUserStoreError(err: anyerror) ConfigDiagnosticCause {
     };
 }
 
-fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
-    var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
-    defer paths.deinit(alloc);
-    return loadStartupStatusSettingsFromPaths(alloc, paths);
-}
-
 /// A `first_call_tool_choice` text as the settings reader takes it: trimmed,
 /// in any case. Null for text it ignores.
 fn readFirstCallToolChoice(text: []const u8) ?types.ToolChoice {
@@ -3276,45 +3270,6 @@ fn parsePermissionRuleFromParts(alloc: Allocator, permission: []const u8, patter
     };
 }
 
-fn serializeJsonObject(alloc: Allocator, root: std.json.Value) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeJsonValue(&out.writer, root);
-    return try out.toOwnedSlice();
-}
-
-fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
-    switch (value) {
-        .null => try writer.writeAll("null"),
-        .bool => |b| try writer.writeAll(if (b) "true" else "false"),
-        .integer => |i| try writer.print("{d}", .{i}),
-        .float => |f| try writer.print("{d}", .{f}),
-        .string => |s| try text_utils.writeJsonCompact(s, writer),
-        .array => |arr| {
-            try writer.writeByte('[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try writer.writeByte(',');
-                try writeJsonValue(writer, item);
-            }
-            try writer.writeByte(']');
-        },
-        .object => |obj| {
-            try writer.writeByte('{');
-            var first = true;
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                if (!first) try writer.writeByte(',');
-                first = false;
-                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
-                try writer.writeByte(':');
-                try writeJsonValue(writer, entry.value_ptr.*);
-            }
-            try writer.writeByte('}');
-        },
-        .number_string => |s| try writer.writeAll(s),
-    }
-}
-
 fn normalizeWorkspaceRoot(workspace_root: []const u8) []const u8 {
     var end = workspace_root.len;
     while (end > 1 and workspace_root[end - 1] == '/') {
@@ -3704,7 +3659,9 @@ test "loadStartupStatusSettings merges project defaults before profile layers" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"model\":\"workspace-model\",\"sandbox\":\"none\",\"max_agent_steps\":16}");
 
-    var settings = try loadStartupStatusSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var paths = try discoverPathsFromHome(std.testing.allocator, home_root, workspace_root);
+    defer paths.deinit(std.testing.allocator);
+    var settings = try loadStartupStatusSettingsFromPaths(std.testing.allocator, paths);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("override-model", settings.model.?);
@@ -3780,20 +3737,13 @@ test "provider settings keep independent provider models" {
     try std.testing.expectEqualStrings("current-grok", current.models.get(.grok).?);
 }
 
-test "max_agent_steps explicit zero survives serialization round trip" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"max_agent_steps\":0}", .{});
-    defer parsed.deinit();
-
-    const json = try serializeJsonObject(std.testing.allocator, parsed.value);
-    defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"max_agent_steps\":0") != null);
-
-    var settings = try parseSettingsJson(std.testing.allocator, json);
+test "max_agent_steps explicit zero parses as zero" {
+    var settings = try parseSettingsJson(std.testing.allocator, "{\"max_agent_steps\":0}");
     defer settings.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), settings.max_agent_steps.?);
 }
 
-test "max_tool_result_bytes parses resolves merges and serializes" {
+test "max_tool_result_bytes parses resolves and merges" {
     var absent = try parseSettingsJson(std.testing.allocator, "{}");
     defer absent.deinit(std.testing.allocator);
     try std.testing.expect(absent.max_tool_result_bytes == null);
@@ -3810,12 +3760,6 @@ test "max_tool_result_bytes parses resolves merges and serializes" {
     defer second.deinit(std.testing.allocator);
     try mergeSettings(&first, &second, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 131072), first.max_tool_result_bytes.?);
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"max_tool_result_bytes\":131072}", .{});
-    defer parsed.deinit();
-    const json = try serializeJsonObject(std.testing.allocator, parsed.value);
-    defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"max_tool_result_bytes\":131072") != null);
 }
 
 test "max_tool_result_bytes rejects non-positive caps" {
@@ -4039,7 +3983,7 @@ test "slash menu categories parses merges and rejects invalid types" {
     );
 }
 
-test "first_call_tool_choice parses merges and round trips" {
+test "first_call_tool_choice parses and merges" {
     var absent = try parseSettingsJson(std.testing.allocator, "{}");
     defer absent.deinit(std.testing.allocator);
     try std.testing.expect(absent.first_call_tool_choice == null);
@@ -4052,12 +3996,6 @@ test "first_call_tool_choice parses merges and round trips" {
     defer second.deinit(std.testing.allocator);
     try mergeSettings(&first, &second, std.testing.allocator);
     try std.testing.expectEqual(types.ToolChoice.auto, first.first_call_tool_choice.?);
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"first_call_tool_choice\":\"none\"}", .{});
-    defer parsed.deinit();
-    const json = try serializeJsonObject(std.testing.allocator, parsed.value);
-    defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "\"first_call_tool_choice\":\"none\"") != null);
 }
 
 test "first_call_tool_choice ignores unknown strings and rejects invalid types" {
