@@ -463,7 +463,7 @@ Quit(p) ==
 \* Optional rerun of a safe call before the continuation's first send: a
 \* call the libfx host asked to run again (prompt.zig rerun_step), or a
 \* question the stop left open, which the agent loop asks again in the
-\* terminal and ACP (orchestrator.zig askStoppedQuestionsAgain, D117 in
+\* terminal and ACP (orchestrator.zig askStoppedQuestionsAgain, D118 in
 \* session_manager/system-design.md). A death while it runs leaves the turn
 \* to resume and rerun again. The continuation's count reaches the log in
 \* the first write before any rerun or send, so a question that kills fx

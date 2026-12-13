@@ -868,7 +868,7 @@ pub fn answeredResult(call_id: []const u8, call_name: []const u8, recorded: ?Rec
 /// Whether `result` answers `call`, an `ask_user_question` call direct or
 /// through `toolbox`, as one a stop left open: `answeredResult` gave it the
 /// answer that it may have partly run. A turn that goes on asks it again
-/// (D117). Allocates in `scratch`.
+/// (D118). Allocates in `scratch`.
 pub fn isStoppedQuestion(scratch: Allocator, call: types.ToolCall, result: types.PersistedToolResult) Allocator.Error!bool {
     if (!std.mem.eql(u8, call.id, result.tool_call_id)) return false;
     if (result.status != .failure or !std.mem.eql(u8, result.output, continuation.unfinished_call_output)) return false;
@@ -897,7 +897,7 @@ const copy_format_base: types.ExecutionMemory = .{};
 /// it, extends (`session_adapter.Session.setContinuesYielded`): the turn
 /// itself, or the empty base of the copy format, which writes the whole turn
 /// again, when a question it left open is asked again and its answer takes
-/// the place of the one the log holds (D117).
+/// the place of the one the log holds (D118).
 pub fn continuationBase(alloc: Allocator, stopped: *const types.ExecutionMemory) Allocator.Error!*const types.ExecutionMemory {
     return if (try holdsStoppedQuestion(alloc, stopped.*)) &copy_format_base else stopped;
 }

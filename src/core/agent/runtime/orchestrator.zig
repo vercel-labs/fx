@@ -1235,7 +1235,7 @@ fn endBeforeFirstStep(
 const AskedAgain = enum { none, answered, cancelled };
 
 /// Asks again each question the stop left open in a resumed turn's newest
-/// step, before the turn's first request (D117), and puts each answer in the
+/// step, before the turn's first request (D118), and puts each answer in the
 /// place of the one that says it may have partly run, in `within_turn_suffix`.
 /// The question goes through the host's own question path, as a live call
 /// does: the terminal's box, or the answer a host that asks no one gives.
@@ -9574,7 +9574,7 @@ fn processQueuedPromptInner(
     };
 
     // A question the stop left open is asked again before anything goes to
-    // the model (D117); the crash-loop guard above came first.
+    // the model (D118); the crash-loop guard above came first.
     if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
         if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
             try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);

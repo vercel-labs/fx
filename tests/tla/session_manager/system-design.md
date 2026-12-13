@@ -2995,7 +2995,40 @@ not drop the cached prompt):
   rules before S; or copy the source's rules in each host that forks,
   which every new fork path would have to repeat.
 
-- **D117 Decision:** a question that a stop left open is asked again when
+- **D117 Decision:** a session log keeps blocks held past its end, so the
+  open turn's cancel mark (D108) lands on a full disk
+  (`tests/tla/turn_cancel/design/SPACE.md`).
+  - **Reserve:** before each append the log makes sure the file holds the
+    blocks for the batch and 4 KiB past it (`log.reserve_bytes`), asking a
+    64 KiB step at a time: `fallocate` with `FALLOC_FL_KEEP_SIZE` on Linux.
+    The file's length stays where the lines end, so no reader, an older fx
+    included, sees the held blocks. A file system that has no such call, or
+    refuses it for any reason but space, gets no reserve, and its log writes
+    as before.
+  - **Refusal:** when the disk cannot hold the blocks, the log refuses the
+    batch before it touches the file, with the `NoSpaceLeft` cause (D29).
+    The session is then failed as D40 says, with one exception: the log is
+    whole, so the open turn's cancel mark alone still lands, once, in the
+    reserve, and is synced. A write that tore, a failed sync, and a failed
+    cut leave the log's end unknown, and the session takes no mark after
+    them. A snapshot the disk has no room for touches nothing, so it is
+    skipped and reported, and the session goes on (D114).
+  - **The mark:** a lone `turn_cancelling` batch may use the reserve
+    whenever the disk refuses more, while the session is live too. Then
+    every later batch needs new blocks.
+  - **macOS:** off until APFS proves that a write into `F_PREALLOCATE`
+    blocks and its sync land on a full disk. One switch turns it on,
+    `apfs_reserve_proven` in `storage.zig`. Until then a macOS log keeps
+    no reserve, and a cancel on a full disk keeps saying "Cancelling…".
+
+  **Why:** a disk that refused every new block after a turn's first write
+  lost the turn's cancel: the mark was refused, the session was failed, and
+  a crash resumed the turn (`tests/tla/turn_cancel/TurnCancel.tla`
+  `FullDiskCancelKept`, config `full-today`). **Alternative:** a cancel slot
+  file beside the log, which is a second record of the truth that every
+  reader must know (SPACE.md, option B).
+
+- **D118 Decision:** a question that a stop left open is asked again when
   its turn goes on (FXC-3594). A question is an `ask_user_question` call,
   direct or through `toolbox`, whose result was not recorded when fx
   stopped, so a resume answers it as one that may have partly run (D28).
@@ -3048,38 +3081,6 @@ not drop the cached prompt):
   model the question may have partly run, so the turn went on without the
   person's answer. **Alternative:** show the box from the app before the
   turn is queued, which needs a second question path beside the worker's.
-- **D117 Decision:** a session log keeps blocks held past its end, so the
-  open turn's cancel mark (D108) lands on a full disk
-  (`tests/tla/turn_cancel/design/SPACE.md`).
-  - **Reserve:** before each append the log makes sure the file holds the
-    blocks for the batch and 4 KiB past it (`log.reserve_bytes`), asking a
-    64 KiB step at a time: `fallocate` with `FALLOC_FL_KEEP_SIZE` on Linux.
-    The file's length stays where the lines end, so no reader, an older fx
-    included, sees the held blocks. A file system that has no such call, or
-    refuses it for any reason but space, gets no reserve, and its log writes
-    as before.
-  - **Refusal:** when the disk cannot hold the blocks, the log refuses the
-    batch before it touches the file, with the `NoSpaceLeft` cause (D29).
-    The session is then failed as D40 says, with one exception: the log is
-    whole, so the open turn's cancel mark alone still lands, once, in the
-    reserve, and is synced. A write that tore, a failed sync, and a failed
-    cut leave the log's end unknown, and the session takes no mark after
-    them. A snapshot the disk has no room for touches nothing, so it is
-    skipped and reported, and the session goes on (D114).
-  - **The mark:** a lone `turn_cancelling` batch may use the reserve
-    whenever the disk refuses more, while the session is live too. Then
-    every later batch needs new blocks.
-  - **macOS:** off until APFS proves that a write into `F_PREALLOCATE`
-    blocks and its sync land on a full disk. One switch turns it on,
-    `apfs_reserve_proven` in `storage.zig`. Until then a macOS log keeps
-    no reserve, and a cancel on a full disk keeps saying "Cancelling…".
-
-  **Why:** a disk that refused every new block after a turn's first write
-  lost the turn's cancel: the mark was refused, the session was failed, and
-  a crash resumed the turn (`tests/tla/turn_cancel/TurnCancel.tla`
-  `FullDiskCancelKept`, config `full-today`). **Alternative:** a cancel slot
-  file beside the log, which is a second record of the truth that every
-  reader must know (SPACE.md, option B).
 
 ## Design Risks And Failure Behavior
 

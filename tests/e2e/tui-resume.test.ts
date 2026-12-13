@@ -16964,7 +16964,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A question the stop left open is asked again before the turn goes on, and
-// its answer continues that turn once (D117 in
+// its answer continues that turn once (D118 in
 // `tests/tla/session_manager/system-design.md`).
 
 const STOPPED_TOOL_NOTE = "fx stopped while this tool was running";
