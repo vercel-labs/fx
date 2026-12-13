@@ -405,6 +405,7 @@ test {
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
+    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/menu.zig");
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");

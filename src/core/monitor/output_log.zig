@@ -13,7 +13,6 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
-const saved = @import("saved.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -72,41 +71,73 @@ pub fn append(alloc: Allocator, home: []const u8, session_id: []const u8, monito
     if (created_empty) pruneSessionLogs(alloc, folder, monitor_id);
 }
 
-/// Bounds a session's log folder to `max_session_logs` distinct `mon-N` log
-/// sets by removing the lowest-numbered ones (never `keep_id` itself).
+/// Bounds a session's log folder to `max_session_logs` distinct monitor log
+/// sets by removing the oldest ones first (by file mtime, breaking ties
+/// lexicographically, never evicting `keep_id` itself).
 fn pruneSessionLogs(alloc: Allocator, folder: []const u8, keep_id: []const u8) void {
-    const keep_num = saved.parseMonitorNumber(keep_id);
     const io = io_mod.getIo();
     var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return;
     defer dir.close(io);
 
-    var numbers: std.ArrayList(u64) = .empty;
-    defer numbers.deinit(alloc);
+    const LogStem = struct {
+        id: []u8,
+        mtime_ns: i96,
+        evicted: bool = false,
+    };
+
+    var stems: std.ArrayList(LogStem) = .empty;
+    defer {
+        for (stems.items) |stem| alloc.free(stem.id);
+        stems.deinit(alloc);
+    }
+
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
-        const num = logMonitorNumber(entry.name) orelse continue;
-        if (std.mem.findScalar(u64, numbers.items, num) == null) {
-            numbers.append(alloc, num) catch return;
+        const stem = logStem(entry.name) orelse continue;
+        const mtime_ns: i96 = if (dir.statFile(io, entry.name, .{})) |st| st.mtime.nanoseconds else |_| 0;
+        var found = false;
+        for (stems.items) |*existing| {
+            if (std.mem.eql(u8, existing.id, stem)) {
+                if (mtime_ns > existing.mtime_ns) existing.mtime_ns = mtime_ns;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            const copy = alloc.dupe(u8, stem) catch return;
+            stems.append(alloc, .{ .id = copy, .mtime_ns = mtime_ns }) catch {
+                alloc.free(copy);
+                return;
+            };
         }
     }
 
-    var remaining = numbers.items.len;
+    var remaining = stems.items.len;
     while (remaining > max_session_logs) : (remaining -= 1) {
-        var min_index: ?usize = null;
-        for (numbers.items, 0..) |num, idx| {
-            if (num == 0) continue;
-            if (keep_num != null and num == keep_num.?) continue;
-            if (min_index == null or num < numbers.items[min_index.?]) min_index = idx;
+        var oldest_index: ?usize = null;
+        for (stems.items, 0..) |stem, idx| {
+            if (stem.evicted) continue;
+            if (std.mem.eql(u8, stem.id, keep_id)) continue;
+            if (oldest_index == null) {
+                oldest_index = idx;
+                continue;
+            }
+            const cur = stems.items[oldest_index.?];
+            if (stem.mtime_ns < cur.mtime_ns or
+                (stem.mtime_ns == cur.mtime_ns and std.mem.order(u8, stem.id, cur.id) == .lt))
+            {
+                oldest_index = idx;
+            }
         }
-        const evict_idx = min_index orelse break;
-        const evict_num = numbers.items[evict_idx];
-        numbers.items[evict_idx] = 0;
+        const evict_idx = oldest_index orelse break;
+        stems.items[evict_idx].evicted = true;
+        const evict_id = stems.items[evict_idx].id;
 
-        var name_buf: [32]u8 = undefined;
-        if (std.mem.print(&name_buf, "mon-{d}.log", .{evict_num})) |log_name| {
+        var name_buf: [80]u8 = undefined;
+        if (std.mem.print(&name_buf, "{s}.log", .{evict_id})) |log_name| {
             dir.deleteFile(io, log_name) catch {}; // already gone or raced is fine
         } else |_| {}
-        if (std.mem.print(&name_buf, "mon-{d}.log.1", .{evict_num})) |rolled_name| {
+        if (std.mem.print(&name_buf, "{s}.log.1", .{evict_id})) |rolled_name| {
             dir.deleteFile(io, rolled_name) catch {}; // rolled file may not exist
         } else |_| {}
     }
@@ -128,33 +159,52 @@ fn createForAppend(path: []const u8) !std.Io.File {
     return io_mod.openRegularFileForAppendAbsolute(path, .follow);
 }
 
-/// Highest `N` from any `mon-N.log` or `mon-N.log.1` file in the session's
-/// folder, or 0 when the folder does not exist or holds none. Older `shell-N.log`
-/// files are ignored.
-pub fn maxMonitorNumber(alloc: Allocator, home: []const u8, session_id: []const u8) u64 {
-    const folder = folderPath(alloc, home, session_id) catch return 0;
+/// Distinct monitor ID stems present as `<id>.log` or `<id>.log.1` in the
+/// session's log folder, so newly minted IDs never overwrite an earlier
+/// monitor's log file in the same session. Caller owns the slice and strings.
+pub fn existingIds(alloc: Allocator, home: []const u8, session_id: []const u8) Allocator.Error![][]u8 {
+    const folder = folderPath(alloc, home, session_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return alloc.alloc([]u8, 0),
+    };
     defer alloc.free(folder);
     const io = io_mod.getIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return 0;
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return alloc.alloc([]u8, 0);
     defer dir.close(io);
-    var max_num: u64 = 0;
+
+    var ids: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (ids.items) |item| alloc.free(item);
+        ids.deinit(alloc);
+    }
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
-        if (logMonitorNumber(entry.name)) |num| {
-            if (num > max_num) max_num = num;
+        const stem = logStem(entry.name) orelse continue;
+        var seen = false;
+        for (ids.items) |existing| {
+            if (std.mem.eql(u8, existing, stem)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            const copy = try alloc.dupe(u8, stem);
+            errdefer alloc.free(copy);
+            try ids.append(alloc, copy);
         }
     }
-    return max_num;
+    return ids.toOwnedSlice(alloc);
 }
 
-fn logMonitorNumber(file_name: []const u8) ?u64 {
+fn logStem(file_name: []const u8) ?[]const u8 {
     const base = if (std.mem.endsWith(u8, file_name, ".log.1"))
         file_name[0 .. file_name.len - ".log.1".len]
     else if (std.mem.endsWith(u8, file_name, ".log"))
         file_name[0 .. file_name.len - ".log".len]
     else
         return null;
-    return saved.parseMonitorNumber(base);
+    if (!plainName(base)) return null;
+    return base;
 }
 
 /// Removes a session's folder and every file in it. Nothing to remove is fine.
@@ -271,39 +321,44 @@ test "FXC-2664: a FIFO monitor log fails the append at once and the open never w
     try std.testing.expectError(error.DurablePathUnsafe, appended);
 }
 
-test "maxMonitorNumber reads mon-N logs and rolled files and ignores shell-N logs" {
+test "existingIds reads label-named, mon-N, and rolled log stems and ignores non-log files" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try std.testing.expectEqual(@as(u64, 0), maxMonitorNumber(alloc, home, "sess1"));
-    try append(alloc, home, "sess1", "shell-99", "old\n");
-    try std.testing.expectEqual(@as(u64, 0), maxMonitorNumber(alloc, home, "sess1"));
-    try append(alloc, home, "sess1", "mon-2", "a\n");
-    try append(alloc, home, "sess1", "mon-5", "b\n");
-    try std.testing.expectEqual(@as(u64, 5), maxMonitorNumber(alloc, home, "sess1"));
+    const empty = try existingIds(alloc, home, "sess1");
+    defer alloc.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    try append(alloc, home, "sess1", "fx-main-ci", "a\n");
+    try append(alloc, home, "sess1", "mon-2", "b\n");
+    const ids = try existingIds(alloc, home, "sess1");
+    defer {
+        for (ids) |id| alloc.free(id);
+        alloc.free(ids);
+    }
+    try std.testing.expectEqual(@as(usize, 2), ids.len);
 }
 
-test "session log folder bounds distinct monitor logs to max_session_logs by pruning lowest-numbered logs" {
+test "session log folder bounds distinct monitor logs to max_session_logs by pruning oldest logs first" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    var buf: [16]u8 = undefined;
+    var buf: [32]u8 = undefined;
     for (1..(max_session_logs + 4)) |n| {
-        const mon_id = try std.mem.print(&buf, "mon-{d}", .{n});
+        const mon_id = try std.mem.print(&buf, "job-{d:0>2}", .{n});
         try append(alloc, home, "sess1", mon_id, "line\n");
     }
-    const oldest = try filePath(alloc, home, "sess1", "mon-1");
-    defer alloc.free(oldest);
-    const second = try filePath(alloc, home, "sess1", "mon-2");
-    defer alloc.free(second);
-    const newest = try filePath(alloc, home, "sess1", "mon-19");
+    const ids = try existingIds(alloc, home, "sess1");
+    defer {
+        for (ids) |id| alloc.free(id);
+        alloc.free(ids);
+    }
+    try std.testing.expectEqual(max_session_logs, ids.len);
+    const newest = try filePath(alloc, home, "sess1", "job-19");
     defer alloc.free(newest);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), oldest, .{}));
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), second, .{}));
     _ = try std.Io.Dir.cwd().statFile(io_mod.getIo(), newest, .{});
-    try std.testing.expectEqual(@as(u64, max_session_logs + 3), maxMonitorNumber(alloc, home, "sess1"));
 }

@@ -53,20 +53,34 @@ pub fn Runtime(comptime App: type) type {
         const Agents = app_agents_runtime.Runtime(App);
         const Session = app_session_runtime.Runtime(App);
 
-        /// Loads the session's saved monitors once it opens again, raises
-        /// `Registry.next_id` past any saved IDs and existing `mon-N.log`
-        /// files, and queues the restart note. The on-disk record stays intact
-        /// until `postRestartNote` delivers it so an early quit or deferred
-        /// post never loses the monitors.
+        /// Loads the session's saved monitors once it opens again, reserves
+        /// every ID from existing `<id>.log` files and saved records so newly
+        /// minted IDs never collide with earlier monitors or logs, and queues
+        /// the restart note. The on-disk record stays intact until
+        /// `postRestartNote` delivers it so an early quit or deferred post
+        /// never loses the monitors.
         fn noteLeftRunning(app: *App, agent: *AppAgent) void {
             const home = io_mod.homeDir() orelse return;
             const id = Session.activeSessionId(agent) orelse return;
             const registry = &agent.monitors;
-            const max_log = output_log.maxMonitorNumber(app.alloc, home, id);
-            if (max_log > 0) registry.raiseNextId(max_log +| 1);
+            if (output_log.existingIds(app.alloc, home, id) catch null) |log_ids| {
+                defer {
+                    for (log_ids) |item| app.alloc.free(item);
+                    app.alloc.free(log_ids);
+                }
+                registry.reserveIds(log_ids) catch {};
+            }
             var loaded = saved.load(app.alloc, home, id) orelse return;
             defer loaded.deinit();
-            registry.raiseNextId(loaded.next_id);
+            var saved_ids: [monitor.max_monitors][]const u8 = undefined;
+            var saved_count: usize = 0;
+            for (loaded.entries) |entry| {
+                if (entry.id.len > 0 and saved_count < saved_ids.len) {
+                    saved_ids[saved_count] = entry.id;
+                    saved_count += 1;
+                }
+            }
+            if (saved_count > 0) registry.reserveIds(saved_ids[0..saved_count]) catch {};
             const text = saved.note(registry.alloc, loaded.entries) catch return;
             registry.setRestartNote(text);
             debug_trace.logf("monitor", "event=restart_noted count={d}", .{loaded.entries.len});
@@ -83,7 +97,7 @@ pub fn Runtime(comptime App: type) type {
             const plan = (registry.flushForSession(app.alloc, session_id) catch return) orelse return;
             defer plan.deinit(app.alloc);
             if (plan.change) |change| {
-                saved.save(app.alloc, home, session_id, change.next_id, change.entries) catch |err| {
+                saved.save(app.alloc, home, session_id, change.entries) catch |err| {
                     debug_trace.logf("monitor", "event=record_flush_failed err={s}", .{@errorName(err)});
                     registry.markUnsaved();
                     return;
@@ -359,7 +373,7 @@ pub fn Runtime(comptime App: type) type {
             const id = Session.activeSessionId(agent) orelse return;
             const change = (registry.takeChange(app.alloc) catch return) orelse return;
             defer change.deinit(app.alloc);
-            saved.save(app.alloc, home, id, change.next_id, change.entries) catch |err| {
+            saved.save(app.alloc, home, id, change.entries) catch |err| {
                 debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
                 registry.markUnsaved();
                 return;
@@ -392,7 +406,7 @@ pub fn Runtime(comptime App: type) type {
                         output_log.removeSession(app.alloc, home, id);
                     } else if (registry.takeChange(app.alloc) catch null) |change| {
                         defer change.deinit(app.alloc);
-                        saved.save(app.alloc, home, id, change.next_id, change.entries) catch |err| {
+                        saved.save(app.alloc, home, id, change.entries) catch |err| {
                             debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
                             registry.markUnsaved();
                         };

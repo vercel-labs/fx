@@ -29,6 +29,7 @@ pub const schedule = schedule_mod;
 pub const saved = @import("saved.zig");
 pub const output_log = @import("output_log.zig");
 pub const menu = @import("menu.zig");
+pub const id_mod = @import("id.zig");
 
 /// The most monitors one agent runs at once.
 pub const max_monitors: usize = 16;
@@ -313,9 +314,8 @@ pub const IngestResult = union(enum) {
     }
 };
 
-/// A snapshot of active monitors and the monotonic counter to save to disk.
+/// A snapshot of active monitors to save to disk.
 pub const Change = struct {
-    next_id: u64,
     entries: []saved.Entry,
 
     pub fn deinit(self: Change, alloc: Allocator) void {
@@ -331,8 +331,11 @@ pub const Registry = struct {
     alloc: Allocator = std.heap.c_allocator,
     mutex: std.Io.Mutex = .init,
     items: std.ArrayList(Item) = .empty,
-    /// Monotonic counter for `mon-N` IDs within the active session.
-    next_id: u64 = 1,
+    /// Session-wide set of monitor IDs already minted or present in saved
+    /// records / log files for this session, so a new monitor never collides
+    /// with a running monitor, an earlier monitor's log file, or a resumed
+    /// monitor from before a restart.
+    used_ids: std.ArrayList([]u8) = .empty,
     last_poll_ms: i64 = 0,
     /// Counts each add and remove, so the loop saves the record only when it
     /// changed (`takeChange`).
@@ -361,22 +364,40 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         for (self.items.items) |item| freeItem(self.alloc, item);
         self.items.deinit(self.alloc);
+        self.clearUsedIdsLocked();
+        self.used_ids.deinit(self.alloc);
         if (self.restart_note) |text| self.alloc.free(text);
         if (self.session) |id| self.alloc.free(id);
     }
 
-    /// Raises the next minted `mon-N` number to at least `min_next`, so a
-    /// resumed session never collides with IDs or logs from before a restart.
-    pub fn raiseNextId(self: *Registry, min_next: u64) void {
+    fn clearUsedIdsLocked(self: *Registry) void {
+        for (self.used_ids.items) |id| self.alloc.free(id);
+        self.used_ids.clearRetainingCapacity();
+    }
+
+    fn recordUsedIdLocked(self: *Registry, id: []const u8) Allocator.Error!void {
+        if (id.len == 0) return;
+        for (self.used_ids.items) |existing| {
+            if (std.mem.eql(u8, existing, id)) return;
+        }
+        const copy = try self.alloc.dupe(u8, id);
+        errdefer self.alloc.free(copy);
+        try self.used_ids.append(self.alloc, copy);
+    }
+
+    /// Reserves IDs already used in this session (such as from a saved record
+    /// or existing `<id>.log` files on resume) so newly minted IDs append `-2`,
+    /// `-3`, etc. instead of colliding with earlier records or logs.
+    pub fn reserveIds(self: *Registry, ids: []const []const u8) Allocator.Error!void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (min_next > self.next_id) self.next_id = min_next;
+        for (ids) |id| try self.recordUsedIdLocked(id);
     }
 
-    /// Registers a running command under a newly minted `mon-N` ID. An empty
-    /// `until_pattern` counts as no `until`. Caller owns the returned ID copy
-    /// allocated with `alloc`.
+    /// Registers a running command under a label-derived ID (such as `fx-main-ci`,
+    /// or `monitor` when unlabeled). An empty `until_pattern` counts as no `until`.
+    /// Caller owns the returned ID copy allocated with `alloc`.
     pub fn add(
         self: *Registry,
         alloc: Allocator,
@@ -407,8 +428,7 @@ pub const Registry = struct {
             owned_until = try self.alloc.dupe(u8, pattern);
         }
 
-        const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
+        const owned_id = try id_mod.mintUnique(self.alloc, label, .stream, self.used_ids.items);
         errdefer self.alloc.free(owned_id);
         const owned_exec_id = try self.alloc.dupe(u8, exec_id);
         errdefer self.alloc.free(owned_exec_id);
@@ -418,6 +438,7 @@ pub const Registry = struct {
         errdefer self.alloc.free(owned_command);
         const caller_id = try alloc.dupe(u8, owned_id);
         errdefer alloc.free(caller_id);
+        try self.recordUsedIdLocked(owned_id);
 
         try self.items.append(self.alloc, .{
             .id = owned_id,
@@ -427,7 +448,6 @@ pub const Registry = struct {
             .until_pattern = owned_until,
             .until_regex = compiled_until,
         });
-        self.next_id = minted_num +| 1;
         self.version += 1;
         return caller_id;
     }
@@ -470,8 +490,7 @@ pub const Registry = struct {
             owned_until = try self.alloc.dupe(u8, pattern);
         }
 
-        const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
+        const owned_id = try id_mod.mintUnique(self.alloc, label, .scheduled_command, self.used_ids.items);
         errdefer self.alloc.free(owned_id);
         const owned_exec_id = try self.alloc.dupe(u8, initial_exec_id);
         errdefer self.alloc.free(owned_exec_id);
@@ -485,6 +504,7 @@ pub const Registry = struct {
         errdefer stored.deinit();
         const caller_id = try alloc.dupe(u8, owned_id);
         errdefer alloc.free(caller_id);
+        try self.recordUsedIdLocked(owned_id);
 
         try self.items.append(self.alloc, .{
             .kind = .scheduled_command,
@@ -499,7 +519,6 @@ pub const Registry = struct {
             .next_run_ms = next_run_ms,
             .run_config = stored,
         });
-        self.next_id = minted_num +| 1;
         self.version += 1;
         return caller_id;
     }
@@ -522,8 +541,7 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
 
-        const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
+        const owned_id = try id_mod.mintUnique(self.alloc, label, .reminder, self.used_ids.items);
         errdefer self.alloc.free(owned_id);
         const owned_exec_id = try self.alloc.dupe(u8, "");
         errdefer self.alloc.free(owned_exec_id);
@@ -539,6 +557,7 @@ pub const Registry = struct {
         errdefer if (owned_args) |raw| self.alloc.free(raw);
         const caller_id = try alloc.dupe(u8, owned_id);
         errdefer alloc.free(caller_id);
+        try self.recordUsedIdLocked(owned_id);
 
         try self.items.append(self.alloc, .{
             .kind = .reminder,
@@ -552,7 +571,6 @@ pub const Registry = struct {
             .prompt = owned_prompt,
             .start_args_json = owned_args,
         });
-        self.next_id = minted_num +| 1;
         self.version += 1;
         return caller_id;
     }
@@ -1308,7 +1326,7 @@ pub const Registry = struct {
             });
         }
         self.saved_version = self.version;
-        return .{ .next_id = self.next_id, .entries = try out.toOwnedSlice(alloc) };
+        return .{ .entries = try out.toOwnedSlice(alloc) };
     }
 
     /// Whether the record is out of date, read without copying anything.
@@ -1390,7 +1408,7 @@ pub const Registry = struct {
         errdefer if (replacement) |value| self.alloc.free(value);
         const departed = try self.takeDeparted();
         self.conversation = conversation;
-        self.next_id = 1;
+        self.clearUsedIdsLocked();
         // The departing session's record was already flushed before its writer
         // lock closed; start the newly opened session with no pending save so
         // `saveChange` never overwrites its saved record before resume loads it.
@@ -1633,40 +1651,45 @@ test "the footer is drawn again only when the number of monitors changes" {
     try std.testing.expect(registry.takeCountChange());
 }
 
-test "a registry mints mon-N ids, maps exec_ids, and raises next_id past old ids" {
+test "a registry mints label-derived ids, handles clashes, maps exec_ids, and reserves resumed ids" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
-    const m1 = try registry.add(alloc, "shell-7", "ci", "gh pr checks 1 --watch", null);
+    const m1 = try registry.add(alloc, "shell-7", "fx main CI", "gh pr checks 1 --watch", null);
     defer alloc.free(m1);
-    try std.testing.expectEqualStrings("mon-1", m1);
-    try std.testing.expect(registry.contains("mon-1"));
+    try std.testing.expectEqualStrings("fx-main-ci", m1);
+    try std.testing.expect(registry.contains("fx-main-ci"));
     try std.testing.expect(!registry.contains("shell-7"));
 
-    // Both the backing shell-7 and mon-1 resolve to mon-1 for shell refusal.
+    // Both the backing shell-7 and fx-main-ci resolve to fx-main-ci for shell refusal.
     const by_exec = (try registry.monitorIdForExecution(alloc, "shell-7")).?;
     defer alloc.free(by_exec);
-    try std.testing.expectEqualStrings("mon-1", by_exec);
-    const by_mon = (try registry.monitorIdForExecution(alloc, "mon-1")).?;
+    try std.testing.expectEqualStrings("fx-main-ci", by_exec);
+    const by_mon = (try registry.monitorIdForExecution(alloc, "fx-main-ci")).?;
     defer alloc.free(by_mon);
-    try std.testing.expectEqualStrings("mon-1", by_mon);
+    try std.testing.expectEqualStrings("fx-main-ci", by_mon);
     try std.testing.expect((try registry.monitorIdForExecution(alloc, "shell-8")) == null);
 
-    // A failed add (invalid until) never burns a mon-N id.
+    // A failed add (invalid until) never burns an id.
     try std.testing.expectError(error.InvalidUntil, registry.add(alloc, "shell-8", "bad", "true", "("));
-    const m2 = try registry.add(alloc, "shell-9", "ok", "true", "");
+    const m2 = try registry.add(alloc, "shell-9", "bad", "true", "");
     defer alloc.free(m2);
-    try std.testing.expectEqualStrings("mon-2", m2);
+    try std.testing.expectEqualStrings("bad", m2);
 
-    // Resume raises next_id past saved records and logs.
-    registry.raiseNextId(10);
-    const m10 = try registry.add(alloc, "shell-10", "after", "true", null);
-    defer alloc.free(m10);
-    try std.testing.expectEqualStrings("mon-10", m10);
+    // Second monitor with the same label gets -2.
+    const m3 = try registry.add(alloc, "shell-10", "fx main CI", "true", null);
+    defer alloc.free(m3);
+    try std.testing.expectEqualStrings("fx-main-ci-2", m3);
+
+    // Resume reserves IDs from saved records and log files.
+    try registry.reserveIds(&.{ "deploy", "deploy-2" });
+    const m4 = try registry.add(alloc, "shell-11", "deploy", "true", null);
+    defer alloc.free(m4);
+    try std.testing.expectEqualStrings("deploy-3", m4);
 }
 
-test "the record is taken only when the monitors changed and carries next_id and until" {
+test "the record is taken only when the monitors changed and carries id and until" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -1675,9 +1698,8 @@ test "the record is taken only when the monitors changed and carries next_id and
     defer alloc.free(id);
     const first = (try registry.takeChange(alloc)).?;
     defer first.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 2), first.next_id);
     try std.testing.expectEqual(@as(usize, 1), first.entries.len);
-    try std.testing.expectEqualStrings("mon-1", first.entries[0].id);
+    try std.testing.expectEqualStrings("ci", first.entries[0].id);
     try std.testing.expectEqualStrings("merged", first.entries[0].until.?);
     try std.testing.expect((try registry.takeChange(alloc)) == null);
     try std.testing.expect(registry.remove(id));
@@ -1702,7 +1724,7 @@ test "removeKeeping and restore preserve exec_id, until, pending, and event coun
     try std.testing.expect(registry.contains(id));
     const list = try registry.listText(alloc);
     defer alloc.free(list);
-    try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\tuntil: merged (1/100 events)\n", list);
+    try std.testing.expectEqualStrings("ci\tci\tgh pr checks 9 --watch\tuntil: merged (1/100 events)\n", list);
 }
 
 test "ingest: until matches a line split across two reads and on the first line" {
@@ -1872,10 +1894,10 @@ test "a switch to another session hands back backing exec_ids and resets next_id
     try std.testing.expectEqual(@as(usize, 2), departed.exec_ids.len);
     try std.testing.expectEqualStrings("shell-1", departed.exec_ids[0]);
     try std.testing.expectEqualStrings("shell-2", departed.exec_ids[1]);
-    // New session starts from mon-1 again.
-    const fresh = try registry.add(alloc, "shell-3", "new", "true", null);
+    // New session clears used_ids so "ci" starts cleanly without -2.
+    const fresh = try registry.add(alloc, "shell-3", "ci", "true", null);
     defer alloc.free(fresh);
-    try std.testing.expectEqualStrings("mon-1", fresh);
+    try std.testing.expectEqualStrings("ci", fresh);
 }
 
 test "a registry refuses monitors past the cap" {
@@ -1914,7 +1936,7 @@ test "the list names each monitor with its end conditions, and says so when none
     defer alloc.free(id1);
     const one = try registry.listText(alloc);
     defer alloc.free(one);
-    try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\t0/100 events\n", one);
+    try std.testing.expectEqualStrings("ci\tci\tgh pr checks 9 --watch\t0/100 events\n", one);
 }
 
 test "flushForSession flushes unsaved changes immediately, respects session ownership, and keeps logs while monitors or pending notes exist" {
@@ -1939,7 +1961,7 @@ test "flushForSession flushes unsaved changes immediately, respects session owne
     try std.testing.expectEqual(Registry.CloseLogAction.keep, plan1.log_action);
     try std.testing.expect(plan1.change != null);
     try std.testing.expectEqual(@as(usize, 1), plan1.change.?.entries.len);
-    try std.testing.expectEqualStrings("mon-1", plan1.change.?.entries[0].id);
+    try std.testing.expectEqualStrings("ci", plan1.change.?.entries[0].id);
     try std.testing.expect(!registry.hasUnsaved());
 
     // Switching to sess-b stops sess-a's monitors without leaving sess-b marked unsaved.
