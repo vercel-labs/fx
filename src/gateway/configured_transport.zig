@@ -314,12 +314,13 @@ fn post(
     http.transfer_encoding = .{ .content_length = payload.len };
     var buffer: [8192]u8 = undefined;
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
-    request.delivery.markPossiblySent();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
     var body = try http.sendBodyUnflushed(&buffer);
     try body.writer.writeAll(payload);
     try body.end();
     if (http.connection) |connection| try connection.flush();
     var response = http.receiveHead(&.{}) catch |err| return watch.failure(err);
+    request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     wait.* = .streaming;
     if (response.head.status != .ok) {

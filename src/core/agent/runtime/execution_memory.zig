@@ -4,6 +4,7 @@ const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const types = @import("../../shared/types.zig");
 const image_data = @import("../../images/image_data.zig");
+const tool_image_display = @import("../../images/tool_image_display.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
 const result_store = @import("../../session/result_store.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
@@ -1037,14 +1038,53 @@ pub fn prepareToolExecutionOutput(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
+    return prepareExecutionOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, execution, capture);
+}
+
+/// Prepares `answer`, the answer a host took for the question `call` asks
+/// while no turn ran, such as one that waited in the control dir for a
+/// stopped turn, as a live answer's result is prepared: within
+/// `max_tool_result_bytes`, its whole body stored in the session behind a
+/// preview's handle when it is larger, and marked as the user's words.
+/// Allocates in `arena`.
+pub fn prepareHostAnswer(
+    arena: Allocator,
+    capability: ?*session_child_store.SessionChildCapability,
+    max_tool_result_bytes: usize,
+    call: ToolCall,
+    answer: []const u8,
+) !result_store.PreparedResult {
+    return prepareExecutionOutputIn(arena, .{ .session_child_capability = capability }, max_tool_result_bytes, call, .{ .status = .success, .model_output = answer }, null);
+}
+
+/// Where a result larger than its limit keeps its whole body: the session's
+/// side files, or a folder. The two fields of `Config` that preparing a
+/// result reads.
+const ResultStorage = struct {
+    session_child_capability: ?*session_child_store.SessionChildCapability = null,
+    tool_result_dir: ?[]const u8 = null,
+
+    fn of(config: Config) ResultStorage {
+        return .{ .session_child_capability = config.session_child_capability, .tool_result_dir = config.tool_result_dir };
+    }
+};
+
+fn prepareExecutionOutputIn(
+    arena: Allocator,
+    storage: ResultStorage,
+    max_tool_result_bytes: usize,
+    tool_call: ToolCall,
+    execution: runtime_tool_contracts.ToolExecutionResult,
+    capture: ?*command_replay_store.Capture,
+) !result_store.PreparedResult {
     var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
-        try prepareCapturedToolModelOutput(arena, config, max_tool_result_bytes, tool_call, execution.model_output, capture)
+        try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, execution.model_output, capture)
     else blk: {
         if (capture != null) return error.InvalidSkillContentResult;
         const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
         errdefer arena.free(full);
         if (full.len > max_tool_result_bytes) return error.SkillContentLimitExceeded;
-        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, max_tool_result_bytes, tool_call, full, null);
+        var skill_prepared = try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, full, null);
         arena.free(skill_prepared.model_output);
         skill_prepared.model_output = full;
         skill_prepared.memory.truncated = false;
@@ -1096,6 +1136,17 @@ pub fn prepareCapturedToolModelOutput(
     raw_output: []const u8,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
+    return prepareCapturedOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, raw_output, capture);
+}
+
+fn prepareCapturedOutputIn(
+    arena: Allocator,
+    storage: ResultStorage,
+    max_tool_result_bytes: usize,
+    tool_call: ToolCall,
+    raw_output: []const u8,
+    capture: ?*command_replay_store.Capture,
+) !result_store.PreparedResult {
     if (std.mem.eql(u8, tool_call.name, "read_tool_result")) {
         const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
             arena,
@@ -1110,14 +1161,14 @@ pub fn prepareCapturedToolModelOutput(
             .truncated = prepared.truncated,
         };
         if (prepared.truncated and
-            (config.session_child_capability != null or config.tool_result_dir != null))
+            (storage.session_child_capability != null or storage.tool_result_dir != null))
         {
             const complete_output = try text_utils.sanitizeModelText(arena, raw_output);
             defer if (complete_output.ptr != raw_output.ptr) arena.free(complete_output);
-            memory.output_handle = if (config.session_child_capability) |capability|
+            memory.output_handle = if (storage.session_child_capability) |capability|
                 try result_store.storeLargeResultManaged(arena, capability, tool_call.id, tool_call.name, complete_output)
             else
-                try result_store.storeLargeResult(arena, config.tool_result_dir.?, tool_call.id, tool_call.name, complete_output);
+                try result_store.storeLargeResult(arena, storage.tool_result_dir.?, tool_call.id, tool_call.name, complete_output);
             memory.stored_output_bytes = complete_output.len;
         }
         return .{
@@ -1131,7 +1182,7 @@ pub fn prepareCapturedToolModelOutput(
     else
         false;
     if (!required_command_replay) {
-        if (config.session_child_capability) |capability| {
+        if (storage.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
                 capability,
@@ -1142,7 +1193,7 @@ pub fn prepareCapturedToolModelOutput(
                 effective_cap,
             );
         }
-        if (config.tool_result_dir) |dir| {
+        if (storage.tool_result_dir) |dir| {
             return result_store.prepare(
                 arena,
                 dir,
@@ -1154,13 +1205,18 @@ pub fn prepareCapturedToolModelOutput(
             );
         }
     }
+    if (!required_command_replay and types.isMcpToolName(tool_call.name)) {
+        const sanitized = try tool_result_limits.prepareSanitizedOutput(arena, raw_output);
+        defer arena.free(sanitized);
+        return result_store.prepareUnsavedPreview(
+            arena,
+            raw_output.len,
+            sanitized,
+            effective_cap,
+        );
+    }
     const model_output_budget = if (required_command_replay)
         effective_cap -| command_replay_store.model_handle_notice_reserve_bytes
-    else if (types.isMcpToolName(tool_call.name))
-        // Unsaved MCP results are already JSON-enveloped and capped once by
-        // `mcp/tool_result.extract`; avoid cutting that JSON envelope a second
-        // time until PR 4 moves unsaved MCP capping to 16 KiB head+tail.
-        max_tool_result_bytes
     else
         effective_cap;
     const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(
@@ -1183,6 +1239,9 @@ pub fn prepareCapturedToolModelOutput(
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
+    // A host whose terminal draws images shows them whether or not the
+    // session saves them.
+    if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
     const capability = config.session_child_capability orelse return;
     const handle = result_store.storeToolImages(arena, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1335,6 +1394,37 @@ test "retaining tool results leaves original images in history" {
     try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_images.len);
     try std.testing.expectEqualStrings(images[0].data, prepared.memory.tool_images[0].data);
     try std.testing.expectEqualStrings("source <path>frame.png</path>", prepared.model_output);
+}
+
+test "a host that draws images gets a view of each tool image, saved session or not; another host gets none" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel = std.atomic.Value(bool).init(false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    var display: tool_image_display.Store = .{ .alloc = alloc, .dir_path = try alloc.print("{s}/images", .{root}), .terminal_draws = .init(true) };
+    defer display.deinit();
+
+    const images = [_]types.ToolImage{try testEncodedToolImage(arena, try tool_image_display.testPng(arena, 1200, 675, 16), "image/png")};
+    const call = toolCall("call_preview", "mcp_design_preview", "{}");
+
+    var plain = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, testImageConfig(&cancel), tool_result_limits.min_configured_tool_result_bytes, call, &plain);
+    try std.testing.expectEqual(@as(usize, 0), plain.memory.tool_image_views.len);
+
+    var config = testImageConfig(&cancel);
+    config.tool_image_display = &display;
+    var shown = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, config, tool_result_limits.min_configured_tool_result_bytes, call, &shown);
+    try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_image_views.len);
+    try std.testing.expectEqual(@as(u32, 1200), shown.memory.tool_image_views[0].width_px);
+    try std.testing.expectEqual(@as(u32, 675), shown.memory.tool_image_views[0].height_px);
+    // What the model reads does not change with the host.
+    try std.testing.expectEqualStrings(plain.model_output, shown.model_output);
+    try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_images.len);
 }
 
 test "request image notices remain bounded without mutating retained text" {
@@ -1762,6 +1852,22 @@ test "committed file presentation saves a file's invalid UTF-8 as visible escape
 
 fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
     return .{ .id = id, .name = name, .arguments_json = args };
+}
+
+test "an answer a host took outside a turn keeps the result size limit and stays the user's words" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = try arena.alloc(u8, 3000);
+    @memset(long, 'x');
+    const answer = try arena.print("[{{\"question\":\"Paste the note\",\"answer\":\"{s}\"}}]", .{long});
+    const call = toolCall("ask_1", types.user_question_tool_name, "{}");
+    const limit = tool_result_limits.min_configured_tool_result_bytes;
+    const prepared = try prepareHostAnswer(arena, null, limit, call, answer);
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.model_output.len <= limit);
+    try std.testing.expectEqual(answer.len, prepared.memory.output_bytes);
+    try std.testing.expectEqualStrings(answer, prepared.memory.user_answer_text.?);
 }
 
 test "command sidebands merge without file-view metadata" {
@@ -3232,4 +3338,46 @@ test "saved and unsaved views match across per-tool caps" {
     try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "HEAD_100K") != null);
     try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "TAIL_100K") != null);
     try std.testing.expect(s_mcp.memory.output_handle != null);
+}
+
+test "unsaved MCP results produce the exact same head+tail preview bytes as saved MCP results" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const unsaved_cfg = testImageConfig(&cancel);
+    const mcp_call: ToolCall = .{ .id = "call_mcp", .name = "mcp_fixture_dump", .arguments_json = "{}" };
+
+    // Structured-only under 16 KiB stays whole and identical.
+    const small_struct = "{\"server\":\"fixture\",\"tool\":\"mcp_fixture_dump\",\"result\":{\"content\":[],\"structuredContent\":{\"blob\":\"" ++
+        text_utils.repeat("s", 8 * 1024) ++ "\"}}}";
+    const u_small = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, mcp_call, small_struct);
+    try std.testing.expect(!u_small.memory.truncated);
+    try std.testing.expectEqualStrings(small_struct, u_small.model_output);
+
+    // 40 KiB structured-only and 100 KiB text envelopes: preview inside `<tool_result_preview>`
+    // matches the exact saved preview byte-for-byte, with no handle line.
+    const envelopes = [_][]const u8{
+        "{\"server\":\"fixture\",\"tool\":\"mcp_fixture_dump\",\"result\":{\"content\":[],\"structuredContent\":{\"head\":\"STRUCT_HEAD\",\"blob\":\"" ++
+            text_utils.repeat("s", 40 * 1024) ++ "\",\"tail\":\"STRUCT_TAIL\"}}}",
+        "{\"server\":\"fixture\",\"tool\":\"mcp_fixture_dump\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"TEXT_HEAD" ++
+            text_utils.repeat("t", 100 * 1024) ++ "TEXT_TAIL\"}]}}",
+    };
+    for (envelopes) |env| {
+        const handle = try result_store.blobHandle(arena, env);
+        const saved_budget = result_store.storedPreviewBudget(handle, env.len, 16 * 1024);
+        const expected_preview = try result_store.previewHeadTailText(arena, env, saved_budget);
+
+        const u_mcp = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, mcp_call, env);
+        try std.testing.expect(u_mcp.memory.truncated);
+        try std.testing.expect(u_mcp.memory.output_handle == null);
+        try std.testing.expect(u_mcp.model_output.len <= 16 * 1024);
+        try std.testing.expect(std.mem.find(u8, u_mcp.model_output, "<tool_result_handle>") == null);
+        const start_marker = "\">\n";
+        const end_marker = "\n</tool_result_preview>\n";
+        const p_start = (std.mem.find(u8, u_mcp.model_output, start_marker) orelse return error.MissingPreviewHeader) + start_marker.len;
+        const p_end = std.mem.findLast(u8, u_mcp.model_output, end_marker) orelse return error.MissingPreviewFooter;
+        try std.testing.expectEqualStrings(expected_preview, u_mcp.model_output[p_start..p_end]);
+    }
 }

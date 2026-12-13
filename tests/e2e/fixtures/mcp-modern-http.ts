@@ -19,6 +19,9 @@ export type ModernHttpMode =
   | "structured_duplicate_error"
   | "structured_duplicate_large"
   | "structured_duplicate_annotated"
+  | "structured_only_40k"
+  | "structured_summary_40k"
+  | "structured_only_small"
   | "cache_subscription"
   | "cache_server_cancel"
   | "cache_partial_ack"
@@ -83,9 +86,30 @@ export function structuredDuplicateResult(mode: ModernHttpMode, echo: string) {
     mode !== "structured_duplicate" &&
     mode !== "structured_duplicate_error" &&
     mode !== "structured_duplicate_large" &&
-    mode !== "structured_duplicate_annotated"
+    mode !== "structured_duplicate_annotated" &&
+    mode !== "structured_only_40k" &&
+    mode !== "structured_summary_40k" &&
+    mode !== "structured_only_small"
   ) {
     return null;
+  }
+  if (mode === "structured_only_small") {
+    return {
+      content: [],
+      structuredContent: { echo, ok: true, blob: "s".repeat(8 * 1024) },
+    };
+  }
+  if (mode === "structured_only_40k") {
+    return {
+      content: [],
+      structuredContent: { head: "HTTP_STRUCT_HEAD", echo, blob: "s".repeat(40 * 1024), tail: "HTTP_STRUCT_TAIL" },
+    };
+  }
+  if (mode === "structured_summary_40k") {
+    return {
+      content: [{ type: "text", text: "Summary: HTTP structured payload attached." }],
+      structuredContent: { head: "HTTP_SUM_HEAD", echo, blob: "s".repeat(40 * 1024), tail: "HTTP_SUM_TAIL" },
+    };
   }
   if (mode === "structured_duplicate_annotated") {
     const text = `{ "ok": true, "echo": "${echo}" }`;

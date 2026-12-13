@@ -1315,6 +1315,7 @@ pub noinline fn startToolVisibleLifecycle(
         .tool_name = call.name,
         .activity_kind = activity_kind,
         .arguments_json = redacted_arguments,
+        .argument_integrity = call.argument_integrity,
         .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
@@ -1983,8 +1984,7 @@ fn runningCommandDecisionIn(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const action = tool_args.optionalStringArg(args, "action") orelse "run";
-    if (!std.mem.eql(u8, action, "run")) return null;
+    if (!tool_args.shellActionIsRun(args)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2004,6 +2004,9 @@ test "a shell run that returns its command running reads Still running" {
 
     const no_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"command\":\"sleep 30\"}" };
     try std.testing.expect((try runningCommandDecision(no_action, running)) != null);
+    // The shell refuses an action that is not a string, so no command runs.
+    const null_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"action\":null,\"command\":\"sleep 30\"}" };
+    try std.testing.expect((try runningCommandDecision(null_action, running)) == null);
 
     const finished = "{\"session_id\":\"shell-1\",\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"running\"}";
     try std.testing.expect((try runningCommandDecision(run, finished)) == null);
@@ -2031,7 +2034,7 @@ pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     };
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, "interact")) return false;
-    if (tool_args.optionalStringArg(args, "chars")) |chars| if (chars.len > 0) return false;
+    if (tool_args.shellInteractChars(args) != null) return false;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
@@ -2145,6 +2148,9 @@ test "a shell check finds its command ended only from a completed result" {
     try std.testing.expect(try checkFoundCommandEnded(check, passed));
     const empty_chars = ToolCall{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"\"}" };
     try std.testing.expect(try checkFoundCommandEnded(empty_chars, passed));
+    // The shell drops a null placeholder, so this check sends nothing either.
+    const null_chars = ToolCall{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"null\"}" };
+    try std.testing.expect(try checkFoundCommandEnded(null_chars, passed));
     const failed = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"\"}";
     try std.testing.expect(try checkFoundCommandEnded(check, failed));
 

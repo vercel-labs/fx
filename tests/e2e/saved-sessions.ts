@@ -266,9 +266,10 @@ export async function waitForRootTurnCommitted(home: string, after = 0, timeoutM
 export function holdChildAnswer(home: string, waitMs?: number) {
   let committedBefore = 0;
   // A wait that fails is kept and answered with an error response, so fx sees
-  // a failed request and `runFx` ends it normally; the test throws the kept
-  // error after the run. Thrown out of the gateway's handler, it would fail
-  // the test at once and leave fx running.
+  // a failed request and the run ends; the test throws the kept error after
+  // it. Thrown out of the gateway's handler, it would fail the test at once
+  // and leave fx running. The status is 400, which fx does not send again: it
+  // sends a 500 again until `runFx`'s bound ends the run.
   let failed: unknown;
   return {
     /// Before the message that starts a child: it waits for a turn past the
@@ -286,11 +287,67 @@ export function holdChildAnswer(home: string, waitMs?: number) {
           failed = error;
         }
       }
-      return new Response("the parent's turn was not saved", { status: 500 });
+      return new Response("the parent's turn was not saved", { status: 400 });
     },
     /// After the run: throws a wait that failed.
     check() {
       if (failed !== undefined) throw failed;
+    },
+  };
+}
+
+/// `holdChildAnswer` for a test whose child's report must start main's next
+/// turn, with the checks that show the hold held (#5609, #5681). Main's turn
+/// that sent a message ends only once the child has asked to answer it, so
+/// an answer that does not wait for that turn's save always comes too early,
+/// not only when main happens to be slow; and `check` fails unless each
+/// answer went out after main had saved the turn that sent its message.
+export function holdChildAnswerInOrder(home: string, waitMs?: number) {
+  const hold = holdChildAnswer(home, waitMs);
+  // Main's saved turns when it sent each message, and when each answer went out.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // One for each answer, in the order the child asks to give them.
+  const asked: { promise: Promise<void>; resolve: () => void }[] = [];
+  const askedFor = (index: number) => (asked[index] ??= Promise.withResolvers<void>());
+  let answers = 0;
+  return {
+    /// In main's request that sends a child a message.
+    message() {
+      committedAtMessage.push(committedRootTurns(home));
+      hold.mark();
+    },
+    /// In the child's request that gives its answer: undefined once main has
+    /// saved the turn that sent the message, an error response when it never does.
+    async answer(): Promise<Response | undefined> {
+      askedFor(answers++).resolve();
+      const refused = await hold.wait();
+      if (refused) return refused;
+      committedAtAnswer.push(committedRootTurns(home));
+      return undefined;
+    },
+    /// In the last request of main's turn that sent messages: waits until the
+    /// child has asked to answer each message sent so far.
+    async childAsked(): Promise<void> {
+      if (committedAtMessage.length > 0) await askedFor(committedAtMessage.length - 1).promise;
+    },
+    /// Throws a wait that failed, for a `finally` that must name a failed
+    /// hold rather than the pane timeout it leads to.
+    checkWait() {
+      hold.check();
+    },
+    /// After a run: throws a wait that failed, and fails unless `messages`
+    /// messages went out so far, each answered after main had saved the turn
+    /// that sent it.
+    check(messages: number) {
+      hold.check();
+      if (committedAtMessage.length !== messages || committedAtAnswer.length !== messages) {
+        throw new Error(`${committedAtMessage.length} messages and ${committedAtAnswer.length} answers went out, not ${messages} of each`);
+      }
+      committedAtAnswer.forEach((answered, index) => {
+        const sent = committedAtMessage[index]!;
+        if (answered <= sent) throw new Error(`answer ${index + 1} went out with ${answered} saved turns, before main saved the turn that sent its message (${sent} then)`);
+      });
     },
   };
 }

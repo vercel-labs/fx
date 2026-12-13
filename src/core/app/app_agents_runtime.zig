@@ -17,6 +17,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_lifecycle = @import("app_lifecycle.zig");
 const app_commands = @import("app_commands.zig");
 const DroppedPrompts = app_session_runtime.DroppedPrompts;
 const app_agent_runtime = @import("app_agent_runtime.zig");
@@ -3289,19 +3290,7 @@ pub fn Runtime(comptime App: type) type {
             if (inBranch(set, app.approval_lender)) _ = returnApproval(app);
             if (inBranch(set, app.question_lender)) _ = returnQuestion(app);
             if (inBranch(set, app.wait_card_lender)) _ = returnWaitCard(app);
-            // A view's picker for one of these agents must not keep pointing at
-            // it after `dropSet` frees it (`tests/tla/subagent/ViewWaits.tla`
-            // ActionReachesOwner).
-            if (comptime @hasField(App, "model_choice_target")) {
-                if (app.model_choice_target) |target| {
-                    for (set) |entry| {
-                        if (target != &entry.agent) continue;
-                        app.model_choice_target = null;
-                        if (comptime @hasField(App, "input_runtime")) _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
-                        break;
-                    }
-                }
-            }
+            for (set) |entry| letGoOfModelPickerFor(app, &entry.agent);
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
@@ -3321,6 +3310,17 @@ pub fn Runtime(comptime App: type) type {
                     if (hostOf(app, entry)) |host| endUserWork(app.alloc, host, run, .cancelled, "");
                 }
             }
+        }
+
+        /// A picker opened for `agent`, a view's or its worker's, must not
+        /// keep pointing at it once its close frees it: it lets go and gives
+        /// back the draft it set aside (`tests/tla/subagent/ViewWaits.tla`
+        /// ActionReachesOwner).
+        fn letGoOfModelPickerFor(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "model_choice_target")) return;
+            if (app.model_choice_target != agent) return;
+            app.model_choice_target = null;
+            if (comptime @hasField(App, "input_runtime")) _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
         }
 
         /// Drops every agent in `set`, stopped by `stopSet`, each after the subagents it started, and returns the
@@ -3810,6 +3810,50 @@ pub fn Runtime(comptime App: type) type {
             return dropped;
         }
 
+        /// The person decided to exit: `/quit` or `/exit`, a second Ctrl+C, Ctrl+D, or `/close` of the last
+        /// instance. Asks for the resume line on `agent`'s session, closes every agent's queue, so no turn takes a
+        /// queued prompt before the exit counts them (`closeQueuesForExit`), and ends the loop.
+        pub fn decideExit(app: *App, agent: *AppAgent) void {
+            app_session_runtime.Runtime(App).requestResumeHandoff(agent);
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(app.main_agent.worker), "closeQueueForExitDecision")) {
+                    app.main_agent.worker.closeQueueForExitDecision();
+                    if (comptime @hasField(App, "child_agents")) {
+                        for (app.child_agents.items) |child| child.agent.worker.closeQueueForExitDecision();
+                    }
+                }
+            }
+            app.should_exit = true;
+        }
+
+        /// Closes every open agent's queue for the exit and counts the prompts the person typed that it held, in
+        /// one step for each (`WorkerRuntime.closeQueueForExit`), by what becomes of them: a subagent's leave with
+        /// it, and an instance's that its session log does not keep cannot come back. An instance's that the log
+        /// keeps come back when its session is reopened, so the exit does not count them. Runs as the exit begins,
+        /// with `discardChildSubmissions`, so a cut says them too (R3.8).
+        pub fn closeQueuesForExit(app: *App) app_lifecycle.ExitPrompts {
+            var prompts: app_lifecycle.ExitPrompts = .{};
+            if (firstOpen(app)) {
+                const pending = app.main_agent.worker.closeQueueForExit();
+                prompts.unsaved += pending.unrecorded;
+                prompts.unconfirmed += pending.unconfirmed.unrecorded;
+            }
+            for (app.child_agents.items) |child| {
+                const pending = child.agent.worker.closeQueueForExit();
+                switch (child.agent.role) {
+                    .subagent => {
+                        prompts.subagent += pending.total();
+                        prompts.subagent_unconfirmed += pending.unconfirmed.total();
+                    },
+                    .instance => {
+                        prompts.unsaved += pending.unrecorded;
+                        prompts.unconfirmed += pending.unconfirmed.unrecorded;
+                    },
+                }
+            }
+            return prompts;
+        }
+
         /// Stops every child agent and closes its session, each in its own
         /// context: its worker stops and is joined, its last finished turns are
         /// saved, its session closes, and its state is freed. Runs before main's
@@ -3915,14 +3959,35 @@ pub fn Runtime(comptime App: type) type {
         /// count after misses (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop, `mutant-join-before-stop`,
         /// `mutant-join-before-stop-all`, `mutant-cancel-then-stop`).
         fn stopWorkersThenCommands(set: []const *ChildAgent, comptime mode: ChildStop) void {
+            stopWorkers(set);
+            for (set) |child| stopCommands(&child.agent, mode);
+        }
+
+        /// Stops each agent's worker in `set`, its cancel and its stop in one step, and ends its commands'
+        /// requests, so a later stop of its commands never waits on them.
+        fn stopWorkers(set: []const *ChildAgent) void {
             for (set) |child| {
                 child.agent.worker.requestShutdown();
                 if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             }
-            for (set) |child| switch (mode) {
-                .cooperative => child.agent.managed_executions.shutdown(),
-                .force => child.agent.managed_executions.terminateForProcessExit(),
-            };
+        }
+
+        fn stopCommands(agent: *AppAgent, comptime mode: ChildStop) void {
+            switch (mode) {
+                .cooperative => agent.managed_executions.shutdown(),
+                .force => agent.managed_executions.terminateForProcessExit(),
+            }
+        }
+
+        /// Stops every child agent's worker, then main's commands, as fx's exit does after it stopped main's own
+        /// worker: the same order as `stopWorkersThenCommands`. A main command that ignores its stop holds its
+        /// join for seconds, and a child's worker still running then would start a queued prompt that the
+        /// exit's count misses (R3.8). The children's commands stop after, in `stopChildren` or
+        /// `stopChildrenForExit`.
+        pub fn stopWorkersThenMainCommands(app: *App, comptime mode: ChildStop) void {
+            stopWorkers(app.child_agents.items);
+            if (comptime agents.hasAgentField(App, "mcp_call")) app.main_agent.mcp_call.end();
+            stopCommands(&app.main_agent, mode);
         }
 
         /// Closes the hand-offs at shutdown, releasing every slot thread still
@@ -4433,6 +4498,7 @@ pub fn Runtime(comptime App: type) type {
             var dropped = try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
             // Only once the close can no longer fail and leave it open.
             dropResumeHandoffOnClose(&child.agent, child.id);
+            letGoOfModelPickerFor(app, &child.agent);
             dropped.add(dropHosted(app, child));
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
@@ -4447,6 +4513,7 @@ pub fn Runtime(comptime App: type) type {
             const first = &app.main_agent;
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
+            letGoOfModelPickerFor(app, first);
             dropInterruptedTurnHintOnClose(first);
             // The close resets the first instance, so a launch prompt it still
             // held goes now, before that reset loses it (R3.8, R3.9).
@@ -5110,10 +5177,12 @@ pub fn Runtime(comptime App: type) type {
             }
             agent.worker_thread = null;
             // Only the agent's own worker arms the warmer, and it is joined, so
-            // no ping goes out for a closed agent, nor after fx frees the
-            // providers its pings use. A slot thread that has not let go reads
-            // the worker, never the warmer.
-            agent.session.closeCacheWarmer();
+            // no ping goes out for a closed agent. Its task is left, not
+            // awaited here: it ends once its cancelled ping returns, and fx's
+            // end awaits it before the providers its pings use go
+            // (`cache_warmer.finishLeftForExit`). A slot thread that has not
+            // let go reads the worker, never the warmer.
+            agent.session.leaveCacheWarmer();
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
             };

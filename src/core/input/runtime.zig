@@ -35,6 +35,7 @@ const text_scalar = @import("text_scalar.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const ImageBlocks = kill_ring.ImageBlocks;
 
 /// A model picker that borrows the composer as its query box: Ctrl+P, whose
@@ -45,6 +46,10 @@ const ImageBlocks = kill_ring.ImageBlocks;
 /// the same way for its `/provider google api-key` line
 /// (`provider_picker_runtime.openGoogleApiKeyPrompt`).
 pub const ModelPicker = enum { ctrl_p, agent_choice, google_api_key };
+
+/// The footer panels a typed command opens in the composer's place:
+/// `/statusline`, the info panel, and `/workspace`.
+pub const CompactCommandMenu = enum { statusline, info_panel, workspace };
 
 /// The person's draft a model picker set aside, and that picker.
 pub const ModelPickerDraft = struct {
@@ -65,6 +70,8 @@ pub const Runtime = struct {
     workspace_menu: workspace_menu.State = .{},
     composer_history: composer_history.State = .{},
     paste: paste_framing.State = .{},
+    /// What a stalled paste still sends, which fx drops (`paste_framing.LateRest`).
+    late_paste: paste_framing.LateRest = .{},
     entities: registered_entities.State = .{},
     text_scalar: text_scalar.State = .{},
     gestures: gesture_state.State = .{},
@@ -96,6 +103,15 @@ pub const Runtime = struct {
     /// (`giveBack`), until the app takes it to make the `$` list follow that
     /// draft as if it were typed (`app_input_runtime.syncSkillListToGivenBackDraft`).
     draft_given_back: bool = false,
+
+    /// The compact command menu that shows, if any. Each draws in the
+    /// composer's place and takes no text.
+    pub fn activeCompactCommandMenu(self: *const Runtime) ?CompactCommandMenu {
+        if (self.statusline_menu.active) return .statusline;
+        if (self.info_panel.active) return .info_panel;
+        if (self.workspace_menu.active) return .workspace;
+        return null;
+    }
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
@@ -482,10 +498,112 @@ test "the space after a pasted image counts as the first space typed after it, a
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
     try runtime.insertionState().insertByte(alloc, ' ');
     try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
+}
 
-    try setDraftWithSeparatedImage(&runtime, alloc, "", "");
-    try runtime.insertionState().insertSlice(alloc, " pasted text");
-    try std.testing.expectEqualStrings("[Image #1] pasted text", runtime.edit_state.input.items);
+/// Inserts `inserted` at `cursor` into `@AGENTS.md ` with a completion's
+/// pending separator and a remembered column, and checks that an insert that
+/// cannot allocate leaves all three as they were.
+fn insertChangesNothingWhenItCannotAllocate(alloc: Allocator, inserted: []const u8, cursor: usize) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    _ = runtime.edit_state.setCursor(cursor);
+    runtime.vertical_navigation.preferred_column = 4;
+
+    runtime.insertionState().insertSlice(alloc, inserted) catch |err| {
+        try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+        try std.testing.expect(runtime.entities.pending_auto_separator != null);
+        try std.testing.expectEqual(@as(?usize, 4), runtime.vertical_navigation.preferredColumn());
+        return err;
+    };
+}
+
+test "an insert that cannot allocate, at any allocation, changes nothing" {
+    // Longer than the draft buffer's first capacity, so the insert must grow it.
+    const long_text: [4096]u8 = @splat('x');
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, insertChangesNothingWhenItCannotAllocate, .{ @as([]const u8, &long_text), "@AGENTS.md ".len });
+}
+
+test "a typed space away from a completion's separator that cannot allocate leaves the separator pending" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, insertChangesNothingWhenItCannotAllocate, .{ " ", 0 });
+}
+
+/// Pastes 4096 bytes, more than the draft buffer's first capacity, at the
+/// end of `@AGENTS.md ` with a completion's pending separator and a
+/// remembered column, and checks that a paste that cannot allocate leaves
+/// them as they were.
+fn pasteChangesNothingWhenItCannotAllocate(alloc: Allocator) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    runtime.vertical_navigation.preferred_column = 4;
+    const pasted: [4096]u8 = @splat('x');
+
+    _ = runtime.replacementState(null).replaceSelectionOrInsertPastedSliceBounded(alloc, &pasted, 8192) catch |err| {
+        try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+        try std.testing.expect(runtime.entities.pending_auto_separator != null);
+        try std.testing.expectEqual(@as(?usize, 4), runtime.vertical_navigation.preferredColumn());
+        return err;
+    };
+}
+
+test "a paste that cannot allocate, at any allocation, changes nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pasteChangesNothingWhenItCannotAllocate, .{});
+}
+
+/// Pastes 4096 bytes inside the skill token of `$review rest` and checks
+/// that a paste that cannot allocate leaves the token registered.
+fn pasteInsideSkillTokenKeepsItWhenItCannotAllocate(alloc: Allocator) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "$review rest");
+    {
+        // The token list owns the name and path once the append succeeds.
+        const name = try alloc.dupe(u8, "review");
+        errdefer alloc.free(name);
+        const path = try alloc.dupe(u8, "/skills/review/SKILL.md");
+        errdefer alloc.free(path);
+        try runtime.entities.skill_tokens.append(alloc, .{ .raw_start = 0, .raw_end = "$review".len, .name = name, .path = path });
+    }
+    _ = runtime.edit_state.setCursor("$rev".len);
+    const pasted: [4096]u8 = @splat('x');
+
+    _ = runtime.replacementState(null).replaceSelectionOrInsertPastedSliceBounded(alloc, &pasted, 8192) catch |err| {
+        try std.testing.expectEqualStrings("$review rest", runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), runtime.entities.skill_tokens.items.len);
+        return err;
+    };
+}
+
+test "a paste inside a skill token that cannot allocate, at any allocation, keeps the token" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pasteInsideSkillTokenKeepsItWhenItCannotAllocate, .{});
+}
+
+test "an insert that fails to allocate leaves a completion's pending separator in place" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    try runtime.edit_state.setText(std.testing.allocator, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+
+    try std.testing.expectError(error.OutOfMemory, runtime.insertionState().insertSlice(failing.allocator(), "x"));
+
+    try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+    try std.testing.expect(runtime.entities.pending_auto_separator != null);
+}
+
+test "an insert that fails to allocate leaves the image's separator its own" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    try setDraftWithSeparatedImage(&runtime, std.testing.allocator, "", "");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+
+    try std.testing.expectError(error.OutOfMemory, runtime.insertionState().insertSlice(failing.allocator(), " x"));
+
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+    try std.testing.expect(runtime.entities.image_tokens.items[0].owns_trailing_separator);
 }
 
 test "deleting a pasted image takes the space fx added after it, from either side and from after it" {

@@ -243,7 +243,9 @@ pub fn runSequentialCalls(
 
     var first_cancelled_index: ?usize = null;
     for (calls, 0..) |call, index| {
-        const attempt: ParallelToolAttempt = if (try cancelledBeforeCall(options)) cancelled: {
+        // Once a call is cancelled, every later one is too, with no pulse:
+        // a pulse error then would fail a run that is already cancelled.
+        const attempt: ParallelToolAttempt = if (first_cancelled_index != null or try cancelledBeforeCall(options)) cancelled: {
             if (first_cancelled_index == null) first_cancelled_index = index;
             break :cancelled .cancelled;
         } else completed: {
@@ -1089,6 +1091,54 @@ test "FXC-3795: a sequential run pulses before each call, and a cancel the pulse
     try std.testing.expectEqual(@as(usize, 2), pulse.runs);
     try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
     try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+/// Sets the cancel flag in the first pulse after a call ran, and fails every
+/// pulse after the cancel, as a host whose pulse breaks once it was cancelled.
+const FailingAfterCancelPulse = struct {
+    fixture: *ParallelTestFixture,
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingAfterCancelPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        if (self.fixture.cancel_flag.load(.seq_cst)) return error.TestPulseAfterCancel;
+        if (self.fixture.max_in_flight.load(.seq_cst) > 0) self.fixture.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-4240: a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const calls = [_]ToolCall{
+        toolCall("first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+        toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
+    };
+    const plans = [_]ParallelTestPlan{
+        .{ .output = "first output" },
+        .{ .output = "must not execute" },
+        .{ .output = "must not execute" },
+    };
+    var fixture = ParallelTestFixture{ .plans = &plans };
+    var pulse: FailingAfterCancelPulse = .{ .fixture = &fixture };
+
+    const run = try runSequentialCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .cooperative_pulse = .{ .ctx = &pulse, .run = FailingAfterCancelPulse.run },
+    });
+
+    // One pulse before the first call and one that learns of the cancel.
+    try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+    try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expect(run.attempts[2] == .cancelled);
     try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
 }
 

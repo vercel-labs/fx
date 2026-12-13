@@ -22,7 +22,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
@@ -477,25 +477,18 @@ print("TTY_SESSION_STDOUT_END", flush=True)
 }
 
 async function waitForTerminalFixture(path: string): Promise<TerminalFixtureState> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) {
-      try {
-        return JSON.parse(readFileSync(path, "utf8")) as TerminalFixtureState;
-      } catch {}
+  const whole = (state: string | null): boolean => {
+    if (state === null) return false;
+    try {
+      JSON.parse(state);
+      return true;
+    } catch {
+      // A write the fixture has not finished.
+      return false;
     }
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for terminal fixture state at ${path}`);
-}
-
-async function waitForPath(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for path at ${path}`);
+  };
+  const state = await waitForFileState(path, whole, { timeoutMs: TIMEOUT, pollMs: 20, describe: "the terminal fixture's state" });
+  return JSON.parse(state!) as TerminalFixtureState;
 }
 
 async function waitForGatewayRequestCount(
@@ -1721,7 +1714,7 @@ describe("effect-aware command permissions", () => {
       expect(extractResponses(beforeSlashCommands)).toEqual(responseRows);
 
       await activeSession.sendText("/sound on");
-      await activeSession.waitForText("* sound: on", TIMEOUT);
+      await activeSession.waitForText("sound: on", TIMEOUT);
       await activeSession.sendText("/settings");
       await activeSession.waitForText("←→ change", TIMEOUT);
       await activeSession.sendKeys("Escape");
@@ -1733,9 +1726,8 @@ describe("effect-aware command permissions", () => {
 
       const afterSlashCommands = await activeSession.captureFullScrollback();
       expect(extractResponses(afterSlashCommands)).toEqual(responseRows);
-      expect(afterSlashCommands.indexOf("* sound: on")).toBeGreaterThan(
-        afterSlashCommands.indexOf(responseRows.at(-1)!),
-      );
+      // The new value showed in the status line; the transcript holds no notice of it.
+      expect(afterSlashCommands).not.toContain("* sound: on");
       expect(afterSlashCommands).toContain("Ran printf");
       for (const row of commandRows) {
         expect(afterSlashCommands).not.toContain(`│ ${row}`);
@@ -3007,7 +2999,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText(rootPrompt);
       // The command is held open by the gate file, so the turn cannot end here.
       // Its row names its programs, not the token in its text.
-      await waitForPath(printed);
+      await waitForPath(printed, TIMEOUT, 20);
       await activeSession.waitForText("● Running echo", 120_000);
 
       await activeSession.sendText("/trace");
@@ -3472,9 +3464,11 @@ describe("effect-aware command permissions", () => {
       expect(report.one("transcript").emitted).toBe(entries.length);
       expect(entries.some((entry) => entry.kind === "assistant" && String(entry.text).includes("TRACE_RENDER_DONE"))).toBe(true);
       if (process.platform !== "darwin") {
-        // The notice names the file, however the pane wraps it.
+        // The transcript names the file, however the pane wraps it; the status line's short note leaves it out.
         const screen = (await activeSession.captureFullScrollback()).replace(/\s+/g, "");
         expect(screen).toContain(`Tracesavedat${reportPath}.`);
+        const statusLine = (await activeSession.capturePane()).trimEnd().split("\n").at(-1) ?? "";
+        expect(statusLine).not.toContain(reportPath);
       }
       expect(existsSync(join(root.home, ".fx", "logs", "trace.log"))).toBe(false);
       expect(statSync(reportPath).mode & 0o077).toBe(0);
@@ -4334,8 +4328,13 @@ describe("effect-aware command permissions", () => {
           "event=assistant_completion turn_id=2 step_id=4",
         ]);
         await activeSession.sendText("/quit");
-        await waitForPath(outerReturnPath);
-        expect(readFileSync(outerReturnPath, "utf8")).toBe("0");
+        // The shell creates the file before printf writes the status in it,
+        // so wait for the text, not only for the file (FXC-4318).
+        const outerReturn = await waitForFileState(outerReturnPath, (state) => (state ?? "") !== "", {
+          timeoutMs: TIMEOUT,
+          describe: "the outer shell's exit status",
+        });
+        expect(outerReturn).toBe("0");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         await activeSession.sendText("exit");
         expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -4931,17 +4930,15 @@ describe("effect-aware command permissions", () => {
             line.includes("replay_displaced_footer_history=false") &&
             line.includes("semantic_rows=0 planned_rows=0") &&
             line.includes("geometry_rebase=true")
-          ) && trace.includes("transcript_projection_history_floor");
+          );
         },
         45_000,
       );
 
       const afterScrollback = await waitForExpectedScrollback();
       expect(extractMarkers(afterScrollback)).toEqual(expectedMarkers);
-      expect([...afterScrollback.matchAll(/mode set to ask/g)]).toHaveLength(1);
-      expect(afterScrollback.indexOf("mode set to ask")).toBeGreaterThan(
-        afterScrollback.indexOf(expectedMarkers.at(-1)!),
-      );
+      // The new mode shows in the status line; the transcript holds no notice of it.
+      expect(afterScrollback.trimEnd().split("\n").slice(0, -1).join("\n")).not.toContain("mode set to ask");
       const replayPlan = commandTrace.split(/\r?\n/).find((line) =>
         line.includes("transcript_transition_plan") &&
         line.includes("footer_reservation_changed=true") &&
@@ -4959,7 +4956,6 @@ describe("effect-aware command permissions", () => {
       );
       expect(dismissalPlan).toContain("semantic_rows=0 planned_rows=0");
       expect(dismissalPlan).toContain("geometry_rebase=true");
-      expect(commandTrace).toContain("transcript_projection_history_floor");
       expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")).permission_mode)
         .toBe("ask");
       expect(gateway.requests).toHaveLength(1);

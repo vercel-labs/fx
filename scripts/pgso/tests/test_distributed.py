@@ -8,13 +8,13 @@ import os
 import shlex
 import subprocess
 import tempfile
-import textwrap
 import time
 
 import pathlib
 import dataclasses
 import re
 
+from scripts import child_process
 from scripts.pgso.corpus import CONTROL_FAILED, CONTROL_PASSED, ControlCheck, Corpus, CorpusResult, CorpusRunError, Scenario, ScenarioResult, run_behavior_corpus
 from scripts.pgso import linux, macos
 from scripts.pgso import distributed
@@ -45,6 +45,8 @@ from scripts.pgso.distributed import (
 from scripts.pgso.model import BuildIdentity, PgsoError
 from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
+from scripts.tests.sigterm import default_sigterm
+from scripts.tests.workflow_text import has_line, run_script, step_end, step_index, step_or_empty, step_start, workflow_job, workflow_step
 
 
 class RetriedArtifactTests(unittest.TestCase):
@@ -156,7 +158,73 @@ def scenario(name: str, timeout_seconds: float) -> Scenario:
 
 
 def _job(workflow: str, job: str) -> str:
-    return re.split(r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+    """The text of job `job`, read only inside the `jobs:` block and up to
+    the next job header, so a comment at the job header's indent does not cut
+    it short before a line a check looks for."""
+    return workflow_job(workflow, job)
+
+
+# An upload step's `uses:` line, of a named step or an unnamed one.
+UPLOAD_USES = re.compile(r"(?m)^(?:      - |        )uses: actions/upload-artifact@")
+
+
+def first_upload_step(job: str) -> str:
+    """The text of the job's first upload step, from its whole `uses:` line
+    to the step's end. A comment or a deeper copy of the line is not the
+    step, so a step that no longer uploads raises instead of reading its
+    `with:` block as an upload's."""
+    found = UPLOAD_USES.search(job)
+    if found is None:
+        raise ValueError("no upload-artifact step")
+    body = job.index("\n", found.start()) + 1
+    return job[found.start() : step_end(job, body)]
+
+
+COLLECT_STEP = "      - name: Collect fx crash reports\n"
+# The pgso-macos-arm64.yml jobs that run fx, each with its evidence folder and
+# the step that uploads it.
+CRASH_REPORT_JOBS = (
+    ("train", "fx-pgso-training", "      - name: Upload training evidence\n"),
+    ("behavior", "fx-pgso-behavior", "      - name: Upload behavior evidence\n"),
+)
+UPLOAD_ARTIFACT = re.compile(r"(?m)^        uses: actions/upload-artifact@")
+
+
+def crash_report_problems(workflow: str) -> list[str]:
+    """Every way pgso-macos-arm64.yml, whose text is `workflow`, could lose
+    the crash reports macOS wrote in a job that runs fx: no step that collects
+    them into the job's evidence folder, a collection after the upload, or an
+    upload that leaves the folder out."""
+    found = []
+    for job, output, upload_line in CRASH_REPORT_JOBS:
+        job_text = workflow_job(workflow, job)
+        folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+        collect = step_or_empty(job_text, COLLECT_STEP)
+        upload = step_or_empty(job_text, upload_line)
+        upload_start = step_start(job_text, upload_line)
+        if not collect.startswith(f'        if: always()\n        run: scripts/pgso/collect-crash-reports.sh "$RUNNER_TEMP/{folder}"\n'):
+            found.append(f"{job}: no step collects the crash reports into {folder}")
+        elif upload_start != -1 and upload_start < step_start(job_text, COLLECT_STEP):
+            found.append(f"{job}: the crash reports are collected after the upload")
+        if UPLOAD_ARTIFACT.search(upload) is None or not has_line(upload, f"${{{{ runner.temp }}}}/{folder}", "            "):
+            found.append(f"{job}: the upload leaves out {folder}")
+    return found
+
+
+# A composite action's step ends at the next line with content at its step
+# indent of four spaces or less: the next step, its comment, or a later key.
+ACTION_STEP_END = re.compile(r"(?m)^ {0,4}\S")
+
+
+def action_step_script(action: str, step_id: str) -> str:
+    """The script of the composite action step whose whole line is
+    `id: step_id` at its key indent. A deeper copy or a comment of the line
+    is not the step, and a step with no `run: |` raises instead of reading
+    the next step's script."""
+    id_line = f"      id: {step_id}\n"
+    start = step_index(action, id_line) + len(id_line)
+    end = ACTION_STEP_END.search(action, start)
+    return run_script(action[start : len(action) if end is None else end.start()], "      ")
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -172,7 +240,7 @@ class WorkflowContractTests(unittest.TestCase):
             workflow = (self.workflows / name).read_text()
             for job in (*jobs, *extra):
                 with self.subTest(workflow=name, job=job):
-                    upload = _job(workflow, job).split("uses: actions/upload-artifact@", 1)[1]
+                    upload = first_upload_step(_job(workflow, job))
                     self.assertRegex(
                         upload,
                         r"(?m)^          name: .+-attempt-\$\{\{ github\.run_attempt \}\}$",
@@ -182,7 +250,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_training_shards_upload_startup_profiles_on_all_platforms(self) -> None:
         for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             workflow = (self.workflows / name).read_text()
-            upload = _job(workflow, "train").split("uses: actions/upload-artifact@", 1)[1]
+            upload = first_upload_step(_job(workflow, "train"))
             with self.subTest(workflow=name):
                 self.assertIn(
                     "${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profiles/startup\n",
@@ -247,22 +315,44 @@ class WorkflowContractTests(unittest.TestCase):
                 )
 
     def test_fx_jobs_upload_the_crash_reports_macos_wrote(self) -> None:
-        repo_root = pathlib.Path(__file__).resolve().parents[3]
-        workflow = (repo_root / ".github/workflows/pgso-macos-arm64.yml").read_text()
-        for job, output in (("train", "fx-pgso-training"), ("behavior", "fx-pgso-behavior")):
-            with self.subTest(job=job):
-                job_body = re.split(
-                    r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1
-                )[0]
-                before_upload, upload = job_body.split("uses: actions/upload-artifact@", 1)
-                folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
-                self.assertIn(
-                    "      - name: Collect fx crash reports\n"
-                    "        if: always()\n"
-                    f'        run: scripts/pgso/collect-crash-reports.sh "$RUNNER_TEMP/{folder}"\n',
-                    before_upload,
-                )
-                self.assertIn(f"            ${{{{ runner.temp }}}}/{folder}\n", upload)
+        workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        self.assertEqual([], crash_report_problems(workflow))
+        folder = "fx-pgso-training-${{ matrix.id }}/crash-reports"
+        collect = COLLECT_STEP + workflow_step(workflow, COLLECT_STEP)
+        upload_line = CRASH_REPORT_JOBS[0][2]
+        upload = upload_line + workflow_step(workflow, upload_line)
+        broken = {
+            f"train: no step collects the crash reports into {folder}": workflow.replace(collect, "", 1),
+            "train: the crash reports are collected after the upload": workflow.replace(collect + upload, upload + collect, 1),
+            f"train: the upload leaves out {folder}": workflow.replace(f"            ${{{{ runner.temp }}}}/{folder}\n", "", 1),
+        }
+        for problem, text in broken.items():
+            with self.subTest(problem=problem):
+                self.assertNotEqual(workflow, text)
+                self.assertEqual([problem], crash_report_problems(text))
+        # The deep review of #6054: a missing or renamed upload step also
+        # reported a collection after the upload.
+        for job, output, upload_line in CRASH_REPORT_JOBS:
+            folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+            upload = upload_line + workflow_step(workflow, upload_line)
+            no_upload = {
+                "missing": workflow.replace(upload, "", 1),
+                "renamed": workflow.replace(upload_line, "      - name: Upload evidence\n", 1),
+            }
+            for case, text in no_upload.items():
+                with self.subTest(job=job, upload=case):
+                    self.assertNotEqual(workflow, text)
+                    self.assertEqual([f"{job}: the upload leaves out {folder}"], crash_report_problems(text))
+
+    def test_a_comment_that_names_the_collect_step_is_not_the_step(self) -> None:
+        # The deep review of #6030: the step's text matched with its name line
+        # at the end of a longer line, here a comment in a renamed step.
+        workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        renamed = workflow.replace(COLLECT_STEP, f"      - name: Collect reports\n        #{COLLECT_STEP}", 1)
+        self.assertEqual(
+            ["train: no step collects the crash reports into fx-pgso-training-${{ matrix.id }}/crash-reports"],
+            crash_report_problems(renamed),
+        )
 
     def test_crash_report_collection_copies_only_fx_reports(self) -> None:
         script = pathlib.Path(__file__).resolve().parents[1] / "collect-crash-reports.sh"
@@ -305,19 +395,63 @@ class WorkflowContractTests(unittest.TestCase):
             expected = expected.replace(arm64, x86_64)
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
 
+    def test_a_comment_at_the_job_indent_does_not_end_the_job(self) -> None:
+        # The deep review of #6122: _job ended a job at any line at two
+        # spaces, a comment too, so a check that a job does not name
+        # something missed it below such a comment.
+        workflow = (
+            "on: push\n"
+            "jobs:\n"
+            "  behavior:\n"
+            "    runs-on: ubuntu-latest\n"
+            "  # The steps below run the scenarios.\n"
+            "    steps:\n"
+            "      - uses: ./.github/actions/setup-pgso\n"
+            "        with:\n"
+            '          llvm: "true"\n'
+            "  measure:\n"
+            "    runs-on: ubuntu-latest\n"
+        )
+        self.assertIn('          llvm: "true"', _job(workflow, "behavior"))
+        self.assertNotIn("measure", _job(workflow, "behavior"))
+
+    def test_a_step_that_no_longer_uploads_is_not_the_upload(self) -> None:
+        # The `uses:` line is commented out, and only its `with:` block is
+        # left; the whole job reads the next upload's step, if any.
+        job = (
+            "    steps:\n"
+            "      - name: Upload training evidence\n"
+            "        # uses: actions/upload-artifact@v4\n"
+            "        with:\n"
+            "          name: training-attempt-${{ github.run_attempt }}\n"
+            "          overwrite: true\n"
+        )
+        with self.assertRaisesRegex(ValueError, "no upload-artifact step"):
+            first_upload_step(job)
+        real = job.replace("        # uses:", "        uses:")
+        self.assertIn("          overwrite: true\n", first_upload_step(real))
+        self.assertTrue(first_upload_step(real).startswith("        uses: actions/upload-artifact@v4\n"))
+
+    def test_a_setup_step_is_read_only_from_its_own_whole_lines(self) -> None:
+        action = (pathlib.Path(__file__).resolve().parents[3] / ".github/actions/setup-pgso/action.yml").read_text()
+        real = action_step_script(action, "hyperfine")
+        self.assertIn("aarch64-apple-darwin", real)
+        # A deeper copy and a comment of the id line come first, and the
+        # step's own script is still the one read.
+        decoys = "#      id: hyperfine\n" + "  " + "      id: hyperfine\n"
+        self.assertEqual(real, action_step_script(decoys + action, "hyperfine"))
+        # The step lost its `run:`; the next step's script is not its own.
+        start = step_index(action, "      id: hyperfine\n")
+        broken = action[:start] + action[start:].replace("      run: |\n", "      # run: |\n", 1)
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            action_step_script(broken, "hyperfine")
+
     def test_setup_pins_archives_for_each_runner(self) -> None:
         actions = pathlib.Path(__file__).resolve().parents[3] / ".github/actions"
 
         def step_script(step_id: str) -> str:
             owner = "setup-llvm" if step_id.startswith("llvm") else "setup-pgso"
-            action = (actions / owner / "action.yml").read_text()
-            step = action.split(f"      id: {step_id}\n", 1)[1].split("      run: |\n", 1)[1]
-            lines = []
-            for line in step.splitlines():
-                if line.strip() and not line.startswith("        "):
-                    break
-                lines.append(line)
-            return textwrap.dedent("\n".join(lines))
+            return action_step_script((actions / owner / "action.yml").read_text(), step_id)
 
         llvm = "llvmorg-22.1.8/LLVM-22.1.8-Linux"
         hyperfine = "v1.20.0/hyperfine-v1.20.0"
@@ -875,7 +1009,7 @@ class BehaviorControlCheckTests(unittest.TestCase):
         workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
         for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             behavior = _job((workflows / name).read_text(), "behavior")
-            upload = behavior.split("uses: actions/upload-artifact@", 1)[1]
+            upload = first_upload_step(behavior)
             with self.subTest(workflow=name):
                 self.assertIn('"$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"', behavior)
                 for folder in ("logs", "traces"):
@@ -899,8 +1033,11 @@ class ShardTimeLimitTests(unittest.TestCase):
                 intentional_exclusions=(),
             )
             started = time.monotonic()
+            # Under `trap '' TERM` the candidate ignored the stop's SIGTERM
+            # and ran on until the SIGKILL after the grace (FXC-4268).
             with unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FLOOR_SECONDS", 1), \
                     unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FACTOR", 1), \
+                    default_sigterm(), \
                     self.assertRaises(CorpusRunError) as caught:
                 run_shard_scenarios(
                     "behavior-03",
@@ -912,6 +1049,8 @@ class ShardTimeLimitTests(unittest.TestCase):
 
             # It failed at its 1 s limit, not at its 1800 s corpus timeout.
             self.assertLess(elapsed, 60)
+            # And its stop did not wait out the grace before a SIGKILL.
+            self.assertLess(elapsed, child_process.STOP_GRACE_SECONDS)
             error = caught.exception
             self.assertEqual(
                 "behavior-03: behavior corpus scenario failed: hung-scenario: "

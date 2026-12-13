@@ -293,7 +293,10 @@ fn parseCatalog(
     subscription_json: []const u8,
     modalities_json: ?[]const u8,
 ) !std.ArrayList(model_catalog.ModelCatalogEntry) {
-    var subscription = try std.json.parseFromSlice(std.json.Value, alloc, subscription_json, .{});
+    // Either answer can quote the token the request sent, and each parse
+    // copies its strings, so their blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var subscription = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), subscription_json, .{});
     defer subscription.deinit();
     if (subscription.value != .object) return error.InvalidGrokModelCatalog;
     const subscription_models = subscription.value.object.get("data") orelse
@@ -302,7 +305,7 @@ fn parseCatalog(
     try validateCatalogModelCount(subscription_models.array.items.len);
 
     var modalities: ?std.json.Parsed(std.json.Value) = if (modalities_json) |json|
-        parseModalities(alloc, json) catch |err| blk: {
+        parseModalities(wiping.allocator(), json) catch |err| blk: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             debug_trace.logf("catalog", "Grok modality enrichment invalid err={s}", .{@errorName(err)});
             break :blk null;
@@ -385,7 +388,8 @@ fn appendProviderReasoningEfforts(
     }
 }
 
-/// Returns owned parsed metadata; the caller releases it with deinit.
+/// Returns owned parsed metadata; the caller releases it with deinit. The
+/// caller passes a `secret.Wiping` allocator that outlives the result.
 fn parseModalities(alloc: std.mem.Allocator, json: []const u8) !std.json.Parsed(std.json.Value) {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     errdefer parsed.deinit();
@@ -503,6 +507,35 @@ test "Grok catalog parser joins provider-owned subscription capabilities and mod
     try std.testing.expectEqualStrings("provider-next", second.reasoning_efforts.items[0].label());
     try std.testing.expectEqualStrings("low", second.reasoning_efforts.items[1].label());
     try std.testing.expect(!second.has_vision);
+}
+
+test "FXC-4107: the Grok catalog parses give back wiped every block that held a quoted secret" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Escaped, the secret is only in the copies each parse decodes.
+    const subscription_plain =
+        \\{"data":[{"id":"grok-4.5","model":"grok-4.5","api_backend":"responses","context_window":500000,"supports_reasoning_effort":false,"reasoning_efforts":[]}]}
+    ;
+    const subscription_quoting =
+        \\{"note":"refused SECRET\u005fMARK","data":[{"id":"grok-4.5","model":"grok-4.5","api_backend":"responses","context_window":500000,"supports_reasoning_effort":false,"reasoning_efforts":[]}]}
+    ;
+    const modalities_plain =
+        \\{"models":[{"id":"grok-4.5","input_modalities":["text"],"output_modalities":["text"]}]}
+    ;
+    const modalities_quoting =
+        \\{"note":"refused SECRET\u005fMARK","models":[{"id":"grok-4.5","input_modalities":["text"],"output_modalities":["text"]}]}
+    ;
+    const cases = [_]struct { name: []const u8, subscription: []const u8, modalities: []const u8 }{
+        .{ .name = "subscription", .subscription = subscription_quoting, .modalities = modalities_plain },
+        .{ .name = "modalities", .subscription = subscription_plain, .modalities = modalities_quoting },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: the {s} answer quotes the secret\n", .{case.name});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var catalog = try parseCatalog(scan.allocator(), case.subscription, case.modalities);
+        try std.testing.expectEqual(@as(usize, 1), catalog.items.len);
+        model_catalog.freeModelCatalog(scan.allocator(), &catalog);
+        try scan.expectWiped();
+    }
 }
 
 test "Grok catalog retains subscription models without losing provider capabilities" {
