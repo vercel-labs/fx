@@ -359,10 +359,14 @@ class ChildProcessTests(Scratch):
             str(fifo),
         )
         pid = self.watch(read_pid(fifo))
+        began = time.monotonic()
         script.send_signal(signal.SIGINT)
         output, _ = script.communicate(timeout=END_SECONDS)
         self.assertIn("KeyboardInterrupt", output)
         self.assertTrue(gone(pid), "the fuzzer's child still runs")
+        # Without SIGTERM's default action, the group ran on until the
+        # SIGKILL after the grace, and the test still passed (FXC-4268).
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_a_signal_the_script_handles_keeps_its_handler(self) -> None:
         fifo = self.fifo()
