@@ -1,11 +1,14 @@
 """The `scripts/` files that a script imports, directly or through another of
 them. A workflow that runs a script lists each such file in its
 `pull_request` paths, so a change to a helper alone starts the workflow that
-uses it, as #6082 did for `scripts/zig_verbose.py` (FXC-4337)."""
+uses it, as #6082 did for `scripts/zig_verbose.py` (FXC-4337). It lists each
+`scripts/` file that its jobs run, too, such as `scripts/smoke-binary.sh`
+(FXC-4348)."""
 
 from __future__ import annotations
 
 import ast
+import fnmatch
 import pathlib
 import re
 
@@ -56,3 +59,23 @@ def pull_request_paths(workflow: str) -> list[str]:
     if block is None:
         raise AssertionError(f"{workflow} has no pull_request paths")
     return [line.removeprefix("      - ").strip('"') for line in block.group(1).splitlines()]
+
+
+def scripts_run_by(workflow: str) -> set[str]:
+    """Each `scripts/` file that `workflow`'s jobs run, by its path (such as
+    `scripts/smoke-binary.sh`) or as a module (such as `python3 -m
+    scripts.pgso.stale`), as a path from the root."""
+    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    jobs = text[text.index("\njobs:\n") :]
+    found = set()
+    for line in jobs.splitlines():
+        names = re.findall(r"(?<![\w./-])(scripts/[\w./-]+)", line)
+        names += [module.replace(".", "/") + ".py" for module in re.findall(r"python3 -m (scripts(?:\.\w+)+)", line)]
+        found.update(name for name in names if (REPO / name).is_file())
+    return found
+
+
+def covered(path: str, paths: list[str]) -> bool:
+    """Whether a change to `path` matches one of a trigger's `paths`, such as
+    `scripts/pgso/**`."""
+    return any(fnmatch.fnmatchcase(path, pattern) for pattern in paths)
