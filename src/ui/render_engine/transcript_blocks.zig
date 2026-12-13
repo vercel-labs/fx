@@ -3293,6 +3293,15 @@ fn renderEntryToBlockForPresentationInterruptible(
         } else if (e.class == .diff_block and presentation == .compact) blk: {
             const compact = try reflowDiffBlockInterruptible(alloc, e.bytes, cols, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
+        } else if (wrapsAtSpaces(e.class) and hasRowWiderThan(e.bytes, cols)) blk: {
+            // The banner and a turn's time line are one row each on a usual
+            // screen. On a narrower one they wrap at their spaces, as an
+            // expanded tool row does, so the terminal never wraps a row of
+            // them itself (FXC-4435). The time line's rows keep its indent
+            // where it leaves room, as an expanded tool row's do.
+            const prefix: []const u8 = if (e.class == .turn_summary and cols >= 6) "  " else "";
+            const wrapped = try wrapFullToolStatus(alloc, e.bytes, cols, prefix);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, wrapped);
         } else if (try markUnfitCharactersInterruptible(alloc, e.bytes, cols, checkpoint)) |marked|
             try normalizeOwnedRenderedBlock(alloc, kind, marked)
         else
@@ -3361,6 +3370,23 @@ fn renderEntryToBlockForPresentationInterruptible(
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
     };
+}
+
+/// Whether rows of `class` that are wider than the screen wrap at their
+/// spaces: the banner and a turn's time line, which fx writes as one row
+/// each.
+fn wrapsAtSpaces(class: RawEntryClass) bool {
+    return class == .welcome or class == .turn_summary;
+}
+
+/// Whether a row of `text`, without its escapes, is wider than `cols`.
+fn hasRowWiderThan(text: []const u8, cols: u16) bool {
+    if (cols == 0) return false;
+    var rows = std.mem.splitScalar(u8, text, '\n');
+    while (rows.next()) |row| {
+        if (!display_width.fitsWidthIgnoringAnsi(row, cols)) return true;
+    }
+    return false;
 }
 
 fn renderAssistantTurnBlock(
