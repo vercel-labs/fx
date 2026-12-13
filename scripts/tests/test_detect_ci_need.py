@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import functools
 import json
 import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -27,16 +29,31 @@ RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](
 E2E_MODULE = re.compile(r"""\btargetModule\(\s*["']([^"']+)["']\s*\)""")
 E2E_HELPERS = re.compile(r"""\btargetHelpers\(\s*\)""")
 IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
+GUARD_DEADLINE_SECONDS = 60
 LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
 
 
+@functools.cache
+def files_git_would_track(root: pathlib.Path) -> frozenset[str]:
+    """Every file of the repository at `root` that git tracks or would track:
+    committed, staged, or new and not ignored. Ignored output, such as
+    node_modules/, .zig-cache/, and zig-out/, is left out by the repository's
+    own ignore rules. Read once for each root."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    return frozenset(path for path in listed.split("\0") if path)
+
+
 def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
-    """`candidate`'s path relative to `root` when it is a file inside it."""
+    """`candidate`'s path relative to `root` when it is a file of that
+    repository (`files_git_would_track`)."""
     try:
-        relative = candidate.resolve().relative_to(root.resolve())
+        relative = candidate.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return None
-    return str(relative) if candidate.is_file() else None
+    return relative if candidate.is_file() and relative in files_git_would_track(root) else None
 
 
 def files_a_path_names(root: pathlib.Path, base: pathlib.Path, token: str) -> set[str]:
@@ -51,17 +68,22 @@ def files_a_path_names(root: pathlib.Path, base: pathlib.Path, token: str) -> se
     if "*" in token:
         matches = [path for path in base.glob(token) if path.is_file()]
     elif target.is_dir():
-        matches = [path for path in target.rglob("*") if path.suffix in LOADABLE_SUFFIXES and path.is_file()]
+        folder = target.relative_to(root.resolve()).as_posix() + "/"
+        matches = [root / path for path in files_git_would_track(root)
+                   if path.startswith(folder) and path.endswith(LOADABLE_SUFFIXES)]
     else:
         matches = [target]
     return {found for path in matches if (found := repository_file(root, path))}
 
 
-def files_shell_text_names(root: pathlib.Path, folder: pathlib.Path, text: str) -> set[str]:
+def files_shell_text_names(
+    root: pathlib.Path, folder: pathlib.Path, text: str, started: set[tuple[pathlib.Path, str]] | None = None,
+) -> set[str]:
     """The files that shell `text` run from `folder` names: paths from the
     repository root or from `folder`, scripts beside it through
     `$(dirname "$0")`, and the `package.json` scripts it starts with
-    `bun run`."""
+    `bun run`. `started` holds the scripts already read, so scripts that
+    start each other are read once."""
     named: set[str] = set()
     for token in PATH_TOKEN.findall(text):
         base = folder if token.startswith(".") else root
@@ -72,9 +94,11 @@ def files_shell_text_names(root: pathlib.Path, folder: pathlib.Path, text: str) 
     package = folder / "package.json"
     if package.is_file():
         scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
+        started = set() if started is None else started
         for name in BUN_RUN.findall(text):
-            if name in scripts:
-                named |= files_shell_text_names(root, folder, scripts[name])
+            if name in scripts and (folder, name) not in started:
+                started.add((folder, name))
+                named |= files_shell_text_names(root, folder, scripts[name], started)
     return named
 
 
@@ -503,6 +527,69 @@ jobs:
                 "tests/tla/drivers/m3/verify.ts",
             }},
             files_each_gated_job_runs(self.root),
+        )
+
+    def test_a_folder_or_glob_walk_counts_only_files_git_would_track(self) -> None:
+        self.write(".gitignore", "node_modules/\n.zig-cache/\nzig-out/\n")
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.libfx == 'true'
+        run: |
+          npm ci --prefix sdk/node
+          tests/tla/m/check.sh
+""")
+        self.write("sdk/node/test.mjs", "export {};\n")
+        self.write("sdk/node/node_modules/pkg/index.js", "export {};\n")
+        self.write("sdk/node/.zig-cache/o/cached.js", "export {};\n")
+        self.write("sdk/node/zig-out/bin/built.js", "export {};\n")
+        self.write("tests/tla/m/check.sh", 'for driver in ../drivers/m/*/driver.ts; do bun "$driver"; done\n')
+        self.write("tests/tla/drivers/m/a/driver.ts", "export {};\n")
+        self.write("tests/tla/drivers/m/node_modules/driver.ts", "export {};\n")
+
+        self.assertEqual(
+            {"libfx": {
+                "sdk/node/test.mjs",
+                "tests/tla/m/check.sh",
+                "tests/tla/drivers/m/a/driver.ts",
+            }},
+            files_each_gated_job_runs(self.root),
+        )
+
+    def test_package_scripts_that_start_each_other_are_read_once(self) -> None:
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.subagent == 'true'
+        run: tests/tla/m/check.sh
+""")
+        self.write("tests/tla/m/check.sh", "bun run first\n")
+        self.write("tests/tla/m/package.json", json.dumps({"scripts": {
+            "first": "bun run second && bun ../drivers/m/one.ts",
+            "second": "bun run first",
+        }}))
+        self.write("tests/tla/drivers/m/one.ts", "export {};\n")
+        # A child process with a deadline, so a loop fails the test instead
+        # of holding CI.
+        result = subprocess.run(
+            [sys.executable, "-c", (
+                "import json, pathlib, sys\n"
+                "from scripts.tests.test_detect_ci_need import files_each_gated_job_runs\n"
+                "runs = files_each_gated_job_runs(pathlib.Path(sys.argv[1]))\n"
+                "print(json.dumps({output: sorted(paths) for output, paths in runs.items()}))\n"
+            ), str(self.root)],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=GUARD_DEADLINE_SECONDS,
+        )
+        self.assertEqual(0, result.returncode, result.stderr[-2000:])
+        self.assertEqual(
+            {"subagent": ["tests/tla/drivers/m/one.ts", "tests/tla/m/check.sh"]},
+            json.loads(result.stdout),
         )
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
