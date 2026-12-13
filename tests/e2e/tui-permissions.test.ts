@@ -3258,3 +3258,55 @@ test("fullDisplayClearCount counts a screen clear that two writes split once", a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// vercel-labs/fx/168: bytes that wait in the cooked tty while fx is stopped
+// at an approval read as type-ahead when `fg` resumes it. fx drops every
+// escape sequence there whole (`src/ui/terminal/cooked_typeahead.zig`), so
+// no digit of a terminal reply answers the approval: not of a private CSI
+// past the key decoder's 32-byte discard bound, and not of an OSC 11 with no
+// color.
+test.skipIf(!tmuxAvailable())(
+  "terminal replies queued while fx is stopped at an approval answer nothing when fg resumes it",
+  async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([
+      shellRunTurn("approve_me", "printf ok > approved.txt"),
+      replyTurn("after_deny", "DENIED_TURN_END"),
+    ]);
+    const session = await TmuxSession.create({
+      cmd: "/bin/sh -i",
+      cwd: root.workspace,
+      isolated: true,
+      width: 120,
+      height: 40,
+      env: { ...gatewayEnv(root, gateway, { FX_SOUND: "0", FX_TRACE_LOG: tracePath }), PS1: "SHELL> " },
+    });
+    activeSession = session;
+    await session.waitForText("SHELL>", TIMEOUT);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the command.");
+    await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+    await session.sendKeys("C-z");
+    await session.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+    // One line runs `fg`; the shell reads only that line of the cooked
+    // tty, so the next one waits there for fx: two replies whose last
+    // bytes are digits, and an Enter.
+    const replies = "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07";
+    await session.sendHexBytes([...Buffer.from(`fg\r${replies}\r`)].map((byte) => byte.toString(16).padStart(2, "0")));
+    await waitForTrace(tracePath, (trace) => trace.includes("event=job_control_resume_redraw"), "the resume");
+    await waitForTrace(tracePath, (trace) => trace.includes("event=typeahead_sequences_dropped count=2"), "the replies read as type-ahead");
+    await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+    expect(existsSync(join(root.workspace, "approved.txt"))).toBe(false);
+    expect(gateway.requests).toHaveLength(1);
+    // The approval still waits for the person, who denies it.
+    await session.sendKeys("3");
+    await session.waitForText("DENIED_TURN_END", TIMEOUT);
+    expect(existsSync(join(root.workspace, "approved.txt"))).toBe(false);
+    expectCleanStderr(stderrPath);
+  },
+  TIMEOUT * 3,
+);

@@ -283,12 +283,12 @@ test(
 );
 
 // Replies that came before fx set raw mode, such as the color-scheme report a
-// terminal sends, wait in the cooked tty with any text typed then. fx hands
-// the replies on to its reply handling before the typed text, which waits in
-// the composer as a paste (`src/ui/terminal/cooked_typeahead.zig`): no byte
-// of a reply is text, and none sends anything.
+// terminal sends, wait in the cooked tty with any text typed then. fx sends
+// each of its own queries after raw mode turns on, so they answer none of
+// them: every escape sequence there is dropped whole, and the typed text
+// waits in the composer as a paste (`src/ui/terminal/cooked_typeahead.zig`).
 const EARLY_REPLIES = [
-  "\x1b[?997;2n", // color-scheme report, light
+  "\x1b[?997;1n", // color-scheme report
   "\x1b[?62;22;52c", // primary device attributes
   "\x1b[>1;10;0c", // secondary device attributes
   "\x1b]11;rgb:ffff/ffff/ffff\x1b\\", // OSC 11 background
@@ -299,13 +299,12 @@ const EARLY_REPLIES = [
 ].join("");
 
 test(
-  "terminal replies queued before raw mode never reach the composer, and theme detection reads the color-scheme report",
+  "terminal replies queued before raw mode never reach the composer, and theme detection settles from fx's own query",
   async () => {
     await startFx(40, ["ok"], null, EARLY_REPLIES);
-    await waitFor(() => trace().includes("event=typeahead_sequences"), "the type-ahead");
-    expect(trace()).toContain("event=typeahead_sequences replies=8 dropped=0");
-    // The light report came before fx's own query, and theme detection took it.
-    await waitFor(() => trace().includes("theme_query_requested"), "the theme query the report asks for");
+    await waitFor(() => trace().includes("event=typeahead_sequences_dropped"), "the type-ahead");
+    expect(trace()).toContain("event=typeahead_sequences_dropped count=8");
+    await waitFor(() => trace().includes("theme_update_settled"), "the theme fx's own query settles");
     expect(visibleText(ptyOutput)).not.toContain("997");
     expect(await submitMarker(1)).toBe(MARKER);
   },
@@ -315,10 +314,10 @@ test(
 test(
   "text typed around terminal replies before raw mode waits in the composer as a paste without them, and sends nothing",
   async () => {
-    // A kitty Enter and a paste end inside the text are dropped whole.
+    // A kitty Enter and a paste end inside the text are dropped whole too.
     await startFx(40, ["ok"], null, `hi${EARLY_REPLIES}\x1b[13u\x1b[201~hi\r`);
-    await waitFor(() => trace().includes("event=typeahead_sequences"), "the type-ahead");
-    expect(trace()).toContain("event=typeahead_sequences replies=8 dropped=2");
+    await waitFor(() => trace().includes("event=typeahead_sequences_dropped"), "the type-ahead");
+    expect(trace()).toContain("event=typeahead_sequences_dropped count=10");
     await waitFor(() => visibleText(ptyOutput).includes("hihi"), "the typed text in the composer");
     expect(gateway!.requestCount()).toBe(0);
     write("\r");
