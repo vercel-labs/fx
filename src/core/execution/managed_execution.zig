@@ -2968,7 +2968,7 @@ test "generated captured execution identities do not depend on provider call ids
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 1024,
-        .timeout_ms = 2_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3079,7 +3079,7 @@ test "steering yield returns a captured command running and keeps it running" {
     // A follow-up wait yields too, once its own grace has passed and within
     // as many polls, and the command still runs.
     const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
-    var followed = try runtime.waitOrYield(alloc, input.execution_id, 30_000, null, &yield_flag);
+    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag);
     defer followed.deinit(alloc);
     try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
     const wait_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - wait_timeouts_before;
@@ -3299,7 +3299,7 @@ test "a command that ends before its yield time never reaches the test hold" {
         .max_output_bytes = 4096,
         .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
-        .yield_time_ms = 30_000,
+        .yield_time_ms = state_wait_ms,
     };
     input.authority = testAuthority(input);
     var started = try runtime.startCaptured(alloc, input);
@@ -3765,7 +3765,7 @@ test "a cancel takes only the running commands steering detached in its turn" {
             .environment = .legacy,
             .authority = undefined,
             .max_output_bytes = 4096,
-            .timeout_ms = 60_000,
+            .timeout_ms = 2 * state_wait_ms,
             .command_artifact_dir = null,
             .yield_time_ms = 0,
         };
