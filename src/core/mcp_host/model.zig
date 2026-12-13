@@ -916,6 +916,7 @@ pub const Catalog = struct {
                     continue;
                 },
             };
+            // check_alloc_literals: `a` is the catalog's arena, `arena.allocator()` in `refresh`, this function's only caller.
             try out.append(a, .{
                 .original_name = parsed.name,
                 .prefixed_name = prefixed,

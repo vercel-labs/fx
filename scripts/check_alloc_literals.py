@@ -19,9 +19,16 @@ A literal is any `{` whose first item is a field, `.name = ...`, so a
 switch, whose items are `.name => ...`, is not one. A field
 allocates when it holds a `try` call of a name that ends in `dupe...`,
 `alloc...`, `create`, `clone...`, or `realloc`, as `try alloc.dupe(` or
-`try types.dupeUserTurn(` does, and neither the name nor its first argument
-says `arena`, since an arena frees all of it at once. A literal counts when a
-field that allocates comes before a later field that holds any `try`.
+`try types.dupeUserTurn(` does, unless it copies into an arena, which frees
+all of it at once: the call's object or its first argument says `arena`, or
+is a name that the same function binds with a type or value that says
+`arena` or names an earlier such binding, such as `const owned =
+state.arena.allocator();`, or `var kept_state: std.heap.ArenaAllocator` and
+then `const kept = kept_state.allocator();`. A literal counts when a
+field that allocates comes before a later field that holds any `try`. A
+literal whose `{` line, or the line above it, has a comment
+`// check_alloc_literals: <reason>` does not count, for an arena this check
+cannot see, such as one a caller passes in.
 
 Test code does not count: a test, and each top-level declaration that is not
 `pub` or `export` and that only test code uses, as scripts/check_test_sleeps.py
@@ -31,11 +38,11 @@ Zig's own parser (scripts/zig_facts.py), so a comment or a string does not
 count.
 
 scripts/alloc_literal_baseline.json holds each file's count. The check fails
-when the total is above the baseline's total, and names the files that grew,
-with each literal's line. It also fails when the counts differ from the
-baseline in any other way, so the baseline goes down as each literal is fixed.
-`--write` then writes the counts, unless their total is above the baseline's
-total.
+when a file has more such literals than its count, and names those files with
+each literal's line. A file with fewer passes, with a note that `--write` can
+lower the baseline, so a fix on main does not fail other pull requests.
+`--write` writes the counts unless their total is above the baseline's total,
+so a literal that only moved to another file needs only `--write`.
 
 Usage:
   python3 -m scripts.check_alloc_literals
@@ -49,7 +56,7 @@ import pathlib
 import re
 import sys
 
-from scripts import count_baseline, zig_facts
+from scripts import count_baseline, zig_facts, zig_text
 from scripts.check_test_sleeps import parts_in_test_code
 from scripts.zig_imports import display, show_error
 
@@ -62,6 +69,10 @@ FIELD = re.compile(r"\s*\.[A-Za-z_]\w*\s*=(?![=>])(.*)\Z", re.S)
 TRY_CALL = re.compile(r"\btry\s+([A-Za-z_@][\w.]*)\s*\(([^,()]*)")
 ALLOCATING_NAME = re.compile(r"(?:^|\.)(?:dupe\w*|alloc\w*|create|clone\w*|realloc)$")
 TRY = re.compile(r"\btry\b")
+FN = re.compile(r"\bfn\b[^(]*\(")
+BINDING = re.compile(r"\b(?:const|var)\s+([A-Za-z_]\w*)([^;]*);")
+NAME = re.compile(r"[A-Za-z_]\w*")
+MARK = re.compile(r"//\s*check_alloc_literals:\s*\S")
 OPENERS, CLOSERS = "([{", ")]}"
 
 
@@ -92,22 +103,67 @@ def top_level_items(body: str) -> list[str]:
     return items
 
 
-def allocates(value: str) -> bool:
+def function_bodies(code: str, braces: dict[int, int]) -> list[tuple[int, int]]:
+    """The offsets of the `{` and `}` of each function body in `code`."""
+    bodies = []
+    for match in FN.finditer(code):
+        depth, offset = 1, match.end()
+        while offset < len(code) and depth:
+            depth += {"(": 1, ")": -1}.get(code[offset], 0)
+            offset += 1
+        opening = code.find("{", offset)
+        if opening in braces and ";" not in code[offset:opening]:
+            bodies.append((opening, braces[opening]))
+    return sorted(bodies)
+
+
+def arena_names(body: str) -> set[str]:
+    """The names that `body` binds with a type or value that says `arena` or
+    names an earlier such binding, as `var kept_state: ArenaAllocator` and
+    then `const kept = kept_state.allocator();`."""
+    names: set[str] = set()
+    for binding in BINDING.finditer(body):
+        text = binding.group(2)
+        if "arena" in text.lower() or any(name in names for name in NAME.findall(text)):
+            names.add(binding.group(1))
+    return names
+
+
+def allocates(value: str, arenas: set[str]) -> bool:
     for call in TRY_CALL.finditer(value):
-        name, first_argument = call.group(1), call.group(2)
-        if ALLOCATING_NAME.search(name) and "arena" not in name.lower() and "arena" not in first_argument.lower():
+        name, first_argument = call.group(1), call.group(2).strip()
+        if not ALLOCATING_NAME.search(name):
+            continue
+        owners = [name.rsplit(".", 1)[0] if "." in name else "", first_argument]
+        if not any(owner and ("arena" in owner.lower() or owner in arenas) for owner in owners):
             return True
     return False
 
 
-def leaky_literals(code: str) -> list[int]:
-    """The line of the `{` of each struct literal in `code` where a field that
-    allocates comes before a later field that holds a `try`."""
+def leaky_literals(code: str, source: str) -> list[int]:
+    """The line of the `{` of each struct literal in `code`, the code view of
+    `source`, where a field that allocates comes before a later field that
+    holds a `try`, unless `source` marks it."""
     lines = []
-    for opening, closing in sorted(matching_braces(code).items()):
+    source_lines = zig_text.lines(source)
+    braces = matching_braces(code)
+    bodies = function_bodies(code, braces)
+    starts = [opening for opening, _ in bodies]
+    for opening, closing in sorted(braces.items()):
         body = code[opening + 1 : closing]
         if not FIRST_FIELD.match(body):
             continue
+        line = code.count("\n", 0, opening) + 1
+        if any(MARK.search(source_lines[number - 1]) for number in (line - 1, line) if number >= 1):
+            continue
+        arenas: set[str] = set()
+        at = bisect.bisect_left(starts, opening) - 1
+        while at >= 0:
+            start, end = bodies[at]
+            if end > opening:
+                arenas = arena_names(code[start:opening])
+                break
+            at -= 1
         allocated = False
         for item in top_level_items(body):
             field = FIELD.match(item)
@@ -115,15 +171,15 @@ def leaky_literals(code: str) -> list[int]:
                 continue
             value = field.group(1)
             if allocated and TRY.search(value):
-                lines.append(code.count("\n", 0, opening) + 1)
+                lines.append(line)
                 break
-            allocated = allocated or allocates(value)
+            allocated = allocated or allocates(value, arenas)
     return lines
 
 
-def production_lines(facts: zig_facts.Facts) -> list[int]:
-    """The lines of `leaky_literals` in one file, without those in its test
-    code."""
+def production_lines(facts: zig_facts.Facts, source: str) -> list[int]:
+    """The lines of `leaky_literals` in one file, `source`, without those in
+    its test code."""
     if facts.code is None:
         return []
     tests = parts_in_test_code(facts)
@@ -133,7 +189,7 @@ def production_lines(facts: zig_facts.Facts) -> list[int]:
         at = bisect.bisect_right(firsts, line) - 1
         return at >= 0 and line <= tests[at][1]
 
-    return [line for line in leaky_literals(facts.code) if not in_test(line)]
+    return [line for line in leaky_literals(facts.code, source) if not in_test(line)]
 
 
 def leaks(root: pathlib.Path) -> dict[str, list[int]]:
@@ -144,44 +200,46 @@ def leaks(root: pathlib.Path) -> dict[str, list[int]]:
     for path, facts in zig_facts.read(root, paths, code=True).items():
         if facts.error is not None:
             raise zig_facts.FactsError(f"{display(path)}: {facts.error}")
-        lines = production_lines(facts)
+        lines = production_lines(facts, zig_text.read(root / path))
         if lines:
             found[path] = lines
     return dict(sorted(found.items()))
 
 
-def check(root: pathlib.Path, write: bool = False) -> list[str]:
-    """Each reason the counts and the baseline disagree; empty when they
-    agree. With `write`, the counts go into the baseline when their total is
-    not above its total."""
+def check(root: pathlib.Path, write: bool = False) -> tuple[list[str], list[str]]:
+    """Each reason the check fails, and each note when it passes with a
+    baseline above the counts. With `write`, the counts go into the baseline
+    when their total is not above its total."""
     found = leaks(root)
     counts = {path: len(lines) for path, lines in found.items()}
     baseline = count_baseline.read(root, BASELINE)
     if baseline is None:
         if write:
             count_baseline.write(root, BASELINE, counts)
-            return []
-        return [f"{BASELINE} is missing. Write it with: python3 -m scripts.check_alloc_literals --write"]
+            return [], []
+        return [f"{BASELINE} is missing. Write it with: python3 -m scripts.check_alloc_literals --write"], []
     total, allowed = sum(counts.values()), sum(baseline.values())
-    if total > allowed:
+    grown = [path for path in found if counts[path] > baseline.get(path, 0)]
+    if write and total <= allowed:
+        if counts != baseline:
+            count_baseline.write(root, BASELINE, counts)
+        return [], []
+    if grown:
         problems = [
-            f"{total} struct literals in production code leave an earlier field's allocation when a later field's `try` fails, "
-            f"and {BASELINE} allows {allowed}. Each allocation is freed on success and on error (RULES.md R3.9): "
-            "make each allocation a `const` with an `errdefer` before the literal."
+            f"Some files have more struct literals in production code that leave an earlier field's allocation when a later field's `try` fails "
+            f"than {BASELINE} allows. Each allocation is freed on success and on error (RULES.md R3.9): "
+            "make each allocation a `const` with an `errdefer` before the literal. For an arena this check cannot see, "
+            "mark the literal with `// check_alloc_literals: <reason>` on its line or the line above. "
+            "A literal that only moved to another file needs: python3 -m scripts.check_alloc_literals --write"
         ]
-        for path, lines in found.items():
-            if counts[path] > baseline.get(path, 0):
-                problems.append(f"{display(path)}: {counts[path]} literals, {baseline.get(path, 0)} allowed, on lines {', '.join(map(str, lines))}")
-        return problems
+        problems += [f"{display(path)}: {counts[path]} literals, {baseline.get(path, 0)} allowed, on lines {', '.join(map(str, found[path]))}" for path in grown]
+        return problems, []
     if counts == baseline:
-        return []
-    if write:
-        count_baseline.write(root, BASELINE, counts)
-        return []
+        return [], []
     changed = sorted(path for path in counts.keys() | baseline.keys() if counts.get(path, 0) != baseline.get(path, 0))
-    return [f"{BASELINE} does not match the struct literals in production code ({total} now, {allowed} in the file). Write it with: python3 -m scripts.check_alloc_literals --write"] + [
-        f"{display(path)}: {counts.get(path, 0)} literals, {baseline.get(path, 0)} in the file" for path in changed
-    ]
+    notes = [f"{BASELINE} allows more struct literals than production code has ({total} now, {allowed} in the file). Lower it with: python3 -m scripts.check_alloc_literals --write"]
+    notes += [f"{display(path)}: {counts.get(path, 0)} literals, {baseline.get(path, 0)} in the file" for path in changed]
+    return [], notes
 
 
 def main(argv: list[str], root: pathlib.Path = REPO_ROOT) -> int:
@@ -189,10 +247,12 @@ def main(argv: list[str], root: pathlib.Path = REPO_ROOT) -> int:
         print(__doc__.split("Usage:")[1].rstrip(), file=sys.stderr)
         return 2
     try:
-        problems = check(root, write=argv[1:] == ["--write"])
+        problems, notes = check(root, write=argv[1:] == ["--write"])
     except (zig_facts.FactsError, BaselineError) as error:
         show_error("check_alloc_literals", error)
         return 1
+    for note in notes:
+        print(note)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0
