@@ -105,9 +105,9 @@ class FnSpan(NamedTuple):
 class Binding(NamedTuple):
     """One `const` or `var` with a value: its name, its value's bytes and
     kind, read through parentheses, `comptime`, and `@as`, the kind being its
-    node's tag or a builtin's name such as `@field`, whether the value as
-    written is in parentheses or `comptime`, and whether a test holds it (see
-    zig_facts.zig's `bindings`)."""
+    node's tag or a builtin's name such as `@field`, whether parentheses or
+    `comptime` wrap the value anywhere on the way to it, also inside `@as`,
+    and whether a test holds it (see zig_facts.zig's `bindings`)."""
 
     name: str
     start: int
