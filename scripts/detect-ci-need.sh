@@ -94,8 +94,9 @@
 # each check that tmux-helpers.ts starts also runs when that file changes.
 #
 # All six run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
-# the base it diffs against. A change to shared code the checks also run, such
+# .github/workflows/ci.yml, this script, scripts/ci-diff-base.sh, which picks
+# the base it diffs against, or scripts/download-tla2tools.sh, which every one
+# of them runs to fetch TLC. A change to shared code the checks also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
@@ -191,6 +192,8 @@ while IFS= read -r -d '' path; do
       require_all "$path: the checks changed" ;;
     build.zig | build.zig.zon)
       require_all "$path: build configuration changed" ;;
+    scripts/download-tla2tools.sh)
+      require_all "$path: the model checks' TLC download changed" ;;
     sdk/*)
       require_libfx "$path: libfx SDK changed" ;;
     tests/tla/sdk/* | scripts/sdk-model-check.sh)
@@ -258,7 +261,7 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice model changed" ;;
     src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
-    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
+    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;
