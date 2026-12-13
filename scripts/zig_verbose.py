@@ -23,7 +23,9 @@ TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])")
 
 def commands(output: str) -> list[str]:
     """Each command that `output` printed, in order: what follows the first
-    `PREFIX` on each line that holds it, with every terminal escape taken out."""
+    `PREFIX` on each line that holds it, with every terminal escape taken out.
+    The prefix need not start the line: a test can print part of a line, and
+    the build runner then prints its next command on that same line."""
     found = []
     for line in output.splitlines():
         plain = TERMINAL_ESCAPE.sub("", line)

@@ -16,6 +16,20 @@ from typing import Any, TypeVar
 
 T = TypeVar("T")
 
+from scripts import zig_verbose
+from scripts.pgso.ir_cold_pre_minsize import (
+    apply_warning_round_update,
+    check_profile_summary_equal,
+    classify_unprofiled_bench_inlined,
+    expand_hash_warning_cone,
+    extract_hash_mismatch_functions,
+    extract_return_path_warning_functions,
+    initial_cold_mark,
+    invert_call_graph,
+    profiled_function_names,
+    require_zero_hash_warnings,
+    select_hot_diff_unmark_targets,
+)
 from scripts.pgso.model import (
     ArtifactEvidence,
     PgsoError,
@@ -41,6 +55,13 @@ from scripts.pgso.model import (
     write_text,
 )
 from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_checked
+from scripts.pgso.toolchain import (
+    DEFAULT_TARGET,
+    IR_COLD_PRE_MINSIZE_SCRIPT,
+    IR_MERGE_SIMILAR_SCRIPT,
+    Toolchain,
+)
+from scripts.zig_imports import display
 
 # LLVM drops part of a function's profile when the function has no return path,
 # such as a loop that only exits by returning an error. It warns and goes on, so
@@ -74,27 +95,6 @@ def check_profile_use_stderr(stderr: str) -> None:
     for line in stderr.splitlines():
         if line.strip():
             emit_progress(f"profile use: {line.strip()}")
-from scripts import zig_verbose
-from scripts.pgso.ir_cold_pre_minsize import (
-    apply_warning_round_update,
-    check_profile_summary_equal,
-    classify_unprofiled_bench_inlined,
-    expand_hash_warning_cone,
-    extract_hash_mismatch_functions,
-    extract_return_path_warning_functions,
-    initial_cold_mark,
-    invert_call_graph,
-    profiled_function_names,
-    require_zero_hash_warnings,
-    select_hot_diff_unmark_targets,
-)
-from scripts.pgso.toolchain import (
-    DEFAULT_TARGET,
-    IR_COLD_PRE_MINSIZE_SCRIPT,
-    IR_MERGE_SIMILAR_SCRIPT,
-    Toolchain,
-)
-from scripts.zig_imports import display
 
 
 # Zig 0.17 emits array bitcasts as per-element loops that the optimizer later
