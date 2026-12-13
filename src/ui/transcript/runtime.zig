@@ -14510,28 +14510,49 @@ pub const TranscriptRuntime = struct {
         );
     }
 
-    /// Writes "Cancelling…" as the transcript's replaceable last line, for
-    /// a turn whose cancel's durable mark is not synced yet;
-    /// `finishTurnCancelling` then says "Cancelled"
+    /// Writes "Cancelling…" as a pinned line of its own, for a turn whose
+    /// cancel's durable mark is not synced yet, and returns its entry id;
+    /// `finishTurnCancelling` then says "Cancelled" on that line
     /// (`tests/tla/recovery/Resume.tla` ShownCancelKept).
-    pub fn writeTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, question: CancelQuestion) !void {
+    pub fn writeTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, question: CancelQuestion) !u32 {
+        _ = metrics;
         const line = try lifecycleTerminalLineAsking(alloc, .cancelled, cancelling_label, question == .ask);
         defer alloc.free(line);
-        _ = try transcript_store.appendReplaceableTranscriptLineClassified(self, alloc, metrics, line, .turn_cancellation);
+        return transcript_store.appendPinnedLineAtomic(self, alloc, line, .turn_cancellation);
     }
 
-    /// Changes `writeTurnCancelling`'s line to "Cancelled" in place while it
-    /// is still the last line, and writes "Cancelled" below otherwise. One
-    /// cancel asks what fx can do differently once: below a later line, the
-    /// "Cancelling…" line above already asked.
-    pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, question: CancelQuestion) !void {
+    /// Changes `writeTurnCancelling`'s line `line_entry` to "Cancelled" in
+    /// place, wherever later lines put it, and writes "Cancelled" below
+    /// only when that line is gone, as after a transcript clear. One cancel
+    /// asks what fx can do differently once: below, the "Cancelling…" line
+    /// above already asked.
+    pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, line_entry: u32, question: CancelQuestion) !void {
         const line = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", question == .ask);
         defer alloc.free(line);
-        if (try transcript_store.replaceTrailingTranscriptLine(self, alloc, metrics, line)) {
-            try self.syncTranscriptWindow(alloc);
-            return;
-        }
+        if (try self.settlePinnedLine(alloc, line_entry, line)) return;
         try self.writeCancelledBelow(alloc, metrics);
+    }
+
+    /// Appends `text` as a pinned line of `class` and returns its entry id
+    /// (`transcript_store.appendPinnedLineAtomic`).
+    pub fn appendPinnedLine(self: *TranscriptRuntime, alloc: Allocator, text: []const u8, class: RawEntryClass) !u32 {
+        return transcript_store.appendPinnedLineAtomic(self, alloc, text, class);
+    }
+
+    /// Changes the pinned line `entry_id` to `text` in place and releases its
+    /// pin. False when the line is gone or no longer pinned.
+    pub fn settlePinnedLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32, text: []const u8) !bool {
+        if (entry_id == 0) return false;
+        if (!try transcript_store.settlePinnedLineAtomic(self, alloc, entry_id, text)) return false;
+        try self.syncTranscriptWindow(alloc);
+        return true;
+    }
+
+    /// Releases the pin of line `entry_id`, for a notice that will never
+    /// settle it, and keeps its text.
+    pub fn releasePinnedLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) !void {
+        if (entry_id == 0) return;
+        if (try transcript_store.releasePinnedLineAtomic(self, alloc, entry_id)) try self.syncTranscriptWindow(alloc);
     }
 
     /// Writes "Cancelled" below the transcript's last line, and replaces no
