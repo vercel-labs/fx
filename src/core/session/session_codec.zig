@@ -822,7 +822,7 @@ pub fn isStoppedQuestion(scratch: Allocator, call: types.ToolCall, result: types
 }
 
 /// Whether the newest step of `execution` holds a question a stop left open.
-pub fn holdsStoppedQuestion(alloc: Allocator, execution: types.ExecutionMemory) Allocator.Error!bool {
+fn holdsStoppedQuestion(alloc: Allocator, execution: types.ExecutionMemory) Allocator.Error!bool {
     if (execution.tool_steps.len == 0) return false;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();

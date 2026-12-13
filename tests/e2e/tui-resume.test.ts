@@ -16960,6 +16960,15 @@ test.skipIf(!tmuxAvailable())(
       await waitForScrollback(active, "SHIPPED_AFTER_ANSWER_6120");
       expect(await active.capturePane()).not.toContain(QUESTION_BOX_HINT);
       expect(gateway.requests.length).toBe(asked + 1);
+      // The saved history holds the answered turn once.
+      await active.sendText("Anything else?");
+      await active.waitForReplyAndTurnEnd("SHIPPED_AFTER_ANSWER_6120", TIMEOUT);
+      const next = gateway.requests.at(-1)!.body;
+      expect(next).toContain("Anything else?");
+      expect(requestMessages(next).filter((text) => text.includes(prompt))).toHaveLength(1);
+      expect(toolResultsFor(next, "stopped_question").map((output) => JSON.parse(output))).toEqual([
+        [{ question, answer: "Ship" }],
+      ]);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
@@ -17204,6 +17213,94 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a question that toolbox ran shows again after a kill, and its answer comes back under the toolbox call",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-toolbox-");
+    const prompt = "Ask through the toolbox.";
+    const question = "TOOLBOX_QUESTION_4471: which branch?";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (toolResultsFor(body, "toolbox_question").length > 0) return fakeGatewayFinalText("TOOLBOX_ANSWERED_4471");
+      if (body.includes(prompt)) {
+        return fakeGatewayToolCall("toolbox_question", "toolbox", {
+          run: "ask_user_question",
+          arguments: { questions: [{ question, options: [{ label: "main" }, { label: "release" }] }] },
+        });
+      }
+      return fakeGatewayFinalText("UNRELATED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(QUESTION_BOX_HINT, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      const second = await launchFxToQuestion(fixture, gateway, "-c", "second");
+      active = second.session;
+      expect(second.box).toContain(question);
+      expect(gateway.requests.length).toBe(asked);
+      await active.sendLiteralText("2");
+      await active.waitForReplyAndTurnEnd("TOOLBOX_ANSWERED_4471", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      expect(toolResultsFor(sent[0]!.body, "toolbox_question").map((output) => JSON.parse(output))).toEqual([
+        [{ question, answer: "release" }],
+      ]);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer to a question shown again keeps the tool result size limit, as a live answer does",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-limit-");
+    const limit = 1024;
+    writeFileSync(join(fixture.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: limit }));
+    const prompt = "Ask for the long note.";
+    const question = "LIMIT_QUESTION_6650: paste the note";
+    const note = `NOTE_START_${"x".repeat(3000)}_NOTE_END`;
+    const gateway = questionGateway(prompt, "limit_question", [
+      { question, options: [{ label: "Short" }, { label: "None" }] },
+    ], "LIMIT_ANSWERED_6650");
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(QUESTION_BOX_HINT, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      const second = await launchFxToQuestion(fixture, gateway, "-c", "second");
+      active = second.session;
+      await active.sendLiteralText("3");
+      await active.sendLiteralText(note);
+      await active.sendKeys("Enter");
+      await active.waitForReplyAndTurnEnd("LIMIT_ANSWERED_6650", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      const [result] = toolResultsFor(sent[0]!.body, "limit_question");
+      // The model reads a bounded preview with a handle, not the whole answer.
+      expect(result).toBeDefined();
+      expect(result!.startsWith("<tool_result_preview handle=")).toBe(true);
+      expect(result!.length).toBeLessThanOrEqual(limit);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
 );
 
 /// The model-facing messages of a gateway request, as text.

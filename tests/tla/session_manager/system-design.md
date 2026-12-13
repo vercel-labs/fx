@@ -3001,14 +3001,22 @@ not drop the cached prompt):
     stop while the question shows again leaves the call open, and the next
     resume asks again.
   - **Count:** before the question shows again, the continuation writes the
-    turn with the call saved as running, as a live call is saved before it
-    runs (D28), so its count of abrupt deaths reaches the log first. A
-    question that kills fx each time it shows still meets the crash-loop
-    guard (`tests/tla/recovery/Resume.tla` `Rerun`), and a turn at the
-    guard asks nothing. The continuation writes the whole turn (the copy
-    format), since its answer replaces the one the stopped turn holds.
+    turn as it stands, so its count of abrupt deaths reaches the log first,
+    and with it every answer the step already holds, such as a control dir
+    answer to another question of the step, which is acked and deleted once
+    the turn is queued. A question that kills fx each time it shows still
+    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
+    and a turn at the guard asks nothing. The continuation writes the whole
+    turn (the copy format), since its answer replaces the one the stopped
+    turn holds; the save after the answer writes a fresh copy of it, which
+    keeps its count.
+  - **Same call:** a question that `toolbox` ran is asked as the question
+    itself, as the live loop runs it, and its answer comes back under the
+    `toolbox` call. The answer gets a live answer's size limit and stored
+    body (`max_tool_result_bytes`).
   - **Cancel:** Esc on the question cancels the turn, as it does live: the
-    turn ends cancelled, and the next launch does not resume it.
+    turn ends cancelled, and the next launch does not resume it. A turn
+    cancelled before its question shows asks nothing and writes nothing.
   - **Subagents:** a subagent's question goes to its parent as a message,
     which is not safe to send twice, so a subagent's open call keeps the
     may-have-partly-run result. When the parent asks the person for it,
