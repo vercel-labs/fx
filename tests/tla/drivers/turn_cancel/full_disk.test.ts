@@ -390,12 +390,15 @@ test.skipIf(!ready)("the app: a cancel while compaction records wait, on a disk 
     writeFileSync(join(root, "log.jsonl"), log);
     writeFileSync(join(root, "pane.txt"), await run.app.capturePane().catch(() => ""));
     spawnSync("kill", ["-KILL", run.pid()]);
+    // The mark went alone: no line of the waiting compaction records landed.
+    const recordLines = log.split("\n").filter((line) => line.includes('"kind":"set"') && line.includes("compaction_records")).length;
     expect({
       step: "MarkSync",
       cancelled,
       marked: kinds(log).includes("turn_cancelling"),
       torn: kinds(log).includes("torn"),
-    }).toEqual({ step: "MarkSync", cancelled: true, marked: true, torn: false });
+      recordLines,
+    }).toEqual({ step: "MarkSync", cancelled: true, marked: true, torn: false, recordLines: 0 });
 
     // The next launch, on a disk with room, does not continue the turn.
     const resumed = Bun.spawn([binary, "ask", "--resume", id, after], {

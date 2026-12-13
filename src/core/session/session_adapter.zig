@@ -13435,11 +13435,14 @@ test "on a full disk, the cancel's mark goes alone into the log's reserve, and c
     try testing.expect(marks.isFinal(1));
 }
 
-test "on a disk that filled while the session was live, the cancel's first mark goes alone into the reserve, and compaction records that wait stay out of it (D117)" {
+test "on a disk that filled while the session was live, the cancel's first mark goes alone, and compaction records that wait stay out of it (D117)" {
     // #5918's deep review: the live session's mark took the records that
     // waited, so it was no lone mark and the full disk refused it
     // (`tests/tla/turn_cancel/TurnCancel.tla` FullDiskCancelKept,
-    // current-full-mark-takes-records).
+    // current-full-mark-takes-records). The simulated full disk here
+    // refuses no batch this small, so the mark lands either way; the
+    // driver `tests/tla/drivers/turn_cancel/full_disk.test.ts` shows the
+    // lone mark landing in the reserve of a real full disk.
     if (!sm.reserve_supported) return error.SkipZigTest;
     var t: TestHome = undefined;
     try t.init();
