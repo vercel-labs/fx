@@ -2597,7 +2597,7 @@ fn expectStopBeforeStartReportsStopped(route: GatedRoute, mode: Runtime.StopMode
     defer requested.deinit(alloc);
     try runtime.commitDelivery(requested.snapshot.execution_id, requested.reservation_id);
     entry.start_gate.set(io_mod.getIo());
-    var settled = try runtime.wait(alloc, gated_execution_id, 5_000, null);
+    var settled = try runtime.wait(alloc, gated_execution_id, state_wait_ms, null);
     defer settled.deinit(alloc);
     try runtime.commitDelivery(settled.snapshot.execution_id, settled.reservation_id);
 
@@ -2818,7 +2818,7 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     // join that races the first one's completion reuses a released handle.
     cancel.store(true, .seq_cst);
     try join_entered.waitTimeout(io_mod.getIo(), .{ .duration = .{
-        .raw = .fromMilliseconds(first_output_wait_ms),
+        .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
     } });
 
