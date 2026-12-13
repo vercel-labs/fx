@@ -8284,7 +8284,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     var line_len: usize = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8306,7 +8306,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8319,7 +8319,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
