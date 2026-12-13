@@ -1219,6 +1219,9 @@ test "FXC-4073: a group permission that ends in error.Cancelled while the cancel
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    // The check that took the cancel ends the turn at the call it asked
+    // about; an error that left the loop would end it naming no call.
+    try std.testing.expectEqualStrings("web_fetch", hooks.interrupted_tool_name orelse "");
 }
 
 test "FXC-4073: a cancel the pulse learns of after a group permission answer keeps no grant, records no denial, and asks no more" {
@@ -1265,19 +1268,42 @@ test "FXC-4073: a cancel the pulse learns of after a group's last answer starts 
     // before it runs is the first to find one.
     var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .second_permission, .skip = 1 };
     hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+    var activity: StartedActivity = .{};
+    hooks.tool_activity_recorder = .{ .context = &activity, .record_fn = StartedActivity.record };
 
     try runGroupPrompt(&gateway, &hooks, &fixture);
 
     try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+    // A cancel this check missed would still mark each call started for a
+    // parent's activity row before the run itself read the cancel.
+    try std.testing.expectEqual(@as(usize, 0), activity.started);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
-test "FXC-4073: a cancel the pulse learns of after a group ran sends no next request" {
+/// Counts the calls a parent's activity row is told have started.
+const StartedActivity = struct {
+    started: usize = 0,
+
+    fn record(raw: *anyopaque, _: []const u8, _: []const u8, phase: runtime_deps.ToolActivityPhase) anyerror!void {
+        const self: *StartedActivity = @ptrCast(@alignCast(raw));
+        if (phase == .started) self.started += 1;
+    }
+};
+
+test "FXC-4073: a cancel the pulse learns of after a group ran sends no next request and settles no later call" {
     const alloc = std.testing.allocator;
+    // After the group, a call with broken arguments, which the step would
+    // reject on its own before its next cancel check.
+    const calls = group_calls ++ [_]ToolCall{.{
+        .id = "call_after_group",
+        .name = "terminal",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    }};
     const completions = [_]FakeCompletion{
-        .{ .tool_calls = &group_calls },
+        .{ .tool_calls = &calls },
         .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -1293,6 +1319,9 @@ test "FXC-4073: a cancel the pulse learns of after a group ran sends no next req
     try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    // A cancel missed after the group would reject the broken call before
+    // the step looks at the flag again.
+    try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
 }
 
 /// A subagent's live authority whose read of the tool's names ends in
@@ -1343,6 +1372,9 @@ fn expectLiveAuthorityReadCancelled(cancelled_at: usize) !void {
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    // The step itself keeps the cancelled call; a raw error.Cancelled would
+    // leave that to the turn, which keeps no call.
+    try std.testing.expectEqualStrings("terminal", hooks.interrupted_tool_name orelse "");
 }
 
 test "FXC-4073: a live authority read before the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
