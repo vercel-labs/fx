@@ -134,6 +134,9 @@ pub const AlternateScreenOwner = enum {
     catalog_menu,
 };
 
+/// The most bytes the cursor probe reads before it gives up on its answer.
+const cursor_probe_read_bytes = 256;
+
 pub const TerminalState = struct {
     stdin_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
     original_termios: std.posix.termios = undefined,
@@ -376,7 +379,10 @@ pub const TerminalState = struct {
     }
 
     fn readCursorPositionUntilDeadline(self: *TerminalState, deadline_ms: i64) !CursorPosition {
-        var buf: [64]u8 = undefined;
+        // Room for a background reply and a long device attributes reply
+        // that came late, ahead of the cursor answer, with room to spare:
+        // the answer must never be cut at the buffer's end.
+        var buf: [cursor_probe_read_bytes]u8 = undefined;
         var len: usize = 0;
 
         while (len < buf.len) {
@@ -1159,11 +1165,29 @@ test "the startup cursor query reads at most its buffer past its deadline" {
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const noise: [100]u8 = @splat('x');
+    const noise: [cursor_probe_read_bytes + 100]u8 = @splat('x');
     try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
 
     if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.expectEqual(@as(usize, noise.len - 64), testBytesLeft(stdin_pipe[0]));
+    try std.testing.expectEqual(@as(usize, noise.len - cursor_probe_read_bytes), testBytesLeft(stdin_pipe[0]));
+}
+
+test "the startup cursor query finds its answer behind a late background reply and a long device attributes reply" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    // 25 bytes and 39 bytes: together they filled the probe's old 64-byte
+    // buffer, so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
+    comptime std.debug.assert(background.len + attributes.len == 64);
+    const replies = background ++ attributes ++ "\x1b[12;5R";
+    try std.testing.expectEqual(@as(isize, replies.len), std.c.write(stdin_pipe[1], replies, replies.len));
+
+    const position = try terminal.readCursorPositionUntilDeadline(0);
+    try std.testing.expectEqual(@as(u16, 12), position.row);
+    try std.testing.expectEqual(@as(u16, 5), position.col);
 }
 
 test "the launch cursor wait reads an answer that waited past its deadline, and holds the keys around it in order" {

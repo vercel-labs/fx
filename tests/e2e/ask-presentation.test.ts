@@ -4527,6 +4527,39 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(ask.trace()).not.toContain("late probe answers read at=");
   }, TIMEOUT * 3);
 
+  test("a cursor answer behind a late background reply and a long device attributes reply still reaches the probe, so no answer stays owed and keys reach the shell", async () => {
+    const ask = await startOnTestTerminal({ replyOnly: true });
+    expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+    // 25 and 39 bytes: together they filled the probe's old 64-byte buffer,
+    // so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
+    expect(background.length + attributes.length).toBe(64);
+    ask.pty.write(`${background}${attributes}\x1b[1;1R`);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    ask.pty.write("zq");
+    ask.release();
+    expect(await ask.pty.waitForOutput((output) => LEFT.test(output), TIMEOUT)).toBe(true);
+    expect(LEFT.exec(ask.pty.output())?.[1]).toBe("7a71");
+    expect(ask.trace()).not.toContain("late probe answers owed");
+  }, TIMEOUT * 3);
+
+  test("keys that fill the probe's buffer leave the cursor answer behind them for the late-answer read, and later keys reach the shell", async () => {
+    const ask = await startOnTestTerminal({ replyOnly: true });
+    expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+    // The probe reads at most 256 bytes (`cursor_probe_read_bytes` in
+    // src/ui/shell_runtime.zig); these fill it, so the answer waits unread
+    // when fx ask starts holding the late answers (vercel-labs/fx#5870 review B1).
+    const answer = "\x1b[1;1R";
+    ask.pty.write(`${"x".repeat(256)}${answer}`);
+    await probeGaveUp(ask.trace);
+    ask.release();
+    expect(await waitForCondition(() => ask.trace().includes(`[ask] late probe answers read at=finish answer_bytes=${answer.length}`), TIMEOUT)).toBe(true);
+    ask.pty.write("zq");
+    expect(await ask.pty.waitForOutput((output) => LEFT.test(output), TIMEOUT)).toBe(true);
+    expect(LEFT.exec(ask.pty.output())?.[1]).toBe("7a71");
+  }, TIMEOUT * 3);
+
   test("a y pasted while the approval prompt waits does not approve by itself, and a typed y does", async () => {
     const ask = await startOnTestTerminal();
     await answerProbe(ask.pty);
