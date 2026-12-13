@@ -5110,10 +5110,12 @@ pub fn Runtime(comptime App: type) type {
             }
             agent.worker_thread = null;
             // Only the agent's own worker arms the warmer, and it is joined, so
-            // no ping goes out for a closed agent, nor after fx frees the
-            // providers its pings use. A slot thread that has not let go reads
-            // the worker, never the warmer.
-            agent.session.closeCacheWarmer();
+            // no ping goes out for a closed agent. Its task is left, not
+            // awaited here: it ends once its cancelled ping returns, and fx's
+            // end awaits it before the providers its pings use go
+            // (`cache_warmer.finishLeftForExit`). A slot thread that has not
+            // let go reads the worker, never the warmer.
+            agent.session.leaveCacheWarmer();
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
             };

@@ -5654,7 +5654,6 @@ pub fn Runtime(comptime App: type) type {
             }
             closeWritableSession(app, agent);
             agent.session_persistence.deinit(app.alloc);
-            finishCaptureMaintenance(app, agent);
         }
 
         pub fn deinitPersistenceForProcessExit(app: *App, agent: *AppAgent) void {
@@ -5671,10 +5670,14 @@ pub fn Runtime(comptime App: type) type {
             finishCaptureMaintenance(app, agent);
         }
 
-        /// Retention's maintenance ends with the app: the main agent's
-        /// persistence goes last, once every worker has stopped (D98). A
-        /// child agent closing leaves it running.
-        fn finishCaptureMaintenance(app: *App, agent: *AppAgent) void {
+        /// Retention's maintenance is the process's, so only the process's
+        /// end finishes it, once every worker has stopped (D98): the main
+        /// agent's persistence goes last. An agent's close, the first
+        /// instance's included, runs on the input loop while fx goes on, so it
+        /// leaves the maintenance running and never waits for it. The
+        /// maintenance owns copies of what it reads and opens its own session
+        /// store, so a close frees nothing it uses.
+        pub fn finishCaptureMaintenance(app: *App, agent: *AppAgent) void {
             if (comptime !turn_capture.supported or !@hasField(App, "main_agent")) return;
             if (agent != &app.main_agent) return;
             turn_capture.finishMaintenance();
@@ -16437,6 +16440,29 @@ test "a live session switch drops the finishes it holds, so a later report is no
     const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedReportToStart;
     defer worker_runtime.freeWorkItem(alloc, work);
     try std.testing.expectEqualStrings("a report", work.prompt.prompt);
+}
+
+test "an agent's close on the input loop leaves the capture maintenance running, which only the process's end finishes" {
+    if (comptime !turn_capture.supported) return error.SkipZigTest;
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try turn_capture.HeldMaintenanceForTest.start(home);
+    defer turn_capture.HeldMaintenanceForTest.end();
+    var app = try Eb03SwitchApp.init(alloc, home);
+
+    // The agent is the app's main agent, as the first instance's is when
+    // `/close` closes it while another instance runs.
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    app.deinit();
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, after);
+    try std.testing.expect(turn_capture.HeldMaintenanceForTest.running());
 }
 
 const Eb03SwitchApp = struct {
