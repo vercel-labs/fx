@@ -179,6 +179,10 @@ pub const PreparedWindow = struct {
     }
 };
 
+/// The page builds whose projection build ended, so a test can tell that a
+/// stop ended a build inside it.
+var test_projections_built: std.atomic.Value(usize) = .init(0);
+
 pub const Task = struct {
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -235,38 +239,33 @@ pub const Task = struct {
 
     fn run(self: *Task) void {
         const alloc = std.heap.c_allocator;
-        var projection = (if (self.source.fullDiffResolver()) |resolver|
-            full_transcript_screen.buildProjectionWithResolver(
-                alloc,
-                self.source.entries.items,
-                self.source.details.items,
-                self.source.command_blocks.items,
-                self.source.styles,
-                self.source.request.cols,
-                null,
-                resolver,
-            )
-        else
-            full_transcript_screen.buildProjection(
-                alloc,
-                self.source.entries.items,
-                self.source.details.items,
-                self.source.command_blocks.items,
-                self.source.styles,
-                self.source.request.cols,
-                null,
-            )) catch |err| {
-            self.failure = err;
-            self.done.store(true, .release);
-            return;
-        };
-        var projection_owned = true;
-        defer if (projection_owned) projection.deinit(alloc);
-
+        // One checkpoint for the whole build, from the projection on: a
+        // close, a resize, or a newer page stops the build at its next
+        // checkpoint, also in the wrap of a retained command block of up to
+        // 1 MiB, so neither Task.deinit nor the next page waits for it (R2.1).
         var checkpoint = build_checkpoint.BuildCheckpoint.init(
             self,
             Task.cancelled,
         );
+        var projection = full_transcript_screen.buildProjectionWithDiffResolverInterruptible(
+            alloc,
+            self.source.entries.items,
+            self.source.details.items,
+            self.source.command_blocks.items,
+            self.source.styles,
+            self.source.request.cols,
+            null,
+            self.source.fullDiffResolver(),
+            &checkpoint,
+        ) catch |err| {
+            self.failure = err;
+            self.done.store(true, .release);
+            return;
+        };
+        if (builtin.is_test) _ = test_projections_built.fetchAdd(1, .monotonic);
+        var projection_owned = true;
+        defer if (projection_owned) projection.deinit(alloc);
+
         const measurement = full_transcript_screen.measureProjectionForPageCacheInterruptible(
             alloc,
             &projection,
@@ -707,6 +706,39 @@ fn longSourceForTest(count: u32) !Source {
     return source;
 }
 
+/// A source of one command entry whose retained block holds a line of
+/// `record_bytes` bytes, which the projection build wraps from memory.
+fn retainedCommandSourceForTest(record_bytes: usize) !Source {
+    const alloc = std.heap.c_allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = 1 },
+        .styles = .{},
+    };
+    errdefer source.deinit(alloc);
+    const entry_bytes = try alloc.dupe(u8, "\u{2502} compact\n");
+    source.entries.append(alloc, .{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = entry_bytes,
+        .class = .command_output,
+    } }) catch |err| {
+        alloc.free(entry_bytes);
+        return err;
+    };
+    try source.command_blocks.append(alloc, .{ .entry_id = 1 });
+    const block = &source.command_blocks.items[0];
+    const record = try alloc.alloc(u8, record_bytes);
+    @memset(record, 'x');
+    block.lines.append(alloc, .{ .stream = .stdout, .text = record }) catch |err| {
+        alloc.free(record);
+        return err;
+    };
+    block.total_lines = 1;
+    block.retained_text_bytes = record_bytes;
+    return source;
+}
+
 /// Waits for the build of a load's running task to end, then takes it.
 fn awaitCompletedForTest(load: anytype) @TypeOf(load.takeCompleted().?) {
     const running = load.task.?;
@@ -725,6 +757,37 @@ test "a page build asked to stop ends at its next checkpoint with no page" {
     try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
     try std.testing.expect(task.takeProjection() == null);
     try std.testing.expect(task.takePreparedWindow() == null);
+}
+
+// FXC-4303: the page build made its checkpoint only after the projection
+// build, so a close, a resize, or a newer page waited for the whole
+// projection, such as the wrap of a retained command block of up to 1 MiB.
+test "a page build asked to stop ends inside its projection build" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    // More units than the checkpoint's work between two polls, and the rest
+    // of the projection takes far fewer.
+    const record_bytes = 4 * 4096;
+    for ([_]bool{ false, true }) |stopped| {
+        errdefer std.debug.print("asked to stop: {}\n", .{stopped});
+        var load: Load = .{};
+        defer load.deinit();
+        const built_before = test_projections_built.load(.monotonic);
+        try load.start(try retainedCommandSourceForTest(record_bytes), stopped);
+        const task = awaitCompletedForTest(&load);
+        defer task.deinit();
+        const built = test_projections_built.load(.monotonic) - built_before;
+        if (stopped) {
+            try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
+            try std.testing.expect(task.takeProjection() == null);
+            try std.testing.expectEqual(@as(usize, 0), built);
+        } else {
+            // The same source builds its page when nothing stops it.
+            try std.testing.expectEqual(@as(?anyerror, null), task.failure);
+            var projection = task.takeProjection() orelse return error.TestExpectedProjection;
+            projection.deinit(std.heap.c_allocator);
+            try std.testing.expectEqual(@as(usize, 1), built);
+        }
+    }
 }
 
 test "a window build asked to stop ends at its next checkpoint with no window" {
