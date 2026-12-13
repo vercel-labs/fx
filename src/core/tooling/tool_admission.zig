@@ -4315,11 +4315,6 @@ fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     };
 }
 
-/// Best-effort extraction of the path the caller asked for, so the failure
-/// names the exact argument the model can correct. Falls back to no path when
-/// the arguments do not carry one; the base message still applies. File tools
-/// resolve their `path` argument, command tools resolve `cwd`; each prefers
-/// its own key so a stray extra key cannot misname the argument that failed.
 /// A `cwd` that is a null placeholder means the workspace, as the shell
 /// drops it before it runs, so it names no path.
 fn failurePathArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -4327,6 +4322,11 @@ fn failurePathArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return tool_args.optionalStringArg(args, key);
 }
 
+/// Best-effort extraction of the path the caller asked for, so the failure
+/// names the exact argument the model can correct. Falls back to no path when
+/// the arguments do not carry one; the base message still applies. File tools
+/// resolve their `path` argument, command tools resolve `cwd`; each prefers
+/// its own key so a stray extra key cannot misname the argument that failed.
 fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     const raw = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
