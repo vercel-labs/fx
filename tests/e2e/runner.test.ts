@@ -35,6 +35,7 @@ import {
   writeCliLoginAndTeam,
 } from "./remote-setup-fixture";
 import { bunSpawnFxSync, spawnFx } from "./fx-spawn";
+import { waitForFileState } from "./fixtures/shared-helpers";
 
 // The `runner` field of `shell`. With the sandbox policy on, the shell schema
 // advertises it, and a run that names it goes to its placement. The sandbox
@@ -3527,7 +3528,13 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const thisRun = spawnRemote(repo, "while [ ! -e .git/stop ]; do sleep 0.05; done", [], ["zig-out/bin"]);
     await waitFor(() => execsSince(before) >= 1);
     const overlap = spawnRemote(repo, "mkdir -p zig-out/bin && echo O > zig-out/bin/fx && sleep 30", [], ["zig-out/bin"]);
-    await waitFor(() => execsSince(before) >= 2 && existsSync(join(sandboxRoot, "zig-out", "bin", "fx")));
+    await waitFor(() => execsSince(before) >= 2);
+    // The shell's > creates the file before echo writes in it, so the stop
+    // waits for the text, not only for the file (FXC-4344).
+    await waitForFileState(join(sandboxRoot, "zig-out", "bin", "fx"), (state) => state === "O\n", {
+      timeoutMs: TIMEOUT,
+      describe: "the overlapping run's line O",
+    });
     overlap.child.kill("SIGTERM");
     expect((await overlap.result).code).toBe(143);
     writeFileSync(join(sandboxRoot, ".git", "stop"), "");
@@ -3924,7 +3931,12 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     try {
       expect((await runRemote(repo, "true")).code).toBe(0);
       const stopping = spawnRemote(repo, "echo made > made.txt; sleep 30");
-      await waitFor(() => existsSync(join(runner.api.remotePath(repo), "made.txt")));
+      // The shell's > creates the file before echo writes in it, so the stop
+      // waits for the text, not only for the file (FXC-4344).
+      await waitForFileState(join(runner.api.remotePath(repo), "made.txt"), (state) => state === "made\n", {
+        timeoutMs: TIMEOUT,
+        describe: "the stopped run's line made",
+      });
       stopping.child.kill("SIGTERM");
       expect((await stopping.result).code).toBe(143);
       for (let index = 0; index < 2100; index++) writeFileSync(join(repo, `pushed-${index}.txt`), `${index}\n`);
