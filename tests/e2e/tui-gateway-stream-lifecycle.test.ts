@@ -18,7 +18,7 @@ import {
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
+import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -1273,13 +1273,16 @@ test("generated lifecycle wrapper uses POSIX sh syntax", () => {
 });
 
 function normalizedPaneText(pane: string): string {
-  return pane
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    // The links file names carry.
-    .replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+  return withoutEscapes(pane)
     .replace(/\s+/g, " ")
     .trim();
 }
+
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("normalizedPaneText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(normalizedPaneText(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n  pa05`)).toBe("pa01pa02pa03pa04 pa05");
+});
 
 function countOccurrences(value: string, needle: string): number {
   if (needle.length === 0) throw new Error("needle must not be empty");

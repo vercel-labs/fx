@@ -37,6 +37,7 @@ import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { PtySession } from "./pty-session";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
+import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -1375,10 +1376,6 @@ async function waitForVisibleScrollback(
   throw new Error(`[${label}] timed out waiting for scrollback.\n${last}`);
 }
 
-function stripAnsi(value: string): string {
-  return value.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-}
-
 function hasSelection(pane: string, ordinal: number, selectedLabel: string) {
   return visibleText(pane).includes(visibleText(`› ${ordinal}. ${selectedLabel}`));
 }
@@ -1425,6 +1422,16 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   }
   return false;
 }
+
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
+
+test("hasQuestionSelection reads a bold label that holds other escapes", () => {
+  expect(hasQuestionSelection("\x1b[1m1) \x1b7Allow\x1b(B \x1b[2 qonce\x1b[0m", 1, "Allow once")).toBe(true);
+});
 
 function expectNoC1Drawn(grid: string[]) {
   const drawn = grid.join("\n");
