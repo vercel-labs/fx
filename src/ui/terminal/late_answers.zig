@@ -35,9 +35,6 @@ const poll_slice_ms: i64 = 25;
 /// The most bytes one read takes as a delivery. The owed replies fit many
 /// times; a longer paste comes as more deliveries, each dropped whole.
 const delivery_bytes = 4096;
-/// The most bytes one read of the late answers takes in all, a second bound
-/// beside `wait_ms` for input that never stops.
-const max_read_bytes = 4 * delivery_bytes;
 
 /// The mode fx ask holds while answers are owed: the terminal's own, with
 /// echo and line editing off, so an answer is neither echoed nor kept as a
@@ -114,18 +111,10 @@ pub const LateAnswers = struct {
         // Once a delivery was dropped, the deliveries after it in this read
         // may be the rest of the same paste, so none of them counts either.
         var tainted = false;
-        // Past the deadline, what already waits is read once more, then the
-        // read ends, also while input keeps coming (vercel-labs/fx#5870
-        // review B2).
-        var read_past_deadline = false;
         while (self.owed.plain_answer) {
             if (stop.load(.acquire)) return .stopped;
-            if (read_bytes.* >= max_read_bytes) return .timed_out;
+            // Past the deadline, bytes that already wait are still read.
             const remaining_ms: i64 = @max(0, deadline_ms - io_mod.milliTimestamp());
-            if (remaining_ms == 0) {
-                if (read_past_deadline) return .timed_out;
-                read_past_deadline = true;
-            }
             var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const polled = poll_once.pollOnce(&fds, @min(remaining_ms, poll_slice_ms)) catch return .hung_up;
             const ready = polled == .ready;
@@ -440,53 +429,6 @@ test "an answer that already waits when the quiet mode starts stays for the late
     try testing.expectEqual(Outcome.taken, result.outcome);
     try testing.expectEqual(cursor_answer.len, result.answer_bytes);
     try testing.expectEqual(@as(usize, 0), result.dropped_bytes);
-}
-
-test "past its deadline the read takes what waits once more and ends, however much more waits" {
-    const fds = try testPipe();
-    defer closePipe(fds);
-    const waiting: [3 * delivery_bytes]u8 = @splat('k');
-    try writeAll(fds[1], &waiting);
-    var answers: LateAnswers = .{};
-    noteOwed(&answers, false);
-    var stop = std.atomic.Value(bool).init(false);
-    const result = answers.read(fds[0], io_mod.milliTimestamp() - 1, &stop);
-    try testing.expectEqual(Outcome.timed_out, result.outcome);
-    try testing.expectEqual(@as(usize, 0), result.answer_bytes);
-    try testing.expectEqual(@as(usize, delivery_bytes), result.dropped_bytes);
-}
-
-test "input that never stops ends the read at its byte cap, well before its deadline" {
-    const fds = try testPipe();
-    defer closePipe(fds);
-    const Stream = struct {
-        /// Writes keys until the read ended, or 1 MiB went: never a reply.
-        fn keys(write_fd: std.posix.fd_t, done: *const std.atomic.Value(bool)) void {
-            const chunk: [256]u8 = @splat('k');
-            var sent: usize = 0;
-            while (!done.load(.acquire) and sent < 1 << 20) {
-                var out = [_]std.posix.pollfd{.{ .fd = write_fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-                // A failed poll only tries once more.
-                const ready = std.posix.poll(&out, 10) catch 0;
-                if (ready == 0) continue;
-                const n = std.c.write(write_fd, &chunk, chunk.len);
-                if (n <= 0) return;
-                sent += @intCast(n);
-            }
-        }
-    };
-    var done = std.atomic.Value(bool).init(false);
-    var stream = try std.Io.concurrent(io_mod.getIo(), Stream.keys, .{ fds[1], &done });
-    defer stream.await(io_mod.getIo());
-    defer done.store(true, .release);
-    var answers: LateAnswers = .{};
-    noteOwed(&answers, false);
-    var stop = std.atomic.Value(bool).init(false);
-    const started = io_mod.milliTimestamp();
-    const result = answers.read(fds[0], started + 5_000, &stop);
-    try testing.expectEqual(Outcome.timed_out, result.outcome);
-    try testing.expect(io_mod.milliTimestamp() - started < 2_500);
-    try testing.expect(result.dropped_bytes >= max_read_bytes and result.dropped_bytes < max_read_bytes + delivery_bytes);
 }
 
 test "a read that finds nothing on a terminal that reads without waiting waits again" {

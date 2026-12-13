@@ -4544,20 +4544,18 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(ask.trace()).not.toContain("late probe answers owed");
   }, TIMEOUT * 3);
 
-  test("keys that fill the probe's buffer leave the cursor answer behind them for the late-answer read, and later keys reach the shell", async () => {
+  test("however many keys come while the probe waits, its cursor answer behind them still reaches it, and later keys reach the shell", async () => {
     const ask = await startOnTestTerminal({ replyOnly: true });
     expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
-    // The probe reads at most 256 bytes (`cursor_probe_read_bytes` in
-    // src/ui/shell_runtime.zig); these fill it, so the answer waits unread
-    // when fx ask starts holding the late answers (vercel-labs/fx#5870 review B1).
-    const answer = "\x1b[1;1R";
-    ask.pty.write(`${"x".repeat(256)}${answer}`);
-    await probeGaveUp(ask.trace);
-    ask.release();
-    expect(await waitForCondition(() => ask.trace().includes(`[ask] late probe answers read at=finish answer_bytes=${answer.length}`), TIMEOUT)).toBe(true);
+    // More bytes than the probe ever held in a fixed buffer: it keeps only
+    // the escape it reads now (vercel-labs/fx#5870 review F2).
+    ask.pty.write(`${"x".repeat(1024)}\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c\x1b[1;1R`);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
     ask.pty.write("zq");
+    ask.release();
     expect(await ask.pty.waitForOutput((output) => LEFT.test(output), TIMEOUT)).toBe(true);
     expect(LEFT.exec(ask.pty.output())?.[1]).toBe("7a71");
+    expect(ask.trace()).not.toContain("late probe answers owed");
   }, TIMEOUT * 3);
 
   test("a y pasted while the approval prompt waits does not approve by itself, and a typed y does", async () => {
