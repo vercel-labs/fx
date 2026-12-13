@@ -88,7 +88,7 @@ export async function waitForFileState(
   if (await waitForCondition(() => ready((state = readFileState(path))), timeoutMs, pollMs, signal)) return state;
   // With nothing there, its folder shows a file that went to another name.
   const folder = pathState(path) === null ? `\nIts folder holds:\n${shownFileState(dirname(path))}` : "";
-  throw new Error(`${path} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(path)}${folder}`);
+  throw new Error(`${shownName(path)} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(path)}${folder}`);
 }
 
 /**
@@ -100,7 +100,7 @@ export async function waitForFileState(
  */
 export async function waitForPath(path: string, timeoutMs: number, stepMs = 25, signal?: AbortSignal): Promise<void> {
   if (await waitForCondition(() => existsSync(path), timeoutMs, stepMs, signal)) return;
-  throw new Error(`Timed out after ${timeoutMs} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
+  throw new Error(`Timed out after ${timeoutMs} ms waiting for ${shownName(path)}; its folder holds:\n${shownFileState(dirname(path))}`);
 }
 
 /** The error code of a failed file call, such as `ENOENT`. */
@@ -178,12 +178,12 @@ const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
  * `text` quoted as JSON, with DEL and the C1 controls escaped as well, since
  * JSON leaves them as they are, so no control character in it stays raw.
  */
-function quoted(text: string): string {
+export function quoted(text: string): string {
   return JSON.stringify(text).replace(/[\u007f-\u009f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 /** A name as it is, or quoted when it holds a control character, so an escape code in a name shows and never reaches the log raw. */
-function shownName(name: string): string {
+export function shownName(name: string): string {
   return CONTROL_CHARACTER.test(name) ? quoted(name) : name;
 }
 
