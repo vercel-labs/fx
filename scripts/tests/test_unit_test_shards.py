@@ -1426,5 +1426,60 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual("shard 150 has no tests", found[0])
 
 
+
+class UnitTestTimeoutTests(unittest.TestCase):
+    """Every unit test command in a workflow passes one --test-timeout, so a
+    hung test is named and stopped wherever it runs."""
+
+    SHARDS = '          timeout "${T}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s\n'
+    OTHER = '          timeout "${T}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s\n'
+
+    def test_the_workflows_pass_one_timeout_to_every_unit_test_command(self) -> None:
+        self.assertEqual([], shards.timeout_problems())
+        ci = shards._without_comments(shards.CI_YML.read_text(encoding="utf-8"), shards._YAML_COMMENT)
+        self.assertEqual(2, len(shards._UNIT_TEST_COMMAND.findall(ci)))
+
+    def test_the_other_builds_without_a_timeout_fail(self) -> None:
+        other = self.OTHER.replace(" --test-timeout 300s", "")
+        found = shards.timeout_problems({"ci.yml": other + self.SHARDS})
+        self.assertEqual(1, len(found))
+        self.assertIn("zig build test-other", found[0])
+        self.assertIn("passes no --test-timeout", found[0])
+
+    def test_the_real_ci_yml_without_the_other_builds_timeout_fails(self) -> None:
+        text = shards.CI_YML.read_text(encoding="utf-8")
+        line = next(line for line in text.splitlines() if "zig build test-other" in line and "--test-timeout" in line)
+        found = shards.timeout_problems({"ci.yml": text.replace(line, line.replace(" --test-timeout 300s", ""))})
+        self.assertEqual(1, len(found))
+        self.assertIn("zig build test-other", found[0])
+
+    def test_a_shard_command_without_a_timeout_fails(self) -> None:
+        found = shards.timeout_problems({"ci.yml": self.OTHER + self.SHARDS.replace(" --test-timeout 300s", "")})
+        self.assertEqual(1, len(found))
+        self.assertIn('zig build "$step"', found[0])
+
+    def test_two_timeouts_in_one_workflow_fail(self) -> None:
+        found = shards.timeout_problems({"ci.yml": self.OTHER.replace("300s", "600s") + self.SHARDS})
+        self.assertEqual(["ci.yml: its unit test commands pass different --test-timeout values (300s, 600s)"], found)
+
+    def test_each_workflow_keeps_its_own_timeout(self) -> None:
+        macos = '          zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m\n'
+        self.assertEqual([], shards.timeout_problems({"ci.yml": self.OTHER + self.SHARDS, "macos.yml": macos}))
+
+    def test_a_timeout_in_a_comment_does_not_count(self) -> None:
+        other = self.OTHER.replace(" --test-timeout 300s", "  # --test-timeout 300s")
+        found = shards.timeout_problems({"ci.yml": other + self.SHARDS})
+        self.assertEqual(1, len(found))
+        self.assertIn("passes no --test-timeout", found[0])
+
+    def test_a_message_that_names_the_command_is_no_command(self) -> None:
+        message = "          printf 'Unit test builds: zig build test-other\\n'\n"
+        self.assertEqual([], shards.timeout_problems({"ci.yml": message + self.OTHER + self.SHARDS}))
+
+    def test_a_workflow_with_no_unit_test_command_fails(self) -> None:
+        found = shards.timeout_problems({"ci.yml": "jobs: {}\n"})
+        self.assertEqual(['ci.yml runs no unit test command (`zig build "$step"` or `zig build test-other`)'], found)
+
+
 if __name__ == "__main__":
     unittest.main()

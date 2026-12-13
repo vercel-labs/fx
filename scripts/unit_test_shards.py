@@ -52,6 +52,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
 IMPORTS_FILE = "unit_test_files.zig"
 # The run seconds of each group whose tests ran for MIN_LISTED_RUN_SECONDS or
 # more; a group it does not list runs in about no time. A few slow tests decide
@@ -614,6 +615,37 @@ def outside_problems(
     return found
 
 
+# A command that runs unit tests in a workflow: a shard's `zig build "$step"`
+# or the other builds' `zig build test-other`, at the start of a line or after
+# `timeout <limit>`, so a message that names one, such as a `printf`, is none.
+_UNIT_TEST_COMMAND = re.compile(r'^[ \t]*(?:timeout \S+ )?zig build (?:test-other|"\$step")(?![A-Za-z0-9_-])[^\n]*', re.M)
+_TEST_TIMEOUT = re.compile(r"--test-timeout[ =](\S+)")
+
+
+def timeout_problems(workflows: dict[str, str] | None = None) -> list[str]:
+    """Proves that in each workflow every unit test command, the shards' and
+    the other builds', passes `--test-timeout` with one value, so a test that
+    hangs in any of them is named and stopped while the rest run."""
+    if workflows is None:
+        workflows = {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (CI_YML, MACOS_YML)}
+    found: list[str] = []
+    for name, text in workflows.items():
+        commands = [command.strip() for command in _UNIT_TEST_COMMAND.findall(_without_comments(text, _YAML_COMMENT))]
+        if not commands:
+            found.append(f'{name} runs no unit test command (`zig build "$step"` or `zig build test-other`)')
+            continue
+        values: set[str] = set()
+        for command in commands:
+            timeout = _TEST_TIMEOUT.search(command)
+            if timeout is None:
+                found.append(f"{name}: `{command}` passes no --test-timeout")
+            else:
+                values.add(timeout.group(1))
+        if len(values) > 1:
+            found.append(f"{name}: its unit test commands pass different --test-timeout values ({', '.join(sorted(values))})")
+    return found
+
+
 MAX_SHARD_DIGITS = 4
 MAX_SHARD_ERROR_PREVIEW = 40
 
@@ -668,7 +700,7 @@ def run(argv: list[str]) -> int:
             show_error("error", error)
             return 2
         run_seconds = read_weights()
-        found = line_breaks + imports_problems(SRC, files) + outside + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
+        found = line_breaks + imports_problems(SRC, files) + outside + timeout_problems() + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

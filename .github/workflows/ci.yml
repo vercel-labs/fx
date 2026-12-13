@@ -107,7 +107,9 @@ jobs:
           # the shards run (build.zig `addTestOtherStep`).
           if [ "$UNIT_SHARD" = other ]; then
             printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
-            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all
+            # The same --test-timeout as the shards below, for the same reason
+            # (scripts/unit_test_shards.py `timeout_problems`).
+            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s
             exit 0
           fi
           # The list of every test file, so each shard compiles all of its
