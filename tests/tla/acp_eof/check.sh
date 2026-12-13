@@ -19,7 +19,9 @@
 #
 # CatalogUpdate: a setup reply lists what fx holds while the catalog's first
 # load may still run, and one config_option_update follows when the load
-# lands and changes it (src/acp/catalog_update.zig). catalog-update-design
+# lands and changes it (src/acp/catalog_update.zig), and a mode reply during a
+# turn reads the catalog only under the lock the turn's adoption takes.
+# catalog-update-design
 # must pass; catalog-update-current is fx before it, whose reply waits for
 # the load; each catalog-update-mutant-* must fail its named check.
 set -eu
@@ -51,6 +53,8 @@ CatalogWait catalog-wait-mutant-no-join OneReader
 CatalogWait catalog-wait-mutant-drop-buffered InOrder
 CatalogWait catalog-wait-mutant-any-cancel OnlyItsCancel
 CatalogWait catalog-wait-mutant-reread-after-end deadlock
+CatalogWait catalog-wait-mutant-result-after-flag ResultOnlyWithoutFlag
+CatalogWait catalog-wait-mutant-stop-skips-input StopReadsArrived
 CatalogUpdate catalog-update-design -
 CatalogUpdate catalog-update-current temporal
 CatalogUpdate catalog-update-mutant-load-thread-sends UpdateAfterReply
@@ -60,4 +64,7 @@ CatalogUpdate catalog-update-mutant-no-wake temporal
 CatalogUpdate catalog-update-mutant-adopt-during-prompt CatalogStillDuringPrompt
 CatalogUpdate catalog-update-mutant-cancel-ignored temporal
 CatalogUpdate catalog-update-mutant-no-wake-after-turn temporal
+CatalogUpdate catalog-update-mutant-turn-after-wait-ended NoTurnAfterWaitEnded
+CatalogUpdate catalog-update-mutant-cancel-after-load-missed NoTurnAfterWaitEnded
+CatalogUpdate catalog-update-mutant-unlocked-mode-reply ReplyNeverReadsAdoption
 EOF

@@ -7,6 +7,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -63,6 +64,7 @@ pub fn makePersistedToolResult(
         .subagent_started = if (memory) |info| info.subagent_started else false,
         .opened_record = opened_record,
         .display_output = display_output,
+        .view_cap_bytes = if (memory) |info| info.view_cap_bytes else null,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
@@ -223,13 +225,17 @@ pub fn appendFileEvidenceForTool(
     const action = fileEvidenceActionForTool(call.name);
     if (action == .unknown) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
+    // The arguments parse in scratch: `alloc` is often the turn's arena,
+    // which frees nothing until the turn ends, and the evidence copies what
+    // it keeps.
+    var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), call.arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const object = parsed.value.object;
+    if (parsed != .object) return;
+    const object = parsed.object;
 
     const path = switch (action) {
         .search => non_empty_string_field(object, "path") orelse
@@ -729,17 +735,21 @@ fn writeRedactedJsonValue(
                 first = false;
                 try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                if (policy.web_fetch and
-                    std.mem.eql(u8, entry.key_ptr.*, "url") and
-                    entry.value_ptr.* == .string)
-                {
+                if (policy.web_fetch and std.mem.eql(u8, entry.key_ptr.*, "url")) {
                     // The display rule is the whole mask here: a second
                     // `maskSecrets` pass would cut a URL's tail after a
                     // `key=` it sees (FXC-2944), so ACP, `fx ask` and
-                    // libfx show what `url_reader.writeDisplay` shows.
-                    const display_url = try url_reader.displayAlloc(alloc, entry.value_ptr.string);
-                    defer alloc.free(display_url);
-                    try text_utils.writeJsonCompact(display_url, writer);
+                    // libfx show what `url_reader.writeDisplay` shows. A
+                    // `url` that is not a string holds no URL a reader
+                    // reads, so none of it shows.
+                    switch (entry.value_ptr.*) {
+                        .string => |url| {
+                            const display_url = try url_reader.displayAlloc(alloc, url);
+                            defer alloc.free(display_url);
+                            try text_utils.writeJsonCompact(display_url, writer);
+                        },
+                        else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
+                    }
                 } else {
                     try writeRedactedJsonValue(
                         alloc,
@@ -1094,6 +1104,28 @@ test "redactToolArgumentsJson shows none of a web_fetch call's arguments that do
     const shell = try redactToolArgumentsJson(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777");
     defer alloc.free(shell);
     try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted]", shell);
+}
+
+test "redactToolArgumentsJson shows a web_fetch url that is not a string as [redacted URL], since no reader reads a URL from it" {
+    const alloc = std.testing.allocator;
+    const arguments = [_][]const u8{
+        "{\"url\":[\"https://user:pw@host:tok_test_NONSTR1/x\"]}",
+        "{\"url\":{\"u\":\"https://user:pw@host:tok_test_NONSTR2/x\"}}",
+        "{\"url\":[[\"https://user:tok_test_NONSTR3@host/x\"]]}",
+        "{\"url\":42}",
+        "{\"url\":true}",
+        "{\"url\":null}",
+    };
+    for (arguments) |raw| {
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ raw, redacted });
+        try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+    }
+    // Another tool's `url` is masked as any other value.
+    const other = try redactToolArgumentsJson(alloc, "mcp__fixture__echo", "{\"url\":[1]}");
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("{\"url\":[1]}", other);
 }
 
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {
@@ -1550,6 +1582,40 @@ test "read evidence trusts typed model coverage instead of output text" {
     try std.testing.expect(!files.items[1].model_view_covers_full_file);
     try std.testing.expect(files.items[2].model_view_covers_full_file);
     try std.testing.expect(!files.items[3].model_view_covers_full_file);
+}
+
+test "a search's fallback root, from its directory or its query, outlives the scratch its arguments parse in" {
+    const alloc = std.testing.allocator;
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    defer {
+        for (files.items) |file| freeTransientFileEvidence(alloc, file);
+        files.deinit(alloc);
+    }
+    const calls = [_]ToolCall{
+        .{ .id = "call_directory", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\",\"directory\":\"src\\/lib\"}" },
+        .{ .id = "call_query", .name = "grep_files", .arguments_json = "{\"query\":\"needle\"}" },
+    };
+    for (calls) |call| try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("src/lib", files.items[0].path);
+    try std.testing.expectEqualStrings("needle", files.items[1].path);
+}
+
+test "file evidence parses a call's arguments in scratch, so the evidence helper keeps only the evidence" {
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const alloc = turn.allocator();
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    // A write whose 64 KB of content the evidence does not keep.
+    const call = ToolCall{
+        .id = "call_write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"" ++ text_utils.repeat("line of the file\\n", 4_000) ++ "\"}",
+    };
+    try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("notes.txt", files.items[0].path);
+    try std.testing.expect(turn.requested_bytes < 1024);
 }
 
 test "normal execution memory attaches marked permission feedback to its tool result" {

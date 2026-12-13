@@ -362,7 +362,6 @@ async function runTrace(observation: Observation, bug: string, parent: string): 
       "  MaxAtoms = 30",
       "  MaxRequests = 30",
       '  Notices = "none"',
-      "  Review = FALSE",
       "  Hook = TRUE",
       "  DoubleTrail = TRUE",
       `  Bug = ${str(bug)}`,

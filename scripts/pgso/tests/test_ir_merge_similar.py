@@ -176,40 +176,59 @@ attributes #0 = { minsize nounwind }
         # Correlated constant (10/20 used twice) deduplicates to 1 int param + 1 global + 1 callee = 3 extra params
         self.assertIn("define internal i32 @_pgso.merged.0(i32 %0, ptr %1, i32 %2, ptr %3)", out_ir)
 
-    def test_skips_address_taken_functions_and_preserves_pointer_identity(self) -> None:
+    def test_merges_address_taken_functions_via_distinct_thunks_and_preserves_identity(self) -> None:
         ir = """
 @tbl = internal constant [2 x ptr] [ptr @at_table_1, ptr @at_table_2]
+@raw_addr = internal constant i64 ptrtoint (ptr @at_ptr_1 to i64)
 
-define internal i32 @at_table_1(i32 %x) #0 {
+define internal i32 @at_table_1(i32 %x) unnamed_addr #0 {
   %a = add i32 %x, 1
   %b = mul i32 %a, 3
   %c = xor i32 %b, 5
   %d = add i32 %c, 7
-  ret i32 %d
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 11
+  ret i32 %f
 }
 
-define internal i32 @at_table_2(i32 %x) #0 {
+define internal i32 @at_table_2(i32 %x) unnamed_addr #0 {
   %a = add i32 %x, 2
   %b = mul i32 %a, 3
   %c = xor i32 %b, 5
   %d = add i32 %c, 7
-  ret i32 %d
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 11
+  ret i32 %f
 }
 
-define internal i32 @at_cmp_1(i32 %x) #0 {
+define internal i32 @at_cmp_1(i32 %x) unnamed_addr #0 {
   %a = add i32 %x, 11
   %b = mul i32 %a, 3
   %c = xor i32 %b, 5
   %d = add i32 %c, 7
-  ret i32 %d
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 11
+  ret i32 %f
 }
 
-define internal i32 @at_cmp_2(i32 %x) #0 {
+define internal i32 @at_cmp_2(i32 %x) unnamed_addr #0 {
   %a = add i32 %x, 11
   %b = mul i32 %a, 3
   %c = xor i32 %b, 5
   %d = add i32 %c, 7
-  ret i32 %d
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 11
+  ret i32 %f
+}
+
+define internal i32 @at_ptr_1(i32 %x) unnamed_addr #0 {
+  %a = add i32 %x, 21
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 11
+  ret i32 %f
 }
 
 define internal i32 @take_cb(ptr %fn, i32 %x) #0 {
@@ -219,20 +238,52 @@ define internal i32 @take_cb(ptr %fn, i32 %x) #0 {
 
 define i32 @main() #0 {
   %p1 = load ptr, ptr @tbl, align 8
+  %p2_ptr = getelementptr inbounds ptr, ptr @tbl, i64 1
+  %p2 = load ptr, ptr %p2_ptr, align 8
   %r1 = call i32 %p1(i32 1)
-  %r2 = call i32 @take_cb(ptr @at_cmp_1, i32 1)
-  %r3 = call i32 @take_cb(ptr @at_cmp_2, i32 1)
+  %r2 = call i32 %p2(i32 1)
+  %r3 = call i32 @take_cb(ptr @at_cmp_1, i32 1)
+  %r4 = call i32 @take_cb(ptr @at_cmp_2, i32 1)
+  %r5 = call i32 @take_cb(ptr @at_ptr_1, i32 1)
+  %addr = load volatile i64, ptr @raw_addr, align 8
+  %nonzero = icmp ne i64 %addr, 0
   %eq = icmp eq ptr @at_cmp_1, @at_cmp_2
-  %bad = zext i1 %eq to i32
-  ret i32 %bad
+  ; Expected values:
+  ; x=1, c=1 -> (2*3^5)+7+9 = 19, 19^11 = 24
+  ; x=1, c=2 -> (3*3^5)+7+9 = 28, 28^11 = 23
+  ; x=1, c=11 -> (12*3^5)+7+9 = 49, 49^11 = 58
+  ; x=1, c=21 -> (22*3^5)+7+9 = 87, 87^11 = 92
+  %ok1 = icmp eq i32 %r1, 24
+  %ok2 = icmp eq i32 %r2, 23
+  %ok3 = icmp eq i32 %r3, 58
+  %ok4 = icmp eq i32 %r4, 58
+  %ok5 = icmp eq i32 %r5, 92
+  %neq = xor i1 %eq, true
+  %a1 = and i1 %ok1, %ok2
+  %a2 = and i1 %ok3, %ok4
+  %a3 = and i1 %ok5, %neq
+  %a4 = and i1 %a1, %a2
+  %a5 = and i1 %a3, %nonzero
+  %all_ok = and i1 %a4, %a5
+  %rc = select i1 %all_ok, i32 0, i32 1
+  ret i32 %rc
 }
 
 attributes #0 = { minsize nounwind }
 """
-        summary, out_ir, rc = self._run_lli(ir, min_insts=4)
+        summary, out_ir, rc = self._run_lli(ir, max_k=32, min_insts=3)
         self.assertEqual(0, rc)
-        self.assertEqual(0, summary["merged_groups"])
-        self.assertNotIn("@_pgso.merged.", out_ir)
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertEqual(5, summary["merged_fns"])
+        self.assertEqual(5, summary["merged_addr_taken_fns"])
+        # Helper gets unnamed_addr; every address-taken member stays as a distinct thunk.
+        merged_line = next(ln for ln in out_ir.splitlines() if ln.startswith("define internal i32 @_pgso.merged.0("))
+        self.assertIn("unnamed_addr", merged_line)
+        for fn_name in ("at_table_1", "at_table_2", "at_cmp_1", "at_cmp_2", "at_ptr_1"):
+            hdr = next(ln for ln in out_ir.splitlines() if f"@{fn_name}(" in ln and ln.startswith("define "))
+            # Compared (icmp), converted (ptrtoint), and duplicate-arg (at_cmp_1/at_cmp_2) thunks must NOT have unnamed_addr.
+            if fn_name in ("at_cmp_1", "at_cmp_2", "at_ptr_1"):
+                self.assertNotIn("unnamed_addr", hdr, hdr)
 
     def test_immarg_operands_not_parameterized_while_umul_overflow_is(self) -> None:
         ir = """
@@ -2047,6 +2098,424 @@ attributes #0 = { minsize nounwind }
             self.assertIsNotNone(m)
             assert m is not None
             self.assertNotIn("_pgso.merged.", m.group(0))
+
+    def test_returnaddress_slice_return_lowers_to_tail_branch_on_all_targets(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        llc = LLVM_BIN / "llc"
+        if not llc.is_file():
+            self.skipTest("llc not installed")
+
+        targets = [
+            # (triple, k_ok_extra, k_over_extra, tail_mnemonic, forbidden_tokens)
+            ("aarch64-unknown-linux-musl", 4, 5, "b", ("bl\t", "bl ", "blr", "x30", "lr", "sp,")),
+            ("aarch64-apple-darwin", 4, 5, "b", ("bl\t", "bl ", "blr", "x30", "lr", "sp,")),
+            ("x86_64-unknown-linux-musl", 2, 3, "jmp", ("callq", "call\t", "call ", "pushq\t%", "pushq %", "%rsp")),
+        ]
+        for triple, k_ok, k_over, tail_op, forbidden in targets:
+            with self.subTest(triple=triple):
+                def _make_slice_body(consts: list[int]) -> str:
+                    lines = [
+                        "  %ra = call ptr @llvm.returnaddress(i32 0)",
+                        "  %ri = ptrtoint ptr %ra to i64",
+                        "  %s0 = add i64 %p2, %p3",
+                        "  %acc0 = xor i64 %s0, %ri",
+                    ]
+                    prev = "%acc0"
+                    for ci, cv in enumerate(consts):
+                        nxt = f"%c{ci}"
+                        lines.append(f"  {nxt} = add i64 {prev}, {cv}")
+                        prev = nxt
+                    for pad in range(20):
+                        nxt = f"%pad{pad}"
+                        lines.append(f"  {nxt} = xor i64 {prev}, 0")
+                        prev = nxt
+                    lines.append("  %r0 = insertvalue { ptr, i64 } poison, ptr %p0, 0")
+                    lines.append(f"  %r1 = insertvalue {{ ptr, i64 }} %r0, i64 {prev}, 1")
+                    lines.append("  ret { ptr, i64 } %r1")
+                    return "\n".join(lines)
+
+                ok_consts_1 = [100 + i for i in range(k_ok)]
+                ok_consts_2 = [200 + i for i in range(k_ok)]
+                over_consts_1 = [300 + i for i in range(k_over)]
+                over_consts_2 = [400 + i for i in range(k_over)]
+
+                ir = f"""
+target triple = "{triple}"
+
+declare ptr @llvm.returnaddress(i32 immarg)
+
+define internal fastcc {{ ptr, i64 }} @slice_ok_1(ptr %p0, ptr %p1, i64 %p2, i64 %p3) #0 {{
+{_make_slice_body(ok_consts_1)}
+}}
+
+define internal fastcc {{ ptr, i64 }} @slice_ok_2(ptr %p0, ptr %p1, i64 %p2, i64 %p3) #0 {{
+{_make_slice_body(ok_consts_2)}
+}}
+
+define internal fastcc {{ ptr, i64 }} @slice_over_1(ptr %p0, ptr %p1, i64 %p2, i64 %p3) #0 {{
+{_make_slice_body(over_consts_1)}
+}}
+
+define internal fastcc {{ ptr, i64 }} @slice_over_2(ptr %p0, ptr %p1, i64 %p2, i64 %p3) #0 {{
+{_make_slice_body(over_consts_2)}
+}}
+
+define internal fastcc {{ ptr, i64, i64 }} @tri_ret_1(ptr %p0, i64 %p1) #0 {{
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %ri = ptrtoint ptr %ra to i64
+  %a = add i64 %p1, 11
+  %b = xor i64 %a, %ri
+  %c = add i64 %b, 1
+  %d = xor i64 %c, 0
+  %e = or i64 %d, 0
+  %f = add i64 %e, 0
+  %g = xor i64 %f, 0
+  %r0 = insertvalue {{ ptr, i64, i64 }} poison, ptr %p0, 0
+  %r1 = insertvalue {{ ptr, i64, i64 }} %r0, i64 %g, 1
+  %r2 = insertvalue {{ ptr, i64, i64 }} %r1, i64 %p1, 2
+  ret {{ ptr, i64, i64 }} %r2
+}}
+
+define internal fastcc {{ ptr, i64, i64 }} @tri_ret_2(ptr %p0, i64 %p1) #0 {{
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %ri = ptrtoint ptr %ra to i64
+  %a = add i64 %p1, 22
+  %b = xor i64 %a, %ri
+  %c = add i64 %b, 1
+  %d = xor i64 %c, 0
+  %e = or i64 %d, 0
+  %f = add i64 %e, 0
+  %g = xor i64 %f, 0
+  %r0 = insertvalue {{ ptr, i64, i64 }} poison, ptr %p0, 0
+  %r1 = insertvalue {{ ptr, i64, i64 }} %r0, i64 %g, 1
+  %r2 = insertvalue {{ ptr, i64, i64 }} %r1, i64 %p1, 2
+  ret {{ ptr, i64, i64 }} %r2
+}}
+
+define internal fastcc <{{ ptr, i64 }}> @packed_ret_1(ptr %p0, i64 %p1) #0 {{
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %ri = ptrtoint ptr %ra to i64
+  %a = add i64 %p1, 31
+  %b = xor i64 %a, %ri
+  %c = add i64 %b, 1
+  %d = xor i64 %c, 0
+  %e = or i64 %d, 0
+  %f = add i64 %e, 0
+  %g = xor i64 %f, 0
+  %r0 = insertvalue <{{ ptr, i64 }}> poison, ptr %p0, 0
+  %r1 = insertvalue <{{ ptr, i64 }}> %r0, i64 %g, 1
+  ret <{{ ptr, i64 }}> %r1
+}}
+
+define internal fastcc <{{ ptr, i64 }}> @packed_ret_2(ptr %p0, i64 %p1) #0 {{
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %ri = ptrtoint ptr %ra to i64
+  %a = add i64 %p1, 41
+  %b = xor i64 %a, %ri
+  %c = add i64 %b, 1
+  %d = xor i64 %c, 0
+  %e = or i64 %d, 0
+  %f = add i64 %e, 0
+  %g = xor i64 %f, 0
+  %r0 = insertvalue <{{ ptr, i64 }}> poison, ptr %p0, 0
+  %r1 = insertvalue <{{ ptr, i64 }}> %r0, i64 %g, 1
+  ret <{{ ptr, i64 }}> %r1
+}}
+
+define i32 @main(ptr %p) #0 {{
+  %s1 = call fastcc {{ ptr, i64 }} @slice_ok_1(ptr %p, ptr %p, i64 1, i64 2)
+  %s2 = call fastcc {{ ptr, i64 }} @slice_ok_2(ptr %p, ptr %p, i64 1, i64 2)
+  %s3 = call fastcc {{ ptr, i64 }} @slice_over_1(ptr %p, ptr %p, i64 1, i64 2)
+  %s4 = call fastcc {{ ptr, i64 }} @slice_over_2(ptr %p, ptr %p, i64 1, i64 2)
+  %t1 = call fastcc {{ ptr, i64, i64 }} @tri_ret_1(ptr %p, i64 1)
+  %t2 = call fastcc {{ ptr, i64, i64 }} @tri_ret_2(ptr %p, i64 2)
+  %pk1 = call fastcc <{{ ptr, i64 }}> @packed_ret_1(ptr %p, i64 1)
+  %pk2 = call fastcc <{{ ptr, i64 }}> @packed_ret_2(ptr %p, i64 2)
+  %e1 = extractvalue {{ ptr, i64 }} %s1, 1
+  %e2 = extractvalue {{ ptr, i64 }} %s2, 1
+  %e3 = extractvalue {{ ptr, i64 }} %s3, 1
+  %e4 = extractvalue {{ ptr, i64 }} %s4, 1
+  %e5 = extractvalue {{ ptr, i64, i64 }} %t1, 1
+  %e6 = extractvalue {{ ptr, i64, i64 }} %t2, 1
+  %e7 = extractvalue <{{ ptr, i64 }}> %pk1, 1
+  %e8 = extractvalue <{{ ptr, i64 }}> %pk2, 1
+  %u0 = add i64 %e1, %e2
+  %u1 = add i64 %e3, %e4
+  %u2 = add i64 %e5, %e6
+  %u3 = add i64 %e7, %e8
+  %u4 = add i64 %u0, %u1
+  %u5 = add i64 %u2, %u3
+  %u6 = add i64 %u4, %u5
+  %rc = trunc i64 %u6 to i32
+  ret i32 %rc
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    in_bc = _assemble(ir, root / "in.bc")
+                    out_bc = root / "out.bc"
+                    summary = ir_merge_similar.merge_similar_cold(LIBLLVM, in_bc, out_bc)
+                    self.assertEqual(1, summary["merged_groups"], summary)
+                    self.assertEqual(2, summary["merged_fns"], summary)
+                    self.assertEqual(3, summary["skipped_returnaddress"], summary)
+                    subprocess.run(
+                        [str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"],
+                        check=True,
+                    )
+                    asm = subprocess.run(
+                        [str(llc), "-filetype=asm", "-O=2", f"-mtriple={triple}", str(out_bc), "-o", "-"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout
+                    for fn_sym in ("slice_ok_1", "slice_ok_2"):
+                        m = re.search(
+                            rf"(?m)^_?{fn_sym}:.*?(?=^\s*\.(?:size|cfi_endproc|p2align|globl|section|subsections_via_symbols)|\n_?[A-Za-z_][A-Za-z0-9_.]*:|\Z)",
+                            asm,
+                            re.S,
+                        )
+                        self.assertIsNotNone(m, f"missing {fn_sym} in asm for {triple}")
+                        assert m is not None
+                        insns = [
+                            ln.strip()
+                            for ln in m.group(0).splitlines()[1:]
+                            if ln.strip()
+                            and not ln.strip().startswith((".", ";", "//", "#"))
+                            and not ln.strip().endswith(":")
+                        ]
+                        self.assertTrue(insns, f"empty asm for {fn_sym} on {triple}")
+                        last = insns[-1]
+                        self.assertTrue(
+                            last.startswith(tail_op + "\t") or last.startswith(tail_op + " "),
+                            f"{triple} {fn_sym} last insn is not {tail_op}: {insns}",
+                        )
+                        for insn in insns:
+                            for bad in forbidden:
+                                self.assertNotIn(bad, insn, f"{triple} {fn_sym} touches {bad}: {insns}")
+
+    def test_v3b_higher_k_cap_min_insts_profitability_and_k0_addr_taken_retaddr(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        def _k10_body(base: int) -> str:
+            lines = ["  %a0 = add i64 %x, " + str(base)]
+            for i in range(1, 10):
+                lines.append(f"  %a{i} = add i64 %a{i - 1}, {base + i}")
+            prev = "%a9"
+            for p in range(30):
+                lines.append(f"  %p{p} = xor i64 {prev}, 0")
+                prev = f"%p{p}"
+            lines.append(f"  ret i64 {prev}")
+            return "\n".join(lines)
+
+        small_fns = []
+        small_calls = []
+        for idx in range(10):
+            small_fns.append(
+                f"define internal i32 @small_{idx}(i32 %x) #0 {{\n"
+                f"  %a = add i32 %x, {idx + 1}\n"
+                f"  %b = mul i32 %a, 3\n"
+                f"  %c = xor i32 %b, 5\n"
+                f"  ret i32 %c\n"
+                f"}}"
+            )
+            small_calls.append(f"  %sc{idx} = call i32 @small_{idx}(i32 7)")
+
+        ir = f"""
+target triple = "aarch64-unknown-linux-musl"
+
+declare ptr @llvm.returnaddress(i32 immarg)
+
+@ra_at_tbl = internal constant [2 x ptr] [ptr @ra_at_k0_1, ptr @ra_at_k0_2]
+
+define internal i64 @k10_a(i64 %x) #0 {{
+{_k10_body(10)}
+}}
+
+define internal i64 @k10_b(i64 %x) #0 {{
+{_k10_body(100)}
+}}
+
+{chr(10).join(small_fns)}
+
+define internal i32 @tiny3_a(i32 %x) #0 {{
+  %a = add i32 %x, 9
+  %b = xor i32 %a, 3
+  ret i32 %b
+}}
+
+define internal i32 @tiny3_b(i32 %x) #0 {{
+  %a = add i32 %x, 9
+  %b = xor i32 %a, 3
+  ret i32 %b
+}}
+
+define internal i64 @ra_at_k0_1(i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7, i64 %p8) #0 {{
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %ri = ptrtoint ptr %ra to i64
+  %s0 = add i64 %p0, %p1
+  %s1 = add i64 %s0, %p8
+  %s2 = xor i64 %s1, %ri
+  ret i64 %s2
+}}
+
+define internal i64 @ra_at_k0_2(i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7, i64 %p8) #0 {{
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %ri = ptrtoint ptr %ra to i64
+  %s0 = add i64 %p0, %p1
+  %s1 = add i64 %s0, %p8
+  %s2 = xor i64 %s1, %ri
+  ret i64 %s2
+}}
+
+define i32 @main() #0 {{
+  %k1 = call i64 @k10_a(i64 1)
+  %k2 = call i64 @k10_b(i64 1)
+{chr(10).join(small_calls)}
+  %t1 = call i32 @tiny3_a(i32 2)
+  %t2 = call i32 @tiny3_b(i32 2)
+  %fp = load ptr, ptr @ra_at_tbl, align 8
+  %rv = call i64 %fp(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7, i64 8, i64 9)
+  %sum = add i64 %k1, %k2
+  %sum2 = add i64 %sum, %rv
+  %s32 = trunc i64 %sum2 to i32
+  %out = add i32 %s32, %t1
+  %out2 = add i32 %out, %t2
+  %out3 = add i32 %out2, %sc0
+  ret i32 %out3
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir, root / "in.bc")
+            out_bc = root / "out.bc"
+            summary = ir_merge_similar.merge_similar_cold(LIBLLVM, in_bc, out_bc)
+            self.assertEqual(32, summary["max_k"])
+            self.assertEqual(3, summary["merged_groups"], summary)
+            self.assertEqual(14, summary["merged_fns"], summary)
+            self.assertEqual(1, summary["skipped_returnaddress"], summary)
+            subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"], check=True)
+
+    def test_runtime_vtable_callback_and_pointer_identity_under_icf_safe(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        llc = LLVM_BIN / "llc"
+        clang = LLVM_BIN / "clang"
+        if not (llc.is_file() and clang.is_file()):
+            self.skipTest("llc or clang not installed")
+
+        ir = """
+@vtable = internal global [4 x ptr] [ptr @vtab_a, ptr @vtab_b, ptr @cb_k0_a, ptr @cb_k0_b]
+
+define internal i32 @vtab_a(i32 %x) unnamed_addr #0 {
+  %a = add i32 %x, 10
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = xor i32 %e, 2
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  ret i32 %h
+}
+
+define internal i32 @vtab_b(i32 %x) unnamed_addr #0 {
+  %a = add i32 %x, 20
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = xor i32 %e, 2
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  ret i32 %h
+}
+
+define internal i32 @cb_k0_a(i32 %x) unnamed_addr #0 {
+  %a = add i32 %x, 5
+  %b = mul i32 %a, 7
+  %c = sub i32 %b, 3
+  %d = add i32 %c, 13
+  %e = add i32 %d, 17
+  %f = xor i32 %e, 1
+  ret i32 %f
+}
+
+define internal i32 @cb_k0_b(i32 %x) unnamed_addr #0 {
+  %a = add i32 %x, 5
+  %b = mul i32 %a, 7
+  %c = sub i32 %b, 3
+  %d = add i32 %c, 13
+  %e = add i32 %d, 17
+  %f = xor i32 %e, 1
+  ret i32 %f
+}
+
+define i32 @main() #0 {
+  %p0 = load volatile ptr, ptr @vtable, align 8
+  %g1 = getelementptr inbounds ptr, ptr @vtable, i64 1
+  %p1 = load volatile ptr, ptr %g1, align 8
+  %g2 = getelementptr inbounds ptr, ptr @vtable, i64 2
+  %p2 = load volatile ptr, ptr %g2, align 8
+  %g3 = getelementptr inbounds ptr, ptr @vtable, i64 3
+  %p3 = load volatile ptr, ptr %g3, align 8
+
+  %r0 = call i32 %p0(i32 4)
+  %r1 = call i32 %p1(i32 4)
+  %r2 = call i32 %p2(i32 4)
+  %r3 = call i32 %p3(i32 4)
+
+  ; vtab_a(4): ((14*3)^5)+7+11 = 65, 65^2 = 67
+  ; vtab_b(4): ((24*3)^5)+7+11 = 95, 95^2 = 93
+  ; cb_k0(4):  ((9*7)^3)+13+17 = 90, 90^1 = 91
+  %ok_r0 = icmp eq i32 %r0, 67
+  %ok_r1 = icmp eq i32 %r1, 93
+  %ok_r2 = icmp eq i32 %r2, 91
+  %ok_r3 = icmp eq i32 %r3, 91
+  %neq_v = icmp ne ptr %p0, %p1
+  %neq_c = icmp ne ptr %p2, %p3
+
+  %m0 = and i1 %ok_r0, %ok_r1
+  %m1 = and i1 %ok_r2, %ok_r3
+  %m2 = and i1 %neq_v, %neq_c
+  %m3 = and i1 %m0, %m1
+  %all_ok = and i1 %m3, %m2
+  %rc = select i1 %all_ok, i32 0, i32 1
+  ret i32 %rc
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir, root / "in.bc")
+            out_bc = root / "out.bc"
+            summary = ir_merge_similar.merge_similar_cold(LIBLLVM, in_bc, out_bc)
+            self.assertEqual(2, summary["merged_groups"], summary)
+            self.assertEqual(4, summary["merged_fns"], summary)
+            self.assertEqual(4, summary["merged_addr_taken_fns"], summary)
+            subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"], check=True)
+
+            obj = root / "prog.o"
+            llc_cmd = [str(llc), "-filetype=obj", "-O=2", str(out_bc), "-o", str(obj)]
+            if sys.platform != "darwin":
+                llc_cmd.extend(["-function-sections", "-data-sections", "--addrsig"])
+            subprocess.run(llc_cmd, check=True)
+
+            exe = root / "prog"
+            link_cmd = [str(clang), str(obj), "-o", str(exe)]
+            if sys.platform == "darwin":
+                link_cmd.append("-Wl,-deduplicate")
+            else:
+                link_cmd.extend(["-fuse-ld=lld", "-Wl,--icf=safe"])
+            subprocess.run(link_cmd, check=True)
+
+            run = subprocess.run([str(exe)], check=False)
+            self.assertEqual(0, run.returncode)
 
 
 

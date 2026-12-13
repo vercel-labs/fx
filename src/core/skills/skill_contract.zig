@@ -47,6 +47,8 @@ pub const Skill = struct {
 pub const SkillDiagnosticCause = union(enum) {
     invalid_metadata: InvalidMetadataCause,
     linked_candidate_unavailable,
+    /// A link in a root that follows no links: fx's own skills folder or a mod's.
+    link_not_followed,
     unreadable,
     oversized,
 };

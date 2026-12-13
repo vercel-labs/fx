@@ -7,7 +7,7 @@
 // Design A of tests/tla/gemini_auth/GeminiDpopRefresh.tla. Every real run must
 // be ACCEPTED.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifacts, binary } from "../lib/context";
@@ -60,15 +60,17 @@ async function waitForProcessBlockedOrDone(
     settled = true;
     done.reject(new Error(`timed out waiting for ${proc.label} (pid=${proc.pid}) to wait on lock or exit`));
   }, timeoutMs);
-  const watcher = watch(proc.tracePath, () => {
+  // Polls the trace rather than watch it: Bun can report a file's creation
+  // and no event for a write right after it.
+  const poll = setInterval(() => {
     if (traceHasWait()) finish();
-  });
+  }, 25);
   try {
     if (traceHasWait()) finish();
     await done.promise;
   } finally {
     clearTimeout(timer);
-    watcher.close();
+    clearInterval(poll);
   }
 }
 

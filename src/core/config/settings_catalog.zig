@@ -305,6 +305,17 @@ pub const Menu = struct {
         return true;
     }
 
+    /// Highlights the row of `id` among the rows `query` lists, if it is one.
+    pub fn selectItem(self: *Menu, snapshot: *const Snapshot, query: []const u8, id: SettingId) void {
+        var display_index: usize = 0;
+        while (itemAt(snapshot.*, self.category, query, display_index)) |item| : (display_index += 1) {
+            if (item.id != id) continue;
+            self.selected_index = display_index;
+            self.window_start = @min(self.window_start, display_index);
+            return;
+        }
+    }
+
     pub fn selectedItem(self: *const Menu, snapshot: *const Snapshot, query: []const u8) ?Item {
         const item_count = filteredCount(snapshot.*, self.category, query);
         if (!self.active or item_count == 0) return null;
@@ -591,6 +602,21 @@ test "a settings menu move starts from the rows a short terminal draws" {
     try std.testing.expect(menu.move(&snapshot, "", -1, 3));
     try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
     try std.testing.expectEqual(@as(usize, 2), menu.window_start);
+}
+
+test "a settings menu highlights a setting's row among the rows a search lists" {
+    const snapshot: Snapshot = .{ .model = "zai/glm-5.2", .effort = "default", .permission_mode = "ask", .sound_level = "on" };
+    var menu: Menu = .{};
+    menu.open();
+
+    menu.selectItem(&snapshot, "", .model);
+    try std.testing.expectEqual(SettingId.model, menu.selectedItem(&snapshot, "").?.id);
+    menu.selectItem(&snapshot, "model", .model);
+    try std.testing.expectEqual(SettingId.model, menu.selectedItem(&snapshot, "model").?.id);
+
+    // A row the search leaves out keeps the highlight where it was.
+    menu.selectItem(&snapshot, "sound", .model);
+    try std.testing.expectEqual(SettingId.model, menu.selectedItem(&snapshot, "model").?.id);
 }
 
 test "settings menu navigates rows and changes selected values inline" {

@@ -18,7 +18,7 @@ import { waitForNewTraceReport } from "./trace-report";
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
 /** The model fx picks on the Google route when none is saved or named. */
-const DEFAULT_MODEL = "gemini-4-neon";
+const DEFAULT_MODEL = "gemini-4-hydrogen";
 const TITLE_MODEL = "gemini-3.5-flash-lite";
 const TEST_API_KEY = "AIza-fake-gemini-key-for-e2e-tests";
 
@@ -136,6 +136,15 @@ function thoughtAndToolCallResponse(params: {
   ]);
 }
 
+/** The first 4-byte piece of `key` that `text` holds, or null when it holds none. */
+function pieceOfKey(text: string, key: string): string | null {
+  for (let at = 0; at + 4 <= key.length; at++) {
+    const piece = key.slice(at, at + 4);
+    if (text.includes(piece)) return piece;
+  }
+  return null;
+}
+
 function isTitleGenerationRequest(body: any): boolean {
   return (
     body?.model === TITLE_MODEL &&
@@ -152,7 +161,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) cleanupIsolatedTestHome(root);
 });
 
-function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object; holdModelList?: Promise<void>; refuseModelList?: boolean } = {}) {
+function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object; holdModelList?: Promise<void>; modelListStatus?: number } = {}) {
   const root = realpathSync(createIsolatedTestHome());
   roots.push(root);
   const home = join(root, "home");
@@ -161,8 +170,7 @@ function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: 
   mkdirSync(home, { recursive: true });
   mkdirSync(fxHome, { recursive: true });
   mkdirSync(workspace, { recursive: true });
-  // The Google provider ships dark unless the profile turns it on (`src/core/config/experiments.zig`).
-  writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n");
+  writeFileSync(join(fxHome, "settings.json"), "{}\n");
 
   const requests: RecordedRequest[] = [];
   const titleRequests: RecordedRequest[] = [];
@@ -195,7 +203,7 @@ function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: 
       if (request.method === "GET" && url.pathname === "/v1beta/models") {
         modelListRequests.push(recorded);
         if (options.holdModelList) await options.holdModelList;
-        if (options.refuseModelList) return Response.json({ error: { code: 500, message: "list down" } }, { status: 500 });
+        if (options.modelListStatus) return Response.json({ error: { code: options.modelListStatus, message: "list down" } }, { status: options.modelListStatus });
         return Response.json(options.modelList ?? FAKE_MODEL_LIST);
       }
       if (isTitleGenerationRequest(body)) {
@@ -303,6 +311,74 @@ async function startRefusingConnectProxy(targetPort: number) {
 }
 
 describe("Google provider (Gemini API key)", () => {
+  for (const status of [401, 403, 500]) {
+    test(`Google diagnostics do not verify a key from the fallback list after HTTP ${status}`, async () => {
+      const f = createGeminiFixture(() => textTurnResponse("unexpected"), { modelListStatus: status });
+      const opts = { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT };
+      const result = await runFx(["doctor", "auth", "--json"], opts);
+      expect(f.modelListRequests).toHaveLength(1);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).checks).toContainEqual(expect.objectContaining({
+        name: status === 500 ? "provider" : "auth", status: "fail",
+      }));
+      expect(result.stdout).not.toContain("accepted the credential");
+      expect(result.stdout).not.toContain("is available");
+      const models = await runFx(["models", "ls", "--json"], opts);
+      expect(JSON.parse(models.stdout).ids).toContain(DEFAULT_MODEL);
+      expect(f.requests).toHaveLength(0);
+    });
+  }
+
+  test("direct Google rejects a Gateway model ID without sending a prompt", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const result = await runFx(["ask", "--provider", "google", "--model", "google/gemini-4-neon", "--no-save", "hello"], {
+      cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT,
+    });
+    expect(f.requests).toHaveLength(0);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("without the google/ prefix");
+  });
+
+  test("Google diagnostics confirm a key with a live list", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const result = await runFx(["doctor", "auth"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Google accepted the credential");
+    expect(f.modelListRequests).toHaveLength(1);
+    expect(f.requests).toHaveLength(0);
+  });
+
+  test("Google diagnostics and ask offer plan sign-in and both key options on first use", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const opts = { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google", GEMINI_API_KEY: undefined }, timeoutMs: TIMEOUT };
+    const ask = await runFx(["ask", "--no-save", "hello"], opts);
+    const doctor = await runFx(["doctor", "auth", "--json"], opts);
+    expect(ask.code).toBe(1);
+    expect(doctor.code).toBe(1);
+    const check = JSON.parse(doctor.stdout).checks[0];
+    for (const text of [ask.stderr, check.detail, check.fix]) {
+      expect(text).toMatch(/fx login google(?! --api-key)/);
+      expect(text).toContain("fx login google --api-key");
+      expect(text).toContain("GEMINI_API_KEY");
+    }
+    expect(f.allRequests).toHaveLength(0);
+  });
+
+  test("Google saved alias survives provider selection and retains its reasoning levels", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("ALIAS_OK"), { modelListStatus: 500 });
+    const alias = "gemini-flash-lite-latest";
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ models: { google: alias } }));
+    const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+    const selected = await runFx(["provider", "google"], opts);
+    expect(selected.code).toBe(0);
+    const status = await runFx(["status", "--json"], opts);
+    expect(JSON.parse(status.stdout).model).toBe(alias);
+    const reply = await runFx(["ask", "--effort", "minimal", "--no-save", "hello"], opts);
+    expect(reply.code).toBe(0);
+    expect(f.requests[0].body.model).toBe(alias);
+    expect(f.requests[0].body.generation_config.thinking_level).toBe("minimal");
+  });
+
   test("lists the live-only gemini-3.8-flash and asks it with no thinking level", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Hello from 3.8 Flash!"));
 
@@ -312,7 +388,7 @@ describe("Google provider (Gemini API key)", () => {
     );
     expect(models.code).toBe(0);
     // Google lists Hydrogen first; fx shows Neon, Carbon, Hydrogen, then the rest in Google's order.
-    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash"]);
+    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"]);
 
     const ask = await runFx(
       ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],
@@ -378,6 +454,28 @@ describe("Google provider (Gemini API key)", () => {
     expect(req.body.stream).toBe(true);
     expect(req.body.max_output_tokens).toBeUndefined();
     expect(req.body.generation_config?.max_output_tokens).toBeUndefined();
+  }, TIMEOUT);
+
+  test("sends an attached image as a Gemini image part and finishes the turn", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("A small logo."));
+    const image = join(f.workspace, "logo.png");
+    const png = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+    writeFileSync(image, png);
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", "--image", image, "whats this ?"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+    expect(result.stderr).not.toContain("invalid request measurement");
+    expect(result.stdout).toContain("A small logo.");
+    expect(f.requests).toHaveLength(1);
+    const user = f.requests[0]!.body.input.at(-1);
+    expect(user.type).toBe("user_input");
+    expect(user.content[0].type).toBe("text");
+    expect(user.content[0].text.endsWith("whats this ?")).toBe(true);
+    expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
   }, TIMEOUT);
 
   test("counts thought tokens in the output, so a cut reply whose tool call never arrived gets the tool-call note", async () => {
@@ -548,6 +646,98 @@ describe("Google provider (Gemini API key)", () => {
     expect(combined).toContain("resets in");
     expect(combined).not.toContain("one.google.com");
     expect(combined.toLowerCase()).not.toContain("upgrade");
+  }, TIMEOUT);
+
+  test("a refusal that quotes the API key across its detail's cut shows none of the key's bytes", async () => {
+    // fx shows the refusal's first 256 bytes. The key starts at byte 239, so
+    // the cut keeps its first 17 bytes.
+    const keyStart = 239;
+    const kept = 256 - keyStart;
+    const message = `${"x".repeat(keyStart - 1)} ${TEST_API_KEY} ${"y".repeat(40)}`;
+    const f = createGeminiFixture(() =>
+      Response.json({ error: { code: 403, message, status: "PERMISSION_DENIED" } }, { status: 403 }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--json", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.headers.get("x-goog-api-key")).toBe(TEST_API_KEY);
+    // The cut shows the key's first bytes as asterisks, as a whole key's mask shows them.
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). x`);
+    expect(combined).toContain(`x ${"*".repeat(kept)}`);
+    expect(combined).not.toContain(TEST_API_KEY.slice(0, 8));
+  }, TIMEOUT);
+
+  test("a plain-text refusal that quotes the API key across its 8 KiB parse bound shows none of the key's bytes", async () => {
+    // fx parses the first 8192 bytes of a refusal. The key starts at byte
+    // 8185, so the bound splits it, and the spaces before it trim away.
+    const keyStart = 8192 - 7;
+    const f = createGeminiFixture(() =>
+      new Response(`${" ".repeat(keyStart)}${TEST_API_KEY}`, {
+        status: 403,
+        headers: { "content-type": "text/plain" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). ${"*".repeat(7)}`);
+    expect(combined).not.toContain(TEST_API_KEY.slice(0, 4));
+  }, TIMEOUT);
+
+  test("a refusal that quotes a key with a trailing space JSON-escaped shows none of the key's bytes", async () => {
+    // The escape hides the key from the mask of the raw body; the parse
+    // decodes it, trailing space and all, and the message is masked before
+    // its trim takes that space.
+    const key = "AIza-hostile-key-0123456789abcdef ";
+    const f = createGeminiFixture(() =>
+      new Response(`{"error":{"code":403,"message":"refused \\u0041Iza-hostile-key-0123456789abcdef ","status":"PERMISSION_DENIED"}}`, {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: { ...f.env, GEMINI_API_KEY: key }, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). refused ${"*".repeat(key.length)}`);
+    expect(pieceOfKey(combined, key), combined).toBeNull();
+  }, TIMEOUT);
+
+  test("a daily-limit reply that quotes a key with a space shows none of the key's bytes", async () => {
+    // fx reads a model name out of the message, which ends at a space, so it
+    // would cut such a key in half; the body is masked first.
+    const key = "AIza-hostile kqx-0123456789abcdef";
+    const f = createGeminiFixture(() =>
+      Response.json({ error: { message: `You've reached today's limit for ${key}` } }, { status: 429 }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger daily limit"],
+      { cwd: f.workspace, env: { ...f.env, GEMINI_API_KEY: key }, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain("Daily limit reached");
+    expect(pieceOfKey(combined, key), combined).toBeNull();
   }, TIMEOUT);
 
   test("stream closing before interaction.completed fails without returning partial text as a final answer", async () => {
@@ -939,7 +1129,7 @@ describe("Google provider (Gemini API key)", () => {
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
     const f = createGeminiFixture(() => textTurnResponse("UNUSED"), { holdModelList: listHeld });
     const gate = join(f.workspace, "gate-open");
-    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ experimental: { hooks: true, google: true } }));
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
     mkdirSync(join(f.workspace, ".fx"), { recursive: true });
     // The hook waits for the gate file, then refuses the change.
     writeFileSync(join(f.workspace, ".fx", "hooks.json"), JSON.stringify({
@@ -1108,7 +1298,7 @@ describe("Google provider (Gemini API key)", () => {
   test.skipIf(!tmuxAvailable())("TUI /model <name> typed while Google's list fails resolves against the built-in list once the load ends", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
-    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld, refuseModelList: true });
+    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld, modelListStatus: 500 });
     const stderrPath = join(f.root, "model-query-refused-stderr.log");
     writeFileSync(stderrPath, "");
     const session = await TmuxSession.create({
@@ -1167,88 +1357,4 @@ describe("Google provider (Gemini API key)", () => {
     }
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
-});
-
-describe("with experimental.google off", () => {
-  function googleOff(f: ReturnType<typeof createGeminiFixture>, settings: Record<string, unknown> = {}): void {
-    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify(settings) + "\n");
-  }
-
-  test("google acts like an unknown provider name on every CLI path, and nothing reaches Google", async () => {
-    const f = createGeminiFixture(() => textTurnResponse("must not answer"));
-    googleOff(f);
-    const run = (args: string[], env: Record<string, string | undefined> = {}) =>
-      runFx(args, { cwd: f.workspace, env: { ...f.env, ...env }, timeoutMs: TIMEOUT });
-    const cases: Array<(name: string) => Promise<{ code: number; stdout: string; stderr: string }>> = [
-      (name) => run(["ask", "--provider", name, "--no-save", "hi"]),
-      (name) => run(["ask", "--json", "--provider", name, "--no-save", "hi"]),
-      (name) => run(["ask", "--no-save", "hi"], { FX_PROVIDER: name }),
-      (name) => run(["models", "ls"], { FX_PROVIDER: name }),
-      (name) => run(["provider", name]),
-      (name) => run(["login", name]),
-      (name) => run(["login", name, "--api-key"]),
-      (name) => run(["logout", name]),
-    ];
-    for (const runCase of cases) {
-      const hidden = await runCase("google");
-      const unknown = await runCase("zzzprov");
-      expect(hidden.code).toBe(unknown.code);
-      expect(hidden.code).not.toBe(0);
-      expect(hidden.stdout).toBe(unknown.stdout.replaceAll("zzzprov", "google"));
-      expect(hidden.stderr).toBe(unknown.stderr.replaceAll("zzzprov", "google"));
-    }
-
-    googleOff(f, { provider: "google" });
-    const fromSettings = await run(["ask", "--no-save", "hi"]);
-    googleOff(f, { provider: "zzzprov" });
-    const unknownSettings = await run(["ask", "--no-save", "hi"]);
-    expect(fromSettings.code).toBe(unknownSettings.code);
-    expect(fromSettings.stderr).toBe(unknownSettings.stderr.replaceAll("zzzprov", "google"));
-    expect(f.allRequests).toHaveLength(0);
-  }, TIMEOUT * 3);
-
-  test("GEMINI_API_KEY alone does nothing and Google stays out of the lists", async () => {
-    const f = createGeminiFixture(() => textTurnResponse("must not answer"));
-    googleOff(f);
-    const run = (args: string[]) => runFx(args, { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
-
-    const ask = await run(["ask", "--json", "--no-save", "hi"]);
-    expect(ask.code).not.toBe(0);
-    expect(ask.stdout + ask.stderr).not.toMatch(/gemini|google/i);
-    const status = await run(["status", "--json"]);
-    expect(status.code, status.stderr).toBe(0);
-    // The AI Gateway default model is a Gemini model; only the Google provider is hidden.
-    const shown = JSON.parse(status.stdout);
-    expect(shown.auth).toBe("missing");
-    expect(JSON.stringify({ ...shown, model: "" })).not.toMatch(/gemini|google/i);
-    expect(f.allRequests).toHaveLength(0);
-
-    writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { google: true }, provider: "google" }));
-    const project = await run(["ask", "--provider", "google", "--no-save", "hi"]);
-    expect(project.code).not.toBe(0);
-    expect(project.stderr).toContain("unknown provider google");
-    expect(f.allRequests).toHaveLength(0);
-  }, TIMEOUT * 2);
-
-  test("fx config set experimental.google true turns the provider on, and unset turns it off again", async () => {
-    const f = createGeminiFixture(() => textTurnResponse("Hello from fake Gemini!"));
-    googleOff(f);
-    const run = (args: string[]) => runFx(args, { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
-
-    const set = await run(["config", "set", "experimental.google", "true"]);
-    expect(set.code, set.stderr).toBe(0);
-    const on = await run(["ask", "--provider", "google", "--no-save", "Say hello"]);
-    expect(on.code, on.stderr).toBe(0);
-    expect(on.stdout).toContain("Hello from fake Gemini!");
-    expect(f.requests).toHaveLength(1);
-
-    const unset = await run(["config", "unset", "experimental.google"]);
-    expect(unset.code, unset.stderr).toBe(0);
-    const off = await run(["ask", "--provider", "google", "--no-save", "Say hello"]);
-    expect(off.code).not.toBe(0);
-    expect(f.requests).toHaveLength(1);
-
-    const list = await run(["config", "list"]);
-    expect(list.stdout).not.toContain("experimental.google");
-  }, TIMEOUT * 2);
 });

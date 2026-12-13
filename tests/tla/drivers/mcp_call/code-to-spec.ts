@@ -17,7 +17,7 @@ import { Harness, actFor, checkTlc, limitsOf, seededRandom, specFiles, toTla, ty
 
 const start = (token = "t1"): Event => ({ event: "started", token });
 const stop: Event = { event: "stopped" };
-const add = (token = "t2", owner = "child", agent = "a2"): Event => ({ event: "owner_added", owner, token, agent });
+const add = (token = "t2", owner = "child", agent = "a2", session = "s1"): Event => ({ event: "owner_added", owner, token, agent, session });
 const remove = (owner = "child"): Event => ({ event: "owner_removed", owner });
 const turn = (agent = "a2"): Event => ({ event: "turn_started", agent });
 const turnEnd = (agent = "a2"): Event => ({ event: "turn_ended", agent });
@@ -47,6 +47,9 @@ export const scripted: Record<string, Event[]> = {
     start(), request(), request(), allow(0), stop, request(), allow(1), start("t2"), request("t2"), finish(0, "ok"), request("t2"), finish(2), allow(2),
   ],
   "a command ends mid-call": [start(), add(), request("t2"), request("t2"), allow(0), remove(), request("t2"), finish(0, "ok"), allow(1), add("t2"), request("t2")],
+  "a command keeps the session it was added in, and the next one gets its own": [
+    start(), add("t2", "child", "a2", "s2"), request("t2"), allow(0), finish(0), replied(0), remove(), add("t2", "child", "a2", "s1"), request("t2"), remove(),
+  ],
   "a command cannot take a token in use or register twice": [start(), add("t1"), add("t2", "main"), add("t2"), add("t1"), remove("main"), request("t2"), remove(), remove()],
   "a command's call is admitted with no shell call or turn, and runs": [start(), add(), request("t2"), allow(0), finish(0), replied(0), gone(0)],
   "a check that needs a person waits for its agent's turn and runs again when one starts": [
@@ -118,7 +121,7 @@ function randomEvent(random: () => number, shown: Shown, previous: Event | undef
   if (roll < 0.72) return gone(anyId());
   if (roll < 0.76) return timeout(anyId());
   if (roll < 0.79) return turnTimeout(anyId());
-  if (roll < 0.82) return add(pick(random, ["t1", "t2"]), random() < 0.9 ? "child" : "main", pick(random, ["a1", "a2"]));
+  if (roll < 0.82) return add(pick(random, ["t1", "t2"]), random() < 0.9 ? "child" : "main", pick(random, ["a1", "a2"]), pick(random, ["s1", "s2"]));
   if (roll < 0.87) return turn(pick(random, ["a1", "a2"]));
   if (roll < 0.92) return turnEnd(pick(random, ["a1", "a2"]));
   if (roll < 0.95) return remove(random() < 0.9 ? "child" : "main");

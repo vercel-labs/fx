@@ -93,6 +93,8 @@ export function encode(e: Emission, sid: string): string {
     case "with_irrelevant": return JSON.stringify(irrelevant(e.intent, sid));
     case "both_input": return JSON.stringify({ command: MARK, session_id: sid, input: TYPED, wait: 1 });
     case "both_bare": return JSON.stringify({ command: MARK, session_id: sid });
+    case "action_command": return JSON.stringify({ action: e.intent === "run_eq" ? EQ : MARK });
+    case "action_word": return JSON.stringify({ action: e.intent === "stop" ? "halt" : "pwd" });
   }
   throw new Error(`unknown shape ${e.shape}`);
 }

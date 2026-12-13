@@ -212,7 +212,9 @@ fn composeSetupHeaderRow(
         const projection = teamQueryProjection(view.team_query, width);
         try row_text.appendClipped(alloc, &row, projection.prefix, width);
         const remaining: u16 = width -| @as(u16, @intCast(display_width.visibleWidth(projection.prefix)));
-        try row_text.appendClipped(alloc, &row, projection.query, remaining);
+        const query = try text_utils.dupeWithoutControls(alloc, projection.query);
+        defer alloc.free(query);
+        try row_text.appendClipped(alloc, &row, query, remaining);
     } else {
         const heading = switch (view.stage) {
             .root => "Setup",
@@ -960,7 +962,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     // Exhaustive over PickerKind; `.usage` draws through composeAndPushUsageMenuRows.
     const selected_style = switch (kind) {
         .model_stage, .copy_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
-        .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .auth => ui_render.approval_button_inactive_style,
+        .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .monitors, .auth => ui_render.approval_button_inactive_style,
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
     const available = width_usize - @as(usize, start_col - 1);
@@ -1098,6 +1100,7 @@ pub fn composePickerStatusRowWithProvider(
         .fork => "nothing to fork yet",
         .agents => "no fx instances open",
         .mcp => "no MCP items available",
+        .monitors => "No monitors are running.",
         .usage => usage_presentation.no_matching_models_text,
         .auth => "authentication actions unavailable",
     };
@@ -1566,6 +1569,25 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "configure fx", .presentation_category = .general },
 };
 const picker_test_slash_registry = command_specs.SlashRegistry.fromSpecs(picker_test_slash_specs[0..]);
+
+test "a team search draws no control codepoint" {
+    const alloc = std.testing.allocator;
+    const view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .change_team,
+        .team_query = "te\u{85}am\u{9b}31m",
+    };
+    var row = try composeSetupHeaderRow(alloc, view, 60);
+    defer row.deinit(alloc);
+    for ([_][]const u8{ "\u{85}", "\u{9b}" }) |control| {
+        try std.testing.expect(std.mem.find(u8, row.items, control) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, row.items, "team31m") != null);
+}
 
 test "a team search cut to its end never starts with the mark of a character it left out" {
     // Too narrow for either prefix: the query's end takes the row.
@@ -2533,7 +2555,7 @@ test "compact auth picker keeps the selected hub action visible" {
     try std.testing.expect(std.mem.find(u8, row.items, "Credential source") != null);
 }
 
-test "setup connections shows linked Google plan email, sign-out actions, and manage access link" {
+test "setup connections shows linked Google plan email, sign-out actions, manage access, and help links" {
     const alloc = std.testing.allocator;
     const view = auth_runtime.PickerView{
         .active = true,
@@ -2547,7 +2569,7 @@ test "setup connections shows linked Google plan email, sign-out actions, and ma
     };
 
     const row_count = authPickerReservedRows(view, 30, 0, 0);
-    try std.testing.expectEqual(@as(u16, 10), row_count);
+    try std.testing.expectEqual(@as(u16, 11), row_count);
 
     var screen: std.ArrayList(u8) = .empty;
     defer screen.deinit(alloc);
@@ -2563,6 +2585,7 @@ test "setup connections shows linked Google plan email, sign-out actions, and ma
     try std.testing.expect(std.mem.find(u8, screen.items, "Sign out on this device: /logout google") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Disconnect Google Account: /logout google --disconnect") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Manage access: https://myaccount.google.com/connections") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Help: https://ai.dev/connect") != null);
 }
 
 test "auth picker renders the staged switch and disabled team screens" {
@@ -2690,7 +2713,7 @@ test "api key stage renders only a bounded mask and the configured backend label
     var backend = try composeAuthPickerRow(alloc, view, 3, 4, 80);
     defer backend.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, backend.items, "Saves to") != null);
-    try std.testing.expect(std.mem.find(u8, backend.items, credentials.stored_key_backend_label) != null);
+    try std.testing.expect(std.mem.find(u8, backend.items, view.api_key_backend_label) != null);
 
     const google_view = auth_runtime.PickerView{
         .active = true,

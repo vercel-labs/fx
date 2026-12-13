@@ -15,7 +15,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
-const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const close_latch = @import("../shared/close_latch.zig");
@@ -26,10 +25,12 @@ const signal_storm = @import("../shared/testing_signal_storm.zig");
 const owner = @import("owner.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
+const share_key = @import("share_key.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The longest socket path a Unix address takes on macOS.
+/// The longest socket path a Unix address takes on macOS. With the owner's
+/// 25-byte names under `run/`, an fx home of up to 73 bytes can share.
 pub const max_socket_path = 103;
 /// Initial pause between reconnect probes without a fresh owner ready pipe.
 pub const initial_retry_ms: u64 = 5;
@@ -37,6 +38,9 @@ pub const initial_retry_ms: u64 = 5;
 pub const max_retry_ms: u64 = 100;
 /// An owner is started at most this often while a session waits for one.
 pub const spawn_retry_ms = 1000;
+/// The longest a wait for an owner's ready byte goes without looking for a
+/// cancel of the connect task.
+const cancel_check_ms: i64 = 100;
 
 pub const Error = Allocator.Error || std.Io.net.UnixAddress.InitError || error{
     /// No owner answered within the server's startup timeout, the socket path
@@ -72,11 +76,14 @@ pub const Client = struct {
     reader: ?std.Io.Future(std.Io.Cancelable!void) = null,
     closed: bool = false,
     last_spawn_ms: i64 = 0,
-    /// The owners this session started that it has not reaped yet. An owner
-    /// that exits while the session lives stays a zombie until someone waits
-    /// for it (`RULES.md` R3.9), so each start is kept here and reaped in
-    /// `reapSpawned`.
-    spawned: std.ArrayList(std.c.pid_t) = .empty,
+    /// The task that finds or starts an owner and connects, while one runs
+    /// (`startConnect`). Only the runtime's thread starts, takes, or cancels
+    /// it; it sets `connect_done` and wakes that thread as it ends.
+    connecting: ?std.Io.Future(ConnectOutcome) = null,
+    connect_done: std.atomic.Value(bool) = .init(false),
+    /// The outcome of a connect that ran on the caller's thread, because no
+    /// task could start, until the runtime takes it.
+    inline_outcome: ?ConnectOutcome = null,
     /// The connection's entry in the process door's list, from the reader's
     /// start until `close`. A close's pass shuts the connection down, as
     /// fx's end would, so the owner drops this process's calls and stops
@@ -85,12 +92,12 @@ pub const Client = struct {
     connection_slot: ?process_group.Slot = null,
 
     pub fn init(io: std.Io, gpa: Allocator, fx_home: []const u8, spawn_owner: bool, wake: Wake) Error!Client {
-        const socket_path = try std.Io.Dir.path.join(gpa, &.{ fx_home, owner.run_dir_name, owner.socket_name });
+        const socket_path = try std.Io.Dir.path.join(gpa, &.{ fx_home, owner.run_dir_name, &owner.names().socket });
         errdefer gpa.free(socket_path);
         // A Unix address holds this many bytes; a longer path means sharing
         // cannot work here, and the session runs every server itself.
         if (socket_path.len > max_socket_path) {
-            debug_trace.logf("mcp-owner", "sharing unavailable reason=socket path over {d} bytes", .{max_socket_path});
+            debug_trace.logf("mcp-owner", "sharing unavailable reason=socket path over its limit bytes={d} limit={d}", .{ socket_path.len, max_socket_path });
             return error.SharingUnavailable;
         }
         return .{ .io = io, .gpa = gpa, .fx_home = fx_home, .spawn_owner = spawn_owner, .socket_path = socket_path, .wake = wake };
@@ -99,8 +106,7 @@ pub const Client = struct {
     pub fn deinit(c: *Client) void {
         c.close();
         // An owner this session started may have exited since the last check.
-        c.reapSpawned();
-        c.spawned.deinit(c.gpa);
+        process_group.reapOutliving();
         c.gpa.free(c.socket_path);
         if (c.queue.items.len != 0) {
             // The session ended with frames it had not read: a call's end or a
@@ -114,42 +120,95 @@ pub const Client = struct {
     }
 
     fn now(c: *const Client) i64 {
-        if (comptime builtin.is_test) {
-            if (owner_test_controls.now_ms_hook) |hook| return hook();
-        }
-        return std.Io.Clock.awake.now(c.io).toMilliseconds();
+        return nowMs(c.io);
     }
 
-    fn sleepBackoff(pause_ms: u64) void {
+    fn sleepBackoff(c: *Client, pause_ms: u64) std.Io.Cancelable!void {
         if (comptime builtin.is_test) {
             if (owner_test_controls.sleep_ms_hook) |hook| {
                 hook(pause_ms);
                 return;
             }
         }
-        io_mod.sleep(pause_ms * std.time.ns_per_ms);
+        try c.io.sleep(.fromMilliseconds(@intCast(pause_ms)), .awake);
     }
 
     /// Connected, or `SharingUnavailable`: connects, else starts an owner and
     /// waits on its ready pipe (or backs off from 5 ms to 100 ms when no fresh
     /// spawn ran) until the startup timeout.
     pub fn ensureReady(c: *Client, startup_timeout_ms: u32) Error!void {
-        // An owner started before this point may have exited: its process is
-        // reaped here, so a session that outlives many owners leaves no
-        // zombies behind it.
-        c.reapSpawned();
-        if (c.stream != null) {
-            if (!c.isClosed()) return;
-            // The owner went away: this connection closes, and one attempt
-            // below finds or starts the next owner.
-            c.close();
+        if (c.connecting != null or c.inline_outcome != null) {
+            return switch (c.awaitConnect().?) {
+                .connected => {},
+                .unavailable => error.SharingUnavailable,
+            };
         }
+        if (c.isConnected()) return;
+        return c.findOrStart(startup_timeout_ms);
+    }
+
+    /// Whether a connection is open, after it closes one that ended. An
+    /// owner started before this point may have exited: its process is
+    /// reaped here, so a session that outlives many owners leaves no zombies
+    /// behind it.
+    fn isConnected(c: *Client) bool {
+        process_group.reapOutliving();
+        if (c.stream == null) return false;
+        if (!c.isClosed()) return true;
+        // The owner went away: this connection closes, and the next attempt
+        // finds or starts the next owner.
+        c.close();
+        return false;
+    }
+
+    /// Starts the task that finds or starts an owner and connects, unless one
+    /// runs or a connection is open. It never waits: the task wakes the
+    /// runtime's thread as it ends, which takes its outcome with
+    /// `takeConnect`. A process that can start no task connects here, on the
+    /// caller's thread, as before.
+    pub fn startConnect(c: *Client, startup_timeout_ms: u32) void {
+        if (c.connecting != null or c.inline_outcome != null) return;
+        if (c.isConnected()) return;
+        c.connect_done.store(false, .release);
+        c.connecting = c.io.concurrent(connectTask, .{ c, startup_timeout_ms }) catch |err| {
+            debug_trace.logf("mcp-owner", "owner connect task not started err={s}", .{@errorName(err)});
+            c.inline_outcome = if (c.findOrStart(startup_timeout_ms)) .connected else |_| .unavailable;
+            return;
+        };
+    }
+
+    /// The outcome of the connect task once it ended, or null while it runs
+    /// or none was started. Taking it ends the task.
+    pub fn takeConnect(c: *Client) ?ConnectOutcome {
+        if (c.inline_outcome == null and !c.connect_done.load(.acquire)) return null;
+        return c.awaitConnect();
+    }
+
+    /// Waits for the connect task, which keeps the startup deadline it was
+    /// started with, and takes its outcome; null when none was started.
+    fn awaitConnect(c: *Client) ?ConnectOutcome {
+        if (c.inline_outcome) |outcome| {
+            c.inline_outcome = null;
+            return outcome;
+        }
+        var task = c.connecting orelse return null;
+        c.connecting = null;
+        return task.await(c.io);
+    }
+
+    pub fn isConnecting(c: *const Client) bool {
+        return c.connecting != null or c.inline_outcome != null;
+    }
+
+    /// Finds or starts an owner and connects, until the startup deadline.
+    fn findOrStart(c: *Client, startup_timeout_ms: u32) Error!void {
         const deadline = c.now() + startup_timeout_ms;
         var backoff_ms: u64 = initial_retry_ms;
         while (true) {
             // A refused or missing socket is expected here: the loop below
             // starts an owner when it may, and tries again until the deadline.
-            c.connect(deadline) catch {};
+            // A cancel of the connect task ends the loop: the session is closing.
+            c.connect(deadline) catch |err| if (err == error.Canceled) return error.SharingUnavailable;
             if (comptime builtin.is_test) {
                 if (owner_test_controls.on_connect_attempt) |hook| hook(c.stream != null);
             }
@@ -181,8 +240,9 @@ pub const Client = struct {
             }
             const pause_ms: u64 = @min(backoff_ms, @as(u64, @intCast(left)));
             // Another owner may be starting or exiting under the lock without a
-            // ready pipe to this session, so back off briefly before probing again.
-            sleepBackoff(pause_ms);
+            // ready pipe to this session, so back off briefly before probing
+            // again. A cancel ends the wait: the session is closing.
+            c.sleepBackoff(pause_ms) catch return error.SharingUnavailable;
             backoff_ms = nextRetryMs(backoff_ms);
         }
     }
@@ -208,13 +268,23 @@ pub const Client = struct {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const outcome = poll_once.pollOnce(&fds, left) catch |err| {
+            // In slices, so a cancel of the connect task is seen between them.
+            const slice = @min(left, cancel_check_ms);
+            const outcome = poll_once.pollOnce(&fds, slice) catch |err| {
                 debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={s}", .{@errorName(err)});
                 return .eof;
             };
             switch (outcome) {
-                .interrupted => continue,
+                .interrupted => {
+                    // A cancel of the connect task ends the wait: the session is closing.
+                    c.io.checkCancel() catch return .timeout;
+                    continue;
+                },
                 .timed_out => {
+                    if (slice < left) {
+                        c.io.checkCancel() catch return .timeout;
+                        continue;
+                    }
                     debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
                     return .timeout;
                 },
@@ -254,11 +324,7 @@ pub const Client = struct {
                 net_connect.setCloexec(fds[0]) catch {};
                 // Best effort: the test owner closes its write end once done.
                 net_connect.setCloexec(fds[1]) catch {};
-                if (hook(c.io, c.fx_home, fds[1])) |pid| {
-                    c.spawned.append(c.gpa, pid) catch |err| {
-                        debug_trace.logf("mcp-owner", "owner pid not kept reason={s} pid={d}", .{ @errorName(err), pid });
-                    };
-                }
+                hook(c.io, c.fx_home, fds[1]);
                 return .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
             }
         }
@@ -286,11 +352,6 @@ pub const Client = struct {
             if (child.stdout) |out| out.close(c.io);
             return null;
         };
-        // Kept until it exits, so a session that outlives its owner reaps it
-        // rather than leaving a zombie in its process table.
-        c.spawned.append(c.gpa, pid) catch |err| {
-            debug_trace.logf("mcp-owner", "owner pid not kept reason={s} pid={d}", .{ @errorName(err), pid });
-        };
         debug_trace.logf("mcp-owner", "owner started pid={d}", .{pid});
         if (child.stdout) |out| {
             // Best effort: the ready pipe is closed right after `waitReadyPipe` returns.
@@ -300,19 +361,11 @@ pub const Client = struct {
         return null;
     }
 
-    /// Reaps the owners this session started that have exited, so none stays a
-    /// zombie (`RULES.md` R3.9). One still running is checked again next time,
-    /// and one already reaped, or that no longer waits for its parent, is
-    /// dropped: either way nothing waits for it any more.
-    fn reapSpawned(c: *Client) void {
-        var system: child_wait.SystemWaitpid = .{};
-        dropReaped(&c.spawned, &system);
-    }
-
     /// Connects, sends hello, and checks the owner's welcome version. The
-    /// welcome is read only once `poll` says the socket has bytes, each wait
-    /// bounded by `deadline`: a peer that accepts the connection and never
-    /// answers ends as `SharingUnavailable` instead of hanging the session.
+    /// welcome is read as every owner frame is (`readOwnerFrame`): a peer
+    /// that accepts the connection and never answers ends as
+    /// `SharingUnavailable` at `deadline`, or as `Canceled` once the connect
+    /// task is cancelled, instead of holding the session.
     fn connect(c: *Client, deadline: i64) !void {
         const address = std.Io.net.UnixAddress.init(c.socket_path) catch return error.SharingUnavailable;
         // The door holds a connect from a close's save, as it holds a child's
@@ -320,9 +373,10 @@ pub const Client = struct {
         // after the save is shut down at once
         // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
         process_group.beginConnection() catch return error.SharingUnavailable;
-        const stream = address.connect(c.io) catch {
+        const stream = address.connect(c.io) catch |err| {
             process_group.abandonConnection();
-            return error.SharingUnavailable;
+            // A cancel is the connect task's, and must end its loop.
+            return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
         };
         const slot = process_group.listConnection(stream.socket.handle) orelse {
             stream.close(c.io);
@@ -338,32 +392,26 @@ pub const Client = struct {
         c.write_mutex.unlock(c.io);
         try sent;
         // The welcome names the owner, and its version must match ours.
-        var header: [wire.header_bytes]u8 = undefined;
-        try c.waitReadable(stream, deadline);
-        readExact(c.io, stream, &header) catch return error.SharingUnavailable;
-        const length = wire.readLength(&header) catch return error.SharingUnavailable;
-        var buffer: [1024]u8 = undefined;
-        if (length > buffer.len) return error.SharingUnavailable;
-        try c.waitReadable(stream, deadline);
-        readExact(c.io, stream, buffer[0..length]) catch return error.SharingUnavailable;
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
-        const message = wire.decode(arena.allocator(), buffer[0..length]) catch return error.SharingUnavailable;
-        switch (message) {
-            .owner => |welcome| switch (welcome) {
-                .welcome => {},
-                else => return error.SharingUnavailable,
-            },
-            .client => return error.SharingUnavailable,
+        switch (try readOwnerFrame(c.io, arena.allocator(), stream, deadline)) {
+            .welcome => {},
+            else => return error.SharingUnavailable,
         }
+        // Under the lock: the runtime's thread reads `closed` while the
+        // connect task runs.
+        c.mutex.lockUncancelable(c.io);
         c.stream = stream;
         c.closed = false;
+        c.mutex.unlock(c.io);
         c.reader = c.io.concurrent(readerTask, .{ c, stream }) catch |err| {
             // A connection with no reader could only wait for frames that
             // never come: say so, and let the session run every server itself.
             debug_trace.logf("mcp-owner", "owner reader not started socket={s} err={s}", .{ c.socket_path, @errorName(err) });
+            c.mutex.lockUncancelable(c.io);
             c.stream = null;
             c.closed = true;
+            c.mutex.unlock(c.io);
             return error.SharingUnavailable;
         };
         c.mutex.lockUncancelable(c.io);
@@ -372,44 +420,39 @@ pub const Client = struct {
         debug_trace.logf("mcp-owner", "owner connected socket={s}", .{c.socket_path});
     }
 
-    /// Waits until the socket has bytes to read or `deadline` passes.
-    fn waitReadable(c: *Client, stream: std.Io.net.Stream, deadline: i64) !void {
-        while (true) {
-            const left = deadline - c.now();
-            if (left <= 0) return error.SharingUnavailable;
-            var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            const outcome = poll_once.pollOnce(&fds, left) catch return error.SharingUnavailable;
-            if (outcome == .ready) return;
-        }
-    }
-
     /// Writes one message. The caller has called `ensureReady`.
     pub fn send(c: *Client, message: wire.ClientMessage) Error!void {
         c.write_mutex.lockUncancelable(c.io);
         defer c.write_mutex.unlock(c.io);
-        // A connection the reader saw end carries nothing more: saying so here
-        // lets the session take the close in now, not after a write that never
-        // lands.
-        if (c.isClosed()) return error.Closed;
+        // While the connect task runs, the connection is the task's: nothing
+        // here reads it. A connection the reader saw end carries nothing
+        // more: saying so here lets the session take the close in now, not
+        // after a write that never lands.
+        if (c.isConnecting() or c.isClosed()) return error.Closed;
         const stream = c.stream orelse return error.Closed;
-        return c.sendOn(stream, message);
+        return c.sendOn(stream, message) catch |err| switch (err) {
+            // The runtime's thread sends, and no task of it is cancelled; a
+            // cancel here could only mean the connection is going.
+            error.Canceled => error.Closed,
+            else => |e| e,
+        };
     }
 
-    fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) Error!void {
+    /// Writes one message on `stream`. A cancel of the connect task that
+    /// lands in the write, its hello, stays a cancel, so the task ends at
+    /// once; a write that failed otherwise closes the connection.
+    fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
         const frame = wire.encode(c.gpa, message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooLarge => return error.SharingUnavailable,
         };
         defer c.gpa.free(frame);
-        var buffer: [4096]u8 = undefined;
-        var writer = stream.writer(c.io, &buffer);
-        writer.interface.writeAll(frame) catch {
-            c.markClosed();
-            return error.Closed;
-        };
-        writer.interface.flush() catch {
-            c.markClosed();
-            return error.Closed;
+        writeFrame(c.io, stream, frame) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => {
+                c.markClosed();
+                return error.Closed;
+            },
         };
     }
 
@@ -441,6 +484,13 @@ pub const Client = struct {
 
     /// Closes the connection; the next need or call connects again.
     pub fn close(c: *Client) void {
+        // A connect that runs is cancelled and waited for first, so nothing
+        // writes the connection while it closes.
+        if (c.connecting) |*task| {
+            _ = task.cancel(c.io);
+            c.connecting = null;
+        }
+        c.inline_outcome = null;
         c.mutex.lockUncancelable(c.io);
         const stream = c.stream;
         c.stream = null;
@@ -460,6 +510,19 @@ pub const Client = struct {
         if (stream) |open| open.close(c.io);
     }
 };
+
+pub const ConnectOutcome = enum { connected, unavailable };
+
+/// The connect task: finds or starts an owner and connects, then wakes the
+/// runtime's thread to take the outcome.
+fn connectTask(c: *Client, startup_timeout_ms: u32) ConnectOutcome {
+    defer {
+        c.connect_done.store(true, .release);
+        c.wake.wake(c.wake.context);
+    }
+    c.findOrStart(startup_timeout_ms) catch return .unavailable;
+    return .connected;
+}
 
 /// The connection's reader, as a task, with its own copy of the stream: a read
 /// blocked on the socket ends with `error.Canceled` when the client closes,
@@ -504,6 +567,147 @@ fn readerTask(c: *Client, stream: std.Io.net.Stream) std.Io.Cancelable!void {
     }
 }
 
+pub const Peeked = @FieldType(wire.OwnerMessage, "peeked");
+
+/// The most bytes an owner frame that `readOwnerFrame` reads takes: a
+/// welcome, a refusal, or one key's answer to a peek.
+const max_reply_frame_bytes = 4096;
+
+/// What the owner of this build runs for `keys`, asked on a connection of its
+/// own (`fx mcp list`): it starts no owner, registers nothing, starts no
+/// task, and gives up at `timeout_ms`. One answer per key, in any order; past
+/// `wire.max_peek_keys` the keys are not asked. The answers live in `arena`.
+pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const share_key.Key, timeout_ms: u32) (Error || std.Io.Cancelable)![]Peeked {
+    const asked = keys[0..@min(keys.len, wire.max_peek_keys)];
+    if (asked.len == 0) return &.{};
+    const socket_path = try std.Io.Dir.path.join(arena, &.{ fx_home, owner.run_dir_name, &owner.names().socket });
+    if (socket_path.len > max_socket_path) return error.SharingUnavailable;
+    const address = std.Io.net.UnixAddress.init(socket_path) catch return error.SharingUnavailable;
+    const deadline = nowMs(io) + timeout_ms;
+    // Through the door, as every connection to the owner: none opens once
+    // fx's end began, and a close's pass shuts this one down too.
+    process_group.beginConnection() catch return error.SharingUnavailable;
+    const stream = address.connect(io) catch {
+        process_group.abandonConnection();
+        return error.SharingUnavailable;
+    };
+    const slot = process_group.listConnection(stream.socket.handle) orelse {
+        stream.close(io);
+        return error.SharingUnavailable;
+    };
+    defer {
+        process_group.releaseConnection(slot);
+        stream.close(io);
+    }
+    try sendMessage(io, arena, stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+    switch (try readOwnerFrame(io, arena, stream, deadline)) {
+        .welcome => {},
+        else => return error.SharingUnavailable,
+    }
+    try sendMessage(io, arena, stream, .{ .peek = .{ .id = 1, .keys = asked } });
+    const answers = try arena.alloc(Peeked, asked.len);
+    for (answers) |*answer| {
+        answer.* = switch (try readOwnerFrame(io, arena, stream, deadline)) {
+            .peeked => |peeked| peeked,
+            else => return error.SharingUnavailable,
+        };
+    }
+    // Best effort: the owner hears the close either way.
+    sendMessage(io, arena, stream, .bye) catch {};
+    return answers;
+}
+
+fn sendMessage(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
+    const frame = wire.encode(arena, message) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return error.SharingUnavailable,
+    };
+    writeFrame(io, stream, frame) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => return error.SharingUnavailable,
+    };
+}
+
+/// Writes one encoded frame, the one way this file writes to the owner. A
+/// cancel stays a cancel; any other failed write means the connection is
+/// gone. The writer keeps the cause of a failed write in `err`.
+fn writeFrame(io: std.Io, stream: std.Io.net.Stream, frame: []const u8) (error{Closed} || std.Io.Cancelable)!void {
+    var buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    writer.interface.writeAll(frame) catch return writeFailure(&writer);
+    writer.interface.flush() catch return writeFailure(&writer);
+}
+
+fn writeFailure(writer: *const std.Io.net.Stream.Writer) (error{Closed} || std.Io.Cancelable) {
+    const cause = writer.err orelse return error.Closed;
+    return switch (cause) {
+        error.Canceled => error.Canceled,
+        else => error.Closed,
+    };
+}
+
+/// One small owner frame, the only way this file reads one before a reader
+/// task runs: the welcome a connect waits for and each answer to a peek.
+/// Each read waits as `waitReadable` does. The message lives in `arena`.
+fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadline: i64) (Error || std.Io.Cancelable)!wire.OwnerMessage {
+    var header: [wire.header_bytes]u8 = undefined;
+    try readReply(io, stream, &header, deadline);
+    const length = wire.readLength(&header) catch return error.SharingUnavailable;
+    if (length > max_reply_frame_bytes) return error.SharingUnavailable;
+    const payload = try arena.alloc(u8, length);
+    try readReply(io, stream, payload, deadline);
+    const message = wire.decode(arena, payload) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SharingUnavailable,
+    };
+    return switch (message) {
+        .owner => |said| said,
+        .client => error.SharingUnavailable,
+    };
+}
+
+/// Fills `buffer` from an owner's reply. Each chunk waits first, as
+/// `waitReadable` does, so a peer that sends part of a frame and stalls ends
+/// at `deadline` like one that sends nothing (`RULES.md` R2.3). A cancel
+/// stays a cancel, and any other end of the read means the peer is no owner
+/// to talk to.
+fn readReply(io: std.Io, stream: std.Io.net.Stream, buffer: []u8, deadline: i64) (Error || std.Io.Cancelable)!void {
+    var read: usize = 0;
+    while (read < buffer.len) {
+        try waitReadable(io, stream, deadline);
+        var data = [_][]u8{buffer[read..]};
+        const result = stream.readWithControl(io, &data, &.{}) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
+        if (result.data_len == 0) return error.SharingUnavailable;
+        read += result.data_len;
+    }
+}
+
+/// Waits until `stream` has bytes to read or `deadline` passes, the one wait
+/// for an owner's reply. It polls in slices of `cancel_check_ms` and looks
+/// for a cancel before each, so a cancel of the connect task ends it within
+/// one slice, and a signal that cuts a slice short never stretches the wait
+/// past its deadline. With no task to cancel, as in `peek`, only the
+/// deadline ends it.
+fn waitReadable(io: std.Io, stream: std.Io.net.Stream, deadline: i64) (Error || std.Io.Cancelable)!void {
+    while (true) {
+        try io.checkCancel();
+        const left = deadline - nowMs(io);
+        if (left <= 0) return error.SharingUnavailable;
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const outcome = poll_once.pollOnce(&fds, @min(left, cancel_check_ms)) catch return error.SharingUnavailable;
+        if (outcome == .ready) return;
+    }
+}
+
+/// The awake clock in milliseconds, which a test may set
+/// (`owner_test_controls.now_ms_hook`).
+fn nowMs(io: std.Io) i64 {
+    if (comptime builtin.is_test) {
+        if (owner_test_controls.now_ms_hook) |hook| return hook();
+    }
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
 fn readExact(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) !void {
     var read: usize = 0;
     while (read < buffer.len) {
@@ -514,120 +718,7 @@ fn readExact(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) !void {
     }
 }
 
-/// Drops from `spawned` each owner that is no longer running: one the wait
-/// reaped, or one that no longer waits for this process. An interrupted wait
-/// is asked again (`child_wait.pollExit`), so a running owner stays.
-/// `waiter.waitpid` makes one non-blocking call; tests pass a fake.
-fn dropReaped(spawned: *std.ArrayList(std.c.pid_t), waiter: anytype) void {
-    var i: usize = 0;
-    while (i < spawned.items.len) {
-        var status: c_int = undefined;
-        switch (child_wait.pollExit(spawned.items[i], &status, waiter)) {
-            .still_running => i += 1,
-            .exited, .failed => _ = spawned.swapRemove(i),
-        }
-    }
-}
-
 const testing = std.testing;
-
-/// Replays one owner's waitpid replies in order and counts the calls. Past
-/// the end it reports ECHILD, so a loop that asks too often shows in `calls`.
-const FakeOwnerWaitpid = struct {
-    replies: []const child_wait.WaitpidResult,
-    calls: usize = 0,
-
-    pub fn waitpid(self: *FakeOwnerWaitpid, _: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
-        self.calls += 1;
-        if (self.calls > self.replies.len) return .{ .waited = -1, .err = .CHILD };
-        return self.replies[self.calls - 1];
-    }
-};
-
-/// Runs `dropReaped` on one spawned owner, pid 7, against `replies`, and
-/// returns the owners it keeps. The caller frees the list.
-fn ownersKeptAfter(fake: *FakeOwnerWaitpid) !std.ArrayList(std.c.pid_t) {
-    var spawned: std.ArrayList(std.c.pid_t) = .empty;
-    errdefer spawned.deinit(testing.allocator);
-    try spawned.append(testing.allocator, 7);
-    dropReaped(&spawned, fake);
-    return spawned;
-}
-
-test "an owner wait that a signal interrupted asks again and keeps a running owner" {
-    var fake = FakeOwnerWaitpid{ .replies = &.{
-        .{ .waited = -1, .err = .INTR },
-        .{ .waited = 0, .err = .SUCCESS },
-    } };
-    var kept = try ownersKeptAfter(&fake);
-    defer kept.deinit(testing.allocator);
-    try testing.expectEqualSlices(std.c.pid_t, &.{7}, kept.items);
-    try testing.expectEqual(@as(usize, 2), fake.calls);
-}
-
-test "an owner wait that a signal interrupted asks again and drops an exited owner" {
-    var fake = FakeOwnerWaitpid{ .replies = &.{
-        .{ .waited = -1, .err = .INTR },
-        .{ .waited = 7, .err = .SUCCESS },
-    } };
-    var kept = try ownersKeptAfter(&fake);
-    defer kept.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 0), kept.items.len);
-    try testing.expectEqual(@as(usize, 2), fake.calls);
-}
-
-test "an owner wait that finds no child to wait for drops the owner" {
-    var fake = FakeOwnerWaitpid{ .replies = &.{.{ .waited = -1, .err = .CHILD }} };
-    var kept = try ownersKeptAfter(&fake);
-    defer kept.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 0), kept.items.len);
-    try testing.expectEqual(@as(usize, 1), fake.calls);
-}
-
-test "an owner wait that finds the owner still running keeps it" {
-    var fake = FakeOwnerWaitpid{ .replies = &.{.{ .waited = 0, .err = .SUCCESS }} };
-    var kept = try ownersKeptAfter(&fake);
-    defer kept.deinit(testing.allocator);
-    try testing.expectEqualSlices(std.c.pid_t, &.{7}, kept.items);
-    try testing.expectEqual(@as(usize, 1), fake.calls);
-}
-
-/// Replays each of pids 1 to 5 its own waitpid replies and counts its calls.
-/// Past a pid's replies it reports ECHILD.
-const FakeOwnersWaitpid = struct {
-    replies: [6][]const child_wait.WaitpidResult,
-    calls: [6]usize = @splat(0),
-
-    pub fn waitpid(self: *FakeOwnersWaitpid, pid: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
-        const index: usize = @intCast(pid);
-        self.calls[index] += 1;
-        const replies = self.replies[index];
-        if (self.calls[index] > replies.len) return .{ .waited = -1, .err = .CHILD };
-        return replies[self.calls[index] - 1];
-    }
-};
-
-test "dropping reaped owners asks each owner once a removal moves it and keeps only the running ones" {
-    const running: child_wait.WaitpidResult = .{ .waited = 0, .err = .SUCCESS };
-    const interrupted: child_wait.WaitpidResult = .{ .waited = -1, .err = .INTR };
-    var fake = FakeOwnersWaitpid{ .replies = .{
-        &.{},
-        &.{running},
-        &.{.{ .waited = 2, .err = .SUCCESS }},
-        &.{ interrupted, running },
-        &.{.{ .waited = -1, .err = .CHILD }},
-        &.{ interrupted, .{ .waited = 5, .err = .SUCCESS } },
-    } };
-    var spawned: std.ArrayList(std.c.pid_t) = .empty;
-    defer spawned.deinit(testing.allocator);
-    try spawned.appendSlice(testing.allocator, &.{ 1, 2, 3, 4, 5 });
-
-    dropReaped(&spawned, &fake);
-
-    // Removing 2 moves 5 into its slot, and removing 5 moves 4 there.
-    try testing.expectEqualSlices(std.c.pid_t, &.{ 1, 3 }, spawned.items);
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 1, 2, 1, 2 }, &fake.calls);
-}
 
 /// The most a session queues from the owner: two frames of the largest size
 /// the owner can send, as the owner's own per-connection queue holds. Past it
@@ -771,7 +862,7 @@ test "closing a client whose reader waits for a frame returns at once" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -807,7 +898,7 @@ test "a close's pass ends every connection to the owner, and each client still c
         stop.store(true, .release);
         thread.join();
     };
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -851,7 +942,7 @@ test "a connect after a close's save holds, and opens no connection to the owner
         stop.store(true, .release);
         thread.join();
     };
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -897,7 +988,7 @@ test "a welcome from another wire version is sharing unavailable" {
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
     try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     const thread = try std.Thread.spawn(.{}, staleWelcome, .{ testing.io, path });
     defer thread.join();
@@ -920,7 +1011,7 @@ test "a session that stops taking frames caps its queue and stops sharing" {
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
     try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     // Two frames, each over half the cap: the second one trips it.
     const thread = try std.Thread.spawn(.{}, floodFrames, .{ testing.io, path, max_queue_bytes / 2 + 1 });
@@ -961,7 +1052,7 @@ test "a peer that never welcomes the client makes it give up by its deadline" {
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
     try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     const peer = try std.Thread.spawn(.{}, silentPeer, .{ testing.io, path });
     defer peer.join();
@@ -1011,18 +1102,25 @@ test "an owner the session starts is reaped once it exits, so none stays a zombi
     const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
     var client = try Client.init(testing.io, alloc, home, true, wake);
     defer client.deinit();
+    var kept_before: [process_group.max_outliving]std.posix.pid_t = undefined;
+    const before = process_group.outlivingForTest(&kept_before);
     if (client.spawn()) |pipe| pipe.close(testing.io);
     // The owner starts on the same fx home and exits on its own: it has no
     // client, so it goes after its grace period.
-    if (client.spawned.items.len != 1) return error.OwnerNotStarted;
-    const pid = client.spawned.items[0];
+    var kept_after: [process_group.max_outliving]std.posix.pid_t = undefined;
+    const after = process_group.outlivingForTest(&kept_after);
+    if (after.len != before.len + 1) return error.OwnerNotKept;
+    const pid = for (after) |kept| {
+        if (std.mem.findScalar(std.posix.pid_t, before, kept) == null) break kept;
+    } else return error.OwnerNotKept;
 
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 20_000;
-    while (client.spawned.items.len != 0) {
+    var kept_now: [process_group.max_outliving]std.posix.pid_t = undefined;
+    while (std.mem.findScalar(std.posix.pid_t, process_group.outlivingForTest(&kept_now), pid) != null) {
         if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.OwnerNeverReaped;
         // Polls for the owner to exit and be reaped, a bounded wait.
         testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
-        client.reapSpawned();
+        process_group.reapOutliving();
     }
     // Nothing waits for that process any more: a second wait finds no child,
     // which a zombie would still be.
@@ -1037,6 +1135,453 @@ test "an fx home whose socket path is too long cannot share" {
     var woken: u8 = 0;
     const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
     try testing.expectError(error.SharingUnavailable, Client.init(testing.io, alloc, long, false, wake));
+}
+
+fn countWake(context: *anyopaque) void {
+    const woken: *std.atomic.Value(u32) = @ptrCast(@alignCast(context));
+    _ = woken.fetchAdd(1, .acq_rel);
+}
+
+test "a connect task that finds no owner ends unavailable and wakes the runtime" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "task");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    client.startConnect(60);
+    try testing.expect(client.isConnecting());
+    // A second start while one runs starts nothing.
+    client.startConnect(60);
+    try testing.expectEqual(@as(?ConnectOutcome, .unavailable), client.awaitConnect());
+    try testing.expect(!client.isConnecting());
+    try testing.expectEqual(@as(u32, 1), woken.load(.acquire));
+    try testing.expectEqual(@as(?ConnectOutcome, null), client.takeConnect());
+}
+
+test "closing a client whose connect task waits for an owner returns at once" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "cancel");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    client.startConnect(30_000);
+    const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+    client.close();
+    try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - started < 1_000);
+    try testing.expect(!client.isConnecting());
+}
+
+/// A peer that takes the client's hello and then says nothing, so the client
+/// waits for a welcome that never comes. It sets `listening` once its socket
+/// is open and `heard` once the hello came, and holds the connection until
+/// the client closes its end. `hello` says the hello really came: on a
+/// failure the events are set too, so the test never hangs on them.
+const MutePeer = struct {
+    listening: std.Io.Event = .unset,
+    heard: std.Io.Event = .unset,
+    hello: std.atomic.Value(bool) = .init(false),
+
+    fn run(p: *MutePeer, io: std.Io, path: []const u8) void {
+        defer {
+            p.listening.set(io);
+            p.heard.set(io);
+        }
+        const address = std.Io.net.UnixAddress.init(path) catch return;
+        var server = address.listen(io, .{}) catch return;
+        defer server.deinit(io);
+        p.listening.set(io);
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var header: [wire.header_bytes]u8 = undefined;
+        readExact(io, stream, &header) catch return;
+        p.hello.store(true, .release);
+        p.heard.set(io);
+        var rest: [256]u8 = undefined;
+        while (true) {
+            var data = [_][]u8{&rest};
+            const result = stream.readWithControl(io, &data, &.{}) catch return;
+            if (result.data_len == 0) return;
+        }
+    }
+};
+
+/// The longest a close may take while its connect task waits on a peer. The
+/// wait looks for a cancel every `cancel_check_ms`, so a close takes about one
+/// slice; the bound leaves room for a loaded runner and stays far below the
+/// startup deadline that a wait with no cancel check would hold the close for.
+const close_budget_ms = 1_000;
+
+test "closing a client whose connect task waits for a welcome that never comes returns within a cancel check" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "mute");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
+    defer alloc.free(run);
+    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var peer: MutePeer = .{};
+    const peer_thread = try std.Thread.spawn(.{}, MutePeer.run, .{ &peer, testing.io, path });
+    defer peer_thread.join();
+    peer.listening.waitUncancelable(testing.io);
+
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    // The startup wait a session gives an owner, so a close that waits it
+    // out shows here as a close of seconds.
+    client.startConnect(3_000);
+    peer.heard.waitUncancelable(testing.io);
+    try testing.expect(peer.hello.load(.acquire));
+    const started_ms = io_mod.milliTimestamp();
+    client.close();
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < close_budget_ms) catch |err| {
+        std.debug.print("the close took {d} ms against its {d} ms budget\n", .{ elapsed_ms, close_budget_ms });
+        return err;
+    };
+    try testing.expect(!client.isConnecting());
+    try testing.expect(client.stream == null);
+}
+
+/// How long a stalling peer holds its connection: far past each deadline
+/// below, so a read that waits for the peer, not its deadline, shows as one
+/// of seconds and still ends.
+const stall_hold_ms = 5_000;
+
+/// How far past its deadline a read may end on a loaded runner.
+const past_deadline_ms = 1_000;
+
+/// A peer that takes the client's hello, sends the first part of a welcome
+/// frame and stalls: one byte of its header, or the header and half its
+/// payload. It sets `listening` once its socket is open and `stalled` once it
+/// sent its part (or failed, with `sent` false), then holds the connection
+/// until the client closes it or `stall_hold_ms` pass.
+const StallingPeer = struct {
+    part: Part,
+    listening: std.Io.Event = .unset,
+    stalled: std.Io.Event = .unset,
+    sent: std.atomic.Value(bool) = .init(false),
+
+    const Part = enum { header_byte, half_payload };
+
+    fn run(p: *StallingPeer, io: std.Io, path: []const u8) void {
+        defer {
+            p.listening.set(io);
+            p.stalled.set(io);
+        }
+        const address = std.Io.net.UnixAddress.init(path) catch return;
+        var server = address.listen(io, .{}) catch return;
+        defer server.deinit(io);
+        p.listening.set(io);
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        // The client's hello first: from then on the client reads, so a
+        // stall below is one in its read of the welcome.
+        var hello: [wire.header_bytes]u8 = undefined;
+        readExact(io, stream, &hello) catch return;
+        var storage: [256]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+        const frame = wire.encode(fixed.allocator(), @as(wire.OwnerMessage, .{ .welcome = .{ .owner = 1 } })) catch return;
+        const bytes = switch (p.part) {
+            .header_byte => 1,
+            .half_payload => wire.header_bytes + (frame.len - wire.header_bytes) / 2,
+        };
+        writeRaw(io, stream.socket.handle, frame[0..bytes]);
+        p.sent.store(true, .release);
+        p.stalled.set(io);
+        // Holds the connection until the client closes it, taking in what
+        // the client sends meanwhile, such as its hello.
+        const until_ms = io_mod.milliTimestamp() + stall_hold_ms;
+        var sink: [256]u8 = undefined;
+        while (true) {
+            const left_ms = until_ms - io_mod.milliTimestamp();
+            if (left_ms <= 0) return;
+            var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            const outcome = poll_once.pollOnce(&fds, left_ms) catch return;
+            if (outcome != .ready) continue;
+            if (std.c.read(stream.socket.handle, &sink, sink.len) <= 0) return;
+        }
+    }
+};
+
+/// A short fx home with its run folder, for a peer at the owner's socket.
+fn homeWithRunDir(alloc: Allocator, tag: []const u8) ![]u8 {
+    const home = try shortHome(alloc, tag);
+    errdefer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
+    defer alloc.free(run);
+    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    return home;
+}
+
+fn expectEndedBy(started_ms: i64, deadline_ms: i64, what: []const u8) !void {
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < deadline_ms + past_deadline_ms) catch |err| {
+        std.debug.print("the {s} read took {d} ms against its {d} ms deadline\n", .{ what, elapsed_ms, deadline_ms });
+        return err;
+    };
+}
+
+test "a peek whose owner sends part of a frame and stalls gives up at its deadline" {
+    const alloc = testing.allocator;
+    for ([_]StallingPeer.Part{ .header_byte, .half_payload }) |part| {
+        const home = try homeWithRunDir(alloc, "peek-stall");
+        defer {
+            removeTestDir(home);
+            alloc.free(home);
+        }
+        const path = try owner.socketPathForTest(alloc, home);
+        defer alloc.free(path);
+        var peer: StallingPeer = .{ .part = part };
+        const peer_thread = try std.Thread.spawn(.{}, StallingPeer.run, .{ &peer, testing.io, path });
+        defer peer_thread.join();
+        peer.listening.waitUncancelable(testing.io);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const key: share_key.Key = "00112233445566778899aabbccddeeff".*;
+        const started_ms = io_mod.milliTimestamp();
+        try testing.expectError(error.SharingUnavailable, peek(testing.io, arena.allocator(), home, &.{key}, 500));
+        try expectEndedBy(started_ms, 500, @tagName(part));
+        try testing.expect(peer.sent.load(.acquire));
+    }
+}
+
+test "a connect whose owner sends part of its welcome and stalls ends at the startup deadline" {
+    const alloc = testing.allocator;
+    for ([_]StallingPeer.Part{ .header_byte, .half_payload }) |part| {
+        const home = try homeWithRunDir(alloc, "connect-stall");
+        defer {
+            removeTestDir(home);
+            alloc.free(home);
+        }
+        const path = try owner.socketPathForTest(alloc, home);
+        defer alloc.free(path);
+        var peer: StallingPeer = .{ .part = part };
+        const peer_thread = try std.Thread.spawn(.{}, StallingPeer.run, .{ &peer, testing.io, path });
+        defer peer_thread.join();
+        peer.listening.waitUncancelable(testing.io);
+
+        var woken = std.atomic.Value(u32).init(0);
+        var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+        defer client.deinit();
+        const started_ms = io_mod.milliTimestamp();
+        try testing.expectError(error.SharingUnavailable, client.ensureReady(300));
+        try expectEndedBy(started_ms, 300, @tagName(part));
+        try testing.expect(peer.sent.load(.acquire));
+        try testing.expect(client.stream == null);
+    }
+}
+
+test "closing a client whose connect task reads a stalled partial welcome returns within a cancel check" {
+    const alloc = testing.allocator;
+    for ([_]StallingPeer.Part{ .header_byte, .half_payload }) |part| {
+        const home = try homeWithRunDir(alloc, "close-stall");
+        defer {
+            removeTestDir(home);
+            alloc.free(home);
+        }
+        const path = try owner.socketPathForTest(alloc, home);
+        defer alloc.free(path);
+        var peer: StallingPeer = .{ .part = part };
+        const peer_thread = try std.Thread.spawn(.{}, StallingPeer.run, .{ &peer, testing.io, path });
+        defer peer_thread.join();
+        peer.listening.waitUncancelable(testing.io);
+
+        var woken = std.atomic.Value(u32).init(0);
+        var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+        defer client.deinit();
+        client.startConnect(3_000);
+        peer.stalled.waitUncancelable(testing.io);
+        try testing.expect(peer.sent.load(.acquire));
+        const started_ms = io_mod.milliTimestamp();
+        client.close();
+        const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+        testing.expect(elapsed_ms < close_budget_ms) catch |err| {
+            std.debug.print("the close ({s}) took {d} ms against its {d} ms budget\n", .{ @tagName(part), elapsed_ms, close_budget_ms });
+            return err;
+        };
+        try testing.expect(!client.isConnecting());
+    }
+}
+
+/// A peer that accepts one connection and never reads it, so a large write
+/// to it blocks once the socket's buffers are full. It sets `listening` once
+/// its socket is open and holds the connection until the client closes it or
+/// `stall_hold_ms` pass.
+fn deafPeer(io: std.Io, path: []const u8, listening: *std.Io.Event) void {
+    defer listening.set(io);
+    const address = std.Io.net.UnixAddress.init(path) catch return;
+    var server = address.listen(io, .{}) catch return;
+    defer server.deinit(io);
+    listening.set(io);
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    // No events asked: poll wakes only when the client hangs up.
+    const until_ms = io_mod.milliTimestamp() + stall_hold_ms;
+    while (true) {
+        const left_ms = until_ms - io_mod.milliTimestamp();
+        if (left_ms <= 0) return;
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = 0, .revents = 0 }};
+        const outcome = poll_once.pollOnce(&fds, left_ms) catch return;
+        if (outcome == .ready) return;
+    }
+}
+
+test "a cancel that lands in a write to the owner stays a cancel, so the connect task that writes ends at once" {
+    const alloc = testing.allocator;
+    const home = try homeWithRunDir(alloc, "deaf");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var listening: std.Io.Event = .unset;
+    const peer = try std.Thread.spawn(.{}, deafPeer, .{ testing.io, path, &listening });
+    defer peer.join();
+    listening.waitUncancelable(testing.io);
+
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    const address = try std.Io.net.UnixAddress.init(path);
+    const stream = try address.connect(testing.io);
+    defer stream.close(testing.io);
+    // A hello is a few bytes, which no test can make a socket hold back. A
+    // frame of 4 MiB, far past a local socket's buffers on Linux and macOS,
+    // blocks the same write until the cancel ends it.
+    const arguments = try alloc.alloc(u8, 4 * 1024 * 1024);
+    defer alloc.free(arguments);
+    @memset(arguments, 'x');
+    const Write = struct {
+        fn run(c: *Client, s: std.Io.net.Stream, args: []const u8) (Error || std.Io.Cancelable)!void {
+            return c.sendOn(s, .{ .call = .{ .key = "00112233445566778899aabbccddeeff".*, .id = 1, .tool = "echo", .arguments = args } });
+        }
+    };
+    var write = try testing.io.concurrent(Write.run, .{ &client, stream, arguments });
+    const started_ms = io_mod.milliTimestamp();
+    try testing.expectError(error.Canceled, write.cancel(testing.io));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < close_budget_ms) catch |err| {
+        std.debug.print("the cancelled write took {d} ms against its {d} ms budget\n", .{ elapsed_ms, close_budget_ms });
+        return err;
+    };
+    // A cancel is the task's end, not the connection's.
+    try testing.expect(!client.isClosed());
+}
+
+/// Welcomes the first client and holds its connection until the client
+/// closes it; sets `listening` once its socket is open.
+fn welcomeOnce(io: std.Io, path: []const u8, listening: *std.Io.Event) void {
+    defer listening.set(io);
+    const address = std.Io.net.UnixAddress.init(path) catch return;
+    var server = address.listen(io, .{}) catch return;
+    defer server.deinit(io);
+    listening.set(io);
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var storage: [256]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+    const frame = wire.encode(fixed.allocator(), @as(wire.OwnerMessage, .{ .welcome = .{ .owner = 1 } })) catch return;
+    writeRaw(io, stream.socket.handle, frame);
+    var rest: [256]u8 = undefined;
+    while (true) {
+        var data = [_][]u8{&rest};
+        const result = stream.readWithControl(io, &data, &.{}) catch return;
+        if (result.data_len == 0) return;
+    }
+}
+
+test "a connection whose reader cannot start closes under the lock, and a send on it is refused" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "noreader");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
+    defer alloc.free(run);
+    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var listening: std.Io.Event = .unset;
+    const peer = try std.Thread.spawn(.{}, welcomeOnce, .{ testing.io, path, &listening });
+    defer peer.join();
+    listening.waitUncancelable(testing.io);
+
+    // One task at a time: the connect task takes it, so the reader that the
+    // welcome starts cannot.
+    var threaded: std.Io.Threaded = .init(alloc, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    client.startConnect(300);
+    try testing.expect(client.isConnecting());
+    // The runtime's thread sends while the task connects, as a call does:
+    // it never touches the connection the task sets up.
+    while (client.takeConnect() == null) {
+        try testing.expectError(error.Closed, client.send(.bye));
+    }
+    try testing.expect(client.stream == null);
+    try testing.expect(client.isClosed());
+    try testing.expectError(error.Closed, client.send(.bye));
+}
+
+test "a peek with no owner is sharing unavailable, and an owner that holds no slot for a key answers not held" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "peek");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const key: share_key.Key = "00112233445566778899aabbccddeeff".*;
+    try testing.expectError(error.SharingUnavailable, peek(testing.io, arena.allocator(), home, &.{key}, 500));
+
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveOnThread, .{ testing.io, alloc, home, &stop });
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    try waitForSocket(path);
+    const answers = try peek(testing.io, arena.allocator(), home, &.{key}, 5_000);
+    try testing.expectEqual(@as(usize, 1), answers.len);
+    try testing.expectEqual(key, answers[0].key);
+    try testing.expect(!answers[0].held);
+}
+
+test "an fx home of 73 bytes can share and one of 74 cannot" {
+    const alloc = testing.allocator;
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    const longest_home: [73]u8 = "/".* ++ @as([72]u8, @splat('h'));
+    var client = try Client.init(testing.io, alloc, &longest_home, false, wake);
+    try testing.expectEqual(@as(usize, max_socket_path), client.socket_path.len);
+    client.deinit();
+    const too_long_home: [74]u8 = "/".* ++ @as([73]u8, @splat('h'));
+    try testing.expectError(error.SharingUnavailable, Client.init(testing.io, alloc, &too_long_home, false, wake));
 }
 
 test "a spawned owner connects right after signaling ready with no retry sleep" {
@@ -1067,16 +1612,15 @@ test "a spawned owner connects right after signaling ready with no retry sleep" 
         var ready_outcomes: usize = 0;
         var last_outcome: ?Client.ReadyOutcome = null;
 
-        fn spawn(io: std.Io, _: []const u8, write_fd: std.posix.fd_t) ?std.c.pid_t {
+        fn spawn(io: std.Io, _: []const u8, write_fd: std.posix.fd_t) void {
             mu.lockUncancelable(io);
             ready_write_fd = write_fd;
             mu.unlock(io);
             stop_owner.store(false, .release);
             owner_thread = std.Thread.spawn(.{}, serveOnThread, .{ io, active_gpa, active_home, &stop_owner }) catch {
                 closeReadyFd(io);
-                return null;
+                return;
             };
-            return null;
         }
 
         fn onListening(io: std.Io) void {
@@ -1183,7 +1727,8 @@ test "an owner that exits with LockBusy gives EOF and does not wait for the dead
 
     var dir: io_mod.VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(testing.io, run_dir, .{ .iterate = true }) };
     var lock_released = false;
-    var held = try io_mod.acquireTimedAdvisoryLock(&dir, owner.lock_name, 0);
+    const build_names = owner.names();
+    var held = try io_mod.acquireTimedAdvisoryLock(&dir, &build_names.lock, 0);
     defer {
         if (!lock_released) held.release();
         dir.close();
@@ -1200,12 +1745,11 @@ test "an owner that exits with LockBusy gives EOF and does not wait for the dead
         var mutex: std.Io.Mutex = .init;
         var cond: std.Io.Condition = .init;
 
-        fn spawn(io: std.Io, _: []const u8, ready_write_fd: std.posix.fd_t) ?std.c.pid_t {
+        fn spawn(io: std.Io, _: []const u8, ready_write_fd: std.posix.fd_t) void {
             busy_thread = std.Thread.spawn(.{}, runBusyOwner, .{ io, ready_write_fd }) catch {
                 _ = std.c.close(ready_write_fd);
-                return null;
+                return;
             };
-            return null;
         }
 
         fn runBusyOwner(io: std.Io, write_fd: std.posix.fd_t) void {
@@ -1441,9 +1985,8 @@ test "ensureReady returns SharingUnavailable and traces owner_ready_dropped when
     const Harness = struct {
         var held_write_fd: ?std.posix.fd_t = null;
 
-        fn spawn(_: std.Io, _: []const u8, ready_write_fd: std.posix.fd_t) ?std.c.pid_t {
+        fn spawn(_: std.Io, _: []const u8, ready_write_fd: std.posix.fd_t) void {
             held_write_fd = ready_write_fd;
-            return null;
         }
 
         fn cleanup() void {
@@ -1535,6 +2078,6 @@ test "the wait for the owner's welcome keeps its deadline while signals interrup
     try storm.start();
     defer storm.stop();
     const started_ms = io_mod.milliTimestamp();
-    try testing.expectError(error.SharingUnavailable, client.waitReadable(stream, client.now() + 300));
+    try testing.expectError(error.SharingUnavailable, waitReadable(testing.io, stream, client.now() + 300));
     try expectStormWaitEnded(started_ms, "welcome wait");
 }

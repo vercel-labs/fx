@@ -27,7 +27,9 @@ import {
 import {
   assertPaneContains,
   assertSingleFooter,
+  catalogMenuShown,
 } from "./tui-render-assertions";
+import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -166,9 +168,11 @@ function selectedSlashRow(escapes: string): string | null {
   return null;
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-}
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
 
 function rowWithVisiblePredicate(
   escapes: string,
@@ -1070,8 +1074,9 @@ tmuxTest(
     const active = await startFx(80, 24, true, false, 1);
     await active.sendText("hello");
     await active.waitForReplyAndTurnEnd("history prompt complete", READY_TIMEOUT);
-    // A model call's line: its time, the model, then tokens and the gen ID.
-    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5 · /m;
+    // A model call's line: its time, the model, then tokens, and the gen ID
+    // only when the Gateway returns one, which the fake Gateway does not.
+    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5$/m;
 
     // The records never appear in the inline transcript.
     const inline = await active.capturePane();
@@ -1088,8 +1093,9 @@ tmuxTest(
       top = await active.capturePane();
     }
     expect(top).toContain("session: provider:");
-    expect(top).toContain("system prompt: ready");
-    expect(top).toContain("tools:");
+    expect(top).toMatch(/system prompt: \d+ bytes/);
+    expect(top).toContain("tools the model can use: ");
+    expect(top).not.toContain("advertised");
     // The request's line sits under the response it wrote.
     let view = top;
     for (let page = 0; page < 10 && !callLine.test(view); page += 1) {
@@ -1102,6 +1108,7 @@ tmuxTest(
     const call = rows.findIndex((row) => callLine.test(row));
     expect(response, view).toBeGreaterThanOrEqual(0);
     expect(call, view).toBe(response + 1);
+    expect(view).not.toContain("gen ID");
     await active.sendKeys("C-o");
     await active.waitForComposer(READY_TIMEOUT);
     expectCleanStderr();
@@ -1446,6 +1453,82 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a menu typed after a pending image searches with an empty query, and its close gives the image back",
+  async () => {
+    testHome = mkdtempSync(join(tmpdir(), "fx-tui-input-"));
+    stderrPath = join(testHome, "stderr.log");
+    writeFileSync(stderrPath, "");
+    mkdirSync(join(testHome, ".fx", "skills", "draft-review"), { recursive: true });
+    writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+    writeFileSync(
+      join(testHome, ".fx", "skills", "draft-review", "SKILL.md"),
+      "---\nname: draft-review\ndescription: Reviews a draft.\n---\nReview the draft.\n",
+    );
+    const localGateway = startFakeGateway(
+      [fakeGatewayFinalText("The image arrived.")],
+      { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }] },
+    );
+    gateway = localGateway;
+    const active = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: testHome,
+        AI_GATEWAY_API_KEY: "fake-menu-draft-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: localGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: localGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${localGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 100,
+      height: 24,
+      stderrPath,
+    });
+    session = active;
+    await active.waitForComposer(READY_TIMEOUT);
+
+    await typeLiteral(active, `/image ${realpathSync(imageFixture)}`);
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => lastComposerLine(pane) === "┃ [Image 1]", READY_TIMEOUT);
+
+    // Each menu searches with the composer. Typed after the image, it opens
+    // with an empty query, so it lists its entries, and the image waits
+    // outside it until the menu closes.
+    const menus: { command: string; open: (pane: string) => boolean }[] = [
+      { command: "/settings", open: (pane) => /Settings [1-9]\d*/.test(pane) },
+      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
+      { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
+      { command: "/resume", open: (pane) => /Sessions \d+/.test(pane) },
+    ];
+    for (const menu of menus) {
+      await typeLiteral(active, menu.command);
+      await active.sendKeys("Enter");
+      const open = await active.waitForPane((pane) => menu.open(pane) && lastComposerLine(pane) === "┃", READY_TIMEOUT);
+      expect(open).not.toContain("No settings found.");
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !menu.open(pane) && lastComposerLine(pane) === "┃ [Image 1]", READY_TIMEOUT);
+    }
+
+    // The image is still staged, and it goes with the next prompt.
+    await typeLiteral(active, "/images");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("* images: 1 pending"), READY_TIMEOUT);
+    expect(localGateway.requests).toHaveLength(0);
+    await typeLiteral(active, " describe it");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("The image arrived."), READY_TIMEOUT);
+    expect(localGateway.requests).toHaveLength(1);
+    const body = localGateway.requests[0]!.body;
+    expect(body.match(/"type":"file"/g) ?? []).toHaveLength(1);
+    expect(body).toContain("describe it");
+    expectCleanStderr();
+    expect(active.isAlive()).toBe(true);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "repeated image commands stay local and submit together as one prompt",
   async () => {
     testHome = mkdtempSync(join(tmpdir(), "fx-tui-input-"));
@@ -1715,7 +1798,7 @@ tmuxTest(
     const body = localGateway.requests[0]!.body;
     expect(body.match(/"type":"file"/g) ?? []).toHaveLength(2);
     expect(body.split(originalBase64).length - 1).toBe(2);
-    expect(body).toContain("[Image #2][Image #3] inspect both yanks");
+    expect(body).toContain("[Image #2] [Image #3] inspect both yanks");
     expect(body).not.toContain(source);
     expect(body).not.toContain(workspace);
     expect(body).not.toContain("file://");
@@ -1789,7 +1872,6 @@ tmuxTest(
     const fullScrollback = await active.captureFullScrollback();
     expect(fullScrollback).toContain("* images: 1 pending");
     expect(fullScrollback).toContain("favicon.png (image/png)");
-    expect(fullScrollback).toContain("cleared pending images");
     expect(fullScrollback).not.toContain("ImageContextAdapterFailed");
     expectCleanStderr();
     expect(active.isAlive()).toBe(true);

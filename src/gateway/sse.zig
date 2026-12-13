@@ -1,4 +1,5 @@
 const std = @import("std");
+const secret = @import("../core/auth/secret.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 
@@ -40,6 +41,9 @@ pub const Progress = struct {
 
 /// Request-local SSE framing. The caller owns the source and all allocations.
 /// Returned data is borrowed until the next next() call or deinit().
+/// Every caller reads a model stream, whose error event can quote the
+/// credential its request sent, so each block the lists give back to the
+/// caller's allocator is wiped first, as they grow and at deinit().
 pub const Reader = struct {
     max_event_bytes: usize,
     max_total_bytes: ?usize = null,
@@ -51,14 +55,22 @@ pub const Reader = struct {
     skip_lf: bool = false,
 
     pub fn deinit(self: *Reader, alloc: std.mem.Allocator) void {
-        self.line.deinit(alloc);
-        self.data.deinit(alloc);
+        var wiping: secret.Wiping = .init(alloc);
+        self.line.deinit(wiping.allocator());
+        self.data.deinit(wiping.allocator());
         self.* = undefined;
     }
 
     /// Reads through one blank-line delimiter without waiting for the next event.
     /// Cancellation is checked before reads; blocked I/O remains source-owned.
     pub fn next(self: *Reader, alloc: std.mem.Allocator, source: *std.Io.Reader, cancelled: *const std.atomic.Value(bool)) Error!?[]const u8 {
+        // `Wiping` holds only `alloc`, and the lists keep no allocator, so a
+        // new one each call frees and grows the same blocks.
+        var wiping: secret.Wiping = .init(alloc);
+        return self.read_event(wiping.allocator(), source, cancelled);
+    }
+
+    fn read_event(self: *Reader, alloc: std.mem.Allocator, source: *std.Io.Reader, cancelled: *const std.atomic.Value(bool)) Error!?[]const u8 {
         self.data.clearRetainingCapacity();
         var saw_data = false;
         while (try self.read_line(alloc, source, cancelled)) |raw| {
@@ -192,13 +204,14 @@ test "provider framing stops at the delimiter and observes cancellation" {
 }
 
 test "provider framing bounds lines assembled events and ignored wire" {
-    const cases = [_]struct { wire: []const u8, max: usize, expected: ?[]const u8 }{
-        .{ .wire = "data: 12\n\n", .max = 8, .expected = "12" },
-        .{ .wire = "data: 12\n\n", .max = 7, .expected = null },
-        .{ .wire = "data:12\ndata:34\ndata:56\n\n", .max = 8, .expected = "12\n34\n56" },
-        .{ .wire = "data:12\ndata:34\ndata:56\n\n", .max = 7, .expected = null },
+    const cases = [_]struct { name: []const u8, wire: []const u8, max: usize, expected: ?[]const u8 }{
+        .{ .name = "an event at the limit", .wire = "data: 12\n\n", .max = 8, .expected = "12" },
+        .{ .name = "an event one byte over the limit", .wire = "data: 12\n\n", .max = 7, .expected = null },
+        .{ .name = "joined lines at the limit", .wire = "data:12\ndata:34\ndata:56\n\n", .max = 8, .expected = "12\n34\n56" },
+        .{ .name = "joined lines one byte over the limit", .wire = "data:12\ndata:34\ndata:56\n\n", .max = 7, .expected = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var source = std.Io.Reader.fixed(case.wire);
         var reader = Reader{ .max_event_bytes = case.max };
         defer reader.deinit(std.testing.allocator);
@@ -272,6 +285,44 @@ test "provider framing fuzzes chunk-invariant event data" {
 
 test "every saved input of the sse_framing fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").sse_framing, sse_framing_buffer_bytes);
+}
+
+/// An error event that quotes the key over two `data:` lines, padded past a
+/// list's first capacity so the lists grow again after they hold it.
+const quoting_error_event = "data: {\"error\":{\"message\":\"refused SECRET_MARK" ++ text_utils.repeat("x", 512) ++ "\",\n" ++
+    "data: \"code\":\"invalid_api_key\"}}\n\n";
+
+test "provider framing wipes each block a growing event that quotes the key gives back" {
+    for ([_]usize{ 1, 7, 64 }) |size| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(quoting_error_event);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        var reader = Reader{ .max_event_bytes = 1024 };
+        // The blocks come from `std.testing.allocator`, under the scan.
+        defer reader.deinit(std.testing.allocator);
+        const cancelled = std.atomic.Value(bool).init(false);
+        const event = (try reader.next(scan.allocator(), &source.interface, &cancelled)).?;
+        try std.testing.expect(std.mem.find(u8, event, "SECRET_MARK") != null);
+        // Before deinit, so only the blocks the growth gave back count.
+        try scan.expectWiped();
+    }
+}
+
+test "provider framing wipes the blocks that hold an event quoting the key at deinit" {
+    for ([_]usize{ 1, 7, 64 }) |size| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(quoting_error_event);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        var reader = Reader{ .max_event_bytes = 1024 };
+        const cancelled = std.atomic.Value(bool).init(false);
+        _ = (try reader.next(scan.allocator(), &source.interface, &cancelled)).?;
+        const released_before_deinit = scan.released;
+        reader.deinit(scan.allocator());
+        try std.testing.expect(scan.released > released_before_deinit);
+        try scan.expectWiped();
+    }
 }
 
 fn check_allocations(alloc: std.mem.Allocator) !void {

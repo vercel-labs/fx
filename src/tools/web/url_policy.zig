@@ -156,7 +156,6 @@ fn readError(reason: url_reader.Unreadable) Error {
         .bad_ipv6_byte,
         .text_after_ipv6,
         .bad_host_byte,
-        .sub_delim_in_host,
         => error.MalformedHost,
     };
 }
@@ -551,6 +550,22 @@ test "web_fetch rejects non http schemes credentials single label hosts and over
     defer alloc.free(overlong);
     @memset(overlong, 'a');
     try std.testing.expectError(error.UrlTooLong, normalize(alloc, overlong));
+}
+
+test "web_fetch refuses as malformed a host with a byte no host name holds, also in one label, and an empty port before `//`" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "https://a_b.com/x",
+        "https://a_b/x",
+        "https://a.com}https://user:pw@b.com/y",
+        "https://a~b.com/x",
+        "https://a;b.com/x",
+    }) |url| {
+        errdefer std.debug.print("url: {s}\n", .{url});
+        try std.testing.expectError(error.MalformedHost, normalize(alloc, url));
+    }
+    try std.testing.expectError(error.InvalidPort, normalize(alloc, "http://https://user:pw@b.com/y"));
+    try std.testing.expectError(error.InvalidPort, normalize(alloc, "https://[2606:4700::1]://user:pw@b.com/y"));
 }
 
 test "web_fetch canonicalizes ascii hostname root dot and rejects malformed percent encoded and unicode host bytes" {
@@ -1008,23 +1023,47 @@ const fuzz_marker_ends = [_][]const u8{ "", "?", "#", "/", "@", ":", "]", "[", "
 const fuzz_user_name_ends = [_][]const u8{ "", "@", ":", "]", "[", "\\", "%40", " ", "\x01", "\x7f" };
 const fuzz_credential_keys = [_][]const u8{ "token", "%74oken", "Api_Key", "x_password", "key", "sig", "a?sig", "X-Amz-Signature", "AUTHORIZATION" };
 const fuzz_plain_segments = [_][]const u8{ "q=zig", "flag", "", "=", "page=2", "a=b=c" };
-/// The text before a nested URL in a query or fragment segment. The last two
-/// join it to a URL before it by `;` or `,`.
-const fuzz_nested_url_keys = [_][]const u8{ "next=", "", "a=b;cb=", "x", "a=https://a.com;b=", "list=https://a.com," };
-/// The text before a nested URL in the path.
-const fuzz_nested_path_prefixes = [_][]const u8{ "/r/", "/r/https://a.com,", "/r/https://a.com;b=" };
+/// The text before a nested URL in a query or fragment segment.
+const fuzz_nested_url_keys = [_][]const u8{ "next=", "", "a=b;cb=", "x" };
+/// What joins a URL to the marked URL after it: a sub-delim, a byte that no
+/// host name holds, a `-` that leaves `a.com-https:` with an empty port, or
+/// nothing, as in `http://https://`.
+const fuzz_url_joins = [_][]const u8{ ";b=", ",", "}", "{", "\"", "_", "~", "`", "-", "" };
+/// The password of a nested URL whose user info holds a `&`. A number reads
+/// as a port when the `&` cuts it.
+const fuzz_ampersand_passwords = [_][]const u8{ "pw", "1234", "" };
+/// What can come between the `&` in a nested URL's password and a second
+/// `&` before the marker: nothing, or a `/` or `@` that a strict reader ends
+/// the authority or the user info at, but that user info can run past.
+const fuzz_user_info_breaks = [_][]const u8{ "", "a/b&", "a@/b&" };
+/// The same in a query or fragment, where a `?` is no end of it either. In
+/// the path, a `?` starts the query, which shows by its own rule (FXC-3605).
+const fuzz_pairs_user_info_breaks = fuzz_user_info_breaks ++ [_][]const u8{ "a?b&", "a@?b&" };
+/// The `@` that can end such user info: in the nested URL, or after the `#`
+/// that starts the fragment of the URL it is nested in.
+const fuzz_user_info_ats = [_][]const u8{ "@other.com/x", "#@other.com/x" };
+/// What starts a `;` parameter in a nested URL's path.
+const fuzz_parameter_starts = [_][]const u8{ ";", "%3B", "%3b" };
+
+/// Writes the start of a URL with no secret that the marked URL after it
+/// joins: a host or none, then one of `fuzz_url_joins`.
+fn appendUrlJoin(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
+    if (smith.index(4) != 0) try out.appendSlice(alloc, "a.com");
+    try out.appendSlice(alloc, fuzz_url_joins[smith.index(fuzz_url_joins.len)]);
+}
 
 /// A URL built from parts, with `fuzz_marker` in its user name, its password,
 /// a port that is not a number, a path segment of a known token shape, the
 /// values of credential keys, a value of a known token shape, the user info
-/// of a URL inside the path, a query or a fragment or joined to it by `;` or
-/// `,`, and fragment values, each before a delimiter.
+/// of a URL inside the path, a query or a fragment or joined to it
+/// (`appendUrlJoin`), the user info after a path's leading `//`, and fragment
+/// values, each before a delimiter.
 fn appendMarkedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
     try out.appendSlice(alloc, fuzz_schemes[smith.index(fuzz_schemes.len)]);
-    // A URL joined to a second one by `;`, with no host of its own to read.
+    // A URL joined to a second one, with no host of its own to read.
     if (smith.index(8) == 7) {
-        try out.appendSlice(alloc, "a.com;b=");
-        return appendMarkedNestedUrl(alloc, smith, out);
+        try appendUrlJoin(alloc, smith, out);
+        return appendMarkedNestedUrl(alloc, smith, out, false);
     }
     switch (smith.index(4)) {
         0 => {},
@@ -1043,14 +1082,21 @@ fn appendMarkedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayL
     } else {
         try out.appendSlice(alloc, fuzz_ports[smith.index(fuzz_ports.len)]);
     }
-    switch (smith.index(5)) {
+    switch (smith.index(6)) {
         // A path segment of a known token shape, such as a webhook's key.
         0 => try out.print(alloc, "/v1/sk-{s}ABCDEFGH{s}", .{ fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
-        // A URL with user info inside the path.
+        // A URL with user info inside the path, alone or joined to another.
         1 => {
-            try out.appendSlice(alloc, fuzz_nested_path_prefixes[smith.index(fuzz_nested_path_prefixes.len)]);
-            try appendMarkedNestedUrl(alloc, smith, out);
+            try out.appendSlice(alloc, "/r/");
+            if (smith.index(2) == 0) {
+                try out.appendSlice(alloc, fuzz_schemes[smith.index(fuzz_schemes.len)]);
+                try appendUrlJoin(alloc, smith, out);
+            }
+            try appendMarkedNestedUrl(alloc, smith, out, false);
         },
+        // User info after a leading `//`, which after an empty port is a
+        // URL whose `:` the port took.
+        2 => try out.print(alloc, "//{s}U:{s}P{s}@b.com/y", .{ fuzz_marker, fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
         else => try out.appendSlice(alloc, fuzz_paths[smith.index(fuzz_paths.len)]),
     }
     if (smith.index(3) != 0) {
@@ -1078,17 +1124,24 @@ fn appendMarkedPairs(alloc: Allocator, smith: *std.testing.Smith, out: *std.Arra
             // A URL with user info as a value, or as the whole segment.
             else => {
                 try out.appendSlice(alloc, fuzz_nested_url_keys[smith.index(fuzz_nested_url_keys.len)]);
-                try appendMarkedNestedUrl(alloc, smith, out);
+                if (smith.index(3) == 0) {
+                    try out.appendSlice(alloc, fuzz_schemes[smith.index(fuzz_schemes.len)]);
+                    try appendUrlJoin(alloc, smith, out);
+                }
+                try appendMarkedNestedUrl(alloc, smith, out, true);
             },
         }
     }
 }
 
 /// A URL with `fuzz_marker` in its user name and its password, after a `&`
-/// in its password, or as the value of a `;token=` after its host or in its
-/// path, to nest in another URL's path, query or fragment.
-fn appendMarkedNestedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
+/// in its password and a `fuzz_user_info_breaks` before an `@` or a `#@`,
+/// or as the value of a `;token=` after its host or in its path, to nest in
+/// another URL's path, query or fragment. `in_pairs` tells whether it is in
+/// a query or fragment.
+fn appendMarkedNestedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8), in_pairs: bool) !void {
     const scheme = fuzz_schemes[smith.index(fuzz_schemes.len)];
+    const breaks: []const []const u8 = if (in_pairs) &fuzz_pairs_user_info_breaks else &fuzz_user_info_breaks;
     switch (smith.index(4)) {
         0 => try out.print(alloc, "{s}{s}U{s}:{s}P{s}@other.com/x", .{
             scheme,
@@ -1097,9 +1150,26 @@ fn appendMarkedNestedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.
             fuzz_marker,
             fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
         }),
-        1 => try out.print(alloc, "{s}user:pw&{s}P{s}@other.com/x", .{ scheme, fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
-        2 => try out.print(alloc, "{s}other.com;token={s}V{s}", .{ scheme, fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
-        else => try out.print(alloc, "{s}other.com/x;token={s}V{s}", .{ scheme, fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
+        1 => try out.print(alloc, "{s}user:{s}&{s}{s}P{s}{s}", .{
+            scheme,
+            fuzz_ampersand_passwords[smith.index(fuzz_ampersand_passwords.len)],
+            breaks[smith.index(breaks.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+            fuzz_user_info_ats[smith.index(fuzz_user_info_ats.len)],
+        }),
+        2 => try out.print(alloc, "{s}other.com{s}token={s}V{s}", .{
+            scheme,
+            fuzz_parameter_starts[smith.index(fuzz_parameter_starts.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+        }),
+        else => try out.print(alloc, "{s}other.com/x{s}token={s}V{s}", .{
+            scheme,
+            fuzz_parameter_starts[smith.index(fuzz_parameter_starts.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+        }),
     }
 }
 
