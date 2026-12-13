@@ -3169,6 +3169,33 @@ class TargetPickScanTests(unittest.TestCase):
         )
         self.assertEqual({"src/acp/wrapped.zig": {22}}, self.found({"src/acp/wrapped.zig": text}))
 
+    def test_a_switch_or_a_labeled_block_that_gives_the_pick_is_an_alias(self) -> None:
+        # The old check took these through their comptime or parentheses; a
+        # switch or a block can give the pick itself, so at any wrapping
+        # each is an alias.
+        text = (
+            "const by_arch = comptime switch (builtin.target.cpu.arch) {\n"
+            "    .wasm32 => true,\n"
+            "    else => false,\n"
+            "};\n"
+            "const by_block = comptime blk: {\n"
+            "    break :blk host_target.is_wasm;\n"
+            "};\n"
+            "const by_group = (blk: {\n"
+            "    break :blk host_target.is_wasm;\n"
+            "});\n"
+            "fn byArch(sink: anytype) !void {\n"
+            "    if (comptime by_arch) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn byBlock(sink: anytype) !void {\n"
+            "    if (comptime by_block) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn byGroup(sink: anytype) !void {\n"
+            "    if (comptime by_group) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {11, 14, 17}}, self.found({"src/acp/branches.zig": text}))
+
     def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
         for rule in check_boundaries.RULES["session-store"]:
             if isinstance(rule, check_boundaries.TargetPickScan):

@@ -215,7 +215,10 @@ class TargetPickScan:
     @field name that only a run gives, such as a call's result, a `switch`,
     a labeled block, `@as`, a parameter, or a constant of another file
     (FXC-3876); store work named through a constant bound to `Store` or to
-    `Store.open`; and a pick beside store work outside any function."""
+    `Store.open`; and a pick beside store work outside any function. A
+    `switch` or a labeled block that holds a pick is an alias even when it
+    only uses the pick to choose a type, a false alarm that a code change
+    answers."""
 
     sources: str
     message: str
@@ -970,10 +973,15 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # log's host capability.
             picks=("is_wasm", "isWasm", "wasm32", "wasm64", "durable_sessions"),
             # A value that only an `if` chooses by the pick, such as an import,
-            # is no alias, nor is a builtin call but @field, the pick itself.
+            # is no alias, nor is a builtin call but @field, the pick itself. A
+            # switch or a labeled block can give the pick itself, such as a
+            # switch on the CPU arch to true or false, so each is one: a miss
+            # lets a store pick through, and a false alarm only asks for a
+            # code change.
             alias_kinds=(
                 "identifier", "field_access", "bool_not", "bool_and", "bool_or", "equal_equal", "bang_equal",
                 "call_one", "call_one_comma", "call", "call_comma", "orelse", "catch", "@field",
+                "switch", "switch_comma", "block", "block_semicolon", "block_two", "block_two_semicolon",
             ),
             # @field(if (host_target.is_wasm) A else B, "name") picks by
             # the target but gives the name `name`, which picks nothing.
