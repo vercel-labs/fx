@@ -6,7 +6,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { processAlive } from "./process-alive";
+import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
 
@@ -214,7 +214,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   expect(second).toContain("tick-6");
 
   // list and stop go through the same tool.
-  const pid = Number(readFileSync(join(profile.workspace, "pid.txt"), "utf8").trim());
+  const pid = await pidOf(profile);
   expect(processAlive(pid)).toBe(true);
   profile.script("Stop the poller.", [
     () => fakeGatewayToolCall("m2", "monitor", { action: "list" }),
@@ -308,8 +308,10 @@ function recordPath(profile: Profile, id: string): string {
   return join(profile.home, ".fx", "monitors", `${id}.json`);
 }
 
-function pidOf(profile: Profile): number {
-  return Number(readFileSync(join(profile.workspace, "pid.txt"), "utf8").trim());
+// The pid of the monitor's command, from the `pid.txt` its `echo $$` writes,
+// once the whole pid is there. `stale` is the pid an earlier run wrote.
+function pidOf(profile: Profile, stale?: number): Promise<number> {
+  return pidWrittenTo(join(profile.workspace, "pid.txt"), { stale });
 }
 
 scenario("a crash leaves the monitors for the agent to start again, and a normal quit keeps them too", async (profile) => {
@@ -325,12 +327,12 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   const record = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
   expect(record.next_id).toBe(2);
   expect(record.monitors).toEqual([{ id: "mon-1", label: "quiet", command: QUIET }]);
-  const oldPid = pidOf(profile);
+  const oldPid = await pidOf(profile);
   await first.crash();
   // Nothing of a killed fx can stop its command, so the test does. The
   // terminal's hang-up may have ended it already.
   try {
-    process.kill(oldPid, "SIGKILL");
+    signalProcess(oldPid, "SIGKILL");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
@@ -348,7 +350,8 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   expect(monitorTrace(profile, "event=restart_noted count=1")).toHaveLength(1);
   // The restarted monitor gets a fresh mon-2 id rather than reusing mon-1.
   expect(monitorTrace(profile, "event=start id=mon-2")).toHaveLength(1);
-  const newPid = pidOf(profile);
+  // The file holds the first run's pid until the restarted command writes its own.
+  const newPid = await pidOf(profile, oldPid);
   expect(newPid).not.toBe(oldPid);
   expect(processAlive(newPid)).toBe(true);
 
@@ -370,10 +373,10 @@ scenario("a crashed session opened from the /resume picker tells the agent which
   await first.session.waitForText("QUIET_STARTED", 30_000);
   const id = first.current()!;
   await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
-  const oldPid = pidOf(profile);
+  const oldPid = await pidOf(profile);
   await first.crash();
   try {
-    process.kill(oldPid, "SIGKILL");
+    signalProcess(oldPid, "SIGKILL");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
@@ -400,7 +403,7 @@ scenario("quitting with /exit keeps the monitor record and fx -r sends the resta
   await first.session.sendText("Watch PR 42 until merged.");
   await first.session.waitForReplyAndTurnEnd("PR42_STARTED", 30_000);
   const id = first.current()!;
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   expect(processAlive(pid)).toBe(true);
 
   await first.session.sendKeys("C-u");
@@ -481,7 +484,7 @@ scenario("/resume to another session and back stops the monitors and sends the r
   ]);
   await shell.session.sendText("Watch in Alpha.");
   await shell.session.waitForReplyAndTurnEnd("ALPHA_WATCHING", 30_000);
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
 
   // Switch to a second session Beta, then resume back to Alpha.
   await shell.newSession("/new");
@@ -513,7 +516,7 @@ scenario("/fork starts with no monitors and no note while the source session kee
   ]);
   await shell.session.sendText("Watch in source.");
   await shell.session.waitForReplyAndTurnEnd("SRC_WATCHING", 30_000);
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
 
   const requestsBeforeFork = profile.gateway.requests.length;
   const forkId = await shell.fork(0);
@@ -610,10 +613,10 @@ scenario("a monitor start asks like a shell run, and a refused start runs nothin
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
   await shell.session.sendKeys("1");
   await shell.session.waitForText("START_ALLOWED", 30_000);
-  expect(processAlive(pidOf(profile))).toBe(true);
+  expect(processAlive(await pidOf(profile))).toBe(true);
   expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
   await shell.quit();
-  expect(processAlive(pidOf(profile))).toBe(false);
+  expect(processAlive(await pidOf(profile))).toBe(false);
 });
 
 scenario("a new conversation stops the monitors of the old one, keeps their record, and resuming back sends the note", async (profile) => {
@@ -625,7 +628,7 @@ scenario("a new conversation stops the monitors of the old one, keeps their reco
   await shell.session.sendText("Watch the quiet job.");
   await shell.session.waitForReplyAndTurnEnd("QUIET_STARTED", 30_000);
   const id = shell.current()!;
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   expect(processAlive(pid)).toBe(true);
   await shell.newSession("/new");
   await waitFor(() => monitorTrace(profile, "event=session_changed count=1").length === 1, "the monitor to be stopped");
@@ -655,8 +658,7 @@ scenario("a new conversation that saves no session stops the monitors of the one
   expect(shell.current()).toBeNull();
   await shell.session.sendText("Watch the unsaved job.");
   await shell.session.waitForText("UNSAVED_STARTED", 30_000);
-  await waitFor(() => existsSync(join(profile.workspace, "pid.txt")), "the command's pid");
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   expect(processAlive(pid)).toBe(true);
   // Neither conversation saves a session, so only the new conversation tells.
   await shell.command("/new");
@@ -678,8 +680,7 @@ scenario("monitors started with no saved session stop when a saved session is re
   ]);
   await shell.session.sendText("Watch the unsaved job.");
   await shell.session.waitForText("UNSAVED_STARTED", 30_000);
-  await waitFor(() => existsSync(join(profile.workspace, "pid.txt")), "the command's pid");
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   expect(processAlive(pid)).toBe(true);
   profile.unblockStore();
   expect(await shell.resume("Saved session")).toBe(saved);
@@ -701,8 +702,7 @@ for (const store of ["unusable", "usable again"] as const) {
     expect(shell.current()).toBeNull();
     await shell.session.sendText("Watch the unsaved job.");
     await shell.session.waitForText("UNSAVED_STARTED", 30_000);
-    await waitFor(() => existsSync(join(profile.workspace, "pid.txt")), "the command's pid");
-    const pid = pidOf(profile);
+    const pid = await pidOf(profile);
     if (store === "usable again") profile.unblockStore();
     await shell.session.sendKeys("C-u");
     await shell.session.sendText("/resume");
@@ -734,7 +734,7 @@ scenario("events arrive while the agent is busy without being held or joined, an
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
   await shell.session.sendKeys("1");
   await shell.session.waitForReplyAndTurnEnd("FAST_STARTED", 30_000);
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
 
   // Block the agent on an approval prompt, then release the fast poller so
   // multiple events post directly into the worker queue while the agent waits.
@@ -754,7 +754,7 @@ scenario("events arrive while the agent is busy without being held or joined, an
   const logged = readFileSync(file, "utf8").split("\n").filter(Boolean);
   expect(logged[0]).toBe("tick-1");
   expect(statSync(file).mode & 0o077).toBe(0);
-  process.kill(pid, "SIGKILL");
+  signalProcess(pid, "SIGKILL");
 });
 
 scenario("babysit with until ends the monitor immediately with the matching line", async (profile) => {
@@ -768,7 +768,7 @@ scenario("babysit with until ends the monitor immediately with the matching line
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Babysit PR 123 until merged.");
   await shell.session.waitForReplyAndTurnEnd("PR_WATCH_STARTED", 30_000);
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   openGate(profile);
   await shell.session.waitForText("SAW_PENDING", 30_000);
   writeFileSync(join(profile.workspace, "go2"), "1");
@@ -796,7 +796,7 @@ scenario("an unsupported until pattern returns rewrite guidance so the model rec
   expect(firstResult).toContain('"(?i)" at byte 0');
   expect(firstResult).toContain("[Ee]rror");
   expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   openGate(profile);
   await shell.session.waitForText("SAW_ERROR_END", 30_000);
   await waitFor(() => !processAlive(pid), "process to stop after recovered until match", 15_000);
@@ -817,7 +817,7 @@ scenario("a monitor ends automatically after 100 events and stops its command", 
   const shell = await profile.launch({ env: { ...TRACED, FX_TEST_MONITOR_GAP_MS: "100" } });
   await shell.session.sendText("Watch the noisy stream.");
   await shell.session.waitForReplyAndTurnEnd("NOISY_STARTED", 30_000);
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   openGate(profile);
   await shell.session.waitForText("SAW_100_LIMIT", 60_000);
   await waitFor(() => !processAlive(pid), "noisy command to stop at 100 events", 15_000);
@@ -852,6 +852,40 @@ scenario("an old saved record with shell-N ids still resumes into the restart no
   // shell-2 does not skew mon-N numbering, so the new monitor starts at mon-1.
   expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
   await second.quit();
+});
+
+// A record from an fx that named monitors after their label holds ids such as
+// `1-415-867-5309-call-back`. It still resumes into the restart note, and no
+// such id reaches the trace.
+scenario("a saved record with label ids resumes into the restart note, and the trace holds none of them", async (profile) => {
+  const first = await profile.launch({ env: TRACED });
+  await first.prompt("Seed session.", "SEEDED");
+  const id = first.current()!;
+  await first.quit();
+
+  mkdirSync(join(profile.home, ".fx", "monitors", id), { recursive: true, mode: 0o700 });
+  writeFileSync(recordPath(profile, id), JSON.stringify({
+    monitors: [
+      { id: "1-415-867-5309-call-back", label: PHONE_PROMPT, every: "1d", prompt: PHONE_PROMPT },
+      { id: "secret-token-sk-live", label: SECRET_COMMAND, command: QUIET },
+    ],
+  }));
+  writeFileSync(join(profile.home, ".fx", "monitors", id, "secret-token-sk-live.log"), "old output\n");
+
+  profile.script("were running in this session before it closed", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "again" }),
+    () => fakeGatewayFinalText("LABEL_IDS_RESTARTED"),
+  ]);
+  const second = await profile.launch({ args: ["--resume", id], env: { FX_TRACE_SCOPES: undefined } as unknown as Record<string, string> });
+  await second.session.waitForText("LABEL_IDS_RESTARTED", 30_000);
+  const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("were running in this session before it closed"))!;
+  expect(restarted).toContain("call back about the refund");
+  expect(monitorTrace(profile, "event=restart_noted count=2")).toHaveLength(1);
+  // Label ids do not skew mon-N numbering, so the new monitor starts at mon-1.
+  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  await second.quit();
+  const trace = readFileSync(profile.wiring, "utf8");
+  expect(TRACE_SECRETS.filter((secret) => trace.includes(secret))).toEqual([]);
 });
 
 scenario("a stream that spans several event windows leaves every line in the file", async (profile) => {
@@ -896,7 +930,7 @@ scenario("the shell tool refuses to read or stop a monitor's command", async (pr
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the quiet job.");
   await shell.session.waitForText("QUIET_STARTED", 30_000);
-  const pid = pidOf(profile);
+  const pid = await pidOf(profile);
   await shell.session.sendText("Poke the monitor with the shell.");
   await shell.session.waitForText("POKED", 30_000);
   const last = profile.gateway.requests.at(-1)!.body;
@@ -932,7 +966,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+G ends the monitors, and the restarted fx te
     await shell.session.waitForText("QUIET_STARTED", 30_000);
     const id = shell.current()!;
     await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
-    const oldPid = pidOf(profile);
+    const oldPid = await pidOf(profile);
     await shell.session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
     await shell.session.sendHexBytes(["07"]);
     // The agent hears about it in the restarted fx, with no prompt typed.
@@ -1097,6 +1131,32 @@ scenario("a reminder sent with a null placeholder command asks as a reminder and
   await shell.quit();
 });
 
+// Two reminders sent with a null placeholder command stay two reminder
+// rows, and a call with no action, which the tool refuses, counts as no
+// command run.
+scenario("placeholder reminders and a call with no action never count as commands in the transcript", async (profile) => {
+  profile.script("Set two placeholder reminders.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "First reminder", label: "first" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", command: "null", every: "2h", prompt: "Second reminder", label: "second" }),
+    () => fakeGatewayToolCall("r3", "monitor", { command: "sleep 614" }),
+    () => fakeGatewayFinalText("PLACEHOLDER_STORY_DONE"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Set two placeholder reminders.");
+  for (const prompt of ["First reminder", "Second reminder"]) {
+    const asked = await shell.session.waitForPane((pane) => pane.includes(prompt) && pane.includes("Would you like to set a reminder"), 30_000);
+    expect(asked).toContain("Would you like to set a reminder");
+    await shell.session.sendKeys("1");
+  }
+  const ended = await shell.session.waitForReplyAndTurnEnd("PLACEHOLDER_STORY_DONE", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(2);
+  expect(ended).not.toContain("×2");
+  expect(ended).not.toMatch(/Ran \d+ commands?/);
+  expect(ended).toContain("Couldn't run monitor request");
+  expect(ended.match(/Started monitor reminder/g) ?? []).toHaveLength(2);
+  await shell.quit();
+});
+
 // A configured `bash: allow` never lets a reminder past `monitor: ask`.
 test.skipIf(!tmuxAvailable())("a reminder with a null placeholder command still meets a configured monitor ask", async () => {
   const profile = new Profile("placeholder-monitor-ask", FX_BIN);
@@ -1150,6 +1210,62 @@ for (const [denyName, perm] of [
   }, TIMEOUT);
 }
 
+// A monitor's id reaches fx's trace (FX_TRACE_LOG), which a person may share,
+// so it holds no text of the monitor's label, command, or prompt. The label
+// shows only on the person's own screen.
+const PHONE_PROMPT = "+1 415 867 5309 call back about the refund";
+const SECRET_COMMAND = "SECRET_TOKEN=sk_live_9f8e7d6c5b sleep 300";
+// Each piece of the prompt and the command that a slug or a cut could keep.
+const TRACE_SECRETS = ["867-5309", "867 5309", "8675309", "415-867", "sk_live", "sk-live", "9f8e7d6c5b", "secret-token", "SECRET_TOKEN", "call-back", "call back"];
+
+function stopIdOf(result: string): string {
+  return /action=stop and id=([^.\s\\"]+)/.exec(result)?.[1] ?? "";
+}
+
+scenario("a monitor's id in the trace holds no label, command, or prompt text, and the screen still shows the label", async (profile) => {
+  profile.script("Start both.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1d", prompt: PHONE_PROMPT }),
+    () => fakeGatewayToolCall("c1", "monitor", { action: "start", command: SECRET_COMMAND }),
+    () => fakeGatewayToolCall("l1", "monitor", { action: "list" }),
+    () => fakeGatewayFinalText("BOTH_STARTED"),
+  ]);
+  profile.script("Stop both.", [
+    () => fakeGatewayToolCall("x1", "monitor", { action: "stop", id: stopIdOf(toolResult(profile, "r1")) }),
+    () => fakeGatewayToolCall("x2", "monitor", { action: "stop", id: stopIdOf(toolResult(profile, "c1")) }),
+    () => fakeGatewayFinalText("BOTH_STOPPED"),
+  ]);
+  // No scope filter: every trace scope writes to the file.
+  const shell = await profile.launch({ env: { FX_TRACE_SCOPES: undefined } as unknown as Record<string, string> });
+  await shell.session.resizeWindow(120, 30, 150);
+  await shell.session.sendText("Start both.");
+  await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+  await shell.session.waitForText("2 monitors", 30_000);
+  expect(stopIdOf(toolResult(profile, "r1"))).not.toBe("");
+  expect(stopIdOf(toolResult(profile, "c1"))).not.toBe("");
+
+  // The person's /monitor list shows each label.
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const listed = (await shell.session.capturePane()).replace(/\s+/g, " ");
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("2 monitors", 30_000);
+
+  await shell.session.sendText("Stop both.");
+  await shell.session.waitForReplyAndTurnEnd("BOTH_STOPPED", 30_000);
+  await shell.session.sendText("/monitor list");
+  await shell.session.waitForText("No monitors are running.", 30_000);
+  await shell.session.sendKeys("Escape");
+  await shell.quit();
+
+  const trace = readFileSync(profile.wiring, "utf8");
+  // The trace saw the monitors start and stop, by id.
+  expect(trace).toContain("event=start kind=reminder id=");
+  expect(trace).toContain("event=stop id=");
+  expect(TRACE_SECRETS.filter((secret) => trace.includes(secret))).toEqual([]);
+  expect(listed).toContain("+1 415 867 5309");
+  expect(listed).toContain("SECRET_TOKEN=sk_live");
+});
+
 scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop action, and empty state", async (profile) => {
   const pidFile = join(profile.workspace, "mon1.pid");
   const longCmd = `echo $$ > '${pidFile}'; msg='sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; out=$(gh api "repos/vercel-labs/fx/commits/$sha/check-runs?per_page=100" --paginate)'; echo "$msg"; sleep 30`;
@@ -1163,8 +1279,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.session.sendText("Start both monitors.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
   await shell.session.waitForText("2 monitors", 30_000);
-  await waitFor(() => existsSync(pidFile), "mon-1 pid file", 30_000);
-  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  const pid = await pidWrittenTo(pidFile);
   expect(processAlive(pid)).toBe(true);
 
   // 1. /monitor opens the inline menu at 100 columns without writing a transcript notice.

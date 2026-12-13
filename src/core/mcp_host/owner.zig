@@ -3024,7 +3024,6 @@ test "signalReadyOnFd restores SIGPIPE disposition and returns cleanly when the 
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp-owner");
     defer debug_trace.resetForTest();
-    defer debug_trace.shutdown();
 
     var before: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.PIPE, null, &before);

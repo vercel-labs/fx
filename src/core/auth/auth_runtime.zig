@@ -938,10 +938,14 @@ pub const ApiKeySaveResult = union(enum) {
 /// What a key save is checked against when it lands. `choice_generation`
 /// counts the person's provider choices, also ones that changed nothing, and
 /// `routing_stamp` names what the agent runs on (`Runtime.routingStamp`), so
-/// a change that came without a choice, such as a resumed session or a
-/// sign-out, also counts.
+/// a change that came without a choice, such as a second instance's resume,
+/// also counts. `credential_stamp` names the credential the agent's provider
+/// uses (`Runtime.credentialStampFor`), or is null while fx has not picked
+/// one for it yet: fx picking it later on its own, at startup or at a local
+/// connection's first turn, is no change.
 pub const KeySaveContext = struct {
     choice_generation: u64,
+    credential_stamp: ?u64,
     routing_stamp: u64,
 };
 
@@ -3048,6 +3052,10 @@ pub const Runtime = struct {
     secret_store: host.SecretStore = host.unavailable_secret_store,
     auth_mode: credentials.AuthMode = .local,
     selected_credential: ?credentials.Credential = null,
+    /// Held while `selected_credential` changes, and while a worker thread
+    /// reads it (`workerRefreshDecision`). The main thread is its only writer,
+    /// so its own reads need no lock.
+    selection_mutex: std.Io.Mutex = .init,
     /// The configured connection `selected_credential` was resolved for, or null. Every configured connection's
     /// credential has the source `.configured`, so only this says whose it is. `selectForProvider` sets it, and every
     /// other adoption clears it (R4.8).
@@ -3087,6 +3095,11 @@ pub const Runtime = struct {
     api_key_inline: bool = false,
     api_key_returns_to_root: bool = false,
     api_key_target: ApiKeyTarget = .gateway,
+    /// How many secret entries have opened, counting on and wrapping: an
+    /// API key field, inline or staged, or the sign-in code entry. A
+    /// clipboard read compares it to learn that one opened while it ran
+    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`).
+    secret_entries_opened: u32 = 0,
     api_key_save: ApiKeySaveRuntime = .{},
     /// The running save's ticket, or null when its caller keeps no provider
     /// choice generation.
@@ -3161,7 +3174,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 47) {
+            if (@typeInfo(Self).@"struct".field_names.len != 49) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3171,6 +3184,7 @@ pub const Runtime = struct {
         storage.secret_store = secret_store;
         storage.auth_mode = auth_mode;
         storage.selected_credential = null;
+        storage.selection_mutex = .init;
         storage.configured_for = null;
         storage.credential_failure = null;
         storage.source_inventory = .empty;
@@ -3196,6 +3210,7 @@ pub const Runtime = struct {
         storage.api_key_inline = false;
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
+        storage.secret_entries_opened = 0;
         storage.api_key_save = .{};
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
@@ -3980,6 +3995,7 @@ pub const Runtime = struct {
         self.api_key_returns_to_root = returns_to_root;
         self.api_key_inline = is_inline;
         self.api_key_target = target;
+        self.secret_entries_opened +%= 1;
     }
 
     pub fn apiKeyInlineActive(self: *const Self) bool {
@@ -4132,6 +4148,7 @@ pub const Runtime = struct {
             return false;
         }
         self.sign_in_code_visible = !self.sign_in_code_visible;
+        if (self.sign_in_code_visible) self.secret_entries_opened +%= 1;
         return true;
     }
 
@@ -4200,6 +4217,10 @@ pub const Runtime = struct {
 
     pub fn apiKeyEntryActive(self: *const Self) bool {
         return self.picker_active and self.picker_stage == .api_key;
+    }
+
+    pub fn secretEntriesOpened(self: *const Self) u32 {
+        return self.secret_entries_opened;
     }
 
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
@@ -4296,7 +4317,8 @@ pub const Runtime = struct {
         var outcome = self.api_key_save.take(alloc) orelse return null;
         const ticket = self.api_key_save_ticket;
         self.api_key_save_ticket = null;
-        const current = ticketCurrent(ticket, now);
+        const staleness = ticketStaleness(ticket, now);
+        const current = staleness == .current;
         const switch_provider = current and ticket != null and ticket.?.switch_provider;
         return switch (outcome) {
             .gateway_refused => .gateway_refused,
@@ -4306,7 +4328,7 @@ pub const Runtime = struct {
             .reload_failed => .reload_failed,
             .saved_while_endpoint_set => blk: {
                 if (!current) {
-                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    debug_trace.logf("auth", "api key save stored the key only reason={t}", .{staleness});
                     break :blk .{ .saved = .{ .adopted = false } };
                 }
                 break :blk .saved_while_endpoint_set;
@@ -4319,7 +4341,7 @@ pub const Runtime = struct {
                 outcome = .reload_failed;
                 defer owned.deinit(alloc);
                 if (!current) {
-                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    debug_trace.logf("auth", "api key save stored the key only reason={t}", .{staleness});
                     break :blk .{ .saved = .{ .adopted = false } };
                 }
                 break :blk .{ .saved = .{
@@ -4332,7 +4354,7 @@ pub const Runtime = struct {
                 outcome = .gemini_reload_failed;
                 defer owned.deinit(alloc);
                 if (!current) {
-                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    debug_trace.logf("auth", "api key save stored the key only reason={t}", .{staleness});
                     break :blk .{ .gemini_saved = .{ .adopted = false } };
                 }
                 break :blk .{ .gemini_saved = .{
@@ -4343,31 +4365,50 @@ pub const Runtime = struct {
         };
     }
 
-    /// A save with no ticket keeps no context, so it always adopts.
-    fn ticketCurrent(ticket: ?ApiKeySaveTicket, now: ?KeySaveContext) bool {
-        const asked = ticket orelse return true;
-        const context = now orelse return false;
-        return std.meta.eql(asked.asked, context);
+    const TicketStaleness = enum { current, provider_choice_changed, routing_changed, credential_changed };
+
+    /// Whether the context changed since the person pressed Enter, and how.
+    /// A save with no ticket keeps no context, so it always adopts. A
+    /// credential fx had not picked at Enter may be picked since.
+    fn ticketStaleness(ticket: ?ApiKeySaveTicket, now: ?KeySaveContext) TicketStaleness {
+        const asked = (ticket orelse return .current).asked;
+        const context = now orelse return .provider_choice_changed;
+        if (asked.choice_generation != context.choice_generation) return .provider_choice_changed;
+        if (asked.routing_stamp != context.routing_stamp) return .routing_changed;
+        const asked_credential = asked.credential_stamp orelse return .current;
+        if (context.credential_stamp != asked_credential) return .credential_changed;
+        return .current;
     }
 
-    /// Changes whenever what a request would be sent with changes: the
-    /// selected credential's authority, but not its token, and whether a
-    /// provider preparation or a sign-in runs. A model change keeps it.
-    pub fn routingStamp(self: *const Self) u64 {
+    /// Names the credential a request to `provider` would be sent with: its
+    /// authority, but not its token. Null while fx has picked none for
+    /// `provider` yet, such as before a local connection's first turn, when
+    /// the credential held is the gateway's.
+    pub fn credentialStampFor(self: *const Self, provider: model_provider.ProviderId) ?u64 {
+        const credential = self.selected_credential orelse return null;
+        const facts = credentialAuthorityFacts(credential);
+        if (!model_provider.authorizesCredential(provider, facts.source)) return null;
+        if (provider == .configured) {
+            const bound = self.configured_for orelse return null;
+            if (!bound.eql(provider)) return null;
+        }
         var hasher = std.hash.Wyhash.init(0);
-        if (self.selected_credential) |credential| {
-            const facts = credentialAuthorityFacts(credential);
-            hasher.update(@tagName(facts.source));
-            hashOptionalBytes(&hasher, facts.account_id);
-            hashOptionalBytes(&hasher, facts.team);
-        } else hasher.update(&.{0});
-        if (self.configured_for) |provider| {
-            hasher.update(@tagName(provider));
-            hasher.update(provider.label());
-        } else hasher.update(&.{0});
-        const sign_in_runs = self.sign_in_flow.snapshot().state == .polling;
-        hasher.update(&.{ @intFromBool(self.provider_preparation != null), @intFromBool(sign_in_runs) });
+        hasher.update(@tagName(facts.source));
+        hashOptionalBytes(&hasher, facts.account_id);
+        hashOptionalBytes(&hasher, facts.team);
         return hasher.final();
+    }
+
+    /// Changes whenever a provider preparation, a sign-in, or its team
+    /// choice starts or ends. A model change keeps it.
+    pub fn routingStamp(self: *const Self) u64 {
+        const sign_in_runs = self.sign_in_flow.snapshot().state == .polling;
+        const flags = [_]u8{
+            @intFromBool(self.provider_preparation != null),
+            @intFromBool(sign_in_runs),
+            @intFromBool(self.team_selection != null),
+        };
+        return std.hash.Wyhash.hash(0, &flags);
     }
 
     pub fn popPickerStage(self: *Self, alloc: Allocator) bool {
@@ -4614,9 +4655,12 @@ pub const Runtime = struct {
         if (change == .authority) _ = self.cancelProviderPreparation();
         self.cancelPromptCredentialRefresh();
         const source = credential.source;
-        if (self.selected_credential) |*selected| selected.deinit(alloc);
-
-        self.selected_credential = credential.*;
+        {
+            self.selection_mutex.lockUncancelable(io_mod.getIo());
+            defer self.selection_mutex.unlock(io_mod.getIo());
+            if (self.selected_credential) |*selected| selected.deinit(alloc);
+            self.selected_credential = credential.*;
+        }
         self.configured_for = null;
         self.credential_failure = null;
         credential.token = &.{};
@@ -4628,6 +4672,45 @@ pub const Runtime = struct {
         if (source == .fx_login) self.fx_login_session_available = true;
         if (source == .stored_key) self.stored_key_status = .not_attempted;
         return change;
+    }
+
+    /// Decides, on a worker thread, a credential that worker refreshed for
+    /// the request it sent with `job` (`auth_transition.decideWorkerRefresh`).
+    /// It reads the selection under `selection_mutex`, so a switch on the
+    /// main thread never changes it under the read.
+    pub fn workerRefreshDecision(
+        self: *Self,
+        job: auth_transition.WorkerSignIn,
+        refreshed: credentials.Credential,
+    ) auth_transition.WorkerRefresh {
+        self.selection_mutex.lockUncancelable(io_mod.getIo());
+        defer self.selection_mutex.unlock(io_mod.getIo());
+        const selected = if (self.selected_credential) |credential| credentialAuthorityFacts(credential) else null;
+        return auth_transition.decideWorkerRefresh(job, selected, credentialAuthorityFacts(refreshed));
+    }
+
+    /// What `adoptWorkerRefresh` did with a worker's refreshed credential.
+    pub const WorkerAdoption = enum {
+        /// The selection took it.
+        adopted,
+        /// The selection is on another provider, so it stays as it is.
+        other_provider,
+        /// The selection is on the same provider with another authority,
+        /// such as a team the person chose since the worker read it.
+        authority_changed,
+    };
+
+    /// Adopts, on the main thread, a credential a worker refreshed and sent
+    /// for the selection: only when the selection is on the credential's
+    /// provider and keeps its authority. A selection on another provider,
+    /// such as the fork on screen's while a hidden worker renews its own
+    /// sign-in, stays as it is.
+    pub fn adoptWorkerRefresh(self: *Self, alloc: Allocator, credential: *credentials.Credential) WorkerAdoption {
+        const selected = self.selected_credential orelse return .authority_changed;
+        if (!credentialAuthorityFacts(selected).provider.same_authority(credentialAuthorityFacts(credential.*).provider)) return .other_provider;
+        if (self.preparedCredentialChange(credential.*) == .authority) return .authority_changed;
+        _ = self.adoptPreparedCredential(alloc, credential);
+        return .adopted;
     }
 
     pub fn preparedCredentialChange(
@@ -4919,8 +5002,12 @@ pub const Runtime = struct {
     /// Drops the selected credential, whose it was (`configured_for`), and its failure, so no part of the old
     /// selection outlives it (R4.8).
     fn dropSelectedCredential(self: *Self, alloc: Allocator) void {
-        if (self.selected_credential) |*credential| credential.deinit(alloc);
-        self.selected_credential = null;
+        {
+            self.selection_mutex.lockUncancelable(io_mod.getIo());
+            defer self.selection_mutex.unlock(io_mod.getIo());
+            if (self.selected_credential) |*credential| credential.deinit(alloc);
+            self.selected_credential = null;
+        }
         self.configured_for = null;
         self.credential_failure = null;
     }
@@ -5282,6 +5369,53 @@ fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.
         .account_id = credential.accountId(),
         .team = credential.gatewayTeam(),
     };
+}
+
+test "a hidden worker's own refreshed sign-in passes another provider's selection, and the selection stays" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // The fork on screen sent a Gateway turn, so the selection is its key.
+    var gateway_key = try makeTestCredential(alloc, "gateway-key", .ai_gateway_api_key, null, null);
+    _ = runtime.adoptCredential(alloc, &gateway_key);
+
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    var google = try makeTestCredential(alloc, "google-new", .google_subscription, null, null);
+    google.account_id = try alloc.dupe(u8, "sub-1");
+    defer google.deinit(alloc);
+
+    const codex_job: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    const google_job: auth_transition.WorkerSignIn = .{ .source = .google_subscription, .account_id = "sub-1" };
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(codex_job, codex));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(google_job, google));
+    // Another provider's or another account's login is never the worker's.
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job, google));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(.{ .source = .chatgpt_subscription, .account_id = "acct_2" }, codex));
+
+    // The selection, on another provider, takes none of it.
+    var copy = try codex.clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.other_provider, runtime.adoptWorkerRefresh(alloc, &copy));
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, runtime.selected_credential.?.source);
+    try std.testing.expectEqualStrings("gateway-key", runtime.selected_credential.?.token);
+
+    // Once the selection is that provider's, it takes the renewed token.
+    var codex_old = try makeTestCredential(alloc, "codex-old", .chatgpt_subscription, null, null);
+    codex_old.account_id = try alloc.dupe(u8, "acct_1");
+    _ = runtime.adoptCredential(alloc, &codex_old);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.share, runtime.workerRefreshDecision(codex_job, codex));
+    var renewed = try codex.clone(alloc);
+    defer renewed.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.adopted, runtime.adoptWorkerRefresh(alloc, &renewed));
+    try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
+    // Another account's login does not replace that selection.
+    var other_account = try makeTestCredential(alloc, "codex-other", .chatgpt_subscription, null, null);
+    other_account.account_id = try alloc.dupe(u8, "acct_2");
+    defer other_account.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &other_account));
+    try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
 }
 
 fn makeTestCredential(
@@ -7114,14 +7248,51 @@ test "a key saved while the gateway endpoint is set, after a newer choice, store
         .store = ApiKeySaveFixture.store,
         .loader = EndpointLoadFixture.load,
     }));
-    runtime.api_key_save_ticket = .{ .asked = .{ .choice_generation = 7, .routing_stamp = 3 }, .switch_provider = true };
+    runtime.api_key_save_ticket = .{ .asked = .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 3 }, .switch_provider = true };
 
     const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc, .{ .choice_generation = 8, .routing_stamp = 3 })) |value| break value;
+        if (runtime.takeApiKeySaveResult(alloc, .{ .choice_generation = 8, .credential_stamp = null, .routing_stamp = 3 })) |value| break value;
     };
 
     try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+}
+
+test "a key saved while the gateway endpoint is set, after a change of routing, names that reason in the trace" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fixture: ApiKeySaveFixture = .{};
+    var runtime = Runtime.init(fixture.validator(), oauth_transport.unavailable_provider, fixture.secretStore());
+    defer runtime.deinit(alloc);
+    try enterTestApiKey(&runtime, alloc, "vck_saved_for_later");
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySaveWithDeps(alloc, .{
+        .ctx = @ptrCast(&fixture),
+        .validator = fixture.validator(),
+        .store = ApiKeySaveFixture.store,
+        .loader = EndpointLoadFixture.load,
+    }));
+    runtime.api_key_save_ticket = .{ .asked = .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 3 }, .switch_provider = true };
+    const result = while (true) {
+        if (runtime.takeApiKeySaveResult(alloc, .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 4 })) |value| break value;
+    };
+    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expect(std.mem.find(u8, trace, "api key save stored the key only reason=routing_changed") != null);
 }
 
 test "switch credential stage includes the active source and pops to its root action" {
@@ -7353,7 +7524,7 @@ test "auth runtime saves and reloads through its injected secret store" {
     defer runtime.deinit(alloc);
 
     try enterTestApiKey(&runtime, alloc, "host-port-test-value");
-    const ticket: ApiKeySaveTicket = .{ .asked = .{ .choice_generation = 7, .routing_stamp = 3 }, .switch_provider = true };
+    const ticket: ApiKeySaveTicket = .{ .asked = .{ .choice_generation = 7, .credential_stamp = 5, .routing_stamp = 3 }, .switch_provider = true };
     try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, ticket));
 
     while (!runtime.apiKeySaveFinished()) {}
@@ -7371,10 +7542,13 @@ test "auth runtime saves and reloads through its injected secret store" {
 
 test "a key save that a newer choice or a change of routing replaced stores the key and adopts nothing" {
     const alloc = std.testing.allocator;
-    const asked: KeySaveContext = .{ .choice_generation = 7, .routing_stamp = 3 };
+    const asked: KeySaveContext = .{ .choice_generation = 7, .credential_stamp = 5, .routing_stamp = 3 };
     const later = [_]KeySaveContext{
-        .{ .choice_generation = 8, .routing_stamp = 3 },
-        .{ .choice_generation = 7, .routing_stamp = 4 },
+        .{ .choice_generation = 8, .credential_stamp = 5, .routing_stamp = 3 },
+        .{ .choice_generation = 7, .credential_stamp = 5, .routing_stamp = 4 },
+        .{ .choice_generation = 7, .credential_stamp = 6, .routing_stamp = 3 },
+        // A sign-out that left no credential.
+        .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 3 },
     };
     for (later) |now| {
         for ([_]ApiKeyTarget{ .gateway, .google }) |target| {
@@ -7413,32 +7587,62 @@ test "a key save that a newer choice or a change of routing replaced stores the 
     }
 }
 
-test "the routing stamp follows the credential's authority, a preparation, and a sign-in, but not its token" {
+test "the credential stamp follows the credential's authority, but not its token" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
-    const empty = runtime.routingStamp();
+    try std.testing.expectEqual(@as(?u64, null), runtime.credentialStampFor(.gateway));
 
     var team_a = try makeTestCredential(alloc, "token-1", .fx_login, "team_a", "a");
     _ = runtime.adoptCredential(alloc, &team_a);
     team_a.deinit(alloc);
-    const signed_in = runtime.routingStamp();
-    try std.testing.expect(signed_in != empty);
+    const signed_in = runtime.credentialStampFor(.gateway).?;
 
     // A refreshed token keeps the stamp: the request goes where it went.
     var rotated = try makeTestCredential(alloc, "token-2", .fx_login, "team_a", "a");
     _ = runtime.adoptCredential(alloc, &rotated);
     rotated.deinit(alloc);
-    try std.testing.expectEqual(signed_in, runtime.routingStamp());
+    try std.testing.expectEqual(signed_in, runtime.credentialStampFor(.gateway).?);
 
     var team_b = try makeTestCredential(alloc, "token-2", .fx_login, "team_b", "b");
     _ = runtime.adoptCredential(alloc, &team_b);
     team_b.deinit(alloc);
-    const other_team = runtime.routingStamp();
-    try std.testing.expect(other_team != signed_in);
+    try std.testing.expect(runtime.credentialStampFor(.gateway).? != signed_in);
 
     runtime.dropSelectedCredential(alloc);
-    try std.testing.expectEqual(empty, runtime.routingStamp());
+    try std.testing.expectEqual(@as(?u64, null), runtime.credentialStampFor(.gateway));
+}
+
+test "the routing stamp follows a preparation, a sign-in, and its team choice" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const idle = runtime.routingStamp();
+
+    // A sign-in that came back with teams to pick from waits on the person.
+    runtime.team_selection = .{};
+    try std.testing.expect(runtime.routingStamp() != idle);
+    runtime.team_selection = null;
+    try std.testing.expectEqual(idle, runtime.routingStamp());
+}
+
+test "a key save asked before fx picked a credential still adopts once fx picks one" {
+    const alloc = std.testing.allocator;
+    var fixture: ApiKeySaveFixture = .{};
+    var runtime = Runtime.init(
+        fixture.validator(),
+        oauth_transport.unavailable_provider,
+        fixture.secretStore(),
+    );
+    defer runtime.deinit(alloc);
+
+    try enterTestApiKey(&runtime, alloc, "host-port-test-value");
+    const ticket: ApiKeySaveTicket = .{ .asked = .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 3 }, .switch_provider = true };
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, ticket));
+    while (!runtime.apiKeySaveFinished()) {}
+    const picked: KeySaveContext = .{ .choice_generation = 7, .credential_stamp = 5, .routing_stamp = 3 };
+    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .changed = true, .switch_provider = true } }, runtime.takeApiKeySaveResult(alloc, picked).?);
+    try std.testing.expectEqual(credentials.Source.stored_key, runtime.credentialSource().?);
 }
 
 test "an empty api key entry starts no save worker" {

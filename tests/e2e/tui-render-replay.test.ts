@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
-import { firstFrameCommitEnd, frameIndexAt, joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
+import { firstFrameCommitEnd, frameIndexAt, joinStdout, sequenceOffsets, TAPE_BYTES_COLUMNS, TAPE_BYTES_ROWS, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import {
   assertPaneContains,
@@ -693,16 +693,17 @@ function stdoutAfterInput(frames: TapeFrame[], inputIndex: number): string {
 }
 
 /// `payload` opens a synchronized update, hides the cursor, ends the update,
-/// and shows the cursor again, in that order.
+/// and shows the cursor again, in that order. Each marker is searched for
+/// after the one before it, so the rest of a frame begun before the input,
+/// which can end and show the cursor before the paint begins, does not count.
 function expectCursorShownAfterSyncEnd(payload: string): void {
-  const sync_begin = payload.indexOf("\x1b[?2026h");
-  const cursor_hide = payload.indexOf("\x1b[?25l");
-  const sync_end = payload.indexOf("\x1b[?2026l");
-  const cursor_show = payload.indexOf("\x1b[?25h");
-  expect(sync_begin).toBeGreaterThanOrEqual(0);
-  expect(cursor_hide).toBeGreaterThan(sync_begin);
-  expect(sync_end).toBeGreaterThan(cursor_hide);
-  expect(cursor_show).toBeGreaterThan(sync_end);
+  const markers = ["\x1b[?2026h", "\x1b[?25l", "\x1b[?2026l", "\x1b[?25h"];
+  let from = 0;
+  for (const marker of markers) {
+    const at = payload.indexOf(marker, from);
+    expect({ marker, found: at >= 0 }).toEqual({ marker, found: true });
+    from = at + marker.length;
+  }
 }
 
 // FXC-4005: these checks read the 2026 markers in each write on its own, so a
@@ -728,11 +729,40 @@ describe("tui: render tape checks over the joined writes", () => {
       { kind: 1, payload: text.slice(at + 1) },
     ]);
 
+  // FXC-4165: an empty sequence starts at every offset, so the search never
+  // ended.
+  test("sequenceOffsets refuses an empty sequence", () => {
+    const joined = joinStdout(readTapeFrames(tapeOf([{ kind: 1, payload: "ab" }])));
+    expect(() => sequenceOffsets(joined, "")).toThrow(RangeError);
+    expect(sequenceOffsets(joined, "b")).toEqual([1]);
+  });
+
+  // FXC-4135: tapeBytes named a terminal of no columns and no rows, which fx
+  // replay refuses.
+  test("fx replay takes a tapeBytes tape and draws its writes", () => {
+    const tapePath = tapeOf([{ kind: 1, payload: "replayed\r\n" }]);
+    const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
+    expect({ cols: replay.cols, rows: replay.rows, frames: replay.frame_count }).toEqual({ cols: TAPE_BYTES_COLUMNS, rows: TAPE_BYTES_ROWS, frames: 1 });
+    const goldenPath = join(dir!, "replayed.golden");
+    execFxSync(["replay", tapePath, "--golden", goldenPath]);
+    expect(readFileSync(goldenPath, "utf8").split("\n")[0]).toBe(`|${"replayed".padEnd(TAPE_BYTES_COLUMNS)}|`);
+  });
+
   test("the composer cursor check reads a paint that the terminal took in two writes", () => {
     const paint = `${COMMIT}w${END}\x1b[?25h`;
     for (const writes of cutsOf(paint)) {
       const frames = readTapeFrames(tapeOf([{ kind: 2, payload: "w" }, ...writes, { kind: 2, payload: "h" }]));
       expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, 0));
+    }
+  });
+
+  // FXC-4321: the check found each marker from the first byte, so the end and
+  // cursor show of a frame begun before the input matched before the paint.
+  test("the composer cursor check skips the rest of a frame begun before the input", () => {
+    const paint = `${COMMIT}w${END}\x1b[?25h`;
+    for (const [before, after] of cutsOf(`${COMMIT}old${END}\x1b[?25h`)) {
+      const frames = readTapeFrames(tapeOf([before!, { kind: 2, payload: "w" }, { kind: 1, payload: `${after!.payload}${paint}` }, { kind: 2, payload: "h" }]));
+      expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, 1));
     }
   });
 

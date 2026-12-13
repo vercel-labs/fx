@@ -477,7 +477,7 @@ fn renderSearchNotice(
         const encoded_description = try encodeScalarAlloc(alloc, tool.description);
         defer alloc.free(encoded_description);
         if (encoded_description.len <= limits.mcp_description_bytes.effectiveBytes()) continue;
-        try out.writer.print("The description of {s} was cut: it is {d} bytes, over ", .{ try toolWords(scratch, match), encoded_description.len });
+        try out.writer.print("The description of {s} was cut: it is {f}, over ", .{ try toolWords(scratch, match), context_limits.byteAmount(encoded_description.len) });
         try context_limits.writeLimit(&out.writer, .mcp_description_bytes, limits.mcp_description_bytes.effectiveBytes(), "bytes", limits.mcp_description_bytes.source);
         try context_limits.writeChangeHint(&out.writer, .mcp_description_bytes);
         try out.writer.writeByte('\n');
@@ -489,7 +489,7 @@ fn renderSearchNotice(
             if (index > 0) try out.writer.writeAll(", ");
             try out.writer.writeAll(try toolWords(scratch, match));
         }
-        try out.writer.print("): the results are {d} bytes, over ", .{observed_bytes});
+        try out.writer.print("): the results are {f}, over ", .{context_limits.byteAmount(observed_bytes)});
         try context_limits.writeLimit(&out.writer, .mcp_search_result_bytes, limits.mcp_search_result_bytes.effectiveBytes(), "bytes", limits.mcp_search_result_bytes.source);
         try context_limits.writeChangeHint(&out.writer, .mcp_search_result_bytes);
     }
@@ -778,6 +778,21 @@ test "MCP search still reports a description truncated when the schema budget le
     try std.testing.expect(std.mem.find(u8, notice, " was cut: it is ") != null);
     try std.testing.expect(std.mem.find(u8, notice, " bytes, the mcp_description_bytes limit set by default; change it with --context-limit mcp_description_bytes=BYTES|off") != null);
     for ([_][]const u8{ "[context]", "observed=", "effective=", "source=" }) |code| try std.testing.expect(std.mem.find(u8, notice, code) == null);
+}
+
+test "MCP search names a description of one byte over its limit in the singular" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 1, 1, 1 });
+    var limits: context_limits.Values = .{};
+    limits.mcp_description_bytes = .{ .value = .{ .bytes = 0 }, .source = .command_line };
+    // No schema fits, so every description is shown cut.
+    limits.mcp_selected_schema_bytes = .{ .value = .{ .bytes = 0 }, .source = .command_line };
+    var result = try f.search(alloc, limits);
+    defer result.deinit(alloc);
+    const notice = result.notice.?;
+    try std.testing.expect(std.mem.find(u8, notice, " was cut: it is 1 byte, over 0 bytes, the mcp_description_bytes limit") != null);
+    try std.testing.expect(std.mem.find(u8, notice, "1 bytes") == null);
 }
 
 test "MCP search loads only the schemas of the tools its page has room for" {

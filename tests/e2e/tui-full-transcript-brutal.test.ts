@@ -30,7 +30,7 @@ import {
 } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { readWholeStdoutFrames } from "./render-lab/tape";
-import { writtenBytes } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 import { logLines, savedSessionIds, storeRoot } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -1215,7 +1215,12 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       expect(profile).toContain("Call graph:");
     }
 
-    const altStats = alternateScreenStats(await writtenBytes(paths.tapePath, TIMEOUT));
+    // fx records a write after the terminal takes it, so the tape can still
+    // lack the last leave the screen already showed.
+    const altStats = alternateScreenStats(await writtenBytesHolding(paths.tapePath, "every cycle's alternate screen and its leave", (bytes) => {
+      const stats = alternateScreenStats(bytes);
+      return stats.enters >= config.cycles && stats.depth === 0;
+    }, TIMEOUT));
     expect(altStats.maximumDepth).toBe(1);
     expect(altStats.enters).toBeGreaterThanOrEqual(config.cycles);
     expect(altStats.leaves).toBe(altStats.enters);
@@ -1274,7 +1279,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       // The resumed flow's first frame shows the live view and owes the
       // history, which the next frames write a slice at a time.
       await waitForTraceAfter(paths.resumedTracePath, 0, [
-        "resumed history owed rows=",
+        "unwritten flow owed rows=",
       ]);
       const resumeTraceStart = traceSize(paths.resumedTracePath);
       const resumeInputStarted = performance.now();

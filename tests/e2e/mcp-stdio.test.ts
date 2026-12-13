@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive as isProcessAlive } from "./process-alive";
+import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
 import {
   existsSync,
   linkSync,
@@ -919,9 +919,96 @@ describe("modern MCP stdio compatibility", () => {
       expect(result.code).toBe(0);
       expect(cut).not.toContain("InvalidContent");
       expect(cut).not.toContain("<tool_result_handle>");
-      expect(cut).toContain("[mcp tool result truncated for fixture/");
-      expect(cut.length).toBeLessThanOrEqual(64 * 1024);
+      expect(cut).toContain("<tool_result_preview stored_bytes=");
+      expect(cut).toContain("... [omitted ");
+      expect(cut).toContain("Full result was not saved (--no-save); no handle is available.");
+      expect(cut).toContain("SBXF2_TAIL:hello");
+      expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(16 * 1024);
     }, 45_000);
+
+    test("fx ask --no-save matches saved MCP 16 KiB head+tail views byte-for-byte for text and structured results", async () => {
+      const stripPreview = (text: string) => {
+        const startTagEnd = text.indexOf('">\n');
+        const endTag = text.lastIndexOf("\n</tool_result_preview>\n");
+        expect(startTagEnd).toBeGreaterThan(0);
+        expect(endTag).toBeGreaterThan(startTagEnd);
+        return text.slice(startTagEnd + 3, endTag);
+      };
+
+      const cases: Array<{ name: string; env: Record<string, string>; expectCut: boolean; mustContain: string[] }> = [
+        { name: "text-40k", env: { FX_MCP_RESULT_PAD_BYTES: String(40 * 1024), FX_MCP_RESULT_TEXT: "SBXF2_TAIL" }, expectCut: true, mustContain: ["SBXF2_TAIL:hello"] },
+        { name: "text-100k", env: { FX_MCP_RESULT_PAD_BYTES: String(100 * 1024), FX_MCP_RESULT_TEXT: "SBXF2_TAIL" }, expectCut: true, mustContain: ["SBXF2_TAIL:hello"] },
+        { name: "struct-only-40k", env: { FX_MCP_MODE: "structured_only_line", FX_MCP_LINE_BYTES: String(40 * 1024) }, expectCut: true, mustContain: ['"structuredContent":{"blob":"sss'] },
+        { name: "struct-summary-40k", env: { FX_MCP_MODE: "structured_summary_line", FX_MCP_LINE_BYTES: String(40 * 1024) }, expectCut: true, mustContain: ["Summary: structured payload attached.", "STRUCT_HEAD", "STRUCT_TAIL"] },
+        { name: "struct-only-8k", env: { FX_MCP_MODE: "structured_only_line", FX_MCP_LINE_BYTES: String(8 * 1024) }, expectCut: false, mustContain: ['"structuredContent":{"blob":"sss'] },
+      ];
+
+      for (const c of cases) {
+        const makeCaseRoot = (label: string) => {
+          const root = createRoot(label, MODERN_FIXTURE);
+          const profilePath = join(root.home, ".fx", "mcp.json");
+          const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+          Object.assign(profile.mcp.fixture.environment, c.env);
+          writeFileSync(profilePath, JSON.stringify(profile));
+          return root;
+        };
+
+        const savedRoot = makeCaseRoot(`mcp-parity-saved-${c.name}`);
+        let savedOut = "";
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+          fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+          (body: string) => {
+            savedOut = toolResultText(body, "call_mcp");
+            return fakeGatewayFinalText("SAVED_OK");
+          },
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const savedRun = await runFx(["ask", "--json", "--auto", "Read the result."], {
+          cwd: savedRoot.workspace,
+          env: fixtureEnv(savedRoot, gateway),
+          timeoutMs: 30_000,
+        });
+        gateway.stop();
+        expect(savedRun.code).toBe(0);
+
+        const unsavedRoot = makeCaseRoot(`mcp-parity-unsaved-${c.name}`);
+        let unsavedOut = "";
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+          fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+          (body: string) => {
+            unsavedOut = toolResultText(body, "call_mcp");
+            return fakeGatewayFinalText("UNSAVED_OK");
+          },
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const unsavedRun = await runFx(["ask", "--json", "--auto", "--no-save", "Read the result."], {
+          cwd: unsavedRoot.workspace,
+          env: fixtureEnv(unsavedRoot, gateway),
+          timeoutMs: 30_000,
+        });
+        gateway.stop();
+        expect(unsavedRun.code).toBe(0);
+
+        expect(Buffer.byteLength(savedOut)).toBeLessThanOrEqual(16 * 1024);
+        expect(Buffer.byteLength(unsavedOut)).toBeLessThanOrEqual(16 * 1024);
+        for (const needle of c.mustContain) {
+          expect(savedOut).toContain(needle);
+          expect(unsavedOut).toContain(needle);
+        }
+        if (!c.expectCut) {
+          expect(unsavedOut).toBe(savedOut);
+          expect(unsavedOut).not.toContain("<tool_result_preview");
+        } else {
+          expect(savedOut).toContain("<tool_result_preview handle=");
+          expect(savedOut).toContain("<tool_result_handle>");
+          expect(unsavedOut).toContain("<tool_result_preview stored_bytes=");
+          expect(unsavedOut).not.toContain("<tool_result_handle>");
+          expect(unsavedOut).toContain("Full result was not saved (--no-save); no handle is available.");
+          // Byte-for-byte identical preview (head, omission marker, and tail).
+          expect(stripPreview(unsavedOut)).toBe(stripPreview(savedOut));
+        }
+      }
+    }, 90_000);
   });
 
   test(
@@ -3930,6 +4017,48 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       }
     },
     120_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a 20 KiB zod invalid-params refusal with --no-save still reports the exact cause",
+    async () => {
+      const issue = {
+        code: "invalid_type",
+        expected: "number",
+        received: "string",
+        path: ["limit"],
+        message: `${"z".repeat(20 * 1024)}ZOD_TAIL_END`,
+      };
+      const root = createRoot("nosave-20k-zod-cause", LEGACY_FIXTURE, {
+        mode: "invalid_params",
+        legacyVersion: "2025-06-18",
+        protocolErrorMessage: `Invalid arguments: ${JSON.stringify([issue])}`,
+      });
+      const activeGateway = startToolGateway("No-save 20 KiB refusal complete.");
+      gateway = activeGateway;
+      const stderrPath = join(root.root, "stderr.log");
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 32,
+        stderrPath,
+        remainOnExit: true,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the MCP fixture with a typed argument.")}`,
+        env: fixtureEnv(root, activeGateway),
+      });
+      await tui.waitForText("No-save 20 KiB refusal complete.", 25_000);
+      const screen = await tui.captureFullScrollback();
+      const body = activeGateway.requests.at(-1)?.body ?? "";
+      const sentToModel = toolResultText(body, "call_mcp", "error-text");
+      expect(Buffer.byteLength(sentToModel)).toBeLessThanOrEqual(16 * 1024);
+      expect(sentToModel).toContain("ZOD_TAIL_END");
+      expect(screen).toContain(
+        `Couldn't use ${TOOL_ROW} · arguments rejected: limit is a string, the schema wants a number`,
+      );
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
+    },
+    45_000,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -7246,7 +7375,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   test("the bridge's live file is locked while fx runs, and a kill -9 of fx frees it with a child of the command alive, so a call exits 3 at once", async () => {
     const root = bridgeRoot("bridge-live-kill");
     // The child detaches with setsid, as in the test above, so it outlives fx.
-    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; exec @ARGV' sleep 60 > /dev/null 2>&1 & echo $! > child.pid; while true; do sleep 0.2; done`;
+    // It writes its pid only once it has its own session: a kill of fx before
+    // that would take it too.
+    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; open(my $f, ">", "child.pid") or die; print $f "$$\\n"; close $f; exec @ARGV' sleep 60 > /dev/null 2>&1 & while true; do sleep 0.2; done`;
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     gateway = startFakeGateway([
@@ -7266,8 +7397,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     try {
       const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
       const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
-      pids.push(Number(await waitForFileValue(join(root.workspace, "command.pid"), 5_000)));
-      const childPid = Number(await waitForFileValue(join(root.workspace, "child.pid"), 5_000));
+      // The shell creates each pid file before it writes the pid: wait for
+      // the whole line (FXC-4311).
+      pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
+      const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);
       const livePath = join(dirname(socketPath), "live");
       expect(statSync(livePath).mode & 0o777).toBe(0o600);
@@ -7292,7 +7425,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       release();
       if (fx.exitCode === null) fx.kill("SIGKILL");
       await fx.exited;
-      for (const pid of pids) if (pid > 0 && isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (isProcessAlive(pid)) signalProcess(pid, "SIGKILL");
     }
     expect(toolCalls(root)).toHaveLength(0);
   }, 60_000);
@@ -7367,13 +7500,11 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async () => {
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
-        const clientPid = Number(await waitForFileValue(join(root.workspace, "client.pid"), 5_000));
+        const clientPid = await pidWrittenTo(join(root.workspace, "client.pid"), { timeoutMs: 5_000 });
         // The bridge's trace says when the call waits for room.
         waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         try {
-          // Only the call's own pid: a pid below 1 would signal a whole process group.
-          if (!Number.isInteger(clientPid) || clientPid < 1) throw new Error(`no client pid (got "${clientPid}")`);
-          process.kill(clientPid, "SIGKILL");
+          signalProcess(clientPid, "SIGKILL");
         } catch (error) {
           killError = String(error);
         }
@@ -7753,7 +7884,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async (body: string) => {
         const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
         await review.start;
-        terminalPid = Number(await waitForFileValue(join(root.workspace, "term.pid"), 10_000));
+        terminalPid = await pidWrittenTo(join(root.workspace, "term.pid"), { timeoutMs: 10_000 });
         stopSentAt = Date.now();
         return fakeGatewayToolCall("stop_1", "shell", { action: "stop", session_id: sessionId, force: true });
       },

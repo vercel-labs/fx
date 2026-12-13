@@ -801,7 +801,7 @@ fn nextToolStatusSgr(text: []const u8, index: *usize) ?[]const u8 {
         }
         index.* = end;
         const sequence = text[escape..end];
-        if (sequence.len >= 3 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') return sequence;
+        if (isCompleteSgr(sequence)) return sequence;
     }
     return null;
 }
@@ -1667,7 +1667,7 @@ fn trackToolStatusStyle(style: *assistant_pacer.SgrState, text: []const u8) bool
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
         const end = display_width.ansiSequenceEnd(text, escape);
         const sequence = text[escape..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+        if (isCompleteSgr(sequence)) {
             styled = true;
             style.apply(sequence);
         }
@@ -1763,14 +1763,23 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
 fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
     const end = display_width.ansiSequenceEnd(text, index);
     const sequence = text[index..end];
-    if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+    if (isCompleteSgr(sequence)) {
         for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
         return end;
     }
-    if (!std.mem.startsWith(u8, sequence, "\x1b]8;")) return null;
-    const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else return null;
+    if (link_rows.linkSequence(sequence) == null) return null;
+    const terminator: usize = if (sequence[sequence.len - 1] == 0x07) 1 else 2;
     if (!text_utils.isLinkAddressText(sequence[2 .. sequence.len - terminator])) return null;
     return end;
+}
+
+// From #5970's review (FXC-4269): it kept an OSC 8 with no second `;`, which
+// the terminal reads as no link.
+test "a table cell keeps an OSC 8 only when it opens or closes a link" {
+    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd("\x1b]8;https://example.com\x1b\\", 0));
+    for ([_][]const u8{ "\x1b]8;id=1;https://example.com\x07", "\x1b]8;;\x1b\\" }) |sequence| {
+        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0));
+    }
 }
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
@@ -1872,7 +1881,7 @@ const CodeStyle = struct {
     }
 
     fn applySequence(self: *CodeStyle, sequence: []const u8) void {
-        if (sequence.len < 4 or sequence[0] != 0x1b or sequence[1] != '[' or sequence[sequence.len - 1] != 'm') return;
+        if (!isCompleteSgr(sequence)) return;
         if (shared_theme.sgrHasParam(sequence, "38")) {
             self.foreground = sequence;
         } else if (std.mem.eql(u8, sequence, "\x1b[39m") or std.mem.eql(u8, sequence, "\x1b[0m")) {
@@ -1973,6 +1982,8 @@ fn appendCodePanelLine(
     var style: CodeStyle = .{};
     if (remaining.len == 0) {
         try out.append(alloc, '\n');
+        // Its row is work too.
+        try build_checkpoint.consume(checkpoint, 1);
         return;
     }
     while (remaining.len > 0) {
@@ -1982,6 +1993,8 @@ fn appendCodePanelLine(
         if (firstCodeGlyph(prefix) == null) {
             const rune = firstCodeGlyph(remaining) orelse {
                 style.apply(remaining);
+                // Reading the escapes is work too.
+                try build_checkpoint.consume(checkpoint, remaining.len);
                 break;
             };
             if (rune.width > available_width) {
@@ -2047,6 +2060,8 @@ fn renderUnboxedCode(
         var style: CodeStyle = .{};
         if (remaining.len == 0) {
             try out.append(alloc, '\n');
+            // Its row is work too.
+            try build_checkpoint.consume(checkpoint, 1);
         } else while (remaining.len > 0) {
             const continuation_indent = if (continuation and indent_width < cols) indent else "";
             const available_width = @as(usize, cols) - display_width.visibleWidth(continuation_indent);
@@ -2054,6 +2069,8 @@ fn renderUnboxedCode(
             if (firstCodeGlyph(prefix) == null) {
                 const rune = firstCodeGlyph(remaining) orelse {
                     style.apply(remaining);
+                    // Reading the escapes is work too.
+                    try build_checkpoint.consume(checkpoint, remaining.len);
                     break;
                 };
                 if (rune.width > available_width) {
@@ -2406,7 +2423,9 @@ fn skipTableCellBreak(text: []const u8, style: *assistant_pacer.SgrState, hyperl
             index += 1;
         } else if (text[index] == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, index);
-            _ = trackTableCellEscapes(text[index..end], style, hyperlink);
+            const sequence = text[index..end];
+            style.apply(sequence);
+            link_rows.updateLink(sequence, hyperlink);
             index = end;
         } else break;
     }
@@ -2421,7 +2440,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
         const end = display_width.ansiSequenceEnd(text, start);
         const sequence = text[start..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
+        if (isCompleteSgr(sequence)) styled = true;
         style.apply(sequence);
         if (hyperlink) |link| link_rows.updateLink(sequence, link);
         index = end;
@@ -2446,20 +2465,37 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
             held = open;
         }
     }
-    var kept: std.ArrayList(u8) = .empty;
-    defer kept.deinit(alloc);
-    const text = if (std.mem.find(u8, line.text, notice_osc8_prefix) == null) line.text else text: {
-        try link_rows.appendRowText(alloc, &kept, line.text, &held);
-        break :text kept.items;
-    };
     if (header) {
+        // Only a header line needs its text whole, to wrap it in bold.
+        var kept: std.ArrayList(u8) = .empty;
+        defer kept.deinit(alloc);
+        const text = if (std.mem.find(u8, line.text, notice_osc8_prefix) == null) line.text else text: {
+            try link_rows.appendRowText(alloc, &kept, line.text, &held);
+            break :text kept.items;
+        };
         try assistant_presentation.writeTableHeaderCell(alloc, out, text);
     } else {
-        try out.appendSlice(alloc, text);
+        try link_rows.appendRowText(alloc, out, line.text, &held);
     }
     if (line.close_style) try out.appendSlice(alloc, "\x1b[0m");
     // The padding after the line stays out of the link the line holds.
     if (held != null) try out.appendSlice(alloc, notice_osc8_close);
+}
+
+// From #5728's deep review (FXC-4187): a body cell's line with a link was
+// written into a buffer of its own and then copied into the row, which only
+// a header line needs, so each such line took an allocation more.
+test "a wrapped table body cell's line with a link takes no buffer of its own" {
+    var counting = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const alloc = counting.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, 256);
+    const line: TableCellLine = .{ .text = link_rows.test_link_a ++ "ab" ++ link_rows.link_close ++ " cd", .width = 5 };
+    const before = counting.allocations;
+    try appendTableCellLine(alloc, &out, line, false);
+    try std.testing.expectEqual(before, counting.allocations);
+    try std.testing.expectEqualStrings(line.text, out.items);
 }
 
 /// Cells a card's value lines sit in from its label.
@@ -2620,13 +2656,17 @@ const notice_link_underline_off = "\x1b[24m";
 /// after the row's last cell, which would write an empty link (FXC-3845).
 /// A style reset in the link's text turns the underline off, so it comes
 /// back right after one (FXC-4036). `underline` is whether the row has the
-/// underline on before the text, from the styles it opened again. A close
+/// underline on before the text, from the styles it opened again. `open` is
+/// the link open before the text, whether or not the row holds it. A close
 /// that the row leaves out, since it holds no link, still ends an underline
-/// the link's text turned on, as a close it writes does (FXC-4098).
-fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, underline: bool) !void {
+/// the link's text turned on, as a close it writes does (FXC-4098), but only
+/// when it closes that link: a close that closes nothing changes no cell, as
+/// `trackNoticeTextStyle` keeps the underline then too (FXC-4189).
+fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, open: ?[]const u8, underline: bool) !void {
     if (held.* != null) try out.appendSlice(alloc, notice_link_underline);
     const cells_end = link_rows.rowCellsEnd(text);
     var style: assistant_pacer.SgrState = .{ .underline = underline or held.* != null };
+    var link = open;
     var copied: usize = 0;
     var next: usize = 0;
     while (std.mem.findScalarPos(u8, text, next, 0x1b)) |start| {
@@ -2634,7 +2674,7 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
         if (end <= start or end > text.len) break;
         next = end;
         if (!std.mem.startsWith(u8, text[start..end], notice_osc8_prefix)) {
-            _ = trackToolStatusStyle(&style, text[start..end]);
+            style.apply(text[start..end]);
             if (held.* != null and sgrEndsUnderline(text[start..end])) {
                 try out.appendSlice(alloc, text[copied..end]);
                 try out.appendSlice(alloc, notice_link_underline);
@@ -2644,14 +2684,16 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
             continue;
         }
         const was = held.* != null;
+        const link_was_open = link != null;
+        link_rows.updateLink(text[start..end], &link);
         const effect = link_rows.linkSequence(text[start..end]);
-        const left_out = if (effect) |link| switch (link) {
+        const left_out = if (effect) |sequence| switch (sequence) {
             .close => !was,
             .open => start >= cells_end,
         } else false;
         if (left_out) {
             try out.appendSlice(alloc, text[copied..start]);
-            if (effect.? == .close and style.underline) {
+            if (effect.? == .close and link_was_open and style.underline) {
                 try out.appendSlice(alloc, notice_link_underline_off);
                 style.underline = false;
             }
@@ -2697,12 +2739,9 @@ fn urlHost(url: []const u8) []const u8 {
     };
 }
 
-/// URL an fx OSC 8 opener carries: the payload after its first ';'.
+/// URL an OSC 8 opener carries, as the one OSC 8 parser reads it (R1.8).
 fn noticeOpenerUrl(opener: []const u8) []const u8 {
-    const terminator_len: usize = if (opener[opener.len - 1] == 0x07) 1 else 2;
-    const payload = opener[notice_osc8_prefix.len .. opener.len - terminator_len];
-    const separator = std.mem.findScalar(u8, payload, ';') orelse return "";
-    return payload[separator + 1 ..];
+    return link_rows.linkAddress(opener) orelse "";
 }
 
 /// One OSC 8 link on a bare URL. The compact view shows the URL when it fits
@@ -2990,12 +3029,12 @@ fn trackNoticeTextStyle(style: *assistant_pacer.SgrState, text: []const u8, link
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
         const end = display_width.ansiSequenceEnd(text, escape);
         const sequence = text[escape..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+        if (isCompleteSgr(sequence)) {
             style.apply(sequence);
         } else if (link_rows.linkSequence(sequence) != null) {
             const was_open = held != null;
             link_rows.updateLink(sequence, &held);
-            if (was_open and held == null) style.underline = false;
+            if (was_open and held == null) style.apply(notice_link_underline_off);
         }
         index = @max(end, escape + 1);
     }
@@ -3066,8 +3105,11 @@ fn appendNoticeRow(
         }
         // The text goes on in the link only when this row opened it again,
         // so a row that does not, such as a blank line or one that resets
-        // and opens another link first, turns no underline on for it.
-        try appendNoticeText(out, alloc, text, &on_row, carried.underline);
+        // and opens another link first, turns no underline on for it. The
+        // label ends the links its topic opens (FXC-3836), so the text after
+        // it starts in none, as `trackNoticeTextStyle` reads it.
+        const open_before_text = if (start < label_end) null else active_hyperlink.*;
+        try appendNoticeText(out, alloc, text, &on_row, open_before_text, carried.underline);
         try out.appendSlice(alloc, noticeReset(styles, styles.system_notice_text_style.len > 0 or carried.isActive() or containsSgr(text)));
     }
     followNoticeTextLink(logical, label_end, start, end, active_hyperlink);
@@ -4408,6 +4450,98 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
     }
 }
 
+// From #5949's review (FXC-4279): a code line that held only escapes was
+// read whole and counted as no work, so a key pressed meanwhile stopped
+// nothing (R2.1).
+test "a pending key stops a code block whose line holds only escapes" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    var escapes: std.ArrayList(u8) = .empty;
+    defer escapes.deinit(alloc);
+    // More bytes than the checkpoint's work between two polls.
+    for (0..2 * 4096) |_| try escapes.appendSlice(alloc, "\x1b[0m");
+    const Case = struct { name: []const u8, cols: u16 };
+    for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = escapes.items } } };
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+
+        // The count changes no byte that the block draws.
+        const Idle = struct {
+            fn pending(_: *anyopaque) bool {
+                return false;
+            }
+        };
+        var idle_context: u8 = 0;
+        var idle = build_checkpoint.BuildCheckpoint.init(&idle_context, Idle.pending);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
+    }
+}
+
+// From #6048's review (FXC-4317): an empty code line drew its row and
+// counted no work, so a key pressed while a block of blank lines drew
+// stopped nothing (R2.1).
+test "a pending key stops a code block of blank lines" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More lines than the checkpoint's work between two polls.
+    const blank = try alloc.alloc(u8, 2 * 4096);
+    defer alloc.free(blank);
+    @memset(blank, '\n');
+    const Case = struct { name: []const u8, cols: u16 };
+    for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = blank } } };
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+
+        // The count changes no byte that the block draws.
+        const Idle = struct {
+            fn pending(_: *anyopaque) bool {
+                return false;
+            }
+        };
+        var idle_context: u8 = 0;
+        var idle = build_checkpoint.BuildCheckpoint.init(&idle_context, Idle.pending);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
+    }
+}
+
 const BoundarySplit = struct {
     content_len: usize,
     blank_rows: u16,
@@ -5271,6 +5405,9 @@ test "a notice's rows after a link's close take back no underline its text turne
         "oo" ++ a ++ "aa\x1b[4maa" ++ close ++ " oooo oooo oooo oooo oooo",
         a ++ "\x1b[4maaaa" ++ close ++ " oo oo oo oo oo oo oo oo oo",
         "oo " ++ a ++ "aaaa aa\x1b[1;4maaaa aaaa" ++ close ++ " oooo oooo oooo",
+        // From #5865's deep review (FXC-4190): the colon form of the
+        // underline, a curly one here.
+        "oo " ++ a ++ "aaaa aa\x1b[4:3maaaa aaaa" ++ close ++ " oooo oooo oooo",
         a ++ "\x1b[4maa" ++ close ++ " oooo " ++ b ++ "bb" ++ close ++ " oooo oooo oooo",
         // From #5865's gate: the row breaks at the space before the
         // underline, so the next row starts with it and the link's close,
@@ -5287,6 +5424,53 @@ test "a notice's rows after a link's close take back no underline its text turne
         errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
         try link_rows.expectRowsLinkTheirOwnText(notice);
         try link_rows.expectCellsLinkedAsTheirText(alloc, notice, cols, .{ .underlined = true, .linked_spaces = true });
+    };
+}
+
+// From #5865's deep review (FXC-4189): a close that closes no link, such as
+// a second close or one after the link that the topic's label ended, turned
+// off an underline that the text turned on itself, but only on its own row,
+// and the next row turned it on again. A close that closes nothing changes no
+// cell (`link_rows.updateLink`).
+test "a notice's close that closes no link leaves the text's own underline on" {
+    const alloc = std.testing.allocator;
+    const a = link_rows.test_link_a;
+    const close = link_rows.link_close;
+    const Case = struct {
+        topic: []const u8 = "",
+        body: []const u8,
+        cols: u16,
+        /// The letters of the body, all underlined.
+        letters: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .body = "\x1b[4mhello" ++ close ++ " world oooo oooo", .cols = 14, .letters = "helowrd" },
+        .{ .body = a ++ "aa" ++ close ++ " \x1b[4mhello" ++ close ++ " world oooo", .cols = 16, .letters = "ahelowrd" },
+        .{ .body = a ++ "aaa\n" ++ close ++ "\x1b[4mbbb" ++ close ++ "ccc oooo", .cols = 12, .letters = "abco" },
+        .{ .topic = "t" ++ a ++ "x", .body = "\x1b[4mhello" ++ close ++ " world oooo", .cols = 18, .letters = "helowrd" },
+    };
+    for (cases) |case| for (notice_link_test_styles) |styles| for ([_]u16{ case.cols, 9, 12, 40 }) |cols| {
+        errdefer std.debug.print("topic {f} body {f} at {d} columns\n", .{ std.zig.fmtString(case.topic), std.zig.fmtString(case.body), cols });
+        const notice = try renderSemanticNotice(alloc, .{ .topic = case.topic, .tone = .warning, .body = case.body }, styles, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        try link_rows.expectRowsLinkTheirOwnText(notice);
+        const fed = try std.mem.replaceOwned(u8, alloc, notice, "\n", "\r\n");
+        defer alloc.free(fed);
+        const rows: u16 = @intCast(std.mem.count(u8, notice, "\n") + 2);
+        var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            errdefer std.debug.print("cell {d}:{d} '{u}'\n", .{ row, col, cell.codepoint });
+            // The glyph and the indent before the text take no underline.
+            if (col <= 2) try std.testing.expect(!cell.style.flags.underline);
+            if (cell.codepoint > 0x7f or std.mem.findScalar(u8, case.letters, @intCast(cell.codepoint)) == null) continue;
+            try std.testing.expect(cell.style.flags.underline);
+            const want: []const u8 = if (cell.codepoint == 'a') "https://a.example" else "no link";
+            try std.testing.expectEqualStrings(want, grid.hyperlinkUrl(cell.style.hyperlink_id) orelse "no link");
+        };
     };
 }
 
@@ -5321,6 +5505,43 @@ test "a notice row of only zero-width characters inside a link opens no link" {
         link ++ "abc\n\x1b[1m\u{200b}\u{0301}\ndef" ++ close,
     }) |body| for (notice_link_test_styles) |styles| {
         alloc.free(try expectNoticeLinksAtoF(alloc, styles, body));
+    };
+}
+
+// From #5865's deep review (FXC-4190): a link opened after the row's last
+// cell, with only a zero-width character after it, writes no link, and its
+// close at the next row's start still ends the underline the text turned on
+// before the link.
+test "a notice link opened after a row's last cell links nothing, and its close ends the text's underline" {
+    const alloc = std.testing.allocator;
+    const body = "\x1b[4moo" ++ link_rows.test_link_a ++ "\u{200b}\n" ++ link_rows.link_close ++ "oooo oooo";
+    for (notice_link_test_styles) |styles| for ([_]u16{ 8, 12, 20, 40 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = body }, styles, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        try link_rows.expectRowsLinkTheirOwnText(notice);
+        const fed = try std.mem.replaceOwned(u8, alloc, notice, "\n", "\r\n");
+        defer alloc.free(fed);
+        const rows: u16 = @intCast(std.mem.count(u8, notice, "\n") + 2);
+        var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        // The first two letters, before the link, are underlined, and the
+        // eight after its close are not. No cell is linked.
+        var letters: usize = 0;
+        for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            errdefer std.debug.print("cell {d}:{d}\n", .{ row, col });
+            try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+            if (cell.codepoint != 'o') {
+                try std.testing.expect(!cell.style.flags.underline);
+                continue;
+            }
+            try std.testing.expectEqual(letters < 2, cell.style.flags.underline);
+            letters += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 10), letters);
     };
 }
 
@@ -7892,6 +8113,75 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     try std.testing.expect(unboxed_fallback.?.style.fg.eql(.{ .indexed = 245 }));
 }
 
+// FXC-4333: `applySequence` reads SGR framing through `isCompleteSgr`
+// (#6083), which takes the 3-byte ESC[m that the old 4-byte guard refused.
+// ESC[m names no foreground, so it leaves the one a code row carries.
+test "CodeStyle keeps its foreground through ESC[m, cut escapes, and other sequences" {
+    const dim = "\x1b[38;5;245m";
+    const Case = struct { sequence: []const u8, foreground: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .sequence = "\x1b[m", .foreground = dim },
+        .{ .sequence = "\x1b[0m", .foreground = null },
+        .{ .sequence = "\x1b[39m", .foreground = null },
+        .{ .sequence = "\x1b[38;5;196m", .foreground = "\x1b[38;5;196m" },
+        .{ .sequence = "\x1b[38;2;1;2;3m", .foreground = "\x1b[38;2;1;2;3m" },
+        .{ .sequence = "\x1b[38:5:196m", .foreground = "\x1b[38:5:196m" },
+        .{ .sequence = "\x1b[1;38;5;196m", .foreground = "\x1b[1;38;5;196m" },
+        .{ .sequence = "\x1b", .foreground = dim },
+        .{ .sequence = "\x1b[", .foreground = dim },
+        .{ .sequence = "\x1b[38", .foreground = dim },
+        .{ .sequence = "\x1b]8;;https://fx.sh\x1b\\", .foreground = dim },
+        .{ .sequence = "\x1b[?25l", .foreground = dim },
+    };
+    for (cases) |case| {
+        var style: CodeStyle = .{ .foreground = dim };
+        style.applySequence(case.sequence);
+        if (case.foreground) |expected| {
+            try std.testing.expectEqualStrings(expected, style.foreground orelse "");
+        } else {
+            try std.testing.expect(style.foreground == null);
+        }
+    }
+    var plain: CodeStyle = .{};
+    plain.applySequence("\x1b[m");
+    try std.testing.expect(plain.foreground == null);
+}
+
+test "renderCodeBlockForTranscript carries a foreground past ESC[m onto wrapped rows, ruled and unboxed" {
+    const alloc = std.testing.allocator;
+    const Case = struct { stop: []const u8, last: vt_emulator.Color };
+    const cases = [_]Case{
+        .{ .stop = "\x1b[m", .last = .{ .indexed = 196 } },
+        .{ .stop = "\x1b[0m", .last = .default },
+        .{ .stop = "\x1b[39m", .last = .default },
+    };
+    const language = try alloc.dupe(u8, "plain");
+    defer alloc.free(language);
+    for (cases) |case| for ([_]u16{ 6, 1 }) |cols| {
+        const code = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;196mab", case.stop, "cdefghijklmnopqrstuvwxyZ" });
+        defer alloc.free(code);
+        const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = language, .code = code }, cols);
+        defer alloc.free(rendered);
+        var grid = try vt_emulator.Grid.init(alloc, cols, 80);
+        defer grid.deinit();
+        try grid.feed(rendered);
+
+        // The code's last letter is on a wrapped row, which starts with the
+        // foreground the row before it ended with.
+        var last: ?vt_emulator.Cell = null;
+        var row: u16 = 1;
+        while (row <= 80) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = grid.cellAt(row, col).?;
+                if (cell.codepoint == 'Z') last = cell;
+            }
+        }
+        try std.testing.expect(last != null);
+        try std.testing.expect(last.?.style.fg.eql(case.last));
+    };
+}
+
 fn appendUserTestEntry(entries: *std.ArrayList(TranscriptEntry), alloc: Allocator, id: u32, text: []const u8) !void {
     const text_dup = try alloc.dupe(u8, text);
     errdefer alloc.free(text_dup);
@@ -9588,6 +9878,13 @@ fn tableOfCellsForTest(alloc: Allocator, rows: []const []const []const u8) !assi
     return .{ .rows = owned_rows, .alignments = alignments, .column_count = rows[0].len };
 }
 
+// From #5970's review (FXC-4269): it took any OSC 8 with a terminator for a
+// link, also one with no second `;`.
+test "expectOnlyTableEscapes refuses an OSC 8 that opens no link" {
+    try expectOnlyTableEscapes("a\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x1b\\");
+    try std.testing.expectError(error.TestUnexpectedResult, expectOnlyTableEscapes("a\x1b]8;https://example.com\x1b\\b"));
+}
+
 /// `out` is UTF-8, every escape in it is a style with only parameter and
 /// intermediate bytes between `ESC [` and `m`, or a link with no control
 /// between its introducer and its end, as `styleEscapeEnd` keeps them, and
@@ -9601,10 +9898,10 @@ fn expectOnlyTableEscapes(out: []const u8) !void {
         if (byte == 0x1b) {
             const end = display_width.ansiSequenceEnd(out, index);
             const sequence = out[index..end];
-            const sgr = sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm';
-            const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else 0;
-            const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
+            const sgr = isCompleteSgr(sequence);
+            const link = link_rows.linkSequence(sequence) != null;
             try std.testing.expect(sgr or link);
+            const terminator: usize = if (sgr) 0 else if (sequence[sequence.len - 1] == 0x07) 1 else 2;
             const body = if (sgr) sequence[2 .. sequence.len - 1] else sequence[2 .. sequence.len - terminator];
             if (sgr) {
                 for (body) |body_byte| try std.testing.expect(body_byte >= 0x20 and body_byte <= 0x3f);

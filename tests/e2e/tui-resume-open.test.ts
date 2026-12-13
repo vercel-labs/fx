@@ -9,11 +9,11 @@
 import { expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
@@ -47,12 +47,6 @@ function stripAnsi(text: string): string {
 
 function rowOf(pane: string, title: string): string {
   return stripAnsi(pane).split("\n").find((line) => line.includes(title)) ?? "";
-}
-
-async function waitForFile(path: string, timeout = TIMEOUT): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), timeout, 10))) {
-    throw new Error(`Timed out after ${timeout} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT): Promise<string> {
@@ -168,7 +162,7 @@ test.skipIf(!tmuxAvailable())(
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
       // The worker holds the session open; the UI thread is free.
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       const opening = await active.waitForPane((pane) => rowOf(pane, NEWER).includes(MARKER_ON), TIMEOUT);
       expect(rowOf(opening, OLDER)).not.toContain("Opening");
       expect(rowOf(opening, OLDER)).toMatch(/\bturns?\b/);
@@ -226,7 +220,7 @@ test.skipIf(!tmuxAvailable())(
     try {
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
       await active.sendKeys("Escape");
@@ -240,7 +234,7 @@ test.skipIf(!tmuxAvailable())(
       // The dropped open let the session's writer lock go: a new open
       // takes it and reaches the hold again.
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.2`);
+      await waitForPath(`${fixture.held}.2`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
       writeFileSync(`${fixture.release}.2`, "");
       await waitForResumed(active, NEWER);
@@ -278,7 +272,7 @@ test.skipIf(!tmuxAvailable())(
       const leftOut = "converted without terminal/badlink";
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
       await active.sendKeys("Escape");
       await active.waitForPane((pane) => {
@@ -290,7 +284,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.2`);
+      await waitForPath(`${fixture.held}.2`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, OLDER).includes(OPENING), TIMEOUT);
       writeFileSync(`${fixture.release}.2`, "");
       await waitForResumed(active, OLDER);
@@ -332,7 +326,7 @@ test.skipIf(!tmuxAvailable())(
       });
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${finalizeHeld}.1`);
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
       turnTerminalLight(active);
@@ -388,7 +382,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/resume");
       await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
       await active.sendKeys("Enter");
-      await waitForFile(`${finalizeHeld}.1`);
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
       // Esc gives the open up while its worker finalizes; a finalize does
       // not stop midway, so the worker runs on.
       await active.sendKeys("Escape");
@@ -456,7 +450,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/resume");
       await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
       await active.sendKeys("Enter");
-      await waitForFile(`${finalizeHeld}.1`);
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
       // No Esc: the agents list opens over the picker, which closes and
@@ -585,7 +579,7 @@ async function withWaitCardOverOpeningRow(
       await active.waitForPane((pane) => pane.includes(NEWER) && !pane.includes(OLDER), TIMEOUT);
     }
     await active.sendKeys("Enter");
-    await waitForFile(`${finalizeHeld}.1`);
+    await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
     // The search box holds the query too, so look for the row itself.
     await active.waitForPane((pane) => stripAnsi(pane).split("\n").some((line) => line.includes(NEWER) && line.includes(OPENING)), TIMEOUT);
 
@@ -709,7 +703,7 @@ test.skipIf(!tmuxAvailable())(
     try {
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
       // The open holds the session's lock; Ctrl+C twice still exits at once.
       await active.sendKeys("C-c");
@@ -1767,11 +1761,14 @@ test.skipIf(!tmuxAvailable())(
 /// first frame: they reach the terminal before fx starts, and the shell starts
 /// fx only once the test wrote the gate file after typing them. With
 /// `rawEnter`, the terminal passes Enter on as `\r`, as it does for a key
-/// typed after fx set the terminal up and before its first frame.
+/// typed after fx set the terminal up and before its first frame. The keys
+/// then wait until `stty -icrnl` has run: a key that came before it would be
+/// cooked into `\n`, and on macOS the shell often starts that late.
 async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: { rawEnter?: boolean } = {}): Promise<TmuxSession> {
   const gate = join(fixture.root, "start-fx");
   const waitForGate = `n=0; until [ -e ${shellQuote(gate)} ]; do n=$((n+1)); if [ "$n" -gt 200 ]; then echo "the gate never opened" >&2; exit 3; fi; sleep 0.05; done`;
-  const rawEnter = options.rawEnter ? "stty -icrnl; " : "";
+  const rawEnterSet = join(fixture.root, "raw-enter-set");
+  const rawEnter = options.rawEnter ? `stty -icrnl && : > ${shellQuote(rawEnterSet)}; ` : "";
   const active = await TmuxSession.create({
     cmd: `sh -c ${shellQuote(`${rawEnter}${waitForGate}; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
     cwd: fixture.other,
@@ -1781,6 +1778,7 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
     height: 30,
     startupWaitMs: 0,
   });
+  if (options.rawEnter) await waitForPath(rawEnterSet, TIMEOUT, 10);
   await active.sendLiteral(keys);
   writeFileSync(gate, "");
   return active;
@@ -1890,6 +1888,35 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
       expect(pwdRequests(fixture)).toHaveLength(0);
       // A /new that had not run would hold the composer, and the prompt would not be in it.
+      expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.other);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A default tty is cooked and turns the typed Enter into a line feed before
+// fx sets raw mode; fx reads that line feed as the Enter it was
+// (`src/ui/terminal/cooked_typeahead.zig`).
+test.skipIf(!tmuxAvailable())(
+  "a /new and Enter typed in the cooked tty before fx sets raw mode run, and the launch prompt waits unsent in the new session (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await launchWithEarlyKeys(fixture, "/new\r");
+      await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
       expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
