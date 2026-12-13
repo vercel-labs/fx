@@ -3168,10 +3168,13 @@ test "the ACP server's end awaits a cancel marker that a session's end only aske
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(arena_state.allocator(), workspace, capture);
 
-    // A stopped marker whose scan still waits.
-    cancel_marker.leaveStoppedMarkerForTest(1_000);
+    // A stopped marker whose scan still waits, until the server's end awaits it.
+    const awaits_seen = cancel_marker.leaveStoppedMarkerForTest();
     try std.testing.expectEqual(@as(u32, 1), cancel_marker.markersRunningForTest());
+    const io = io_mod.getIo();
+    var letter = try io.concurrent(cancel_marker.letGoOnceAwaitedForTest, .{awaits_seen});
     state.deinit();
+    try std.testing.expect(letter.await(io));
     try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
 }
 

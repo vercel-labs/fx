@@ -64,6 +64,11 @@ pub const SemanticNotice = struct {
     /// the full transcript goes just above that line, where a resume shows
     /// it; any other one, such as a later command's, goes after it.
     of_stopped_turn: bool = false,
+    /// Whether AI Gateway refused the request with a 403 whose JSON error
+    /// message says the team has no active Token Pass. Only the code that
+    /// reads AI Gateway's reply sets it; the Token Pass check reads this and
+    /// never the body, which can quote any text, such as a profile's.
+    gateway_no_active_token_pass: bool = false,
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
@@ -95,6 +100,7 @@ pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.
         .detail_visibility = notice.detail_visibility,
         .at_ms = notice.at_ms,
         .of_stopped_turn = notice.of_stopped_turn,
+        .gateway_no_active_token_pass = notice.gateway_no_active_token_pass,
     };
 }
 

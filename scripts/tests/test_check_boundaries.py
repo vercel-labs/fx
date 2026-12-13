@@ -3235,5 +3235,24 @@ class TargetPickScanTests(unittest.TestCase):
                     self.assertTrue((ROOT / path).is_file(), path)
 
 
+class FieldWalkMemoryTests(unittest.TestCase):
+    """The field name walks reuse their lists for a file (#5680's review), so
+    a file that names one long chain of branches in many @field calls holds
+    about as much memory as one that names it once."""
+
+    def test_a_long_branch_chain_named_by_many_fields_holds_no_more_memory(self) -> None:
+        tool = str(zig_facts.tool())
+        chain = "const c = true;\nconst b0 = 0;\n" + "".join(f"const b{i} = if (c) b{i - 1} else {i};\n" for i in range(1, 2000))
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for calls in (1, 6000):
+                path = pathlib.Path(folder) / f"fields_{calls}.zig"
+                path.write_text(chain + "fn f(w: anytype) void {\n" + "    _ = @field(w, b1999);\n" * calls + "}\n")
+                listing = pathlib.Path(folder) / f"fields_{calls}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"fields_{calls}.out")]))
+        self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
+
+
 if __name__ == "__main__":
     unittest.main()

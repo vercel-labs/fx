@@ -435,15 +435,67 @@ const preview_end = "\n</tool_result_preview>\n<tool_result_handle>";
 const preview_footer = "</tool_result_handle>\n" ++
     "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.";
 
-pub fn storedResultWrapperBytes(handle: []const u8, stored_bytes: usize) usize {
-    return preview_prefix_head.len + handle.len + preview_prefix_mid.len +
+/// Exact byte length of a v2 content-addressed blob handle (`result-<64hex>.txt`).
+pub const managed_handle_bytes: usize = "result-".len + artifact_digest.blob_hex_bytes + ".txt".len;
+const unsaved_preview_prefix = "<tool_result_preview stored_bytes=\"";
+const unsaved_preview_footer = "\n</tool_result_preview>\n" ++
+    "Full result was not saved (--no-save); no handle is available.";
+
+pub fn storedResultWrapperBytesForHandleLen(handle_len: usize, stored_bytes: usize) usize {
+    return preview_prefix_head.len + handle_len + preview_prefix_mid.len +
         tool_result_limits.decimalDigitCount(stored_bytes) + preview_prefix_tail.len +
-        preview_end.len + handle.len + preview_footer.len;
+        preview_end.len + handle_len + preview_footer.len;
+}
+
+pub fn storedResultWrapperBytes(handle: []const u8, stored_bytes: usize) usize {
+    return storedResultWrapperBytesForHandleLen(handle.len, stored_bytes);
+}
+
+pub fn previewBudgetForStoredHandleLen(handle_len: usize, stored_bytes: usize, inline_cap: usize) usize {
+    const wrapper_bytes = storedResultWrapperBytesForHandleLen(handle_len, stored_bytes);
+    return @min(inline_cap -| wrapper_bytes, stored_text_max_bytes);
 }
 
 pub fn storedPreviewBudget(handle: []const u8, stored_bytes: usize, inline_cap: usize) usize {
-    const wrapper_bytes = storedResultWrapperBytes(handle, stored_bytes);
-    return @min(inline_cap -| wrapper_bytes, stored_text_max_bytes);
+    return previewBudgetForStoredHandleLen(handle.len, stored_bytes, inline_cap);
+}
+
+/// Formats an unsaved (`--no-save`) result with the exact same preview budget
+/// and head+tail formatter as a saved v2 session (`prepareStoredResult`),
+/// omitting only the handle attribute and `<tool_result_handle>` footer.
+/// Caller owns `model_output`.
+pub fn prepareUnsavedPreview(
+    alloc: Allocator,
+    output_bytes: usize,
+    durable_output: []const u8,
+    inline_cap: usize,
+) !PreparedResult {
+    if (durable_output.len <= inline_cap) {
+        return .{
+            .model_output = try alloc.dupe(u8, durable_output),
+            .memory = .{
+                .output_bytes = output_bytes,
+                .stored_output_bytes = durable_output.len,
+                .truncated = false,
+            },
+        };
+    }
+    const preview_budget = previewBudgetForStoredHandleLen(managed_handle_bytes, durable_output.len, inline_cap);
+    const model_preview = try previewHeadTailText(alloc, durable_output, preview_budget);
+    defer alloc.free(model_preview);
+    const model_output = try fmt_rt.allocPrint(
+        alloc,
+        unsaved_preview_prefix ++ "{d}" ++ preview_prefix_tail ++ "{s}" ++ unsaved_preview_footer,
+        .{ durable_output.len, model_preview },
+    );
+    return .{
+        .model_output = model_output,
+        .memory = .{
+            .output_bytes = output_bytes,
+            .stored_output_bytes = durable_output.len,
+            .truncated = true,
+        },
+    };
 }
 
 pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: []const u8, stored_bytes: usize) ![]u8 {

@@ -2639,7 +2639,7 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
 /// The tool message a saved result of a step whose calls are `calls` gives
 /// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
 /// only what deciding the user's answer needed.
-pub fn savedResultChatMessage(
+fn savedResultChatMessage(
     scratch: Allocator,
     calls: []const core_types.ToolCall,
     result: core_types.PersistedToolResult,

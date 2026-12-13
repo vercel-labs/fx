@@ -1155,13 +1155,18 @@ pub fn prepareCapturedToolModelOutput(
             );
         }
     }
+    if (!required_command_replay and types.isMcpToolName(tool_call.name)) {
+        const sanitized = try tool_result_limits.prepareSanitizedOutput(arena, raw_output);
+        defer arena.free(sanitized);
+        return result_store.prepareUnsavedPreview(
+            arena,
+            raw_output.len,
+            sanitized,
+            effective_cap,
+        );
+    }
     const model_output_budget = if (required_command_replay)
         effective_cap -| command_replay_store.model_handle_notice_reserve_bytes
-    else if (types.isMcpToolName(tool_call.name))
-        // Unsaved MCP results are already JSON-enveloped and capped once by
-        // `mcp/tool_result.extract`; avoid cutting that JSON envelope a second
-        // time until PR 4 moves unsaved MCP capping to 16 KiB head+tail.
-        max_tool_result_bytes
     else
         effective_cap;
     const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(
@@ -3267,4 +3272,46 @@ test "saved and unsaved views match across per-tool caps" {
     try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "HEAD_100K") != null);
     try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "TAIL_100K") != null);
     try std.testing.expect(s_mcp.memory.output_handle != null);
+}
+
+test "unsaved MCP results produce the exact same head+tail preview bytes as saved MCP results" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const unsaved_cfg = testImageConfig(&cancel);
+    const mcp_call: ToolCall = .{ .id = "call_mcp", .name = "mcp_fixture_dump", .arguments_json = "{}" };
+
+    // Structured-only under 16 KiB stays whole and identical.
+    const small_struct = "{\"server\":\"fixture\",\"tool\":\"mcp_fixture_dump\",\"result\":{\"content\":[],\"structuredContent\":{\"blob\":\"" ++
+        text_utils.repeat("s", 8 * 1024) ++ "\"}}}";
+    const u_small = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, mcp_call, small_struct);
+    try std.testing.expect(!u_small.memory.truncated);
+    try std.testing.expectEqualStrings(small_struct, u_small.model_output);
+
+    // 40 KiB structured-only and 100 KiB text envelopes: preview inside `<tool_result_preview>`
+    // matches the exact saved preview byte-for-byte, with no handle line.
+    const envelopes = [_][]const u8{
+        "{\"server\":\"fixture\",\"tool\":\"mcp_fixture_dump\",\"result\":{\"content\":[],\"structuredContent\":{\"head\":\"STRUCT_HEAD\",\"blob\":\"" ++
+            text_utils.repeat("s", 40 * 1024) ++ "\",\"tail\":\"STRUCT_TAIL\"}}}",
+        "{\"server\":\"fixture\",\"tool\":\"mcp_fixture_dump\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"TEXT_HEAD" ++
+            text_utils.repeat("t", 100 * 1024) ++ "TEXT_TAIL\"}]}}",
+    };
+    for (envelopes) |env| {
+        const handle = try result_store.blobHandle(arena, env);
+        const saved_budget = result_store.storedPreviewBudget(handle, env.len, 16 * 1024);
+        const expected_preview = try result_store.previewHeadTailText(arena, env, saved_budget);
+
+        const u_mcp = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, mcp_call, env);
+        try std.testing.expect(u_mcp.memory.truncated);
+        try std.testing.expect(u_mcp.memory.output_handle == null);
+        try std.testing.expect(u_mcp.model_output.len <= 16 * 1024);
+        try std.testing.expect(std.mem.find(u8, u_mcp.model_output, "<tool_result_handle>") == null);
+        const start_marker = "\">\n";
+        const end_marker = "\n</tool_result_preview>\n";
+        const p_start = (std.mem.find(u8, u_mcp.model_output, start_marker) orelse return error.MissingPreviewHeader) + start_marker.len;
+        const p_end = std.mem.findLast(u8, u_mcp.model_output, end_marker) orelse return error.MissingPreviewFooter;
+        try std.testing.expectEqualStrings(expected_preview, u_mcp.model_output[p_start..p_end]);
+    }
 }

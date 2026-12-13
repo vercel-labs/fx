@@ -4803,6 +4803,7 @@ const App = struct {
         if (comptime host_profile.tools) {
             try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
+            try ProfileAppRuntime.noticeProfileWarnings(self, agent);
         }
     }
 
@@ -8159,6 +8160,7 @@ test {
     _ = @import("core/tooling/tool_projection.zig");
     _ = @import("core/tooling/tool_dispatch.zig");
     _ = @import("core/tooling/tool_set.zig");
+    _ = @import("core/tooling/control_names.zig");
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
@@ -8881,6 +8883,23 @@ test "a screen switch advances the provider choice generation" {
     try App.AgentsAppRuntime.show(&app, second);
     try std.testing.expect(app.provider_selection.choice_generation != before);
     try App.AgentsAppRuntime.show(&app, null);
+}
+
+test "a fork's submission advances the provider choice generation before the fork opens" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+
+    // A fork may first ask about its subagents, and a key save that lands
+    // while it asks only stores its key (`auth_runtime.Runtime.takeApiKeySaveResult`).
+    // This app has no session to fork, so the fork itself fails after the count.
+    const before = app.provider_selection.choice_generation;
+    try std.testing.expectError(error.SessionStoreUnavailable, App.SessionAppRuntime.submitForkMenu(&app, &app.main_agent, null));
+    try std.testing.expect(app.provider_selection.choice_generation != before);
 }
 
 test "closing a subagent frees its waiting prompt and the prompts held behind it, and drops their image snapshots" {

@@ -13413,7 +13413,8 @@ test "after a session switch, a late cancel of the ended session writes no mark 
     // a marker of its own.
     old.close();
     const next = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    defer next.close();
+    var next_open = true;
+    defer if (next_open) next.close();
     var next_marks: TurnMarks = .{};
     next.watchTurns(&next_marks);
     next.turnBegins(1);
@@ -13426,8 +13427,11 @@ test "after a session switch, a late cancel of the ended session writes no mark 
     try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, next.id(), .turn_cancelling));
     // The old session left the registry before its end stopped the marker, so no scan reached it, also once every
-    // marker task ended.
+    // marker task ended: the host's end awaits them once the next session ended too.
+    next_open = false;
+    next.close();
     stopCancelMarker();
+    try testing.expect(!cancel_marker.runningForTest());
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, old_id, .turn_cancelling));
 }
 
