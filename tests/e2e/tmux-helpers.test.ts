@@ -1101,9 +1101,17 @@ tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized u
   const original = process.env.FX_SYNC_UPDATES;
   let session: TmuxSession | undefined;
   try {
-    // The test's own tmux server starts from this environment, as a
-    // developer's long-lived server does from their shell.
     process.env.FX_SYNC_UPDATES = "0";
+    // TmuxSession starts a server through fxChildEnv, which drops the name,
+    // so the test starts its server first, from this shell's environment, as
+    // a developer's long-lived server holds it. Then only the pane's own
+    // `-u FX_SYNC_UPDATES` keeps it from fx (FXC-4133).
+    tmux(
+      [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-sync-env-seed", "sleep 60"],
+      { server: socketName, env: { ...process.env }, stdio: "pipe" },
+    );
+    expect(tmux(["show-environment", "-g", "FX_SYNC_UPDATES"], { server: socketName, stdio: "pipe" }).toString().trim())
+      .toBe("FX_SYNC_UPDATES=0");
     session = await TmuxSession.create({
       cmd: shellQuote(FX_BIN),
       cwd: workspace,

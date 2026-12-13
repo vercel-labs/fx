@@ -9,6 +9,7 @@ const collections = @import("../../shared/collections.zig");
 const io_mod = @import("../../shared/io.zig");
 const indexer = @import("../../indexer/indexer.zig");
 const config_write = @import("../config_write.zig");
+const no_follow = @import("../no_follow.zig");
 const sandbox = @import("sandbox.zig");
 const attempt = @import("attempt.zig");
 
@@ -141,7 +142,7 @@ const Answer = union(enum) {
 fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Session) sandbox.Error!Answer {
     const mode = ctx.mode;
     const io = io_mod.getIo();
-    var root = io_mod.openDirAbsoluteNoFollow(ctx.repo_root, .{ .iterate = true }) catch |err| return sandbox.refuseError(ctx, "scan", err);
+    var root = io_mod.openDirAbsoluteNoFollow(ctx.repo_root, .{ .iterate = true }) catch |err| return repoRootRefusal(ctx, err);
     defer root.close(io);
     const chunk = if (mode == .isolated) try fmt_rt.allocPrint(ctx.alloc, ".fx-chunk-{s}", .{options.run_id}) else chunk_name;
     const repo: Repo = .{ .ctx = ctx, .root = root, .chunk = chunk };
@@ -563,7 +564,7 @@ fn rootsFor(alloc: Allocator, manifest: *const sandbox.Manifest, roots: []const 
 pub fn bringBackBaseline(ctx: *sandbox.Context, roots: []const []const u8) sandbox.Error![]const sandbox.BringBackFile {
     if (roots.len == 0) return &.{};
     const io = io_mod.getIo();
-    var root = io_mod.openDirAbsoluteNoFollow(ctx.repo_root, .{ .iterate = true }) catch |err| return sandbox.refuseError(ctx, "scan", err);
+    var root = io_mod.openDirAbsoluteNoFollow(ctx.repo_root, .{ .iterate = true }) catch |err| return repoRootRefusal(ctx, err);
     defer root.close(io);
     const repo: Repo = .{ .ctx = ctx, .root = root };
     var nodes: NodeMap = .empty;
@@ -770,6 +771,15 @@ fn readLinkNoFollow(alloc: Allocator, root: std.Io.Dir, rel: []const u8) anyerro
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try parent.dir.readLink(io, parent.base, &buffer);
     return alloc.dupe(u8, buffer[0..length]);
+}
+
+/// The scan's refusal for a repository folder that cannot be opened. fx opens
+/// it without following a link in any part of its path, so the words name the
+/// part that is a link (`no_follow.words`).
+fn repoRootRefusal(ctx: *sandbox.Context, err: anyerror) sandbox.Error {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const detail = try ctx.alloc.print("the repository folder {s} could not be opened: {f}", .{ ctx.repo_root, no_follow.words(ctx.repo_root, ctx.repo_root, err) });
+    return sandbox.refuse(ctx, "scan", 0, detail);
 }
 
 /// A failure while reading a path, named for the user. A path that crosses a link is said so.
@@ -1706,6 +1716,61 @@ fn cancelWhenServed(server: *test_server.Server, cancel: *std.atomic.Value(bool)
     // A missing request still cancels: the push then ends, and the test fails on its own expectation.
     server.waitServed(1) catch {};
     cancel.store(true, .seq_cst);
+}
+
+test "a repository folder reached through a link refuses the scan, naming the link, before any request" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // The repository folder and the folder above it each become a link, as
+    // after the run started; fx opens neither through a link.
+    for ([_][]const u8{ "repo", "outer" }) |link| {
+        try tmp.dir.createDirPath(io, "outer-real/repo-real");
+        try writeRepoFile(&tmp, "outer-real/repo-real/a.txt", "hello");
+        const real = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+        const repo_root = if (std.mem.eql(u8, link, "repo")) blk: {
+            try tmp.dir.symLink(io, "outer-real/repo-real", "repo", .{ .is_directory = true });
+            break :blk try std.Io.Dir.path.join(arena, &.{ real, "repo" });
+        } else blk: {
+            try tmp.dir.symLink(io, "outer-real", "outer", .{ .is_directory = true });
+            break :blk try std.Io.Dir.path.join(arena, &.{ real, "outer", "repo-real" });
+        };
+        const link_path = try std.Io.Dir.path.join(arena, &.{ real, link });
+        const shown = if (std.mem.eql(u8, link_path, repo_root)) "it" else link_path;
+        const expected = try arena.print("the repository folder {s} could not be opened: {s} is a link, which fx does not follow", .{ repo_root, shown });
+
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, try arena.print("state-{s}", .{link}));
+        defer state_dir.close();
+        try seedSandbox(&state_dir);
+        var server: test_server.Server = .{ .replies = &.{.{ .body = write_ok }} };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
+
+        const failure = try expectFailed(push(&ctx, .{ .run_id = "run1" }));
+        try testing.expectEqualStrings("scan", failure.step);
+        try testing.expectEqual(@as(u16, 0), failure.status);
+        try testing.expectEqualStrings(expected, failure.detail);
+        server.close();
+        try testing.expectEqual(@as(usize, 0), server.servedCount());
+
+        // The bring-back baseline opens the same folder the same way.
+        ctx.failure = .{ .step = "", .status = 0, .detail = "" };
+        try testing.expectError(error.Refused, bringBackBaseline(&ctx, &.{"out"}));
+        try testing.expectEqualStrings("scan", ctx.failure.step);
+        try testing.expectEqualStrings(expected, ctx.failure.detail);
+
+        try tmp.dir.deleteFile(io, link);
+        try tmp.dir.deleteTree(io, "outer-real");
+    }
 }
 
 test "a symbolic sandbox.json refuses the push before any request (V3, 5c)" {

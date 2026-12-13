@@ -509,9 +509,24 @@ fn startV2Session(
     // prompt stops, so a refused request leaves it running (R2.4, R3.8).
     var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
     defer plan.deinit(alloc);
+    // A session whose first prompt could not send anything is refused here
+    // too, and the client hears which sign-in to run. A launch read still
+    // running is this session's sign-in, as with `session/load`.
+    var staged_credential: ?credentials.Credential = if (server.startupCredentialCovers(state, plan.provider))
+        null
+    else
+        server.prepareCredentialForProvider(state, plan.provider) catch |err|
+            return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, plan.provider) orelse return err);
+    defer if (staged_credential) |*credential| credential.deinit(alloc);
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
+    // A first sign-in starts the team's checks before the start model waits
+    // on them, as the launch credential does.
+    if (staged_credential) |*credential| if (server.adoptFirstSignIn(state, plan.provider, credential)) {
+        credential.deinit(alloc);
+        staged_credential = null;
+    };
     try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
@@ -563,6 +578,7 @@ fn startV2Session(
         .run_sources = run_sources,
         .model = model_copy,
         .provider = pair.provider,
+        .credential = if (staged_credential) |*credential| credential else null,
         .fast_mode = pair.speeds.fast_mode,
         .ultrafast_mode = pair.speeds.ultrafast_mode,
         .effort = state.turn_settings.effort,
@@ -983,25 +999,8 @@ fn handleRestoreSession(
     const effective_model = run_pair.model;
     // The launch credential read, while it runs, is this session's sign-in:
     // the session opens now, and its first prompt waits for the read.
-    var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err| {
-        if (err == error.GoogleSignInRequired) {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_request,
-                .message = credentials.google_sign_in_required_message,
-            });
-        }
-        if (err == error.GoogleSessionDamaged) {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_request,
-                .message = credentials.google_session_damaged_message,
-            });
-        }
-        if (err != error.ProviderCredentialUnavailable) return err;
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = server.missingCredentialMessage(effective_provider),
-        });
-    };
+    var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err|
+        return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, effective_provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
     const model_copy = try alloc.dupe(u8, effective_model);
     var model_owned = true;
@@ -1033,6 +1032,10 @@ fn handleRestoreSession(
     // ultrafast together (`restoredSpeeds`).
     const speeds = durable.preferences.restoredSpeeds(null, state.process_ultrafast_override);
     server.cancelAndReapActivePrompt(state);
+    if (staged_credential) |*credential| if (server.adoptFirstSignIn(state, effective_provider, credential)) {
+        credential.deinit(alloc);
+        staged_credential = null;
+    };
     activateSession(state, .{
         .session_id = sid_copy,
         .sink = sink,

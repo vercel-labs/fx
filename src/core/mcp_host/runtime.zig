@@ -178,14 +178,14 @@ fn noteSubmitCancel() void {
 }
 
 /// Test only: how many cancels a `submit` caught while it waited for the owner, for `submitCanceledSince`.
-pub fn submitCancels() u32 {
+fn submitCancels() u32 {
     if (!builtin.is_test) @compileError("submitCancels is for tests");
     return submit_cancels.load(.acquire);
 }
 
 /// Test only: waits until a `submit` caught a cancel while it waited for the owner after `submitCancels` was
 /// `count`, at most `limit_ms`; whether one did.
-pub fn submitCanceledSince(count: u32, limit_ms: i64) bool {
+fn submitCanceledSince(count: u32, limit_ms: i64) bool {
     if (!builtin.is_test) @compileError("submitCanceledSince is for tests");
     const deadline = io_mod.milliTimestamp() + limit_ms;
     while (true) {
@@ -1402,10 +1402,17 @@ pub const Runtime = struct {
     }
 
     /// Starts signing in to an HTTP server: a `.authorize` notice carries the
-    /// URL, and `.signed_in` or `.sign_in_failed` ends it.
-    pub fn login(r: *Runtime, server: []const u8, open_browser: bool) Error!void {
+    /// URL, and `.signed_in` or `.sign_in_failed` ends it. Once `cancel` is
+    /// set, a login still queued ends with `error.Cancelled` without starting;
+    /// one the owner already runs ends with its step.
+    pub fn login(r: *Runtime, server: []const u8, open_browser: bool, cancel: ?*const std.atomic.Value(bool)) Error!void {
         var req: Request = .{ .kind = .{ .login = .{ .server = server, .open_browser = open_browser } }, .alloc = r.gpa };
-        try r.submitOk(&req);
+        try r.submit(&req, cancel);
+        switch (req.result) {
+            .ok => {},
+            .failed => |err| return err,
+            else => unreachable,
+        }
     }
 
     /// Finishes a login with the address the browser came back to, when it
@@ -6595,7 +6602,7 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectEqualStrings("the project server is waiting for approval", (try r.tools(a, "pending", null)).failed);
     try testing.expect((try r.tools(a, "nope", null)) == .unknown_server);
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
-    try testing.expectError(error.NotHttp, r.login("fake", false));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
 }
 
@@ -7649,7 +7656,7 @@ test "a login on a shared stdio server is NotHttp, and a saved login passes it b
     // The owner runs it, so this session only routes to it: a shared server is
     // stdio, so a login is an answer (NotHttp), never a failed assert.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
-    try testing.expectError(error.NotHttp, r.login("fake", false));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
     // The saved-login path passes a shared stdio server by the same way.
     try r.pickUpLogins();
 }

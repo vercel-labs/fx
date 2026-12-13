@@ -3254,5 +3254,119 @@ class FieldWalkMemoryTests(unittest.TestCase):
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
+class ResolveReuseTests(unittest.TestCase):
+    """Source.resolve clears the visited set and field list it reuses at each
+    name (#5680's review): a name read after a long chain, or after an early
+    `other`, gets its own value, and a file that names one chain many times
+    gets each of its facts."""
+
+    def test_a_chain_named_many_times_gives_each_process_start(self) -> None:
+        text = (
+            'const std = @import("std");\nconst p0 = std.process;\n'
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
+            + "fn f(io: std.Io) !void {\n"
+            + "    _ = try p1999.spawn(io, .{});\n" * 1000
+            + "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([("std", "process", "spawn")] * 1000, [start.path for start in facts.starts])
+
+    def test_a_short_field_chain_after_a_long_one_gets_its_own_fields(self) -> None:
+        fields = [f"a{i}" for i in range(200)]
+        text = (
+            'const std = @import("std");\n'
+            "fn f(n: []const u8) bool {\n"
+            f'    return std.mem.eql(u8, n, @import("x.zig").{".".join(fields)}) and\n'
+            '        std.mem.eql(u8, n, @import("x.zig").b);\n'
+            "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([3, 4], [call.line for call in facts.eql])
+        long, short = facts.eql
+        imports = [value for value in long.values if value[0] == "import"]
+        self.assertEqual([("import", "x.zig", *fields[:count]) for count in range(201)], imports)
+        self.assertIn(("import", "x.zig", "b"), short.values)
+
+    def test_a_field_name_after_an_early_other_in_the_same_file_is_found(self) -> None:
+        # `ts.len` reads ts's string, then gives other for the field; the
+        # next name reads the same string again.
+        text = (
+            'const ts = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, ts.len);\n"
+            "    _ = @field(w, ts);\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:4: ", result.stderr)
+        self.assertNotIn(b"src/core/session/speed.zig:3: ", result.stderr)
+
+
+class TargetPickBypassTests(unittest.TestCase):
+    """Forms that passed TargetPickScan and the check before it (#5889's
+    review, item 3): a store opened through a branch, a wrapping inside
+    @as, and an alias through `try` or `.?`."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        return TargetPickScanTests.found(self, files)  # type: ignore[arg-type]
+
+    def test_a_store_opened_through_a_branch_is_a_store_call(self) -> None:
+        text = (
+            "fn byIf(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) session_adapter.Store else session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byOrelse(maybe: ?type) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (maybe orelse session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byCatch() !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (pick() catch session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn notAStore(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) other.Shelf else other.Box).open(undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {1, 5, 9}}, self.found({"src/acp/branches.zig": text}))
+
+    def test_a_wrapping_inside_at_as_makes_a_wrapped_alias(self) -> None:
+        text = (
+            "const in_parens = @as(bool, (@intFromBool(host_target.is_wasm) > 0));\n"
+            "const in_comptime = @as(bool, comptime @intFromBool(host_target.is_wasm) > 0);\n"
+            "const a_type = @as(usize, comptime @sizeOf(@TypeOf(host_target.is_wasm)));\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (in_parens) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (in_comptime) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+            "fn size(sink: anytype) !void {\n"
+            "    if (a_type > 0) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/as.zig": {4, 7}}, self.found({"src/acp/as.zig": text}))
+
+    def test_an_alias_through_try_or_an_unwrapped_optional_is_an_alias(self) -> None:
+        text = (
+            "const by_try = try detect(host_target.is_wasm);\n"
+            "const maybe_wasm: ?bool = host_target.is_wasm;\n"
+            "const by_unwrap = maybe_wasm.?;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (by_try) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (by_unwrap) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/unwrap.zig": {4, 7}}, self.found({"src/acp/unwrap.zig": text}))
+
+
 if __name__ == "__main__":
     unittest.main()

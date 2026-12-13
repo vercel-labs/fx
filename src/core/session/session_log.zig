@@ -1549,6 +1549,16 @@ pub const ConversationTurnBuilder = struct {
         return true;
     }
 
+    /// Attaches the live view cap of a store-truncated tool result once; a
+    /// duplicate or out-of-range item is refused so the first valid cap wins.
+    pub fn attachViewCap(self: *ConversationTurnBuilder, call_id: []const u8, cap_bytes: usize) bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (!result.truncated or result.view_cap_bytes != null) return false;
+        if (cap_bytes <= result_store.summary_preview_bytes or cap_bytes > result_store.stored_text_max_bytes) return false;
+        result.view_cap_bytes = cap_bytes;
+        return true;
+    }
+
     /// The result of `call_id` in the open step or in a step this turn
     /// already finished.
     fn findResult(self: *ConversationTurnBuilder, call_id: []const u8) ?*types.PersistedToolResult {
@@ -2217,6 +2227,7 @@ fn dupeConversationToolResult(
         .subagent_started = value.subagent_started,
         .opened_record = opened_record,
         .display_output = display_output,
+        .view_cap_bytes = value.view_cap_bytes,
     };
 }
 

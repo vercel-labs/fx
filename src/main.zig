@@ -61,6 +61,8 @@ const app_entry_runtime = @import("core/app/app_entry_runtime.zig");
 const crash_panic = @import("core/app/crash_panic.zig");
 const acp_runner = @import("core/cli/acp_runner.zig");
 const closer = @import("core/agent/runtime/closer.zig");
+const mcp_call_bridge = @import("core/tool_bridge/tool_bridge.zig").bridge;
+const cache_warmer = @import("core/agent/runtime/cache_warmer.zig");
 const acp_server = @import("acp/server.zig");
 const app_input_runtime = @import("core/app/app_input_runtime.zig");
 const input_full_transcript_runtime = @import("core/app/input_full_transcript_runtime.zig");
@@ -1473,10 +1475,12 @@ const App = struct {
         // moves from a subagent's screen to its instance, and from an
         // instance that saved nothing to one that saved a turn.
         AgentsAppRuntime.liftResumeIntent(self);
-        // Counted now, so every end of the exit, a cut too, says how many
-        // prompts had not started (R3.8). No worker takes them from here on:
-        // only the event loop, which the exit ended, sends a waiting prompt.
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+        // Counted now, so every end of the exit, a cut too, says which
+        // prompts it drops (R3.8). None starts from here on: only the event
+        // loop, which the exit ended, sends a waiting prompt, and each
+        // worker's queue closes as it is counted.
+        var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
+        dropped_prompts.unsent = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
             AgentsAppRuntime.discardChildSubmissions(self);
         var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
@@ -1489,7 +1493,7 @@ const App = struct {
         // back, ends with these words.
         app_lifecycle.beginExit(.{
             .owed_notices = owed_notices,
-            .unsent_prompts = unsent_prompts,
+            .dropped_prompts = dropped_prompts,
             .resume_line = self.exitResumeLine(&resume_line_buffer),
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
@@ -1519,9 +1523,9 @@ const App = struct {
         self.rex_rename.stopForProcessExit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
-        // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-        main_agent.mcp_call.end();
-        main_agent.managed_executions.terminateForProcessExit();
+        // Every child's worker stops before main's commands, whose stop can take seconds, so no child starts a
+        // queued prompt meanwhile; main's commands' requests stop waiting for its thread first.
+        AgentsAppRuntime.stopWorkersThenMainCommands(self, .force);
         // Kills an osascript still exporting the clipboard and joins its worker.
         self.clipboard_read.deinit(self.alloc);
         ControlAppRuntime.deinit(self);
@@ -1601,13 +1605,20 @@ const App = struct {
         // is left (`closer.stopEveryChild`).
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
+        // The tasks agents' closes left end here, by the handover: the agents'
+        // ends above can end the `fx mcp call` bridge's last command, whose
+        // own task stops it and removes the socket, and a closed agent's
+        // cache warmer task ends once its cancelled ping returns.
+        shutdown_trace.begin("left_tasks_end");
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(handover_ms);
+        cache_warmer.finishLeftForExit(handover_ms);
         // The `/mods` jobs' commands and every other child stop here by how
         // each stops (`process_group.stopEvery`), and the tool images the
         // terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
-        return .{ .handoff = resume_handoff, .failure = shutdown_failure, .unsent_prompts = unsent_prompts };
+        return .{ .handoff = resume_handoff, .failure = shutdown_failure, .dropped_prompts = dropped_prompts };
     }
 
     pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
@@ -1640,9 +1651,9 @@ const App = struct {
         shutdown_trace.begin("background_stops");
         main_agent.worker.requestShutdown();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
-        // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-        main_agent.mcp_call.end();
-        main_agent.managed_executions.shutdown();
+        // Every child's worker stops before main's commands, whose stop can take seconds, so no child starts a
+        // queued prompt meanwhile; main's commands' requests stop waiting for its thread first.
+        AgentsAppRuntime.stopWorkersThenMainCommands(self, .cooperative);
         self.terminal_client.closeOwnedTerminals();
         self.upgrader.stop();
         self.rex_rule.deinit();
@@ -1660,7 +1671,8 @@ const App = struct {
         shutdown_trace.begin("cache_warmer_close");
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
-        // agent's session closed its own warmer with it.
+        // agent's close left its own warmer's task, which `left_tasks_end`
+        // awaits below.
         main_agent.session.closeCacheWarmer();
         shutdown_trace.begin("finished_prompts_settle");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
@@ -1685,6 +1697,13 @@ const App = struct {
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
+        // The agents' closes left tasks that this teardown, which the
+        // process outlives, awaits: the `fx mcp call` bridge's stop, whose
+        // socket goes with it, and each closed agent's cache warmer, whose
+        // ping must end before the providers go below.
+        shutdown_trace.begin("left_tasks_end");
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
+        cache_warmer.awaitLeft();
         shutdown_trace.begin("session_close");
         SessionAppRuntime.finalizePersistence(self, main_agent);
         main_agent.worker.deinit(std.heap.c_allocator);
@@ -1709,6 +1728,7 @@ const App = struct {
         main_agent.session_title.deinit(self.alloc);
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistence(self, main_agent);
+        SessionAppRuntime.finishCaptureMaintenance(self, main_agent);
         self.provider_selection.deinit();
         if (self.requested_resume) |*target| {
             target.deinit(self.alloc);
@@ -6814,6 +6834,11 @@ test "session reset traces and clears active paste state" {
 
 /// The `shutdown` trace that `run` writes for an app with no terminal and no session. Caller owns the text.
 fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
+    return shutdownTraceWithScopes(alloc, "shutdown", run);
+}
+
+/// `shutdownTraceOf` with the trace scopes `scopes` names.
+fn shutdownTraceWithScopes(alloc: Allocator, scopes: []const u8, comptime run: fn (*App) void) ![]const u8 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -6822,7 +6847,7 @@ fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, scopes);
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -6872,10 +6897,44 @@ test "app teardown names each step that can wait when it starts" {
     try expectStageBeginsInOrder(alloc, trace, &.{
         "stream_stop",        "background_stops",        "children_stop",           "worker_join",
         "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
-        "session_close",      "transcript_loads_stop",   "persistence_finalize",    "hook_job_join",
-        "trace_job_join",     "folder_trust_stop",       "mcp_children_terminate",  "mods_stop",
-        "file_index_join",    "hook_runtimes_stop",      "credentials_save",        "workspace_stop",
+        "left_tasks_end",     "session_close",           "transcript_loads_stop",   "persistence_finalize",
+        "hook_job_join",      "trace_job_join",          "folder_trust_stop",       "mcp_children_terminate",
+        "mods_stop",          "file_index_join",         "hook_runtimes_stop",      "credentials_save",
+        "workspace_stop",
     });
+}
+
+test "app teardown waits for a closed agent's warmer whose ping is on the wire before it frees the providers" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // An agent's close left its warmer while its ping is on the wire.
+    var held: cache_warmer.LeftHeldPingForTest = .{};
+    try held.start();
+    const Releaser = struct {
+        /// Lets the ping return once the teardown waits for it, or once the
+        /// teardown returned without waiting.
+        fn run(ping: *cache_warmer.LeftHeldPingForTest, awaits: u32, teardown_returned: *std.atomic.Value(bool)) void {
+            while (cache_warmer.leftAwaitsForTest() == awaits and !teardown_returned.load(.acquire)) std.atomic.spinLoopHint();
+            ping.release();
+        }
+    };
+    var teardown_returned: std.atomic.Value(bool) = .init(false);
+    var releaser = try io.concurrent(Releaser.run, .{ &held, cache_warmer.leftAwaitsForTest(), &teardown_returned });
+    const traced = shutdownTraceWithScopes(alloc, "shutdown,cache_warming", App.deinit);
+    teardown_returned.store(true, .release);
+    releaser.await(io);
+    // A teardown that did not wait left the warmer; collected here, so the
+    // next test starts with nothing of this one.
+    cache_warmer.awaitLeft();
+    const trace = try traced;
+    defer alloc.free(trace);
+    // The ping returned inside the step that ends what the agents' closes
+    // left, which comes before the providers go (`persistence_finalize`).
+    const returned_at = std.mem.find(u8, trace, "event=held_ping_returned") orelse return error.TestExpectedPingReturned;
+    const step_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=left_tasks_end ") orelse return error.TestExpectedStageBegin;
+    const next_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=session_close ") orelse return error.TestExpectedStageBegin;
+    try std.testing.expect(step_at < returned_at and returned_at < next_at);
 }
 
 /// Fails unless the `stage_begin` lines in `trace` name exactly `steps`, in this order.
@@ -8225,6 +8284,7 @@ test {
     _ = @import("core/shared/open_job.zig");
     _ = @import("gateway/vercel_failure_diagnostics.zig");
     _ = @import("gateway/host_model_catalog.zig");
+    _ = @import("gateway/js_host_model_catalog.zig");
     _ = @import("gateway/host_openai_codex.zig");
     _ = @import("gateway/host_xai_grok.zig");
     _ = @import("gateway/host_google_gemini.zig");
@@ -9284,8 +9344,92 @@ test "a close, a switch, and fx's end stop every subagent's worker before they j
     }
 }
 
+test "fx's exit stops every child's worker before it joins main's commands" {
+    const managed_execution = @import("core/execution/managed_execution.zig");
+    const Mode = enum { cooperative, force };
+    for ([_]Mode{ .cooperative, .force }) |mode| {
+        var fixture: NullSinkApp = undefined;
+        try fixture.init(std.testing.allocator);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const instance = try addTestInstanceAgent(app, "second");
+        const subagent = try addTestChildAgent(app, "child-1");
+        // Runs inside the join of main's commands, the wait that can take seconds: by then every child's
+        // worker must be stopped, or it starts its queued prompt meanwhile.
+        const Seen = struct {
+            var workers: [2]*WorkerRuntime = undefined;
+            var all_stopped_at_main_join: ?bool = null;
+            fn run(_: *anyopaque) void {
+                if (all_stopped_at_main_join != null) return;
+                all_stopped_at_main_join = workers[0].interactiveAdmissionSnapshot() == .stopped and
+                    workers[1].interactiveAdmissionSnapshot() == .stopped;
+            }
+        };
+        Seen.workers = .{ &instance.agent.worker, &subagent.agent.worker };
+        Seen.all_stopped_at_main_join = null;
+        managed_execution.test_stop_window_hook = .{ .context = app, .run = Seen.run };
+        defer managed_execution.test_stop_window_hook = null;
+
+        switch (mode) {
+            .cooperative => App.AgentsAppRuntime.stopWorkersThenMainCommands(app, .cooperative),
+            .force => App.AgentsAppRuntime.stopWorkersThenMainCommands(app, .force),
+        }
+
+        try std.testing.expectEqual(@as(?bool, true), Seen.all_stopped_at_main_join);
+    }
+}
+
 /// The byte a terminal sends for Ctrl+C.
 const ctrl_c_byte: u8 = 0x03;
+
+/// The byte a terminal sends for Ctrl+D.
+const ctrl_d_byte: u8 = 0x04;
+
+/// Gives `agent`'s running turn one prompt the person typed while it runs, unsaved, which the turn takes as
+/// steering at its next boundary.
+fn giveTestSteering(agent: *agents.Agent) !void {
+    const alloc = std.heap.c_allocator;
+    try std.testing.expect(try agent.worker.admitActiveSteering(alloc, .{
+        .author = .user,
+        .prompt = try alloc.dupe(u8, "typed while it ran"),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "test-model"),
+        .api_key = try alloc.dupe(u8, "test-key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+    }));
+}
+
+test "once the person decides to exit, the running turn takes no queued prompt before the exit counts it" {
+    const Gesture = enum { quit_command, ctrl_c_twice, ctrl_d };
+    for (std.enums.values(Gesture)) |gesture| {
+        errdefer std.debug.print("gesture: {s}\n", .{@tagName(gesture)});
+        var fixture: NullSinkApp = undefined;
+        try fixture.init(std.testing.allocator);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        defer app.terminal_input_runtime.deinit(std.testing.allocator);
+        const worker = &app.main_agent.worker;
+        try std.testing.expect(worker.beginDirectProcessing(41));
+        defer worker.finishProcessing();
+        try giveTestSteering(&app.main_agent);
+
+        switch (gesture) {
+            .quit_command => for ("/quit\r") |byte| try app.handleTerminalInputByte(byte),
+            .ctrl_c_twice => for ([_]u8{ ctrl_c_byte, ctrl_c_byte }) |byte| try app.handleTerminalInputByte(byte),
+            .ctrl_d => try app.handleTerminalInputByte(ctrl_d_byte),
+        }
+        try std.testing.expect(app.should_exit);
+        try std.testing.expect(!worker.worker_cancel_requested.load(.seq_cst));
+
+        // The turn reaches a boundary after the decision and before the exit counts: it takes nothing, and
+        // the exit counts the prompt as one that cannot come back.
+        try std.testing.expect((try worker.takeSteeringBoundary(std.heap.c_allocator, 41, .model)) == .none);
+        try std.testing.expectEqual(@as(usize, 1), worker.queuedPromptCount());
+        try std.testing.expectEqual(@as(usize, 1), App.AgentsAppRuntime.closeQueuesForExit(app).unsaved);
+    }
+}
 
 /// Starts a real `newSession` while main's turn runs and a resize is pending, so the switch defers, with two
 /// subagents that each hold a queued prompt, and checks that it holds main and both subagents
@@ -9892,6 +10036,37 @@ test "exit counts the prompts that no worker had of every instance and subagent"
     try std.testing.expect(second.agent.submission.pending == null);
     try std.testing.expectEqual(@as(usize, 0), second.agent.submission.held.items.len);
     try std.testing.expect(subagent.agent.submission.pending == null);
+}
+
+test "exit counts the queued prompts that leave with it, every subagent's and each instance's no session keeps, and closes each queue" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    // A recorded prompt comes back with its session, so the exit does not count it.
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
+    try giveTestQueuedPrompts(&app.main_agent, 1, false);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestQueuedPrompts(&second.agent, 1, true);
+    try giveTestQueuedPrompts(&second.agent, 2, false);
+    const subagent = try addTestChildAgent(&app, "child-1");
+    try giveTestQueuedPrompts(&subagent.agent, 1, true);
+    try giveTestQueuedPrompts(&subagent.agent, 1, false);
+
+    const prompts = App.AgentsAppRuntime.closeQueuesForExit(&app);
+
+    try std.testing.expectEqual(app_lifecycle.ExitPrompts{ .unsaved = 3, .subagent = 2 }, prompts);
+    // No queued prompt starts after the count, though each queue still holds its prompts.
+    for ([_]*agents.Agent{ &app.main_agent, &second.agent, &subagent.agent }) |agent| {
+        try std.testing.expect(agent.worker.queued_prompts.items.len > 0);
+        try std.testing.expect(agent.worker.takeQueuedPromptForTurn(std.heap.c_allocator, 99) == null);
+    }
+    var buffer: [app_lifecycle.exit_prompts_line_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "3 queued prompts were not sent. They were not saved, so they cannot come back. 2 queued subagent prompts were not sent.\n",
+        app_lifecycle.unsentPromptsLine(&buffer, prompts).?,
+    );
 }
 
 /// Hands back a PNG in a temp folder, as osascript leaves one.
@@ -21116,7 +21291,7 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     try std.testing.expect(persistence.fork_menu.active());
     try sendTerminalBytes(&app, "\r");
     try std.testing.expect(!app.model_cache.fetch_in_flight);
-    try std.testing.expect(app.model_cache.thread == null);
+    try std.testing.expect(app.model_cache.fetch == null);
 
     errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
     try std.testing.expect(!persistence.fork_menu.active());

@@ -1845,6 +1845,26 @@ describe("fx ask hooks on toolbox opens and searches", () => {
     expect(seenNames(byToolbox)).toEqual(['toolbox:{"search":"demo"}', 'skill:{"open":"demo"}']);
   }, TIMEOUT);
 
+  // Every hook surface names a skill open as its PreToolUse and PostToolUse tool_name does: PostToolBatch's
+  // tool_calls, and the frame of the context a PostToolUse hook adds, which the model reads.
+  test("a skill open is skill in PostToolBatch's tool_calls and in a PostToolUse hook's context frame", async () => {
+    const root = withSkill();
+    const batches = join(root.workspace, "..", "seen-batch.jsonl");
+    const context = `printf '%s' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"SKILL_CHECKED"}}'`;
+    writeProjectHooks(root, { hooks: {
+      PostToolUse: [{ matcher: "toolbox", hooks: [{ type: "command", command: context }] }],
+      PostToolBatch: [{ hooks: record(batches) }],
+    } });
+    const { result, bodies } = await runAsk(root, "Read the skill.", startFakeGateway([
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    const batch = readFileSync(batches, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    expect(batch.map((input) => input.tool_calls.map((call: { tool_name: string }) => call.tool_name))).toEqual([["skill"]]);
+    expect(bodies.at(-1)).toContain('<hook-context event=\\"PostToolUse\\" tool=\\"skill\\">\\nSKILL_CHECKED');
+  }, TIMEOUT);
+
   test("a PreToolUse deny hook on toolbox still stops a skill open", async () => {
     const root = withSkill();
     writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher: "toolbox", hooks: [{ type: "command", command: "echo 'no skills here' >&2; exit 2" }] }] } });

@@ -214,12 +214,13 @@ const typeKeyword = /\b(?:error|struct|union|enum|opaque)\b/;
 
 /**
  * Walks the lines of a file column by column, and hands each part of each
- * line, as code, to `visit` with what is open over it. Every `fn` starts a
- * frame at its column, and every signature still open reads each character
- * from there on, so an enclosing one counts the parentheses and braces of a
- * method in its types. The words of `pub fn name` change no signature, so a
- * new one reads them too. A body ends at the brace that closes it, and a
- * prototype at its `;`. A container opens at a type's brace.
+ * line's code (`codes`, by `codeText`) to `visit` with what is open over it.
+ * Every `fn` starts a frame at its column, and every signature still open
+ * reads each character from there on, so an enclosing one counts the
+ * parentheses and braces of a method in its types. The words of `pub fn name`
+ * change no signature, so a new one reads them too. A body ends at the brace
+ * that closes it, and a prototype at its `;`. A container opens at a type's
+ * brace.
  *
  * A part ends where the innermost function changes, where a container whose
  * names it can see opens or closes, and, in a walk that `collect`s names,
@@ -229,6 +230,7 @@ const typeKeyword = /\b(?:error|struct|union|enum|opaque)\b/;
  */
 function walkLines(
   lines: string[],
+  codes: string[],
   seeds: Map<string, StdioProvenance>,
   collect: boolean,
   visit: (index: number, code: string, part: Part) => void,
@@ -267,7 +269,7 @@ function walkLines(
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
-    const code = codeText(line);
+    const code = codes[index]!;
     // Test code is not visited, and only a closing brace can end a test
     // block, so a line in one with no closing brace only counts its braces.
     if (frames.at(-1)?.test === true && !code.includes("}")) {
@@ -406,6 +408,11 @@ function callsAcquirer(code: string, visible: VisibleStdio): boolean {
   return false;
 }
 
+// Every stdio name comes from one of these, in the file's code.
+const stdioFile = String.raw`std\.Io\.File\.(?:stdout|stderr)`;
+const stdioAcquirer = new RegExp(`^${stdioFile}$`);
+const stdioHandle = new RegExp(String.raw`^${stdioFile}\s*\(\s*\)$`);
+
 /** Records the stdio name that `const target = expression;` makes in `scope`; true when it acquires stdio. */
 function recordAssignment(
   target: string,
@@ -413,11 +420,11 @@ function recordAssignment(
   scope: StdioProvenance,
   visible: VisibleStdio,
 ): boolean {
-  if (/^std\.Io\.File\.(?:stdout|stderr)$/.test(expression)) {
+  if (stdioAcquirer.test(expression)) {
     scope.acquirers.add(target);
     return true;
   }
-  if (/^std\.Io\.File\.(?:stdout|stderr)\s*\(\s*\)$/.test(expression)) {
+  if (stdioHandle.test(expression)) {
     scope.handles.add(target);
     return true;
   }
@@ -454,8 +461,36 @@ function recordStdioProvenance(
   return acquired;
 }
 
-// Text that each primitive below holds, but for one through a stdio name.
-const primitiveText = /std\.|writeFdAll\(|flush_writer\(|\.initStreaming\(|\.writeStreaming|\.interface/;
+/**
+ * The code that each primitive needs. `detectPrimitives` reads code only
+ * through this table, so code that matches none of it holds no primitive but
+ * one through a stdio name, and only a file whose code acquires stdio has
+ * stdio names. The scan skips such code by `anyPrimitiveText`, so a primitive
+ * added here is never skipped.
+ */
+const primitiveText = {
+  stdioAcquisition: new RegExp(String.raw`${stdioFile}\b`),
+  streamingWrite: /\.writeStreaming(?:All)?\(/,
+  fixedDescriptor: /std\.posix\.(?:STDOUT|STDERR)_FILENO/,
+  libcWrite: /std\.c\.write\(/,
+  fdWrite: /\bwriteFdAll\(/,
+  debugPrint: /std\.debug\.print\(/,
+  bufferedWrite: /\bflush_writer\(/,
+  bufferedAcquisition: /\.initStreaming\(\s*([A-Za-z_][A-Za-z0-9_]*)/,
+  writerDelegation: /\.(?:stdout|stderr)\s*=\s*&[A-Za-z_][A-Za-z0-9_.]*\.interface/,
+};
+
+// With no anchor, lookaround, `\B`, back reference, or flag, a pattern that
+// matches a part of a line also matches the line's code, whose parts start
+// and end next to a character that is not a word's.
+for (const [name, pattern] of Object.entries(primitiveText)) {
+  if (pattern.flags !== "" || /[\^$]|\\[Bk1-9]|\(\?<?[=!]/.test(pattern.source)) {
+    throw new Error(`primitiveText.${name} must match in a line's code wherever it matches in a part of it`);
+  }
+}
+
+const anyPrimitiveText = new RegExp(Object.values(primitiveText).map((pattern) => pattern.source).join("|"));
+const streamingWrites = new RegExp(String.raw`([A-Za-z_][A-Za-z0-9_.?]*)${primitiveText.streamingWrite.source}`, "g");
 
 /**
  * The direct-write primitives in `code`, a part of a line: each kind once,
@@ -469,13 +504,13 @@ function detectPrimitives(
   aliasedAcquisition: boolean,
 ): string[] {
   const acquirerCall = callsAcquirer(code, visible);
-  if (!aliasedAcquisition && !acquirerCall && !primitiveText.test(code)) return [];
+  if (!aliasedAcquisition && !acquirerCall && !anyPrimitiveText.test(code)) return [];
   const primitives: string[] = [];
-  const streamingWrite = /\.writeStreaming(?:All)?\(/.test(code);
-  if (/std\.Io\.File\.(?:stdout|stderr)\b/.test(code) || aliasedAcquisition || acquirerCall) {
+  const streamingWrite = primitiveText.streamingWrite.test(code);
+  if (primitiveText.stdioAcquisition.test(code) || aliasedAcquisition || acquirerCall) {
     primitives.push(streamingWrite ? "stdio_acquisition_write" : "stdio_acquisition");
   } else if (streamingWrite) {
-    for (const write of code.matchAll(/([A-Za-z_][A-Za-z0-9_.?]*)\.writeStreaming(?:All)?\(/g)) {
+    for (const write of code.matchAll(streamingWrites)) {
       const name = write[1]!.split(".").at(-1);
       if (name && (visible.isHandle(name) || /^(?:stdout|stderr|stdout_file|stderr_file)$/.test(name))) {
         primitives.push("stdio_write");
@@ -483,18 +518,18 @@ function detectPrimitives(
     }
   }
 
-  const fixedDescriptor = /std\.posix\.(?:STDOUT|STDERR)_FILENO/.test(code);
-  if (fixedDescriptor) primitives.push(/std\.c\.write\(|\bwriteFdAll\(/.test(code) ? "fixed_fd_write" : "fixed_descriptor");
-  if (/std\.debug\.print\(/.test(code)) primitives.push("debug_print");
-  if (!fixedDescriptor && /std\.c\.write\(/.test(code) && functionName === "writeFdAll") primitives.push("raw_fd_write");
-  if (!fixedDescriptor && /\bwriteFdAll\(/.test(code)) primitives.push("delegated_fd_write");
-  if (/\bflush_writer\(/.test(code)) primitives.push("buffered_stdio_write");
+  const fixedDescriptor = primitiveText.fixedDescriptor.test(code);
+  const libcWrite = primitiveText.libcWrite.test(code);
+  const fdWrite = primitiveText.fdWrite.test(code);
+  if (fixedDescriptor) primitives.push(libcWrite || fdWrite ? "fixed_fd_write" : "fixed_descriptor");
+  if (primitiveText.debugPrint.test(code)) primitives.push("debug_print");
+  if (!fixedDescriptor && libcWrite && functionName === "writeFdAll") primitives.push("raw_fd_write");
+  if (!fixedDescriptor && fdWrite) primitives.push("delegated_fd_write");
+  if (primitiveText.bufferedWrite.test(code)) primitives.push("buffered_stdio_write");
 
-  const buffered = /\.initStreaming\(\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(code)?.[1];
+  const buffered = primitiveText.bufferedAcquisition.exec(code)?.[1];
   if (buffered && visible.isHandle(buffered)) primitives.push("buffered_stdio_acquisition");
-  if (/\.(?:stdout|stderr)\s*=\s*&[A-Za-z_][A-Za-z0-9_.]*\.interface/.test(code)) {
-    primitives.push("writer_delegation");
-  }
+  if (primitiveText.writerDelegation.test(code)) primitives.push("writer_delegation");
   return primitives;
 }
 
@@ -548,12 +583,12 @@ function nameCount(names: Map<string, StdioProvenance>): number {
  * below it is found in the next walk; the walks stop when one finds no new
  * name.
  */
-function containerStdio(lines: string[]): Map<string, StdioProvenance> {
+function containerStdio(lines: string[], codes: string[]): Map<string, StdioProvenance> {
   let seeds = new Map<string, StdioProvenance>();
   for (;;) {
     const found = new Map<string, StdioProvenance>();
     const topLevel = emptyProvenance();
-    walkLines(lines, seeds, true, (_index, code, part) => {
+    walkLines(lines, codes, seeds, true, (_index, code, part) => {
       const scope = readPart(code, part, topLevel);
       if (part.declaresIn === null) return;
       const key = part.declaresIn.key;
@@ -568,13 +603,18 @@ function containerStdio(lines: string[]): Map<string, StdioProvenance> {
 
 function scanFile(root: string, path: string): Site[] {
   if (/(?:^|\/)[^/]*_tests\.zig$/.test(path)) return [];
-  const text = readFileSync(join(root, path), "utf8");
-  const lines = text.split(/\r?\n/);
-  // Every stdio name comes from stdout or stderr in this file.
-  const seeds = /std\.Io\.File\.(?:stdout|stderr)\b/.test(text) ? containerStdio(lines) : new Map();
+  const lines = readFileSync(join(root, path), "utf8").split(/\r?\n/);
+  const codes = lines.map(codeText);
+  // Each part of a line is a part of its code, so a file whose code matches
+  // no primitive's text holds no primitive (`primitiveText`).
+  if (!codes.some((code) => anyPrimitiveText.test(code))) return [];
+  const named = codes.some((code) => primitiveText.stdioAcquisition.test(code));
+  const seeds = named ? containerStdio(lines, codes) : new Map();
   const sites: Site[] = [];
   const topLevel = emptyProvenance();
-  walkLines(lines, seeds, false, (index, code, part) => {
+  walkLines(lines, codes, seeds, false, (index, code, part) => {
+    // With no stdio name in the file, only a primitive's text makes a site.
+    if (!named && !anyPrimitiveText.test(code)) return;
     const scope = readPart(code, part, topLevel);
     for (const primitive of detectPrimitives(code, scope.functionName, scope.visible, scope.aliasedAcquisition)) {
       sites.push({
