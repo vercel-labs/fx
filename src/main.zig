@@ -4055,6 +4055,8 @@ const App = struct {
             .model_call_fn = App.pacerModelCall,
             .tail_due_fn = App.pacerTailDue,
             .tail_cut_fn = App.pacerTailCut,
+            .screen_rows = self.shell.layout.rows,
+            .screen_cols = self.shell.layout.cols,
         };
     }
 
