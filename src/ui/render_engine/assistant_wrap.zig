@@ -276,6 +276,9 @@ fn wrapAssistantTextWithBaseGutter(
         try build_checkpoint.tick(checkpoint);
         if (!row_has_content and !literal_command) {
             if (infeasibleMarkerEnd(text, i, base_gutter, cols)) |marker_end| {
+                // The marker goes in one step, so its bytes count as work,
+                // past the first, which the loop's tick took (R2.1).
+                try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i + 1, marker_end));
                 i = marker_end;
                 // The row draws no marker, so its text starts the row, and
                 // the blanks that start it make no row (FXC-3993). When the
@@ -304,12 +307,16 @@ fn wrapAssistantTextWithBaseGutter(
         const in_open_line = if (open_line_start) |line_start| i >= line_start else false;
 
         if (ch == 0x1b) {
+            // The sequence goes in one step, so its bytes count as work, past
+            // the first, which the loop's tick took, and past the ones that a
+            // rest-of-line scan counted already (R2.1).
             const end = display_width.ansiSequenceEnd(text, i);
             if (end <= i) {
                 // Preserve an incomplete trailing escape without stalling the loop.
                 try out.appendSlice(alloc, text[i..]);
                 break;
             }
+            try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i + 1, end));
             try appendWrapEscape(alloc, &out, text[i..end], base_gutter == 0 or row_has_content, &sgr, &hyperlink, &link_due);
             i = end;
             continue;
@@ -3436,6 +3443,79 @@ test "a pending key stops the reply wrap while it drops a long run of spaces and
     defer alloc.free(wrapped);
     try std.testing.expectEqualStrings("  ab\n  z", wrapped);
     try std.testing.expectEqual(@as(usize, 1), probe.polls);
+}
+
+// From #5813's deep review (FXC-4162): the wrap stepped over a footnote
+// marker that does not fit, and over each escape sequence, in one step that
+// counted as one byte of work. A long marker, a long link, a long run of
+// escapes after a wrapped space on a streaming line, or a long escape cut
+// short at a streaming line's end stopped for no key (R2.1).
+test "a pending key stops the reply wrap in a long marker or escape that it steps over at once" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        pending: bool,
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return self.pending;
+        }
+    };
+    // Each holds more bytes than the checkpoint's work between two polls.
+    var marker: std.ArrayList(u8) = .empty;
+    defer marker.deinit(alloc);
+    try marker.appendSlice(alloc, "\x1b[2m[");
+    try marker.appendNTimes(alloc, '0', 6000);
+    try marker.appendSlice(alloc, "] \x1b[22mx");
+    var link: std.ArrayList(u8) = .empty;
+    defer link.deinit(alloc);
+    try link.appendSlice(alloc, "\x1b]8;;https://e.x/");
+    try link.appendNTimes(alloc, 'a', 6000);
+    try link.appendSlice(alloc, "\x1b\\text\x1b]8;;\x1b\\");
+    // At 4 columns `ab` fills the row, so the space after it wraps.
+    var escapes: std.ArrayList(u8) = .empty;
+    defer escapes.deinit(alloc);
+    try escapes.appendSlice(alloc, "ab ");
+    for (0..2000) |_| try escapes.appendSlice(alloc, "\x1b[1m");
+    try escapes.append(alloc, 'z');
+    var cut_short: std.ArrayList(u8) = .empty;
+    defer cut_short.deinit(alloc);
+    try cut_short.appendSlice(alloc, "ab \x1b]8;;https://e.x/");
+    try cut_short.appendNTimes(alloc, 'a', 6000);
+    const Case = struct { text: []const u8, cols: u16 };
+    const cases = [_]Case{
+        .{ .text = marker.items, .cols = 4 },
+        .{ .text = link.items, .cols = 80 },
+        .{ .text = escapes.items, .cols = 4 },
+        .{ .text = cut_short.items, .cols = 80 },
+    };
+    for (cases) |case| for ([_]LastLine{ .closed, .open }) |last_line| {
+        errdefer std.debug.print("{t} line of {d} bytes at {d} columns\n", .{ last_line, case.text.len, case.cols });
+        var probe = Probe{ .pending = true };
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+        if (wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, case.text, case.cols, &checkpoint, last_line)) |wrapped| {
+            alloc.free(wrapped.bytes);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+        // A checkpoint that never stops changes no byte of the rows.
+        var idle = Probe{ .pending = false };
+        var idle_checkpoint = build_checkpoint.BuildCheckpoint.init(&idle, Probe.inputPending);
+        const checked = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, case.text, case.cols, &idle_checkpoint, last_line);
+        defer alloc.free(checked.bytes);
+        const plain = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, case.text, case.cols, null, last_line);
+        defer alloc.free(plain.bytes);
+        try std.testing.expectEqualStrings(plain.bytes, checked.bytes);
+    };
+    // On a closed line the rest-of-line scan at the wrapped space counted the
+    // escapes, so the steps over them count none of their bytes again: the
+    // wrap polls twice, as it did before they counted any.
+    var probe = Probe{ .pending = false };
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+    const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, escapes.items, 4, &checkpoint);
+    defer alloc.free(wrapped);
+    try std.testing.expectEqual(@as(usize, 2), probe.polls);
 }
 
 // FXC-3864, left out by #5572: a tab after the zero-width characters that
