@@ -276,7 +276,7 @@ pub const ProviderModelSources = struct {
         return .compiled_default;
     }
 
-    pub fn set(self: *ProviderModelSources, provider: model_provider.NameKey, source: ConfigSource) !void {
+    fn set(self: *ProviderModelSources, provider: model_provider.NameKey, source: ConfigSource) !void {
         for (&self.entries) |*entry| {
             if (entry.*) |*value| {
                 if (!value.provider.eqlName(provider.label())) continue;
@@ -612,7 +612,7 @@ test "a run's model for a provider is its settings entry, else fx's default for 
 
 /// Why a run on `provider` has no model when nothing names one, or null when
 /// fx has a model of its own for it (`model_provider.hasDefaultModel`).
-pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
+fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
     if (model_provider.hasDefaultModel(provider)) return null;
     return switch (provider) {
         .codex => error.CodexModelNotSelected,
@@ -1147,7 +1147,7 @@ pub fn loadProjectMcpChoicesFromHome(
     return result;
 }
 
-pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
+fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
     var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
     return loadMergedSettingsFromPaths(alloc, paths);
@@ -1875,15 +1875,10 @@ fn diagnosticCauseForUserStoreError(err: anyerror) ConfigDiagnosticCause {
     };
 }
 
-pub fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
+fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
     var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
     return loadStartupStatusSettingsFromPaths(alloc, paths);
-}
-
-pub fn ensureStateLayout(paths: Paths) !void {
-    if (paths.home_fx_dir) |dir| try ensureAbsoluteDir(dir);
-    if (paths.sessions_dir) |dir| try ensureAbsoluteDir(dir);
 }
 
 /// A `first_call_tool_choice` text as the settings reader takes it: trimmed,
@@ -1974,7 +1969,7 @@ pub fn resolvePermissionMode(configured: ?types.PermissionMode) types.Permission
     };
 }
 
-pub fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
+fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
     if (std.ascii.eqlIgnoreCase(raw, "allow")) return .allow;
     if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
     if (std.ascii.eqlIgnoreCase(raw, "deny")) return .deny;
@@ -1991,25 +1986,8 @@ pub fn makeAbsolutePath(path_abs: []const u8) !void {
     try root.createDirPath(zio, relative_to_root);
 }
 
-fn ensureAbsoluteDir(path_abs: []const u8) !void {
-    const zio = io_mod.getIo();
-    var dir = std.Io.Dir.openDirAbsolute(zio, path_abs, .{}) catch |err| switch (err) {
-        error.FileNotFound => {
-            try makeAbsolutePath(path_abs);
-            return;
-        },
-        else => return err,
-    };
-    dir.close(zio);
-}
-
-pub fn userSettingsPath(alloc: Allocator) !?[]u8 {
-    const home = io_mod.homeDir() orelse return null;
-    return try profile_paths.settingsPath(alloc, home);
-}
-
 pub const AllowlistResetScope = settings_store.AllowlistResetScope;
-pub const PermissionMutation = settings_store.PermissionMutation;
+const PermissionMutation = settings_store.PermissionMutation;
 pub const PermissionScope = settings_store.PermissionScope;
 pub const StatuslineItem = settings_store.StatuslineItem;
 pub const UserSettingsPatch = settings_store.UserSettingsPatch;
@@ -2121,7 +2099,7 @@ pub fn mutateWorkspaceDirectory(
     return store.applyWorkspaceDirectoryPatch(alloc, mutation);
 }
 
-pub fn mutatePermission(
+fn mutatePermission(
     alloc: Allocator,
     mutation: PermissionMutation,
 ) !CommitOutcome {
@@ -2210,7 +2188,7 @@ fn discoverPathsWithOptionalHome(alloc: Allocator, home_dir: ?[]const u8, worksp
     return paths;
 }
 
-pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
+fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
     return loadMergedSettingsFromPathsFor(alloc, paths, .resolve);
 }
 
@@ -3536,33 +3514,6 @@ test "discoverPaths with absent HOME returns owned workspace paths only" {
     try std.testing.expectEqualStrings("/tmp/workspace/.fx.json", paths.workspace_settings);
 }
 
-test "ensureStateLayout creates only home-backed state directories" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    var paths = try discoverPathsFromHome(std.testing.allocator, home_root, workspace_root);
-    defer paths.deinit(std.testing.allocator);
-
-    try ensureStateLayout(paths);
-
-    const home_fx_real = try io_mod.realpathAlloc(std.testing.allocator, paths.home_fx_dir.?);
-    defer std.testing.allocator.free(home_fx_real);
-    const sessions_real = try io_mod.realpathAlloc(std.testing.allocator, paths.sessions_dir.?);
-    defer std.testing.allocator.free(sessions_real);
-    try std.testing.expectEqualStrings(paths.home_fx_dir.?, home_fx_real);
-    try std.testing.expectEqualStrings(paths.sessions_dir.?, sessions_real);
-
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io_mod.getIo(), paths.workspace_settings, .{}));
-}
-
 test "loadMergedSettings merges project defaults before profile layers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4708,21 +4659,23 @@ test "parsePermissionAction accepts only exact case-insensitive labels" {
     try std.testing.expect(parsePermissionAction("accept") == null);
 }
 
-test "userSettingsPath follows absent and present HOME" {
+test "the profile settings path follows absent and present HOME" {
     {
         const home = try TestHome.install(std.testing.allocator, null);
         defer home.deinit();
 
-        try std.testing.expect(try userSettingsPath(std.testing.allocator) == null);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expect(paths.user_settings == null);
     }
 
     {
         const home = try TestHome.install(std.testing.allocator, "/Users/tester");
         defer home.deinit();
 
-        const path = (try userSettingsPath(std.testing.allocator)).?;
-        defer std.testing.allocator.free(path);
-        try std.testing.expectEqualStrings("/Users/tester/.fx/settings.json", path);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("/Users/tester/.fx/settings.json", paths.user_settings.?);
     }
 }
 
@@ -4740,18 +4693,18 @@ test "HOME test helper remains stable across absent A and B states" {
         const home = try TestHome.install(std.testing.allocator, "/home/a");
         defer home.deinit();
 
-        const path = (try userSettingsPath(std.testing.allocator)).?;
-        defer std.testing.allocator.free(path);
-        try std.testing.expectEqualStrings("/home/a/.fx/settings.json", path);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("/home/a/.fx/settings.json", paths.user_settings.?);
     }
 
     {
         const home = try TestHome.install(std.testing.allocator, "/home/b");
         defer home.deinit();
 
-        const path = (try userSettingsPath(std.testing.allocator)).?;
-        defer std.testing.allocator.free(path);
-        try std.testing.expectEqualStrings("/home/b/.fx/settings.json", path);
+        var paths = try discoverPaths(std.testing.allocator, "/tmp/workspace");
+        defer paths.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("/home/b/.fx/settings.json", paths.user_settings.?);
     }
 }
 

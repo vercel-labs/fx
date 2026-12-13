@@ -1731,7 +1731,12 @@ rewriting a cached prompt prefix):
     instructions again, and a file that a saved note covers and that
     changed since goes whole, so no older note contradicts the
     instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
-    p6-mutant-edit-in-instructions.cfg).
+    p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
+    outside-read policy before it stats a file, so nothing about a file it
+    may not read reaches the model; a file it cannot stat keeps its copy, and
+    only a missing or empty file counts as deleted. A file the total limit
+    left out of the instructions holds no copy, and updates that do not fit
+    in `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
@@ -2995,57 +3000,6 @@ not drop the cached prompt):
   rules before S; or copy the source's rules in each host that forks,
   which every new fork path would have to repeat.
 
-- **D116 Decision:** a question that a stop left open is asked again when
-  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
-  direct or through `toolbox`, whose result was not recorded when fx
-  stopped, so a resume answers it as one that may have partly run (D28).
-  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
-  - **When:** a continued turn asks each such call of its newest step
-    before its first model request, on every host that continues a stopped
-    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
-    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
-    control dir answer that waits for the call (the Mac app) answers it
-    first, and then nothing is asked.
-  - **What:** the same call, under the id and arguments the model gave it,
-    goes through the host's own question path, so it gets the answer a live
-    call gets: the terminal's box with the same questions and options in
-    the same order, laid out for the terminal's size now; on ACP and libfx,
-    which ask no one, the answer that no question can be shown. Drafts are
-    not saved, so the box starts empty.
-  - **Once:** no model request goes out before the answer. The answer takes
-    the place of the may-have-partly-run result, and the save before the
-    first request holds it, so a later stop keeps it and asks nothing. A
-    stop while the question shows again leaves the call open, and the next
-    resume asks again.
-  - **Count:** before the question shows again, the continuation writes the
-    turn as it stands, so its count of abrupt deaths reaches the log first,
-    and with it every answer the step already holds, such as a control dir
-    answer to another question of the step, which is acked and deleted once
-    the turn is queued. A question that kills fx each time it shows still
-    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
-    and a turn at the guard asks nothing. The continuation writes the whole
-    turn (the copy format), since its answer replaces the one the stopped
-    turn holds; the save after the answer writes a fresh copy of it, which
-    keeps its count.
-  - **Same call:** a question that `toolbox` ran is asked as the question
-    itself, as the live loop runs it, and its answer comes back under the
-    `toolbox` call. The answer gets a live answer's size limit and stored
-    body (`max_tool_result_bytes`).
-  - **Cancel:** Esc on the question cancels the turn, as it does live: the
-    turn ends cancelled, and the next launch does not resume it. A turn
-    cancelled before its question shows asks nothing and writes nothing.
-  - **Subagents:** a subagent's question goes to its parent as a message,
-    which is not safe to send twice, so a subagent's open call keeps the
-    may-have-partly-run result. When the parent asks the person for it,
-    that question is the parent's own and is asked again.
-  - **Host tools:** only a call that runs fx's own question tool is asked
-    again. A libfx host's own tool with that name may have effects outside
-    fx, so it keeps its host's rule for running again (`onAmbiguous`).
-
-  **Why:** the box closed with the window, and the resumed turn told the
-  model the question may have partly run, so the turn went on without the
-  person's answer. **Alternative:** show the box from the app before the
-  turn is queued, which needs a second question path beside the worker's.
 - **D117 Decision:** a session log keeps blocks held past its end, so the
   open turn's cancel mark (D108) lands on a full disk
   (`tests/tla/turn_cancel/design/SPACE.md`).
@@ -3078,6 +3032,60 @@ not drop the cached prompt):
   `FullDiskCancelKept`, config `full-today`). **Alternative:** a cancel slot
   file beside the log, which is a second record of the truth that every
   reader must know (SPACE.md, option B).
+
+- **D118 Decision:** a question that a stop left open is asked again when
+  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
+  direct or through `toolbox`, whose result was not recorded when fx
+  stopped, so a resume answers it as one that may have partly run (D28).
+  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  - **When:** a continued turn asks each such call of its newest step
+    before its first model request, on every host that continues a stopped
+    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
+    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
+    control dir answer that waits for the call (the Mac app) answers it
+    first, and then nothing is asked.
+  - **What:** the same call, under the id and arguments the model gave it,
+    goes through the host's own question path, so it gets the answer a live
+    call gets: the terminal's box with the same questions and options in
+    the same order, laid out for the terminal's size now; on ACP and libfx,
+    which ask no one, the answer that no question can be shown. Drafts are
+    not saved, so the box starts empty.
+  - **Once:** no model request goes out before the answer. The answer takes
+    the place of the may-have-partly-run result, and the save before the
+    first request holds it, so a later stop keeps it and asks nothing. A
+    stop while the question shows again leaves the call open, and the next
+    resume asks again.
+  - **Count:** before each question shows again, the continuation writes
+    the turn as it stands, so its count of abrupt deaths reaches the log
+    first, and with it every answer the step already holds: a control dir
+    answer to another question of the step, which is acked and deleted once
+    the turn is queued, and the answer to a question of the step that
+    showed again before this one. A question that kills fx each time it shows still
+    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
+    and a turn at the guard asks nothing. The continuation writes the whole
+    turn (the copy format), since its answer replaces the one the stopped
+    turn holds; the save after the answer writes a fresh copy of it, which
+    keeps its count.
+  - **Same call:** a question that `toolbox` ran is asked as the question
+    itself, as the live loop runs it, and its answer comes back under the
+    `toolbox` call. The answer gets a live answer's size limit and stored
+    body (`max_tool_result_bytes`), and so does a control dir answer that
+    waited for the call.
+  - **Cancel:** Esc on the question cancels the turn, as it does live: the
+    turn ends cancelled, and the next launch does not resume it. A turn
+    cancelled before its question shows asks nothing and writes nothing.
+  - **Subagents:** a subagent's question goes to its parent as a message,
+    which is not safe to send twice, so a subagent's open call keeps the
+    may-have-partly-run result. When the parent asks the person for it,
+    that question is the parent's own and is asked again.
+  - **Host tools:** only a call that runs fx's own question tool is asked
+    again. A libfx host's own tool with that name may have effects outside
+    fx, so it keeps its host's rule for running again (`onAmbiguous`).
+
+  **Why:** the box closed with the window, and the resumed turn told the
+  model the question may have partly run, so the turn went on without the
+  person's answer. **Alternative:** show the box from the app before the
+  turn is queued, which needs a second question path beside the worker's.
 
 ## Design Risks And Failure Behavior
 

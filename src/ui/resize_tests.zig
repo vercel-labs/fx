@@ -16351,9 +16351,12 @@ const Chain = struct {
             },
             .cut, .cut_zero, .cut_cleanup_refused => {
                 // A cut reset frame ends fx by design: a pending reset goes
-                // out whole first.
-                var guard: usize = 0;
-                while ((h.shell.terminal_reset_pending or h.shell.terminal_dimensions_invalid) and guard < 6) : (guard += 1) try self.frame();
+                // out whole first. A busy terminal takes it over many frames.
+                var waited: usize = 0;
+                while (h.shell.terminal_reset_pending or h.shell.terminal_dimensions_invalid) : (waited += 1) {
+                    if (waited == 4096) return error.TestResetNeverWent;
+                    try self.frame();
+                }
                 for (0..rnd.intRangeAtMost(usize, 1, 3)) |_| try self.row(rnd, rnd.boolean());
                 var cut = PartialFrameSink{
                     .file = h.file,
@@ -16652,4 +16655,66 @@ test "the small-screen chains that wrote a row twice keep every row once" {
     // Seeds 20076, 20105, 20125 and 20253 of 300 such chains failed on main
     // with a row shown twice (FXC-4077).
     for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed);
+}
+
+/// What a short-screen chain reached: its frames that found their append
+/// base at a line end the cursor still owed (FXC-4077), and its first stable
+/// commits that owed the rows above their view (FXC-4058).
+const ShortScreenReach = struct { owed_line_end_append_bases: usize, first_commits_owing_rows: usize };
+
+/// The chain `seed` names, started on the short screen its seed picks from
+/// `small_chain_resize_sizes`, with those sizes in its resize list: its
+/// start, 24 random steps, a resize, then its settle and check.
+fn expectShortStartChainKeepsEveryRowOnce(seed: u64, with_output: bool) !ShortScreenReach {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const size = small_chain_resize_sizes[seed % small_chain_resize_sizes.len];
+    var h = try Harness.init(alloc, size[0], size[1], 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(size[0], size[1]);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = with_output, .cols = size[0], .resize_sizes = &small_chain_resize_sizes };
+    defer h.shell.test_tty = null;
+    errdefer std.debug.print("short-screen chain seed {d} output {} start {d}x{d}\n", .{ seed, with_output, size[0], size[1] });
+    try chain.start(rnd);
+    for (0..24) |_| try chain.step(rnd, rnd.enumValue(ChainOp));
+    try chain.step(rnd, .resize);
+    try chain.settleAndCheck();
+    return .{
+        .owed_line_end_append_bases = h.shell.test_append_bases_at_owed_line_end,
+        .first_commits_owing_rows = h.shell.test_first_commits_owing_rows,
+    };
+}
+
+test "random chains that start on short screens keep every row once" {
+    // 5- to 12-row screens leave the transcript area 1 to 8 rows, where a
+    // first frame starts below rows it cannot hold and an append often
+    // starts from a line end the cursor still owes. The floors keep both
+    // cases from silently going away: the 240 chains reach an append base at
+    // an owed line end in 120 (every chain with command output) and a first
+    // commit that owes rows in 188.
+    var chains_with_owed_append: usize = 0;
+    var chains_with_first_commit_owing: usize = 0;
+    for ([_]bool{ false, true }) |with_output| for (0..120) |index| {
+        const base: u64 = if (with_output) 20_000 else 30_000;
+        const reach = try expectShortStartChainKeepsEveryRowOnce(base + index, with_output);
+        if (reach.owed_line_end_append_bases > 0) chains_with_owed_append += 1;
+        if (reach.first_commits_owing_rows > 0) chains_with_first_commit_owing += 1;
+    };
+    errdefer std.debug.print("chains with an append base at an owed line end: {d}, with a first commit owing rows: {d}\n", .{ chains_with_owed_append, chains_with_first_commit_owing });
+    try std.testing.expect(chains_with_owed_append >= 60);
+    try std.testing.expect(chains_with_first_commit_owing >= 90);
+}
+
+test "short-screen chains whose cut step landed on a pending reset frame keep every row once" {
+    // A busy terminal had not taken these chains' reset redraw within the 6
+    // frames the cut step waited, so the cut landed on the reset frame, which
+    // ends fx by design (`TerminalRedrawCut`). The step now waits until no
+    // reset is pending.
+    for ([_]u64{ 30128, 30187, 30236 }) |seed| _ = try expectShortStartChainKeepsEveryRowOnce(seed, false);
 }

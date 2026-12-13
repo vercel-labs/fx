@@ -2484,7 +2484,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resumeOutput = null;
         if (!closing) send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
         for (const controller of toolControllers) controller.abort();
-        runtime.abortHostEffects();
+        // The native core ends its side of the turn's open model request
+        // itself, once it takes the cancel and marks the turn cancelling, so
+        // the request's end ends the turn cancelled
+        // (`tests/tla/sdk/CancelMark.tla` `CancelEnd`, planted bug
+        // AbortFirst): the host aborts only its own fetch. The web core reads
+        // no message while its request is open, so the host ends the request.
+        if (!closing && runtime.cancelHostFetch) runtime.cancelHostFetch();
+        else runtime.abortHostEffects();
       },
       [Symbol.asyncIterator]() {
         if (iteratorTaken) throw new Error("a turn has only one event consumer");

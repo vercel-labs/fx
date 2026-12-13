@@ -57,8 +57,8 @@
 # model-check the design configs of tests/tla/subagent/ and
 # tests/tla/turn_cancel/ and the session-write, live sessions, and
 # accepted-input models in tests/tla/session/, and drive a
-# built fx along them, which takes a few minutes. A pull request runs them only
-# when it touches src/core/subagent/, src/core/session/,
+# built fx along them; they run in parallel and take 10 to 14 minutes. A pull
+# request runs them only when it touches src/core/subagent/, src/core/session/,
 # src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
 # src/core/app/app_session_runtime.zig, those models, their drivers in

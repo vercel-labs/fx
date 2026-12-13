@@ -1316,10 +1316,8 @@ test "terminal image badges balance hyperlinks across narrow card rows" {
     var rows = std.mem.splitScalar(u8, card, '\n');
     while (rows.next()) |row| {
         if (row.len == 0) continue;
-        try std.testing.expectEqual(
-            std.mem.count(u8, row, osc8_prefix) - std.mem.count(u8, row, osc8_close),
-            std.mem.count(u8, row, osc8_close),
-        );
+        const links = linkCountsForTest(row);
+        try std.testing.expectEqual(links.openers, links.closes);
 
         var grid = try vt_emulator.Grid.init(alloc, 80, 1);
         defer grid.deinit();
@@ -1839,11 +1837,37 @@ test "an image badge at a cut inside a word opens its link on the row with its t
                 try linked.append(alloc, if (cell.codepoint < 0x80) @intCast(cell.codepoint) else '?');
             }
             // A row that opens the link links some of its text.
-            const openers = std.mem.count(u8, row, osc8_prefix) - std.mem.count(u8, row, osc8_close);
-            if (openers > 0) try std.testing.expect(linked.items.len > linked_before);
+            if (linkCountsForTest(row).openers > 0) try std.testing.expect(linked.items.len > linked_before);
         }
         try std.testing.expectEqualStrings("[Image 1]", linked.items);
     };
+}
+
+const LinkCounts = struct { openers: usize = 0, closes: usize = 0 };
+
+/// The OSC 8 sequences in `row` that open a link and those that close one,
+/// as the terminal reads them (`link_rows.linkSequence`).
+fn linkCountsForTest(row: []const u8) LinkCounts {
+    var counts: LinkCounts = .{};
+    var at: usize = 0;
+    while (std.mem.findPos(u8, row, at, link_rows.osc8_prefix)) |start| {
+        const end = display_width.ansiSequenceEnd(row, start);
+        if (end <= start) break;
+        at = end;
+        switch (link_rows.linkSequence(row[start..end]) orelse continue) {
+            .open => counts.openers += 1,
+            .close => counts.closes += 1,
+        }
+    }
+    return counts;
+}
+
+// From #5970's review (FXC-4269): the rows counted openers as the `ESC ]8;;`
+// sequences less the closes that end in `ESC \`, so an opener with
+// parameters did not count, and a close that ends in BEL counted as one.
+test "a card row's links count as the terminal reads them" {
+    try std.testing.expectEqual(LinkCounts{ .openers = 1, .closes = 1 }, linkCountsForTest("\x1b]8;id=1;file:///x.png\x1b\\ab\x1b]8;;\x07"));
+    try std.testing.expectEqual(LinkCounts{}, linkCountsForTest("\x1b]8;file:///x.png\x1b\\ab"));
 }
 
 /// The cell where `token`'s first character draws in `card`, at `cols`.

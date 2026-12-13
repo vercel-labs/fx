@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { spawnFxSync } from "./fx-spawn";
-import { savedSession, savedText, savedToolResults } from "./saved-sessions";
+import { savedSession, savedText, savedToolResults, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -846,6 +846,157 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(results[0].status).toBe("success");
       expect(results[0].output).toContain("CLEAN_BLUE_7731");
       expect(results[0].output).toContain("CLEAN_TWO_7731");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "an answer that waits in inbox/ while fx is down keeps the tool result size limit on resume, as a live answer does",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-limit-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const limit = 1024;
+      writeFileSync(join(workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: limit }));
+      const callId = "ctrl_ask_limit_1";
+      const note = `LIMIT_NOTE_START_${"x".repeat(3000)}_LIMIT_NOTE_END`;
+      const answeredBodies: string[] = [];
+      const resultsFor = (body: string) =>
+        ((JSON.parse(body).prompt ?? []) as Array<{ content: unknown }>)
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+          .filter((part: any) => part.type === "tool-result" && part.toolCallId === callId)
+          .map((part: any) => (typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output)))
+          .map((output: string) => output.split("\n\n<fx-context-update>")[0]!);
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (resultsFor(body).length > 0) {
+          answeredBodies.push(body);
+          return fakeGatewayFinalText("CONTROL_LIMIT_OK");
+        }
+        if (body.includes("Ask for the long note")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [{ question: "Paste the note", options: [{ label: "Short" }, { label: "None" }] }],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask for the long note" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      await active!.kill();
+      active = null;
+
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-limit-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: [note],
+      });
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect((await waitForAck(second, sessionId, dir, "cmd-limit-answer")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_LIMIT_OK", TIMEOUT);
+      expect(answeredBodies).toHaveLength(1);
+      // The model reads a bounded preview with a handle, not the whole answer.
+      const [result] = resultsFor(answeredBodies[0]!);
+      expect(result).toBeDefined();
+      expect(result!.startsWith("<tool_result_preview handle=")).toBe(true);
+      expect(result!.length).toBeLessThanOrEqual(limit);
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "an answer that waits in inbox/ and cannot be saved on resume gets a rejected ack before it moves to rejected/",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-unsaved-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
+      const callId = "ctrl_ask_unsaved_1";
+      const question = "UNSAVED_QUESTION_3307 paste the note";
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("Ask for the note that cannot be saved")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [{ question, options: [{ label: "Short" }, { label: "None" }] }],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask for the note that cannot be saved" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      await active!.kill();
+      active = null;
+
+      // The session cannot store a blob, so the answer's whole body cannot be
+      // kept behind a preview.
+      const blobs = join(sessionDir(home, sessionId), "blobs");
+      rmSync(blobs, { recursive: true, force: true });
+      writeFileSync(blobs, "not a folder");
+
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-unsaved-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: [`UNSAVED_NOTE_${"x".repeat(3000)}`],
+      });
+      await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect(await waitForAck(second, sessionId, dir, "cmd-unsaved-answer")).toEqual({
+        id: "cmd-unsaved-answer",
+        op: "answer_question",
+        status: "rejected",
+        reason: "resume_failed",
+      });
+      await waitForRejected(dir, "cmd-unsaved-answer");
+      expect(existsSync(join(dir, "inbox", "cmd-unsaved-answer.json"))).toBe(false);
     },
     TIMEOUT * 4,
   );

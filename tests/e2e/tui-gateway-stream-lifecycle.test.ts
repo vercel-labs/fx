@@ -61,7 +61,7 @@ import {
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
@@ -1427,18 +1427,16 @@ function assertTurnRowFramesShowSubmittedPrompt(
   expect(turnRowFrameCount).toBeGreaterThan(0);
 }
 
-async function assertFirstPostEnterOutputShowsSubmittedPrompt(
+async function assertFirstPaintAfterEnterShowsSubmittedPrompt(
   tapePath: string,
   submittedPrompt: string,
 ) {
   const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
 
-  const firstOutput = frames
-    .slice(enterIndex + 1)
-    .find((frame) => frame.kind === 1);
-  expect(firstOutput).toBeDefined();
-  expect(firstOutput!.payload.includes(Buffer.from(submittedPrompt))).toBe(true);
+  const firstPaint = firstPaintAfter(frames, enterIndex);
+  expect(firstPaint).not.toBeNull();
+  expect(firstPaint!.bytes.includes(Buffer.from(submittedPrompt))).toBe(true);
 }
 
 // Runs `fx replay` on a tape and returns its output. When the replay fails,
@@ -1484,10 +1482,11 @@ function findEnterAfterSubmittedPrompt(
 }
 
 // The tape once it holds the Enter that submitted `submittedPrompt` and the
-// first output after it: fx can read the Enter after the test sends it, and
-// it records output just after it writes it. fx is still writing the tape,
-// so a last frame cut short is left out, as `fx replay` does.
-async function waitForTapeOutputAfterEnter(
+// whole first frame after it: fx can read the Enter after the test sends it,
+// it records output just after it writes it, and the terminal can take one
+// frame in two writes. fx is still writing the tape, so a last frame cut
+// short is left out, as `fx replay` does.
+async function waitForTapePaintAfterEnter(
   tapePath: string,
   submittedPrompt: string,
 ): Promise<ReturnType<typeof readTapeFrames>> {
@@ -1496,8 +1495,8 @@ async function waitForTapeOutputAfterEnter(
     frames = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
     const { promptInputIndex, enterIndex } = submittedPromptInputFrames(frames, submittedPrompt);
     return promptInputIndex >= 0 && enterIndex > promptInputIndex &&
-      frames.slice(enterIndex + 1).some((frame) => frame.kind === 1);
-  }, "tape output after the Enter that submitted the prompt");
+      firstPaintAfter(frames, enterIndex) !== null;
+  }, "tape paint after the Enter that submitted the prompt");
   return frames;
 }
 
@@ -1508,18 +1507,18 @@ async function assertSubmittedPromptRowStaysStableAfterEnter(
 ) {
   const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
-  const firstOutput = frames.slice(enterIndex + 1).find((frame) => frame.kind === 1);
-  expect(firstOutput).toBeDefined();
+  const firstPaint = firstPaintAfter(frames, enterIndex);
+  expect(firstPaint).not.toBeNull();
   const gridDir = join(framesRoot, "frames");
   const frameNames = readdirSync(gridDir)
     .filter((name) => name.endsWith(".grid.txt"))
     .sort();
   const firstGrid = readFileSync(
-    join(gridDir, `${String(firstOutput!.index).padStart(4, "0")}.grid.txt`),
+    join(gridDir, `${String(firstPaint!.last.index).padStart(4, "0")}.grid.txt`),
     "utf8",
   );
   const turnGrid = frameNames
-    .filter((name) => Number.parseInt(name, 10) > firstOutput!.index)
+    .filter((name) => Number.parseInt(name, 10) > firstPaint!.last.index)
     .map((name) => readFileSync(join(gridDir, name), "utf8"))
     .find((grid) => grid.includes("Working"));
   expect(turnGrid).toBeDefined();
@@ -2002,6 +2001,52 @@ test("the cursor check after a typed draft reads a paint that two writes split",
         expect({ cut, cursor: cursorAfterLastDraw(readTapeFrames(tapePath), "my draft") }).toEqual({ cut, cursor });
       }
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// FXC-4276: the checks of the first paint after an Enter read the first write
+// after it alone, so a paint that the terminal took in two writes showed only
+// its start: a text in the rest was missed, and a check that a text is absent
+// passed.
+test("the first paint after Enter is read across the writes that split it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-first-paint-joined-"));
+  try {
+    const read = (name: string, frames: { kind: number; payload: string }[]) => {
+      const tapePath = join(dir, `${name}.fxtape`);
+      writeFileSync(tapePath, tapeBytes(frames));
+      return readTapeFrames(tapePath);
+    };
+    const enter = { kind: 2, payload: "\r" };
+    const paint = Buffer.from("\x1b[?2026h\x1b[?25l┃ SUBMITTED\r\n● Thinking\x1b[?2026l\x1b[?25h", "utf8").toString("binary");
+    // The first paint stops at its FRAME_END, before the cursor is shown.
+    const frameEnd = paint.indexOf(FRAME_END) + FRAME_END.length;
+    const painted = paint.slice(0, frameEnd);
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[?25lWorking\x1b[?2026l" };
+    const firstWriteMissed: number[] = [];
+    for (let cut = 1; cut < paint.length; cut += 1) {
+      const frames = read(`split-${cut}`, [enter, { kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]);
+      const first = firstPaintAfter(frames, 0);
+      expect({ cut, bytes: first?.bytes.toString("binary"), last: first?.last.index }).toEqual({ cut, bytes: painted, last: frames[cut < frameEnd ? 2 : 1]!.index });
+      const firstWrite = frames.slice(1).find((frame) => frame.kind === 1)!.payload;
+      if (!firstWrite.includes("SUBMITTED") || !firstWrite.includes("Thinking")) firstWriteMissed.push(cut);
+    }
+    // The old read missed the prompt or "Thinking" at every cut before the
+    // end of "Thinking".
+    const thinkingEnd = paint.indexOf("Thinking") + "Thinking".length;
+    expect(firstWriteMissed).toEqual(Array.from({ length: thinkingEnd - 1 }, (_, index) => index + 1));
+
+    // The rest of a frame begun before the Enter is not the first paint after it.
+    const before = "\x1b[?2026h\x1b[?25l> SUBMITTED draft\x1b[?2026l";
+    for (let cut = 1; cut < before.length; cut += 1) {
+      const frames = read(`before-${cut}`, [{ kind: 1, payload: before.slice(0, cut) }, enter, { kind: 1, payload: before.slice(cut) }, { kind: 1, payload: paint }]);
+      const first = firstPaintAfter(frames, 1);
+      expect({ cut, bytes: first?.bytes.toString("binary"), last: first?.last.index }).toEqual({ cut, bytes: painted, last: frames[3]!.index });
+    }
+
+    // A frame that has not ended is no paint yet.
+    expect(firstPaintAfter(read("unfinished", [enter, { kind: 1, payload: paint.slice(0, frameEnd - 1) }]), 0)).toBeNull();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -6326,7 +6371,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertFirstPaintAfterEnterShowsSubmittedPrompt(tapePath, submittedPrompt);
       await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
@@ -6414,7 +6459,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertFirstPaintAfterEnterShowsSubmittedPrompt(tapePath, submittedPrompt);
       await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
@@ -6669,14 +6714,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         `┋ ${SPLIT_NEW_USER_PROMPT}`,
       );
       expect(cutoffPane).toMatch(/Working|Generating/);
-      const tapeFrames = await waitForTapeOutputAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
+      const tapeFrames = await waitForTapePaintAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
       const enterIndex = findEnterAfterSubmittedPrompt(tapeFrames, SPLIT_NEW_USER_PROMPT);
-      const firstOutput = tapeFrames.slice(enterIndex + 1).find((frame) => frame.kind === 1)!;
-      expect(firstOutput).toBeDefined();
+      const firstPaint = firstPaintAfter(tapeFrames, enterIndex);
+      expect(firstPaint).not.toBeNull();
       const framesRoot = join(root, "steering-frames");
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
       const firstGrid = readFileSync(
-        join(framesRoot, "frames", `${String(firstOutput.index).padStart(4, "0")}.grid.txt`),
+        join(framesRoot, "frames", `${String(firstPaint!.last.index).padStart(4, "0")}.grid.txt`),
         "utf8",
       );
       const firstRows = firstGrid.split(/\r?\n/);
@@ -7620,10 +7665,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(trace).toContain("event=prompt_steering_consumed");
         expect(trace).not.toContain("event=cancel_requested");
 
-        // The command was never stopped: released, it runs to its end.
+        // The command was never stopped: released, it runs to its end. The
+        // shell creates the file before printf writes to it, so the test
+        // waits for the text, not the file.
         writeFileSync(releasePath, "release\n");
-        await waitForCondition(() => existsSync(finishedPath), "background command completion");
-        expect(readFileSync(finishedPath, "utf8")).toBe("BACKGROUND_STEERING_TOOL_DONE");
+        const finishedText = () => (existsSync(finishedPath) ? readFileSync(finishedPath, "utf8") : "");
+        await waitForCondition(
+          () => finishedText() === "BACKGROUND_STEERING_TOOL_DONE",
+          "background command completion",
+        );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         expect(session.isAlive()).toBe(true);
         expect(session.isPaneAlive()).toBe(true);

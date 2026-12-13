@@ -13276,7 +13276,9 @@ test "a terminal paste event's text that lands while a bracketed paste is still 
     try std.testing.expectEqual(PasteOwner.composer, app.input_runtime.paste.owner);
     try std.testing.expectEqualStrings("line1", app.input_runtime.paste.buffer.items);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, @import("core/app/input_paste_runtime.zig").paste_arriving_notice) != null);
+    const notice = @import("core/app/input_paste_runtime.zig").paste_arriving_notice;
+    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
 
     // The rest of the paste, with a carriage return in it, in a later read.
     try sendTerminalBytes(&app, "line2\rline3\x1b[201~");
@@ -13284,6 +13286,141 @@ test "a terminal paste event's text that lands while a bracketed paste is still 
     try std.testing.expectEqual(PasteOwner.none, app.input_runtime.paste.owner);
     try std.testing.expectEqualStrings("line1line2\nline3", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.main_agent.submission.pending == null);
+}
+
+test "a terminal paste event that comes while a bracketed paste is still arriving asks the terminal for nothing and leaves that paste whole" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const PasteOwner = @TypeOf(app.input_runtime.paste.owner);
+
+    // The paste event's listing and the start of a bracketed paste come in
+    // one read.
+    deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try sendTerminalBytes(&app, "\x1b[200~userA");
+    try std.testing.expectEqual(PasteOwner.composer, app.input_runtime.paste.owner);
+    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+    // No read request, whose reply would land inside the paste.
+    try std.testing.expectEqualStrings("", write_sink.buffered());
+    try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+    try std.testing.expectEqual(PasteOwner.composer, app.input_runtime.paste.owner);
+    try std.testing.expectEqualStrings("userA", app.input_runtime.paste.buffer.items);
+    const notice = @import("core/app/input_paste_runtime.zig").paste_arriving_notice;
+    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
+
+    try sendTerminalBytes(&app, "userB\x1b[201~");
+    try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
+    try std.testing.expectEqual(PasteOwner.none, app.input_runtime.paste.owner);
+    try std.testing.expectEqualStrings("userAuserB", app.input_runtime.edit_state.input.items);
+}
+
+test "a terminal's clipboard image that lands while a bracketed paste is still arriving is dropped with a notice and leaves that paste whole" {
+    const alloc = std.testing.allocator;
+    const Origin = enum { ctrl_v, paste_event };
+    for (std.enums.values(Origin)) |origin| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var write_buf: [512]u8 = undefined;
+        var write_sink: std.Io.Writer = .fixed(&write_buf);
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+        app.terminal.test_write_sink = &write_sink;
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.terminal_input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.main_agent.session_persistence.deinit(alloc);
+        defer app.main_agent.pending_images.deinit(alloc);
+        defer app.clearPendingImages(&app.main_agent);
+        const PasteOwner = @TypeOf(app.input_runtime.paste.owner);
+
+        // fx asked the terminal for the image before the paste began.
+        switch (origin) {
+            .ctrl_v => try App.TerminalClipboardAppRuntime.request(&app),
+            .paste_event => {
+                deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+                deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;aW1hZ2UvcG5n");
+                deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                try App.TerminalClipboardAppRuntime.collectFacts(&app);
+            },
+        }
+        try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+
+        // The image and the start of a bracketed paste come in one read.
+        deliverTestClipboardPacket(&app, "type=read:status=OK");
+        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try sendTerminalBytes(&app, "\x1b[200~imgA");
+        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+        try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try std.testing.expectEqual(PasteOwner.composer, app.input_runtime.paste.owner);
+        try std.testing.expectEqualStrings("imgA", app.input_runtime.paste.buffer.items);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+        const notice = @import("core/app/input_paste_runtime.zig").paste_arriving_notice;
+        try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+
+        try sendTerminalBytes(&app, "imgB\x1b[201~");
+        try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
+        try std.testing.expectEqual(PasteOwner.none, app.input_runtime.paste.owner);
+        try std.testing.expectEqualStrings("imgAimgB", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+    }
+}
+
+test "a terminal paste event's text that is dropped leaves an open menu's selection where it was" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+
+    deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+    try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+    // The person opened /usage and moved to a model's details while the
+    // terminal read the clipboard.
+    app.input_runtime.usage_menu.active = true;
+    app.input_runtime.usage_menu.selected_model = 3;
+    app.input_runtime.usage_menu.detail = true;
+    defer app.input_runtime.usage_menu.close();
+
+    // The text comes with the start of a bracketed paste, so it is dropped.
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    // "cliptext"
+    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcHRleHQ=");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try sendTerminalBytes(&app, "\x1b[200~line1");
+    const revision = app.input_runtime.edit_state.text_revision;
+    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+    try std.testing.expectEqual(revision, app.input_runtime.edit_state.text_revision);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.usage_menu.selected_model);
+    try std.testing.expect(app.input_runtime.usage_menu.detail);
 }
 
 test "a search edit that makes the agent list show another agent keeps the cursor and selection where they were in the search" {
@@ -20722,6 +20859,301 @@ test "a bracketed paste into the composer that ends after a worker's Gemini key 
 
     try sendTerminalBytes(&app, "sk-test");
     try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while the key field is open; paste again");
+}
+
+test "a terminal paste event's text for the composer that lands while a bracketed paste into a key field is still arriving leaves that paste alone, and the key arrives whole" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        // The key's end comes in a later read, once with an Enter in it.
+        for ([_][]const u8{ "part2\x1b[201~", "part2\r\x1b[201~" }) |tail| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var write_buf: [512]u8 = undefined;
+            var write_sink: std.Io.Writer = .fixed(&write_buf);
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+            app.terminal.test_write_sink = &write_sink;
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.terminal_input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.auth.closePicker(alloc);
+            const worker = try addTestChildAgent(&app, "worker-id");
+
+            // fx asked for the paste event's text while the composer took
+            // text; the field opened before the text came.
+            deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+            deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+            deliverTestClipboardPacket(&app, "type=read:status=DONE");
+            try App.TerminalClipboardAppRuntime.collectFacts(&app);
+            try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+            try openTestKeyField(&app, field, worker);
+
+            // The text and the start of a paste of the key come in one read.
+            deliverTestClipboardPacket(&app, "type=read:status=OK");
+            // "clip text"
+            deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcCB0ZXh0");
+            deliverTestClipboardPacket(&app, "type=read:status=DONE");
+            try sendTerminalBytes(&app, "\x1b[200~sk-part1");
+            try std.testing.expectEqual(@TypeOf(app.input_runtime.paste.owner).auth_picker, app.input_runtime.paste.owner);
+            try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+            try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+            try std.testing.expectEqual(@TypeOf(app.input_runtime.paste.owner).auth_picker, app.input_runtime.paste.owner);
+            try std.testing.expectEqualStrings("paste not added while the key field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while the key field is open; paste again") == null);
+
+            try sendTerminalBytes(&app, tail);
+            try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
+            try std.testing.expect(app.input_runtime.paste.owner == .none);
+            try std.testing.expect(app.auth.apiKeyEntryActive());
+            try std.testing.expect(!app.auth.apiKeySaveInFlight());
+            try std.testing.expectEqualStrings("sk-testsk-part1part2", app.auth.api_key_input.items);
+            try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+            try std.testing.expect(std.mem.find(u8, app.input_runtime.edit_state.input.items, "clip text") == null);
+        }
+    }
+}
+
+/// The sign-in picker's staged key fields: Add an API key and Gemini API key
+/// from its first list, and the Gemini key a switch to Google with no key
+/// asks for. Each takes the composer's place and leaves the draft in it.
+const StagedKeyField = enum {
+    vercel_from_root,
+    google_from_root,
+    google_switch,
+};
+
+/// Opens `field` over the draft "keep my draft", with a key typed in it.
+fn openTestStagedKeyField(app: *App, field: StagedKeyField) !void {
+    const alloc = app.alloc;
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    switch (field) {
+        .vercel_from_root => app.auth.openApiKeyPickerFromRoot(alloc),
+        .google_from_root => app.auth.openGoogleApiKeyPickerFromRoot(alloc),
+        .google_switch => app.auth.openGoogleApiKeyPicker(alloc),
+    }
+    try sendTerminalBytes(app, "sk-test");
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+    try std.testing.expect(!app.auth.apiKeyInlineActive());
+    try std.testing.expectEqualStrings("sk-test", app.auth.api_key_input.items);
+}
+
+/// A clipboard result that came while a staged key field was open went
+/// nowhere: the draft is as it was, keys typed after it go to the field, and
+/// `notice` says to paste again.
+fn expectStagedKeyFieldKeptOverClipboard(app: *App, notice: []const u8) !void {
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+    try sendTerminalBytes(app, "more");
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("sk-testmore", app.auth.api_key_input.items);
+    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
+}
+
+test "a clipboard image or text that arrives while the sign-in picker's staged key field is open is dropped with a notice and leaves the draft and the key alone" {
+    const alloc = std.testing.allocator;
+    const Arrival = enum { terminal_image, paste_event_text, clipboard_read_image };
+    for (std.enums.values(StagedKeyField)) |field| {
+        for (std.enums.values(Arrival)) |arrival| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var write_buf: [512]u8 = undefined;
+            var write_sink: std.Io.Writer = .fixed(&write_buf);
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+            app.terminal.test_write_sink = &write_sink;
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.terminal_input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.auth.closePicker(alloc);
+            app.clipboard_read.loader = .{ .load = loadClipboardPngForTest };
+            defer app.clipboard_read.deinit(alloc);
+
+            // Each was asked for before the field opened.
+            switch (arrival) {
+                .terminal_image => try App.TerminalClipboardAppRuntime.request(&app),
+                .paste_event_text => {
+                    deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+                    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+                    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+                    try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+                },
+                .clipboard_read_image => {
+                    try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &app.main_agent, .notice));
+                    try waitClipboardReadDoneForTest(&app.clipboard_read);
+                },
+            }
+            try openTestStagedKeyField(&app, field);
+            switch (arrival) {
+                .terminal_image => {
+                    deliverTestClipboardPacket(&app, "type=read:status=OK");
+                    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+                    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+                },
+                .paste_event_text => {
+                    deliverTestClipboardPacket(&app, "type=read:status=OK");
+                    // "clip text"
+                    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcCB0ZXh0");
+                    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+                },
+                .clipboard_read_image => try App.InputAppRuntime.collectClipboardImageFacts(&app),
+            }
+
+            try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+            try std.testing.expect(app.clipboard_read.phase == .idle);
+            try expectStagedKeyFieldKeptOverClipboard(&app, switch (arrival) {
+                .terminal_image, .clipboard_read_image => "image not attached while the key field is open; paste again",
+                .paste_event_text => "paste not added while the key field is open; paste again",
+            });
+        }
+    }
+}
+
+test "a paste event or Ctrl+V the person makes while a turn hides the sign-in picker's staged key field lands in the composer they see, and one asked for before the field opened is dropped" {
+    const alloc = std.testing.allocator;
+    const Arrival = enum { terminal_image, paste_event_text };
+    for (std.enums.values(StagedKeyField)) |field| {
+        for (std.enums.values(Arrival)) |arrival| {
+            // Whether the person's act came after the field opened, or fx
+            // asked for the clipboard before it opened.
+            for ([_]bool{ true, false }) |asked_after_open| {
+                var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+                defer sink.close(io_mod.getIo());
+                var write_buf: [512]u8 = undefined;
+                var write_sink: std.Io.Writer = .fixed(&write_buf);
+                var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+                app.terminal.test_write_sink = &write_sink;
+                defer app.shell.deinit(alloc);
+                defer app.pacer.deinit(alloc);
+                defer app.input_runtime.deinit(alloc);
+                defer app.terminal_input_runtime.deinit(alloc);
+                defer App.AgentsAppRuntime.deinitChildren(&app);
+                defer app.auth.closePicker(alloc);
+                defer app.main_agent.session_persistence.deinit(alloc);
+                defer app.main_agent.pending_images.deinit(alloc);
+                defer app.clearPendingImages(&app.main_agent);
+
+                if (asked_after_open) {
+                    try openTestStagedKeyField(&app, field);
+                    app.main_agent.stream.active = true;
+                }
+                switch (arrival) {
+                    .terminal_image => try App.TerminalClipboardAppRuntime.request(&app),
+                    .paste_event_text => {
+                        deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+                        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+                        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                        try App.TerminalClipboardAppRuntime.collectFacts(&app);
+                        try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+                    },
+                }
+                if (!asked_after_open) {
+                    try openTestStagedKeyField(&app, field);
+                    app.main_agent.stream.active = true;
+                }
+                const composer_menus = @import("core/app/composer_menu.zig");
+                try std.testing.expectEqual(composer_menus.SignInPicker.Place.hidden, composer_menus.Menus(App).signInPlace(&app, &app.main_agent));
+                switch (arrival) {
+                    .terminal_image => {
+                        deliverTestClipboardPacket(&app, "type=read:status=OK");
+                        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+                        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    },
+                    .paste_event_text => {
+                        deliverTestClipboardPacket(&app, "type=read:status=OK");
+                        // "clip text"
+                        deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcCB0ZXh0");
+                        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    },
+                }
+                try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+                try std.testing.expect(app.auth.apiKeyEntryActive());
+                try std.testing.expectEqualStrings("sk-test", app.auth.api_key_input.items);
+                if (asked_after_open) {
+                    try std.testing.expectEqualStrings(switch (arrival) {
+                        .terminal_image => "keep my draft[Image #1] ",
+                        .paste_event_text => "keep my draftclip text",
+                    }, app.input_runtime.edit_state.input.items);
+                } else {
+                    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+                    const notice = switch (arrival) {
+                        .terminal_image => "image not attached because a key field opened during it; paste again",
+                        .paste_event_text => "paste not added because a key field opened during it; paste again",
+                    };
+                    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+                    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
+                }
+            }
+        }
+    }
+}
+
+test "a clipboard image or text that arrives while a /provider key saves is dropped with a notice and leaves the saving line alone" {
+    const alloc = std.testing.allocator;
+    const Arrival = enum { terminal_image, paste_event_text };
+    for ([_]OpenKeyField{ .vercel_key, .google_key }) |field| {
+        for (std.enums.values(Arrival)) |arrival| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var write_buf: [512]u8 = undefined;
+            var write_sink: std.Io.Writer = .fixed(&write_buf);
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+            app.terminal.test_write_sink = &write_sink;
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.terminal_input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.auth.closePicker(alloc);
+            const worker = try addTestChildAgent(&app, "worker-id");
+
+            switch (arrival) {
+                .terminal_image => try App.TerminalClipboardAppRuntime.request(&app),
+                .paste_event_text => {
+                    deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+                    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+                    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+                },
+            }
+            try openTestKeyField(&app, field, worker);
+            try startTestKeySave(&app, field.line());
+            switch (arrival) {
+                .terminal_image => {
+                    deliverTestClipboardPacket(&app, "type=read:status=OK");
+                    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+                    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                },
+                .paste_event_text => {
+                    deliverTestClipboardPacket(&app, "type=read:status=OK");
+                    // "clip text"
+                    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcCB0ZXh0");
+                    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+                },
+            }
+            try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+            try std.testing.expect(app.input_runtime.picker.key_field_open);
+            try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+            const notice = switch (arrival) {
+                .terminal_image => "image not attached while the key field is open; paste again",
+                .paste_event_text => "paste not added while the key field is open; paste again",
+            };
+            try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
+            app.auth.api_key_save.running = false;
+        }
+    }
 }
 
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {

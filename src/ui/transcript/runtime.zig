@@ -6038,6 +6038,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "test_plant_kept",
     "test_tty",
     "test_replays_ending_on_area_bottom",
+    "test_append_bases_at_owed_line_end",
+    "test_first_commits_owing_rows",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "frame_presentation",
@@ -6177,6 +6179,14 @@ pub const TranscriptRuntime = struct {
     /// last row, with a line feed of its own after it, where the cursor stays
     /// on that row (FXC-3766): tests check that their chains reach the case.
     test_replays_ending_on_area_bottom: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    /// The frames that find their append base at a line end the stable
+    /// anchor's cursor still owes (FXC-4077), whether or not they then
+    /// append: tests check that their chains reach the case.
+    test_append_bases_at_owed_line_end: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    /// The first stable commits after the flow was unwritten that leave rows
+    /// above the view still owed (FXC-4058): tests check that their chains
+    /// reach the case.
+    test_first_commits_owing_rows: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     /// How the frames show the cells fx owns. The frame builder and the
@@ -13704,6 +13714,12 @@ pub const TranscriptRuntime = struct {
             base.history_replay != null
         else
             false;
+        if (comptime @import("builtin").is_test) if (append_base) |base| switch (self.transcript_commit_state) {
+            .stable => |anchor| if (base.history_replay == null and anchor.cursor_line_end_owed and base.flow_len + 1 == anchor.flow.len) {
+                self.test_append_bases_at_owed_line_end += 1;
+            },
+            .invalid, .recovering => {},
+        };
 
         const base_proven = if (append_base) |base| base.proven else false;
         const source_flow_end_exact = switch (self.transcript_commit_state) {
@@ -14177,6 +14193,9 @@ pub const TranscriptRuntime = struct {
             self.notebook.last_rendered_cols = transition.target_layout.terminal_cols;
             if (self.flow_unwritten) {
                 self.flow_unwritten = false;
+                if (comptime @import("builtin").is_test) {
+                    if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
+                }
                 debug_trace.logf(
                     "session",
                     "unwritten flow owed rows={d} viewport={d}",

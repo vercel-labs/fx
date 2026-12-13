@@ -428,7 +428,9 @@ test.skipIf(!tmuxAvailable())("suspended sessions retain exclusive writer owners
     expect(readFileSync(events).subarray(0, accepted.length).equals(accepted)).toBe(true);
     expect(await tui.captureFullScrollback()).not.toContain("InvalidTranscriptTransition");
     await tui.sendText("/quit");
-    await tui.waitForPane(() => existsSync(exitPath), TIMEOUT);
+    // The shell creates the file before printf writes the status, so the test
+    // waits for the status, not the file.
+    await tui.waitForPane(() => existsSync(exitPath) && readFileSync(exitPath, "utf8") !== "", TIMEOUT);
     expect(readFileSync(exitPath, "utf8")).toBe("0");
     const cold = await runFx(["ask", "--json", "--resume", id, "Read the saved conversation."], { cwd: workspace, env, timeoutMs: TIMEOUT });
     expect(cold.code).toBe(0);
@@ -16964,7 +16966,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A question the stop left open is asked again before the turn goes on, and
-// its answer continues that turn once (D116 in
+// its answer continues that turn once (D118 in
 // `tests/tla/session_manager/system-design.md`).
 
 const STOPPED_TOOL_NOTE = "fx stopped while this tool was running";
@@ -17166,6 +17168,68 @@ test.skipIf(!tmuxAvailable())(
         [{ question, answer: "West" }],
       ]);
       expect(requestMessages(sent[0]!.body).filter((text) => text === RESUME_NOTE)).toHaveLength(1);
+      expect(readFileSync(third.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer to the first of two questions shown again survives a kill while the second one shows",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-pair-");
+    const prompt = "Ask the two questions apart.";
+    const first = "PAIR_FIRST_4471: which color?";
+    const second = "PAIR_SECOND_4471: how many?";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (toolResultsFor(body, "pair_q1").length > 0 && toolResultsFor(body, "pair_q2").length > 0) {
+        return fakeGatewayFinalText("PAIR_ANSWERED_4471");
+      }
+      if (body.includes(prompt)) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "pair_q1", toolName: "ask_user_question", input: { questions: [{ question: first, options: [{ label: "Red" }, { label: "Green" }] }] } },
+          { type: "tool-call", toolCallId: "pair_q2", toolName: "ask_user_question", input: { questions: [{ question: second, options: [{ label: "One" }, { label: "Seven" }] }] } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("UNRELATED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(first, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      active = (await launchFxToQuestion(fixture, gateway, "-c", "second", {}, "2) Green")).session;
+      await active.sendLiteralText("2");
+      await active.waitForText("2) Seven", TIMEOUT);
+      await endFx(active, "SIGKILL");
+      expect(gateway.requests.length).toBe(asked);
+
+      // The answer to the first question was written before the second one
+      // showed, so this launch asks only the second.
+      const third = await launchFxToQuestion(fixture, gateway, "-c", "third");
+      active = third.session;
+      expect(third.box).toContain("2) Seven");
+      expect(third.box).not.toContain("2) Green");
+      await active.sendLiteralText("2");
+      await active.waitForReplyAndTurnEnd("PAIR_ANSWERED_4471", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      expect(toolResultsFor(sent[0]!.body, "pair_q1").map((output) => JSON.parse(output))).toEqual([
+        [{ question: first, answer: "Green" }],
+      ]);
+      expect(toolResultsFor(sent[0]!.body, "pair_q2").map((output) => JSON.parse(output))).toEqual([
+        [{ question: second, answer: "Seven" }],
+      ]);
+      expect(sent[0]!.body).not.toContain(STOPPED_TOOL_NOTE);
+      expect(requestMessages(sent[0]!.body).filter((text) => text.includes(prompt))).toHaveLength(1);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();

@@ -138,7 +138,8 @@ const CollectOptions = struct {
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
     /// fx's tools, so a rule or a profile that names none of them gets a
-    /// warning; null warns only of a name fx no longer uses.
+    /// warning; null leaves out only the warnings that need that list: a name
+    /// that is none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
     /// The configured MCP servers' names, for the advice of a rule warning
     /// (`control_names.Known`).
@@ -284,7 +285,6 @@ fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, r
 /// longer uses, or no tool of fx (`control_names.writeProfileWarning`), for
 /// every profile `fx --profile` and a subagent could start.
 fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, tools: ?tool_dispatch.Registry) !void {
-    const known = tools orelse tool_dispatch.Registry{ .tools = &.{} };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -293,11 +293,9 @@ fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, work
     for (entries) |entry| {
         const listed = entry.tools orelse continue;
         for (listed) |name| {
-            // With no list of fx's tools, only a retired name is found.
-            if (tools == null and !control_names.isRetired(if (name.len > 1 and name[0] == '!') name[1..] else name)) continue;
             var text: std.Io.Writer.Allocating = .init(alloc);
             errdefer text.deinit();
-            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, known) catch return error.OutOfMemory;
+            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, tools) catch return error.OutOfMemory;
             if (!warned) {
                 text.deinit();
                 continue;
