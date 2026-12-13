@@ -37,6 +37,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { PtySession } from "./pty-session";
 
 const TIMEOUT = 30_000;
 const TERMINAL_FIXTURE_SHELL = terminalFixtureShell();
@@ -4128,15 +4129,14 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     }
   }, TIMEOUT * 4);
 
-  test("answers to fx ask's startup probe that come after it gave up are not echoed into its output or left for the shell, and keys typed after them are", async () => {
+  test("answers to fx ask's startup probe that come after it gave up are not echoed into its output or left for the shell", async () => {
     // The terminal is stopped before fx ask starts, so the probe gives up
     // before any answer comes, and the terminal answers once it reads again
     // (FXC-4035).
     const ask = await waitingOnStoppedTerminal({ readLeftover: true });
     process.kill(ask.serverPid, "SIGCONT");
-    // The terminal answers the probe's questions before it draws the rows
-    // fx wrote after them, so keys typed once a row shows come after the
-    // answers.
+    // Keys typed while the answers wait unread may come in the same read
+    // as the answers; that delivery is dropped whole (vercel-labs/fx/141).
     await ask.session.waitForText("busy-row-", TIMEOUT);
     await ask.session.sendLiteralText("zq");
     const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
@@ -4151,16 +4151,16 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     expect(scrollback).not.toContain("^[");
     expect(scrollback).not.toMatch(/\[\?[0-9;]*c|\[[0-9]+;[0-9]+R|\]11;rgb/);
     expect(rowsShown(scrollback)).toEqual(Array.from({ length: ROWS }, (_, i) => i + 1));
-    // The shell reads no answer, only the keys typed after them.
+    // The shell reads no answer: at most the keys, when they came in a
+    // delivery of their own.
     const left = LEFTOVER.exec(scrollback)?.[1];
     expect(left).toBeDefined();
     const leftBytes = left!.match(/../g) ?? [];
     expect(leftBytes).not.toContain("1b");
-    expect(leftBytes.join(" ")).toContain("7a 71");
+    expect(["", "7a 71"]).toContain(leftBytes.join(" "));
     // fx ask held the quiet mode for the answers and read them at its end.
     expect(ask.trace()).toContain("[ask] late probe answers owed");
-    expect(ask.trace()).toContain("[ask] late probe answers read at=finish");
-    expect(ask.trace()).not.toContain("late probe answers read dropped");
+    expect(ask.trace()).toMatch(/\[ask\] late probe answers (read|not all came within \d+ ms) at=finish/);
   }, TIMEOUT * 4);
 
   test("answers the startup probe gave up on are read before an outside prompt, so the prompt reads only the person's answer", async () => {
@@ -4274,4 +4274,190 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       if (stopped) process.kill(ask.serverPid, "SIGCONT");
     }
   }, TIMEOUT * 4);
+});
+
+// fx ask on a terminal this test plays (vercel-labs/fx/141). Bytes that came
+// before a prompt was shown, such as a paste or keys typed ahead, never
+// answer it: the late probe answers are taken only as whole deliveries of
+// owed replies, and a prompt reads only what comes after it is shown.
+describe("fx ask's prompts read only answers given after they show", () => {
+  const ptys: PtySession[] = [];
+  afterEach(async () => {
+    for (const pty of ptys.splice(0)) await pty.dispose();
+  });
+
+  /// The environment of fx ask on a test terminal: only these names reach it.
+  function ptyAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>, trace: string): Record<string, string> {
+    const env: Record<string, string> = {
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "ask,cli_ask",
+    };
+    // The settings' `ask` mode decides.
+    for (const [name, value] of Object.entries(gatewayEnv(home, gateway))) {
+      if (value !== undefined && name !== "FX_PERMISSION_MODE") env[name] = value;
+    }
+    return env;
+  }
+
+  /// Starts fx ask on a test terminal. Its first model reply waits until the
+  /// test calls `release`, so the test can put bytes in the terminal's input
+  /// before fx asks anything.
+  async function startOnTestTerminal(options: { mcp?: boolean } = {}) {
+    const { root, home, workspace } = createShortRoot();
+    const files = { trace: join(root, "trace.log"), approved: join(root, "approved"), mcpLog: join(root, "elicit.log") };
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    // With `mcp`, fx asks only the server's questions: its tool needs no approval.
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: options.mcp ? "full-access" : "ask", sandbox: "none" }));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const replies: Parameters<typeof startFakeGateway>[0] = [];
+    if (options.mcp) {
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            elicit2025: {
+              type: "local",
+              command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-elicit-2025-stdio.mjs")],
+              enabled: true,
+              // The tool's result waits until both questions had time to be answered.
+              environment: { FX_MCP_ELICIT_LOG: files.mcpLog, FX_MCP_ELICIT_SLOW_MS: "6000" },
+            },
+          },
+        }),
+      );
+      replies.push(fakeGatewayToolCall("select_mcp", "toolbox", { open: "mcp_elicit2025_ask_twice" }));
+      replies.push(async () => {
+        await released;
+        return fakeGatewayToolCall("call_mcp", "toolbox", { run: "mcp_elicit2025_ask_twice", arguments: {} });
+      });
+    } else {
+      replies.push(async () => {
+        await released;
+        return fakeShellRun("approve_shell", `touch ${shellQuote(files.approved)}`);
+      });
+    }
+    replies.push(fakeGatewayFinalText("Done.\n"));
+    const gateway = startFakeGateway(replies);
+    gateways.push(gateway);
+    const dir = join(root, "pty");
+    mkdirSync(dir);
+    // fx ask asks a server's questions only when stderr is a terminal too.
+    const pty = await PtySession.launch({
+      bin: options.mcp ? "/bin/sh" : FX_BIN,
+      args: options.mcp ? ["-c", 'exec "$0" ask --no-save "do the task" 2>&1', FX_BIN] : ["ask", "--no-save", "do the task"],
+      env: ptyAskEnv(home, gateway, files.trace),
+      cwd: workspace,
+      dir,
+    });
+    ptys.push(pty);
+    const trace = () => (existsSync(files.trace) ? readFileSync(files.trace, "utf8") : "");
+    return { pty, files, trace, release };
+  }
+
+  /// Waits until fx ask's probe gave up with its answers owed: the test
+  /// terminal never answers it.
+  async function probeGaveUp(trace: () => string) {
+    expect(await waitForCondition(() => trace().includes("[ask] late probe answers owed"), TIMEOUT)).toBe(true);
+  }
+
+  /// Answers fx ask's probe at once, as a terminal does, so no answer is owed.
+  async function answerProbe(pty: PtySession) {
+    expect(await pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+    const asked = pty.output();
+    let answer = "";
+    if (asked.includes("\x1b]11;?")) answer += "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    if (asked.includes("\x1b[c")) answer += "\x1b[?62;22c";
+    pty.write(`${answer}\x1b[1;1R`);
+  }
+
+  async function exitsZero(pty: PtySession) {
+    const exit = await pty.waitForExit(TIMEOUT);
+    expect(exit).toEqual({ code: 0, signal: null });
+  }
+
+  for (const [name, paste] of [
+    ["pasted text", "no thanks\x1b[1;1Ry\r"],
+    ["a bracketed paste", "\x1b[200~no thanks\x1b[1;1Ry\r\x1b[201~"],
+  ] as const) {
+    test(`a cursor report forged in ${name} before the approval prompt does not approve, and no byte of it is left to answer`, async () => {
+      const ask = await startOnTestTerminal();
+      await probeGaveUp(ask.trace);
+      ask.pty.write(paste);
+      ask.release();
+      expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+      ask.pty.write("n\r");
+      await exitsZero(ask.pty);
+      // The prompt read only the "n" typed after it showed.
+      expect(existsSync(ask.files.approved)).toBe(false);
+      // The paste was one delivery with other bytes than owed replies, so
+      // the late-answer read dropped all of it and took no answer from it.
+      expect(ask.trace()).toContain(`[ask] late probe answers: delivery dropped bytes=${Buffer.byteLength(paste)} reason=not only owed replies`);
+      expect(ask.trace()).not.toContain("late probe answers read at=");
+    }, TIMEOUT * 3);
+  }
+
+  test("keys typed before the approval prompt shows do not approve", async () => {
+    const ask = await startOnTestTerminal();
+    await answerProbe(ask.pty);
+    // fx draws its first row once the probe has its answers.
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    expect(ask.trace()).not.toContain("late probe answers owed");
+    ask.pty.write("y\r");
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    ask.pty.write("n\r");
+    await exitsZero(ask.pty);
+    expect(existsSync(ask.files.approved)).toBe(false);
+    expect(ask.trace()).toContain("[cli_ask] prompt dropped input from before it showed bytes=2");
+  }, TIMEOUT * 3);
+
+  test("a cursor report forged in pasted text before an MCP question does not answer it", async () => {
+    const ask = await startOnTestTerminal({ mcp: true });
+    await probeGaveUp(ask.trace);
+    ask.pty.write("x\x1b[1;1Rmallory\r");
+    ask.release();
+    const count = (needle: string) => ask.pty.output().split(needle).length - 1;
+    expect(await ask.pty.waitForOutput(() => count("Enter a value:") >= 1, MCP_TIMEOUT)).toBe(true);
+    // The question waits for an answer typed after it showed: no byte of the
+    // paste answered it.
+    expect(await ask.pty.waitForQuietOutput(500, TIMEOUT)).toBe(true);
+    expect(ask.pty.output()).not.toContain("mallory");
+    for (const [answer, nth] of [["alice", 1], ["bob", 2]] as const) {
+      if (nth > 1) expect(await ask.pty.waitForOutput(() => count("Enter a value:") >= nth, MCP_TIMEOUT)).toBe(true);
+      ask.pty.write(`${answer}\r`);
+      expect(await ask.pty.waitForOutput(() => count("Choose a number or enter a value:") >= nth, MCP_TIMEOUT)).toBe(true);
+      ask.pty.write("1\r");
+    }
+    await exitsZero(ask.pty);
+    const log = readFileSync(ask.files.mcpLog, "utf8");
+    expect(log).toContain('GOT_ELICIT_1_REPLY action=accept content={"name":"alice"}');
+    expect(log).toContain('GOT_ELICIT_2_REPLY action=accept content={"name":"bob"}');
+    expect(log).not.toContain("mallory");
+  }, MCP_TIMEOUT * 2);
+
+  test("late probe answers that come as their own delivery are read before the approval prompt", async () => {
+    const ask = await startOnTestTerminal();
+    await probeGaveUp(ask.trace);
+    // The terminal answers late, in one delivery, as a terminal that read
+    // the probe's questions after its deadline does.
+    const asked = ask.pty.output();
+    let answer = "";
+    if (asked.includes("\x1b]11;?")) answer += "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    if (asked.includes("\x1b[c")) answer += "\x1b[?62;22c";
+    ask.pty.write(`${answer}\x1b[1;1R`);
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    ask.pty.write("y\r");
+    await exitsZero(ask.pty);
+    expect(existsSync(ask.files.approved)).toBe(true);
+    expect(ask.trace()).toContain("[ask] late probe answers read at=outside_prompt");
+    expect(ask.trace()).not.toContain("late probe answers: delivery dropped");
+  }, TIMEOUT * 3);
 });

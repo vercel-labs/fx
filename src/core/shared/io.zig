@@ -2284,6 +2284,25 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
 const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
 extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
 
+/// Drops the input terminal `fd` received and nothing read yet, and returns
+/// how many bytes that was, as the terminal counts them before the drop. A
+/// prompt calls it once it shows, so it reads only what comes after
+/// (vercel-labs/fx/141). For a descriptor that is no terminal, such as a
+/// pipe that feeds answers, it drops nothing and returns 0.
+pub fn dropUnreadTerminalInput(fd: std.posix.fd_t) usize {
+    var waiting: c_int = 0;
+    const counted = if (builtin.target.os.tag == .linux)
+        std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.FIONREAD, @intFromPtr(&waiting)))
+    else
+        std.posix.errno(std.c.ioctl(fd, std.c.T.FIONREAD, &waiting));
+    if (counted != .SUCCESS) return 0;
+    while (true) switch (dropUnreadInputErrno(fd)) {
+        .SUCCESS => return @intCast(@max(waiting, 0)),
+        .INTR => continue,
+        else => return 0,
+    };
+}
+
 fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
     return std.posix.errno(tcflush(fd, tciflush));
@@ -2305,6 +2324,32 @@ test "setting the terminal mode drops the input not read yet, as TCSAFLUSH did" 
     try setTerminalMode(pty.slave, raw);
     fds[0].revents = 0;
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+}
+
+test "a prompt's drop of earlier input counts and drops what a terminal holds, and leaves a pipe's answers" {
+    const test_pty = @import("test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    var raw = try tcgetattr(pty.slave);
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    try tcsetattr(pty.slave, .NOW, raw);
+    try std.testing.expectEqual(@as(isize, 3), std.c.write(pty.master, "y\r\n", 3));
+    var fds = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 5000));
+    try std.testing.expectEqual(@as(usize, 3), dropUnreadTerminalInput(pty.slave));
+    fds[0].revents = 0;
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(isize, 2), std.c.write(pipe[1], "y\n", 2));
+    try std.testing.expectEqual(@as(usize, 0), dropUnreadTerminalInput(pipe[0]));
+    var answer: [2]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), try std.posix.read(pipe[0], &answer));
 }
 
 test "setting the terminal mode never waits for output the terminal has not read, and keeps it" {

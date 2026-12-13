@@ -5443,7 +5443,22 @@ fn readAskStdinLine(read: ReadStdinLineFn, stdin_ctx: ?*anyopaque, alloc: Alloca
 }
 
 fn readOwnedStdinLine(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
+    dropInputBeforeAnswer();
     return readOwnedLine(alloc, std.Io.File.stdin());
+}
+
+/// Drops what the terminal sent before a prompt showed, so the prompt reads
+/// only an answer given after it: a paste, keys typed ahead, or the rest of
+/// a late probe answer can never answer it (vercel-labs/fx/141). Every
+/// prompt that reads a person's decision from stdin calls it once it
+/// showed, right before it reads: the approval prompt (`readApprovalLine`)
+/// and each MCP question and its review (`readOwnedStdinLine`). Answers
+/// that a pipe feeds stay.
+fn dropInputBeforeAnswer() void {
+    if (comptime host_target.is_wasm) return;
+    const dropped = io_mod.dropUnreadTerminalInput(std.posix.STDIN_FILENO);
+    // Never the bytes: they may be a secret someone pasted.
+    if (dropped > 0) debug_trace.logf("cli_ask", "prompt dropped input from before it showed bytes={d}", .{dropped});
 }
 
 fn readOwnedLine(alloc: Allocator, file: std.Io.File) anyerror![]u8 {
@@ -6179,6 +6194,7 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
+    dropInputBeforeAnswer();
     var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;

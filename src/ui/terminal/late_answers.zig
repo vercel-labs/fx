@@ -5,10 +5,22 @@
 //! with echo and line editing off, so the pty never echoes an answer into
 //! fx's output, and before an outside prompt and at its end it reads the
 //! answers and puts the terminal's own mode back, so the shell never reads
-//! them. The read stops at the last owed answer, so keys typed after it stay
-//! for the shell or the prompt.
+//! them.
+//!
+//! The read takes the input one delivery at a time, as one read(2) returns
+//! it, and takes a delivery as answers only when every byte of it is a whole
+//! owed reply. Any other delivery, such as a paste, keys typed, or a reply
+//! split across two reads, it drops whole, and no reply in it counts: a
+//! delivery is never split into an answer and a rest, so a reply shaped
+//! like an owed one inside pasted text can never end the read and leave the
+//! paste's tail for a prompt (vercel-labs/fx/141). This is the TUI's rule
+//! for the same replies, where `owed_replies.zig` only counts and the paste
+//! guard drops the whole delivery. The read stops after the delivery with
+//! the last owed answer, so later deliveries stay for the shell or the
+//! prompt; a prompt still drops them before it reads (`cli_ask.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const owed_replies = @import("owed_replies.zig");
@@ -21,6 +33,9 @@ const poll_once = @import("../../core/shared/poll_once.zig");
 pub const wait_ms: i64 = 250;
 /// The longest one poll of the read waits, so a stop request ends it soon.
 const poll_slice_ms: i64 = 25;
+/// The most bytes one read takes as a delivery. The owed replies fit many
+/// times; a longer paste comes as more deliveries, each dropped whole.
+const delivery_bytes = 4096;
 
 /// The mode fx ask holds while answers are owed: the terminal's own, with
 /// echo and line editing off, so an answer is neither echoed nor kept as a
@@ -50,9 +65,9 @@ pub const Read = struct {
     outcome: Outcome,
     /// Bytes that were whole owed answers.
     answer_bytes: usize = 0,
-    /// Bytes read that were no owed answer: keys typed before or between the
-    /// answers, or the part of an answer cut by the probe's own read. They
-    /// are dropped.
+    /// Bytes of the deliveries that were not only owed replies, such as a
+    /// paste, keys typed, or the part of an answer cut by the probe's own
+    /// read. They are dropped, each delivery whole.
     dropped_bytes: usize = 0,
 };
 
@@ -76,9 +91,9 @@ pub const LateAnswers = struct {
         self.own_mode = own;
     }
 
-    /// Reads from `fd` until the last owed answer came, the wait passes at
-    /// `deadline_ms`, `stop` is set, or the terminal hangs up. It never reads
-    /// past the last owed answer.
+    /// Reads from `fd` until a delivery with the last owed answer came, the
+    /// wait passes at `deadline_ms`, `stop` is set, or the terminal hangs up.
+    /// It never reads past the delivery with the last owed answer.
     pub fn read(self: *LateAnswers, fd: std.posix.fd_t, deadline_ms: i64, stop: *const std.atomic.Value(bool)) Read {
         var read_bytes: usize = 0;
         var answer_bytes: usize = 0;
@@ -106,13 +121,27 @@ pub const LateAnswers = struct {
                 if (remaining_ms == 0 and polled != .interrupted) return .timed_out;
                 continue;
             }
-            var byte: [1]u8 = undefined;
-            const n = std.posix.read(fd, &byte) catch return .hung_up;
+            var delivery: [delivery_bytes]u8 = undefined;
+            const n = std.posix.read(fd, &delivery) catch return .hung_up;
             if (n == 0) return .hung_up;
-            read_bytes.* += 1;
-            answer_bytes.* += self.owed.take(byte[0]);
+            read_bytes.* += n;
+            answer_bytes.* += self.takeDelivery(delivery[0..n]);
         }
         return .taken;
+    }
+
+    /// Takes `delivery` as owed answers when every byte of it is a whole
+    /// owed reply, and returns its length; else drops it whole, puts the
+    /// match back as it was before it, and returns 0.
+    fn takeDelivery(self: *LateAnswers, delivery: []const u8) usize {
+        const before = self.owed;
+        var replies: usize = 0;
+        for (delivery) |byte| replies += self.owed.take(byte);
+        if (replies == delivery.len) return replies;
+        self.owed = before;
+        // Never its bytes: they may be a secret someone pasted.
+        debug_trace.logf("ask", "late probe answers: delivery dropped bytes={d} reason=not only owed replies", .{delivery.len});
+        return 0;
     }
 
     /// Nothing more is owed, or fx gives up on it: forgets the answers and
@@ -134,7 +163,7 @@ pub fn trace(at: []const u8, result: Read) void {
         .hung_up => debug_trace.logf("ask", "late probe answers not read at={s}: the terminal hung up", .{at}),
     }
     if (result.dropped_bytes > 0) {
-        debug_trace.logf("ask", "late probe answers read dropped bytes={d} at={s} reason=input before the last owed answer is no answer", .{ result.dropped_bytes, at });
+        debug_trace.logf("ask", "late probe answers read dropped bytes={d} at={s} reason=deliveries that were not only owed replies", .{ result.dropped_bytes, at });
     }
 }
 
@@ -167,32 +196,97 @@ fn noteOwed(answers: *LateAnswers, asked_background: bool) void {
     answers.note(std.mem.zeroes(std.posix.termios), asked_background);
 }
 
-test "the read stops at the last owed answer, so keys typed after it stay for the next reader" {
+test "late answers that come as their own delivery are taken, and a later delivery stays for the next reader" {
     const fds = try testPipe();
     defer closePipe(fds);
     var answers: LateAnswers = .{};
     noteOwed(&answers, true);
-    try writeAll(fds[1], light_reply ++ fence ++ cursor_answer ++ "zq");
+    try writeAll(fds[1], light_reply ++ fence ++ cursor_answer);
     var stop = std.atomic.Value(bool).init(false);
     const result = answers.read(fds[0], io_mod.milliTimestamp() + 1000, &stop);
     try testing.expectEqual(Outcome.taken, result.outcome);
     try testing.expectEqual(light_reply.len + fence.len + cursor_answer.len, result.answer_bytes);
     try testing.expectEqual(@as(usize, 0), result.dropped_bytes);
+    try writeAll(fds[1], "zq");
     var rest: [8]u8 = undefined;
     const n = try std.posix.read(fds[0], &rest);
     try testing.expectEqualStrings("zq", rest[0..n]);
 }
 
-test "a key typed before or between the owed answers is read and dropped, and counted" {
+test "a delivery with keys before or between the owed answers is dropped whole, and its answers count for nothing" {
     const fds = try testPipe();
     defer closePipe(fds);
     var answers: LateAnswers = .{};
     noteOwed(&answers, true);
-    try writeAll(fds[1], "k" ++ light_reply ++ "x" ++ fence ++ cursor_answer);
+    const delivery = "k" ++ light_reply ++ "x" ++ fence ++ cursor_answer;
+    try writeAll(fds[1], delivery);
     var stop = std.atomic.Value(bool).init(false);
-    const result = answers.read(fds[0], io_mod.milliTimestamp() + 1000, &stop);
-    try testing.expectEqual(Outcome.taken, result.outcome);
-    try testing.expectEqual(@as(usize, 2), result.dropped_bytes);
+    const result = answers.read(fds[0], io_mod.milliTimestamp() + 60, &stop);
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expectEqual(@as(usize, 0), result.answer_bytes);
+    try testing.expectEqual(delivery.len, result.dropped_bytes);
+    try testing.expect(answers.owed.plain_answer);
+}
+
+/// Reads the late answers from a pipe that got `delivery` in one write, and
+/// checks that no byte of it was taken as an answer and none stays unread.
+fn expectDroppedWhole(delivery: []const u8) !void {
+    const fds = try testPipe();
+    defer closePipe(fds);
+    var answers: LateAnswers = .{};
+    noteOwed(&answers, false);
+    try writeAll(fds[1], delivery);
+    var stop = std.atomic.Value(bool).init(false);
+    const result = answers.read(fds[0], io_mod.milliTimestamp() + 60, &stop);
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expectEqual(@as(usize, 0), result.answer_bytes);
+    try testing.expectEqual(delivery.len, result.dropped_bytes);
+    try testing.expect(answers.owed.plain_answer);
+    var fds_poll = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds_poll, 0));
+}
+
+test "a cursor report forged inside pasted text is no answer: the paste is dropped whole and no byte of it stays" {
+    try expectDroppedWhole("no thanks" ++ "\x1b[1;1R" ++ "y\r");
+}
+
+test "a cursor report forged inside a bracketed paste is no answer: the paste is dropped whole and no byte of it stays" {
+    try expectDroppedWhole("\x1b[200~" ++ "no thanks" ++ "\x1b[1;1R" ++ "y\r" ++ "\x1b[201~");
+}
+
+/// How many bytes wait unread in the pipe or terminal `fd`.
+fn unreadBytes(fd: std.posix.fd_t) usize {
+    var count: c_int = 0;
+    const status = if (builtin.target.os.tag == .linux)
+        std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.FIONREAD, @intFromPtr(&count)))
+    else
+        std.posix.errno(std.c.ioctl(fd, std.c.T.FIONREAD, &count));
+    if (status != .SUCCESS) return 0;
+    return @intCast(count);
+}
+
+test "an answer split across two deliveries is not taken, and the read gives up at its deadline" {
+    const fds = try testPipe();
+    defer closePipe(fds);
+    var answers: LateAnswers = .{};
+    noteOwed(&answers, false);
+    const Split = struct {
+        // The rest comes only once the read took the first part, so the two
+        // parts are two deliveries.
+        fn rest(read_fd: std.posix.fd_t, write_fd: std.posix.fd_t) void {
+            while (unreadBytes(read_fd) > 0) std.Thread.yield() catch {};
+            writeAll(write_fd, cursor_answer[4..]) catch {};
+        }
+    };
+    try writeAll(fds[1], cursor_answer[0..4]);
+    var rest = try std.Io.concurrent(io_mod.getIo(), Split.rest, .{ fds[0], fds[1] });
+    defer rest.await(io_mod.getIo());
+    var stop = std.atomic.Value(bool).init(false);
+    const result = answers.read(fds[0], io_mod.milliTimestamp() + 300, &stop);
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expectEqual(@as(usize, 0), result.answer_bytes);
+    try testing.expectEqual(cursor_answer.len, result.dropped_bytes);
+    try testing.expect(answers.owed.plain_answer);
 }
 
 test "a terminal that never answers ends the read at its deadline, and a stop request ends it at once" {
