@@ -327,7 +327,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A fork that opens in an instance of its own takes `source`'s mode
         /// and whether the person chose it, as an in-place fork keeps its
-        /// agent's (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`),
+        /// agent's (`forkAtSelection` in `app_session_runtime.zig`),
         /// never the launch's. Runs before the fork's worker starts.
         pub fn carryForkMode(app: *App, source: *AppAgent, fork: *AppAgent) void {
             if (comptime !per_instance) return;
