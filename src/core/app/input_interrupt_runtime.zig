@@ -160,11 +160,13 @@ pub fn InterruptRuntime(comptime App: type) type {
             const mark_due = cancelMarkDue(agent);
             // A press that cancelled no turn, as when the worker ended it on
             // its own first, writes no "Cancelled" and no "Cancelling…" line,
-            // and keeps no notice: "Cancelled" would be false, and no turn's
-            // end would replace the line (`tests/tla/cancel_notice/CancelNotice.tla`
-            // NoFalseCancel, Settle, `tests/tla/turn_cancel/TurnCancel.tla`
-            // HeldNoticesSettle). The rows' "Cancelling…" is only their
-            // status until the turn's drained end shows how each call ended.
+            // marks no tool row Cancelled, and keeps no notice: "Cancelled"
+            // would be false, and no turn's end would replace the line
+            // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel,
+            // Settle, `tests/tla/turn_cancel/TurnCancel.tla`
+            // HeldNoticesSettle). Running tool rows still say "Cancelling…"
+            // when a mark is due: that is only their status, which the
+            // turn's drained end replaces with how each call ended.
             if (tool_active) {
                 if (mark_due) {
                     _ = try shell_runtime.presentActiveToolCancelling(app.alloc, &app.shell);
@@ -818,7 +820,7 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
     agent.worker.finishProcessing();
 }
 
-test "with no saved session, a cancel pressed after the worker ended its turn on its own says Cancelled on no line and no tool row" {
+test "with no saved session, a press that cancelled no turn writes no Cancelled line and no tool-row Cancelled" {
     // No mark is due, so a press that cancelled a turn says "Cancelled" at
     // once; this press cancelled none, so it says nothing
     // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel, #6032's

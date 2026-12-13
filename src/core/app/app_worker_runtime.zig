@@ -7114,6 +7114,31 @@ test "when the current turn and an earlier waiting turn are final in one tick, t
     agent.worker.finishProcessing();
 }
 
+test "when the current turn and three earlier waiting turns are final in one tick, the current turn's line says Cancelled first and each earlier one goes below it (D108)" {
+    // The same tick as the test above, with more than one earlier notice
+    // waiting (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows,
+    // NoticeKept).
+    var app: NoticeApp = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    for ([_]u64{ 41, 42, 43 }) |turn| {
+        try std.testing.expect(agent.worker.beginDirectProcessing(turn));
+        takeCancelNotice(agent, testNotice(turn, .line));
+        try app.endCancelledTurn(turn);
+    }
+    try std.testing.expect(agent.worker.beginDirectProcessing(44));
+    takeCancelNotice(agent, testNotice(44, .line));
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 3), agent.closing_cancel_notices.len);
+    for ([_]u64{ 41, 42, 43, 44 }) |turn| agent.worker.turn_marks.noteFinal(turn);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqualStrings("obbb", app.shell.order[0..app.shell.order_len]);
+    try std.testing.expect(agent.cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), agent.closing_cancel_notices.len);
+    agent.worker.finishProcessing();
+}
+
 test "two earlier turns' cancels that wait below a later turn each say Cancelled once their turn is final (D108)" {
     // #5962's deep review: one earlier notice could wait below a later turn,
     // so a second was dropped and kept saying "Cancelling…" for ever
