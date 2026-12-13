@@ -2463,6 +2463,7 @@ class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
         cand_optsize: list[str] | None = None,
         public_after: str | None = None,
         never_converges: bool = False,
+        extra_proftext: str = "",
     ) -> tuple[bytes, bytes, dict[str, object], str]:
         from scripts.pgso import ir_cold_pre_minsize as mod, platforms
 
@@ -2512,6 +2513,7 @@ else:
 if sys.argv[1] == "merge" and "--text" in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(
         ":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n"
+        + {extra_proftext!r}
     )
 elif sys.argv[1] == "merge" and "--binary" in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
@@ -2830,6 +2832,24 @@ elif cmd == "inspect":
         self.assertTrue(summary["applied"])
         self.assertIsNone(summary["fallback_reason"])
         self.assertNotIn("cold pre-minsize fallback", out)
+
+    def test_profiled_extra_hot_is_never_marked_cold_survivor(self) -> None:
+        # Reproduce a supplemented hot function (in merged.proftext, inlined in base)
+        # surviving out-of-line on a benchmark selector without no-merge-functions.txt:
+        # it must never be marked minsize+cold as a cold-only survivor.
+        base_b, cand_b, summary, out = self._run_pair(
+            "prof_extra_hot",
+            selector="approval_review",
+            cand_hot=["hot_a", "ui.render_engine.transcript_blocks.TranscriptEntry.id"],
+            extra_proftext=(
+                "approval-review-bench;ui.render_engine.transcript_blocks.TranscriptEntry.id\n"
+                "# Func Hash:\n2\n# Num Counters:\n1\n# Counter Values:\n500000\n\n"
+            ),
+        )
+        self.assertEqual(base_b, cand_b)
+        self.assertTrue(summary["fallback"])
+        self.assertIn("TranscriptEntry.id", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (approval_review):", out)
 
 
 if __name__ == "__main__":

@@ -2379,7 +2379,7 @@ def _converge_cold_pre_minsize(
                     missing_hot,
                     extra_hot,
                     hot_or_startup=hot_or_startup,
-                    protected=ctx.protected,
+                    protected=ctx.protected | ctx.profiled_names,
                     cand_callers_of=invert_call_graph(cand_info["callees"]),
                     prep_callers_of=ctx.prep_callers_of,
                     prep_callees=ctx.prep_callees,
@@ -2470,7 +2470,11 @@ def _verify_and_finalize_cold_pre_minsize(
         callers_of = invert_call_graph(cand_info["callees"])
         hot_or_startup = ctx.base_hot | ctx.base_opt
         hot_called_extra = [
-            fn for fn in extra_hot if fn in ctx.protected or (callers_of.get(fn, set()) & hot_or_startup)
+            fn
+            for fn in extra_hot
+            if fn in ctx.protected
+            or fn in ctx.profiled_names
+            or (callers_of.get(fn, set()) & hot_or_startup)
         ]
         if hot_called_extra:
             raise PgsoError(
