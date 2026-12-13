@@ -674,7 +674,13 @@ class SignalTests(Scratch):
                     """
                     import os, signal, subprocess, sys
                     from scripts import child_process
+                    # A run that starts with a signal ignored, as `cmd &`
+                    # ignores SIGINT and nohup SIGHUP, passes it on ignored,
+                    # and the Child leaves an ignored signal alone: its swap
+                    # and restore steps would never come.
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGHUP, signal.SIG_DFL)
                     sent = []
                     def hook(step):
                         if step == sys.argv[1] and not sent:
