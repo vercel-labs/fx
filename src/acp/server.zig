@@ -348,17 +348,15 @@ pub const ActiveSessionState = struct {
             return;
         }
 
-        const name_copy = try alloc.dupe(u8, tool_name);
-        errdefer alloc.free(name_copy);
-        const target_copy = try alloc.dupe(u8, target_path);
-        errdefer alloc.free(target_copy);
+        const copy = try types.dupePermissionGrant(alloc, .{ .tool_name = @constCast(tool_name), .target_path = @constCast(target_path), .shell_epoch = shell_epoch });
+        errdefer types.freePermissionGrant(alloc, copy);
         const next = try alloc.alloc(types.PermissionGrant, self.session_grants.len + 1);
         errdefer alloc.free(next);
         if (self.session_grants.len > 0) {
             @memmove(next[0..self.session_grants.len], self.session_grants);
             alloc.free(self.session_grants);
         }
-        next[next.len - 1] = .{ .tool_name = name_copy, .target_path = target_copy, .shell_epoch = shell_epoch };
+        next[next.len - 1] = copy;
         self.session_grants = next;
     }
 };

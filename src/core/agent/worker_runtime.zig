@@ -5566,15 +5566,13 @@ fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, to
         permissions.advanceGrantShellEpoch(grant, shell_epoch);
         return;
     }
-    const tool_name_dup = try alloc.dupe(u8, tool_name);
-    errdefer alloc.free(tool_name_dup);
-    const target_path_dup = try alloc.dupe(u8, target_path);
-    errdefer alloc.free(target_path_dup);
+    const copy = try types.dupePermissionGrant(alloc, .{ .tool_name = @constCast(tool_name), .target_path = @constCast(target_path), .shell_epoch = shell_epoch });
+    errdefer types.freePermissionGrant(alloc, copy);
     const current = prompt.grants;
     const next = try alloc.alloc(types.PermissionGrant, current.len + 1);
     errdefer alloc.free(next);
     if (current.len > 0) @memmove(next[0..current.len], current);
-    next[current.len] = .{ .tool_name = tool_name_dup, .target_path = target_path_dup, .shell_epoch = shell_epoch };
+    next[current.len] = copy;
     alloc.free(current);
     prompt.grants = next;
 }
