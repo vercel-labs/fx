@@ -1785,9 +1785,11 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
 }
 
 /// A plain launch whose session picker opens before its first frame, from a
-/// Super+R typed early.
+/// Super+R typed early. A terminal sends that key's sequence only once fx set
+/// it up, and fx reads keys queued in a cooked tty as pasted text
+/// (vercel-labs/fx/153), so the key goes in as `rawEnter` keys do.
 async function launchWithEarlyPicker(fixture: TwoFolders): Promise<TmuxSession> {
-  const active = await launchWithEarlyKeys(fixture, "\x1b[114;9u");
+  const active = await launchWithEarlyKeys(fixture, "\x1b[114;9u", { rawEnter: true });
   await active.waitForPane((pane) => {
     const text = stripAnsi(pane);
     return text.includes("enter resume") && text.includes("FOLDER_START") && text.includes("OTHER_START");
@@ -1904,23 +1906,45 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// A default tty is cooked and turns the typed Enter into a line feed before
-// fx sets raw mode; fx reads that line feed as the Enter it was
-// (`src/ui/terminal/cooked_typeahead.zig`).
+const HELD_TEXT_NOTICE = "the first prompt of the launch was not sent: the composer held text";
+
+/// The user text of the last request the fake Gateway received.
+function lastUserText(fixture: TwoFolders): string {
+  const body = fixture.gateway.requests.at(-1)?.body ?? "";
+  const messages = (JSON.parse(body) as { prompt: Array<{ role: string; content: string | Array<{ type: string; text?: string }> }> }).prompt;
+  const content = messages.filter((message) => message.role === "user").at(-1)?.content ?? "";
+  return typeof content === "string" ? content : content.map((part) => part.text ?? "").join("");
+}
+
+// A default tty is cooked: before fx sets raw mode it turns every typed or
+// pasted carriage return into a line feed, so fx cannot tell an Enter from a
+// line break in pasted text. The queued bytes reach the composer as one paste
+// and nothing is sent until a fresh Enter (vercel-labs/fx/153,
+// `src/ui/terminal/cooked_typeahead.zig`).
 test.skipIf(!tmuxAvailable())(
-  "a /new and Enter typed in the cooked tty before fx sets raw mode run, and the launch prompt waits unsent in the new session (D112)",
+  "a /new and Enter typed in the cooked tty before fx sets raw mode wait unsent in the composer, and a fresh Enter runs /new (D112)",
   async () => {
     const fixture = await setupTwoFolders();
+    const requestsBefore = fixture.gateway.requests.length;
     let active: TmuxSession | null = null;
     let passed = false;
     try {
       active = await launchWithEarlyKeys(fixture, "/new\r");
-      await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
-      expect(pwdRequests(fixture)).toHaveLength(0);
-      expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
+      const held = await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes(HELD_TEXT_NOTICE) && lastComposerLine(text) === "┃ /new";
+      }, TIMEOUT);
+      expect(stripAnsi(held)).not.toContain("Unknown command");
+      expect(fixture.gateway.requests).toHaveLength(requestsBefore);
       await active.sendKeys("Enter");
-      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
-      expect(pwdFolder(fixture)).toBe(fixture.other);
+      // /new opens a fresh session: the notice of the launch's own session goes.
+      const fresh = await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(HELD_TEXT_NOTICE) && hasEmptyComposer(text);
+      }, TIMEOUT);
+      expect(stripAnsi(fresh)).not.toContain("Unknown command");
+      expect(fixture.gateway.requests).toHaveLength(requestsBefore);
+      expect(pwdRequests(fixture)).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {
@@ -1932,6 +1956,46 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+for (const [keys, composerLines, sent] of [
+  ["hello\r/new\r", ["hello", "/new"], "hello\n/new"],
+  ["x\r", ["x"], "x"],
+] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `lines typed or pasted in the cooked tty before fx sets raw mode wait unsent in the composer as text, and a fresh Enter sends them: ${JSON.stringify(keys)} (vercel-labs/fx/153)`,
+    async () => {
+      const fixture = await setupTwoFolders();
+      const requestsBefore = fixture.gateway.requests.length;
+      let active: TmuxSession | null = null;
+      let passed = false;
+      try {
+        active = await launchWithEarlyKeys(fixture, keys);
+        const composer = composerLines.map((line) => `┃ ${line}`).join("\n");
+        const held = await active.waitForPane((pane) => {
+          const text = stripAnsi(pane);
+          return text.includes(HELD_TEXT_NOTICE) && text.includes(composer);
+        }, TIMEOUT);
+        // No line of it was sent or run, and the composer has no empty last line.
+        expect(fixture.gateway.requests).toHaveLength(requestsBefore);
+        expect(stripAnsi(held)).not.toContain("Unknown command");
+        expect(stripAnsi(held)).not.toContain(`${composer}\n┃`);
+        await active.sendKeys("Enter");
+        await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_STARTED"), TIMEOUT);
+        expect(fixture.gateway.requests).toHaveLength(requestsBefore + 1);
+        expect(lastUserText(fixture)).toBe(sent);
+        expect(pwdRequests(fixture)).toHaveLength(0);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+        passed = true;
+      } finally {
+        if (active) await active.kill();
+        fixture.gateway.stop();
+        if (passed) rmSync(fixture.root, { recursive: true, force: true });
+        else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
 
 test.skipIf(!tmuxAvailable())(
   "a folder restart after an update replaced the running fx on disk starts the installed fx in the session's folder (D112)",
