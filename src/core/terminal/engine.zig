@@ -2043,6 +2043,12 @@ pub const Grid = struct {
                     continue;
                 },
                 49 => self.current_style.bg = .default,
+                // The underline color: no cell keeps one, but its operands
+                // are its own, not attributes.
+                58 => if (self.extendedColorAt(i)) |ext| {
+                    i += ext.consumed;
+                    continue;
+                },
                 90...97 => self.current_style.fg = .{ .indexed = @intCast(p - 90 + 8) },
                 100...107 => self.current_style.bg = .{ .indexed = @intCast(p - 100 + 8) },
                 else => {},
@@ -2062,7 +2068,7 @@ pub const Grid = struct {
 
     const ExtendedColor = struct { color: Color, consumed: usize };
 
-    /// Parse the extended-color params following SGR 38/48: `;5;N`
+    /// Parse the extended-color params following SGR 38/48/58: `;5;N`
     /// (indexed) or `;2;R;G;B` (truecolor), starting at param `i`.
     /// Returns null on a malformed spec so the caller consumes only
     /// the introducer.
@@ -5275,6 +5281,30 @@ test "SGR truecolor 38;2;R;G;B" {
     try g.feed("\x1b[38;2;10;20;30mx");
     const c = g.cellAt(1, 1).?;
     try testing.expect(c.style.fg.eql(.{ .rgb = .{ .r = 10, .g = 20, .b = 30 } }));
+}
+
+// From #6135's gate (FXC-4359): SGR 58, the underline color, took none of its
+// color's operands, so the 3 of `58;5;3` turned italic on, and the 1;2;3 of
+// `58;2;1;2;3` bold, dim, and italic. The grid draws no underline color, so 58
+// takes its operands as 38 and 48 do and changes nothing.
+test "SGR 58 takes its color's operands and sets no attribute" {
+    const cases = [_]struct { in: []const u8, want: Style }{
+        .{ .in = "\x1b[58;5;3mx", .want = .{} },
+        .{ .in = "\x1b[58;2;1;2;3mx", .want = .{} },
+        .{ .in = "\x1b[58:5:3mx", .want = .{} },
+        .{ .in = "\x1b[58:2:1:2:3mx", .want = .{} },
+        .{ .in = "\x1b[4;58;5;3mx", .want = .{ .flags = .{ .underline = true } } },
+        .{ .in = "\x1b[58;5;3;1mx", .want = .{ .flags = .{ .bold = true } } },
+        .{ .in = "\x1b[58;2;1;2;3;31mx", .want = .{ .fg = .{ .indexed = 1 } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.in)});
+        var g = try Grid.init(testing.allocator, 2, 1);
+        defer g.deinit();
+        try g.feed(case.in);
+        const c = g.cellAt(1, 1).?;
+        try testing.expect(c.codepoint == 'x' and c.style.eql(case.want));
+    }
 }
 
 test "empty SGR \\x1b[m resets like \\x1b[0m" {
