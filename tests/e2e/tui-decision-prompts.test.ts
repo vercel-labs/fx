@@ -1539,15 +1539,6 @@ async function waitForTraceAfter(
   );
 }
 
-async function waitForPath(path: string, timeoutMs = TIMEOUT) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await sleep(25);
-  }
-  throw new Error(`Timed out waiting for path: ${path}`);
-}
-
 async function waitForFreeformLimitTrace(
   tracePath: string,
   bytes: number,
