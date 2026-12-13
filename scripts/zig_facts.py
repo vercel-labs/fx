@@ -5,10 +5,13 @@ reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
 variables, std.mem.eql calls, the calls that start a process, top-level
 declarations and the references to their names, each @field call and the
-name it reads, each switch and the name its operand ends in, and, when asked, every
-call, the file with its comments and strings blanked, and the file with all
-but its strings blanked (see that file for the exact facts). The first use builds the tool
-once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
+name it reads, and each switch and the name its operand ends in. When asked,
+it also reports every call, the file with its comments and strings blanked,
+the file with all but its strings blanked, and, with --names, every name as
+Zig reads it with the names of what it is a field of (`names`), each
+function's bytes and name (`fn_spans`), and each binding's value and kind
+(`bindings`). See that file for the exact facts. The first use builds the
+tool once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
 global cache, keyed by its source, the Zig version and its build options, so
 every checkout shares the build; later uses run that binary.
 
