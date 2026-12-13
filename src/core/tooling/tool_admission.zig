@@ -3625,7 +3625,11 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
     const command = try tool_args.requiredStringArg(args, "command");
     const fields: RunFields = .{
         .tty = tool_args.optionalBoolArg(args, "tty") orelse false,
-        .shell = if (args.get("shell")) |value| std.meta.activeTag(value) != .null else false,
+        // The shell drops a null placeholder shell before it runs, as `explicitTtyShell` reads it.
+        .shell = if (args.get("shell")) |value|
+            value != .null and !(value == .string and tool_args.isNullPlaceholderText(value.string))
+        else
+            false,
         .reload = tool_args.optionalBoolArg(args, "reload") orelse false,
         .profile_user = std.mem.eql(u8, tool_args.optionalStringArg(args, "profile") orelse "", "user"),
         .runner = runnerRequest(args),
@@ -4237,6 +4241,16 @@ fn isInvalidToolArgumentsError(err: anyerror) bool {
 
 const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
 
+test "a target failure text never names a null placeholder cwd as the path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    // The shell drops a null placeholder cwd and runs in the workspace.
+    const call = ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"null\"}" };
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.FileNotFound)) orelse
+        return error.TestExpectedFailureText;
+    try std.testing.expectEqualStrings("Path not found", failure.model);
+}
+
 test "the shared permission-target failure text refuses a duplicate Vision path for every caller" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4306,6 +4320,13 @@ fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
 /// the arguments do not carry one; the base message still applies. File tools
 /// resolve their `path` argument, command tools resolve `cwd`; each prefers
 /// its own key so a stray extra key cannot misname the argument that failed.
+/// A `cwd` that is a null placeholder means the workspace, as the shell
+/// drops it before it runs, so it names no path.
+fn failurePathArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "cwd")) return tool_args.nullablePlaceholderStringArg(args, key);
+    return tool_args.optionalStringArg(args, key);
+}
+
 fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     const raw = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -4315,10 +4336,10 @@ fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     const is_file_tool = permissions.allowsExternalPath(call.name);
     const primary_key: []const u8 = if (is_file_tool) "path" else "cwd";
     const secondary_key: []const u8 = if (is_file_tool) "cwd" else "path";
-    if (tool_args.optionalStringArg(args, primary_key)) |primary| {
+    if (failurePathArg(args, primary_key)) |primary| {
         if (primary.len > 0) return primary;
     }
-    if (tool_args.optionalStringArg(args, secondary_key)) |secondary| {
+    if (failurePathArg(args, secondary_key)) |secondary| {
         if (secondary.len > 0) return secondary;
     }
     return null;
@@ -12397,6 +12418,8 @@ test "a runner request places the run, and a remote run refuses the fields that 
     try std.testing.expectEqual(command_environment.Placement.local, local.placement);
 
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/zsh\"},\"tty\":true,\"reload\":true", "shell applies only to local runs");
+    // The shell drops a null placeholder shell before it runs, so it asks for no shell.
+    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"shell\":\"null\"", null);
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"reload\":true", "reload applies only to local runs");
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"profile\":\"user\"", "profile applies only to local runs");
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true,\"reload\":true", "reload applies only to local runs");
