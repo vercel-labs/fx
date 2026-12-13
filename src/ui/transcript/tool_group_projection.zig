@@ -18464,6 +18464,20 @@ test "starting a subagent after a batch close shows Starting instead of Messagin
     );
 }
 
+test "shell follow-ups with a null placeholder session_id count as unnamed, never as a session called null" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    var tally: StoryTally = .{};
+    for ([_][]const u8{ "{\"action\":\"interact\",\"session_id\":\"null\"}", "{\"action\":\"stop\",\"session_id\":\" NULL \"}" }, 1..) |arguments, id| {
+        const entry: TranscriptEntry = .{ .raw_bytes = .{ .id = @intCast(id), .bytes = "● Stopping shell\n", .class = .tool_status } };
+        const record: ToolDetailRecord = .{ .entry_id = @intCast(id), .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast(arguments) };
+        try tally.observe(scratch, entry, &record);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tally.followed_sessions.items.len);
+    try std.testing.expectEqual(@as(usize, 2), tally.unnamed_session_calls);
+}
+
 test "a turn with only a batch close tallies every agent name like single closes" {
     const alloc = std.testing.allocator;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
