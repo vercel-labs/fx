@@ -92,7 +92,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "(?:expectToolStatusRowCells|expectRowsDrawAsMeasured|expectOnlyTableEscapes|noticeLastCells|expectPlainContinuationIndent)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "fuzzSgrEndsStyles", /debug_print/, "tests", "test diagnostics: names the fuzzed bytes and the SGR built from them, called only from a fuzz test"),
-  rule("src/ui/render_engine/assistant_wrap.zig", "(?:expectPrefixOfFullWrap|expectTabRunSkipKeepsWraps|expectOpenDrawsClosedRows|expectProseWrapRules|expectTabRunSkipKeepsProseWraps)", /debug_print/, "tests", "test diagnostics: name the wrap, its text, and the rows that differ, called only from test blocks"),
+  rule("src/ui/render_engine/assistant_wrap.zig", "(?:expectPrefixOfFullWrap|expectTabRunSkipKeepsWraps|expectOpenDrawsClosedRows|expectProseWrapRules|expectTabRunSkipKeepsProseWraps|expectRetentionMapFindsLetters)", /debug_print/, "tests", "test diagnostics: name the wrap, its text, and the rows that differ, called only from test blocks"),
   rule("src/ui/transcript/runtime.zig", "expectResetGetsNoAppendBase", /debug_print/, "tests", "test diagnostics: names the reset case that failed, called only from test blocks"),
   rule("src/ui/ask_presentation.zig", "expectNoStyleOpens", /debug_print/, "tests", "test diagnostics: names the style or link a neutral fx ask wrote, called only from test blocks"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
