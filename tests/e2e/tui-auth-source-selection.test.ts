@@ -8164,6 +8164,75 @@ tmuxTest(
   60_000,
 );
 
+tmuxTest(
+  "the API key check reads a model list past the credits cap up to the catalog's 16 MiB and refuses a larger one",
+  async () => {
+    // The key check reads the whole catalog at FX_GATEWAY_BASE_URL's
+    // /coding-agent/v1/models, so it keeps the catalog reader's 16 MiB cap,
+    // not the 1 MiB of a credits answer.
+    const mib = 1024 * 1024;
+    const key = "fxsentinel-key-check-cap";
+    let size = 0;
+    const keyChecks: Array<string | null> = [];
+    const keyServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname !== "/coding-agent/v1/models") return new Response("{}", { status: 404 });
+        keyChecks.push(request.headers.get("authorization"));
+        const head = '{"object":"list","data":[],"pad":"';
+        const tail = '"}';
+        return new Response(head + "x".repeat(size - head.length - tail.length) + tail, {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    try {
+      for (const [bytes, notice] of [
+        [2 * mib, "Saved the API key to profile file and made it active"],
+        [17 * mib, "Could not verify that API key with AI Gateway. Nothing was stored."],
+      ] as const) {
+        size = bytes;
+        home = mkdtempSync(join(tmpdir(), "fx-tui-key-check-cap-"));
+        stderrPath = join(home, "stderr.log");
+        writeFileSync(stderrPath, "");
+        const tracePath = join(home, "trace.log");
+        gateway = startFakeGateway([]);
+        session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+          FX_GATEWAY_BASE_URL: `http://127.0.0.1:${keyServer.port}`,
+        });
+        await session.waitForComposer(TIMEOUT);
+        const checksBefore = keyChecks.length;
+
+        await session.sendText("/provider vercel api-key new");
+        await session.waitForText("Paste or type a key", TIMEOUT);
+        await session.sendLiteralText(key);
+        await session.sendKeys("Enter");
+        await session.waitForText(notice, TIMEOUT);
+
+        expect(keyChecks.slice(checksBefore)).toEqual([`Bearer ${key}`]);
+        if (bytes > 16 * mib) {
+          expect(readFileSync(tracePath, "utf8")).toContain("api key validation failed err=GatewayJsonResponseTooLarge");
+          expect(existsSync(join(home, ".fx", "api-key"))).toBe(false);
+        } else {
+          expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(key);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session.kill();
+        session = null;
+        gateway.stop();
+        gateway = null;
+        rmSync(home, { recursive: true, force: true });
+        home = null;
+      }
+    } finally {
+      keyServer.stop(true);
+    }
+  },
+  90_000,
+);
+
 /** A model-list request that waits, once armed, until the test releases it. */
 type HeldModels = { armed: boolean; started: boolean; release: () => void; held: Promise<void> };
 

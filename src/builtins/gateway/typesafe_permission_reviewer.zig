@@ -247,7 +247,10 @@ const JevDecision = struct {
 };
 
 fn parseJevDecision(alloc: Allocator, body: []const u8) error{ Malformed, OutOfMemory }!JevDecision {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+    // The answer can quote the key the request sent, and the parse copies its
+    // strings, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Malformed,
     };
@@ -524,6 +527,17 @@ test "jev decision parsing reads the gateway envelope" {
     defer alloc.free(args);
     try std.testing.expect(std.mem.find(u8, args, "\"decision\":\"caution\"") != null);
     try std.testing.expect(std.mem.find(u8, args, "confidence=0.940") != null);
+}
+
+test "FXC-4281: a jev answer that quotes a secret gives back wiped every block of its parse" {
+    // Escaped, the secret is only in the copies the parse decodes.
+    const body =
+        \\{"note":"refused SECRET\u005fMARK","answers":{"decision":{"type":"choice","choice":"clear","confidence":0.98}}}
+    ;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const jev = try parseJevDecision(scan.allocator(), body);
+    try std.testing.expectEqualStrings("clear", jev.decision);
+    try scan.expectWiped();
 }
 
 test "jev decision parsing rejects malformed and out-of-contract bodies" {
