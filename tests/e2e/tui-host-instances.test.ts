@@ -3680,37 +3680,44 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "a subagent whose profile lists a tool placed behind toolbox keeps toolbox to reach it",
     async () => {
-      let childAsked = false;
       // The finder's turn answers only once main has saved the turn that sent
       // its task, so its report cannot join that turn (FXC-3832).
-      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
+        if (reportTurn(body)) return text("finder_reported", "TREE_FINDER_REPORTED");
         if (texts.includes("TREE_FINDER_TASK")) {
           // The child's title request carries its task too, before or after
           // its model request; only a request with tools is the child's turn.
           if (toolNames(body).length > 0) {
-            childAsked = true;
-            const refused = await hold?.wait();
+            const refused = await hold?.answer();
             if (refused) return refused;
           }
           return text("finder_done", "TREE_FINDER_DONE");
         }
         const last = userTexts(body).at(-1) ?? "";
         if (last.includes("TREE_USER_FINDER")) {
-          if (answered(body)) return text("finder_final", "TREE_FINDER_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("finder_final", "TREE_FINDER_FINAL");
+          }
+          hold?.message();
           return call("finder_sub", "subagent", { request: { action: "message", agent: "finder", profile: "finder", message: "TREE_FINDER_TASK" } });
         }
         return answerByLetter(body);
       }, { args: "--tool-placement glob_files=on_demand", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
         writeProfile(home, "finder", { description: "Finds files", tools: ["glob_files"] });
-        hold = holdChildAnswer(home);
-        hold.mark();
+        hold = holdChildAnswerInOrder(home);
         await session.sendText("TREE_USER_FINDER start a finder");
+        // Main's reply waits for the finder's request, so the finder has
+        // asked once it shows.
         await session.waitForReplyAndTurnEnd("TREE_FINDER_FINAL", 45_000);
-        const deadline = Date.now() + 15_000;
-        while (!childAsked && Date.now() < deadline) await Bun.sleep(25);
-      }).finally(() => hold?.check());
+        // The finder's answer still waits for that turn's save. Its report
+        // starts main's next turn, so once that turn ends the answer went
+        // out, before withHost stops the gateway and removes the home.
+        await session.waitForReplyAndTurnEnd("TREE_FINDER_REPORTED", 45_000);
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
       // The child is shown what its run was admitted with: glob_files sits
       // behind toolbox for this run, so it keeps toolbox to run it. Its
       // title request carries the task too, but no tools.
@@ -5061,27 +5068,36 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       // The helper's turn answers only once fx 1 has saved the turn that sent
       // its task, so its report starts a turn of its own (FXC-3832).
-      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
         if (reportTurn(body)) return text("list_main_reported", "LIST_MAIN_REPORTED");
         if (texts.includes("LIST_TASK")) {
           // Only the helper's turn carries tools; its title request answers at once.
-          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
           return refused ?? text("list_child", "LIST_CHILD_DONE");
         }
         if (texts.includes("LIST_USER")) {
-          if (answered(body)) return text("list_main_final", "LIST_MAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("list_main_final", "LIST_MAIN_FINAL");
+          }
+          hold?.message();
           return call("list_sub", "subagent", { request: { action: "message", agent: "helper", message: "LIST_TASK look" } });
         }
         return answerByLetter(body);
       }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
-        hold = holdChildAnswer(home);
+        hold = holdChildAnswerInOrder(home);
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await session.waitForComposer(15_000);
-        hold.mark();
         await session.sendText("LIST_USER start a helper");
+        // fx 1's reply waits for the helper's request, so the helper has
+        // asked once it shows.
         await session.waitForReplyAndTurnEnd("LIST_MAIN_FINAL", 30_000);
+        // The helper's answer still waits for that turn's save. Its report
+        // starts fx 1's next turn, so once that turn ends the answer went
+        // out, before withHost stops the gateway and removes the home.
+        await session.waitForReplyAndTurnEnd("LIST_MAIN_REPORTED", 30_000);
         await session.waitForComposer(15_000);
         // fx 1's subagent comes right after it when switching.
         await switchAgent(session, "next");
@@ -5098,7 +5114,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         ]);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("helper \u00b7 "), 15_000);
-      }).finally(() => hold?.check());
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
     },
     TIMEOUT,
   );

@@ -5335,7 +5335,7 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
     // failed wait, check before a count that is also wrong.
     const failed = holdChildAnswerInOrder(fixture.home, 50);
     failed.message();
-    expect((await failed.answer())?.status).toBe(500);
+    expect((await failed.answer())?.status).toBe(400);
     expect(() => failed.checkWait()).toThrow("no root session committed more than 1 turns");
     expect(() => failed.check(1)).toThrow("no root session committed more than 1 turns");
     expect(() => failed.check(3)).toThrow("no root session committed more than 1 turns");
@@ -5347,6 +5347,43 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
     rmSync(fixture.root, { recursive: true, force: true });
   }
 });
+
+// FXC-4299: a failed wait answered 500, which fx sends again, so a run whose
+// hold failed waited out runFx's whole bound before the test could name the
+// failed wait.
+test("a failed holdChildAnswerInOrder wait ends the fx ask run at once, with one request of the child's", async () => {
+  const fixture = createFixture("fx-v2-hold-failed-");
+  // A home where no turn is ever saved, so the hold's wait fails.
+  const hold = holdChildAnswerInOrder(join(fixture.root, "no-saved-turns"), 50);
+  let childRequests = 0;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body)) {
+      childRequests += 1;
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText("CHILD_ANSWER_4299");
+    }
+    if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
+    if (body.includes("delegate-run")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate-run", "subagent", { request: { action: "message", agent: "marker", message: "Report the child marker." } });
+  }, { classifierDecision: "clear" });
+  try {
+    const result = await ask(fixture, gateway, ["Delegate the marker report."]);
+    // fx did not send the child's request again, and the run ended on its own.
+    expect(result.timedOut).toBe(false);
+    expect(result.code).toBe(0);
+    expect(childRequests).toBe(1);
+    // The kept error names the failed wait.
+    expect(() => hold.checkWait()).toThrow("no root session committed more than 0 turns");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
 
 test("fx ask runs a subagent as a v2 child with its own log, recorded in the parent's log", async () => {
   const fixture = createFixture("fx-v2-subagent-run-");
