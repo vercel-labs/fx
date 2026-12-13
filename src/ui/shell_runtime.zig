@@ -519,23 +519,35 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) {
             return std.Io.File.stdin().readStreaming(io_mod.getIo(), &.{out});
         }
-        // Cooked type-ahead goes on as one paste (`cooked_typeahead.zig`):
-        // its markers and first bytes wait in fx, the rest in the tty.
+        // Cooked type-ahead goes on as its terminal replies, then one paste
+        // (`cooked_typeahead.zig`): its replies, markers, and held bytes
+        // wait in fx, the rest in the tty.
         while (true) {
             if (self.typeahead.waiting()) return self.typeahead.handOn(out);
             if (self.typeahead.holding()) {
                 const n = try self.readTty(self.typeahead.holdSpace());
                 if (n == 0) return 0;
                 self.typeahead.took(n);
+                self.traceTypeaheadSequences();
                 continue;
             }
             const n = try self.readTty(out[0..self.typeahead.readLimit(out.len)]);
             if (n == 0) return 0;
             const kept = self.typeahead.take(out[0..n]);
+            self.traceTypeaheadSequences();
             // Type-ahead that kept nothing, such as its final line feed,
             // hands on nothing: its end marker or the next bytes follow.
             if (kept > 0) return kept;
         }
+    }
+
+    /// Says, once the type-ahead was read, how many terminal replies in it
+    /// went on and how many other escape sequences it dropped, by count
+    /// and never by content.
+    fn traceTypeaheadSequences(self: *TerminalState) void {
+        const counts = self.typeahead.report() orelse return;
+        if (counts.replies == 0 and counts.dropped == 0) return;
+        debug_trace.logf("input", "event=typeahead_sequences replies={d} dropped={d}", .{ counts.replies, counts.dropped });
     }
 
     fn readTty(self: TerminalState, out: []u8) !usize {
@@ -1022,6 +1034,34 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     // One byte a read, as the startup readers read: the paste's end marker
     // waits in fx while the tty holds the later keys or nothing.
     var got: [64]u8 = undefined;
+    var len: usize = 0;
+    while (len < expected.len) {
+        try std.testing.expect((try terminal.pollInput(5_000)).readable);
+        len += try terminal.read(got[len..][0..1]);
+    }
+    try std.testing.expectEqualStrings(expected, got[0..len]);
+}
+
+test "terminal replies queued before raw mode go on before the paste of the typed text, and other sequences are dropped whole" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+
+    // A color-scheme report that came before raw mode, typed text around a
+    // background color reply, a kitty Enter and a paste end inside it, and
+    // the Enter that ended the line.
+    try writeTestBytes(pty.master, "\x1b[?997;1nhi\x1b]11;rgb:0000/0000/0000\x1b\\x\x1b[13u\x1b[201~y\r");
+    try waitTestInput(pty.slave);
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    try std.testing.expect(terminal.typeahead.left > 0);
+
+    const later = "\r";
+    try writeTestBytes(pty.master, later);
+    const expected = "\x1b[?997;1n\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[200~hixy\x1b[201~" ++ later;
+    var got: [96]u8 = undefined;
     var len: usize = 0;
     while (len < expected.len) {
         try std.testing.expect((try terminal.pollInput(5_000)).readable);
