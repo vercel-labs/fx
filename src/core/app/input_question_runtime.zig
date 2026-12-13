@@ -153,7 +153,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                     const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
                     defer app.alloc.free(text);
                     _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
-                    agent.cancel_notice = .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question };
+                    app_worker_runtime.takeCancelNotice(agent, .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question });
                     app.shell.render_requests.request(.modal);
                     return;
                 }
@@ -262,4 +262,49 @@ pub fn QuestionRuntime(comptime App: type) type {
             };
         }
     };
+}
+
+test "a question's cancel in a later turn parks the notice of an earlier turn that did not settle (D108)" {
+    // Turn 40's cancel still says "Cancelling…" when turn 41 asks a
+    // question and the person cancels it. Turn 40's notice must wait below
+    // the later turn, not be dropped (`tests/tla/turn_cancel/TurnCancel.tla`
+    // NoticeOffLaterRows).
+    const agents = @import("../agents/agents.zig");
+    const alloc = std.testing.allocator;
+    const saved_session: u8 = 0;
+    const App = struct {
+        alloc: std.mem.Allocator,
+        lines: usize = 0,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            question_prompt: question_prompt.QuestionPrompt = .{},
+            // A saved session, so the cancel says "Cancelling…" first.
+            session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+            closing_cancel_notice: @FieldType(agents.Agent, "closing_cancel_notice") = null,
+        } = .{},
+        shell: struct {
+            layout: struct { cols: u16 = 80 } = .{},
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+        } = .{},
+
+        pub fn appendReplaceableTranscriptLineClassified(self: *@This(), _: []const u8, _: anytype) !void {
+            self.lines += 1;
+        }
+
+        pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+    };
+    var app: App = .{ .alloc = alloc };
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    agent.cancel_notice = .{ .turn_id = 40, .shown_on = .line };
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+
+    try QuestionRuntime(App).finalizeQuestionTranscript(&app, agent, true);
+    try std.testing.expectEqual(@as(usize, 1), app.lines);
+    try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn_id);
+    try std.testing.expect(agent.cancel_notice.?.shown_on == .question);
+    try std.testing.expectEqual(@as(u64, 40), agent.closing_cancel_notice.?.turn_id);
 }

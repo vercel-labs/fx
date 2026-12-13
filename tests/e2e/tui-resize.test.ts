@@ -6230,3 +6230,107 @@ describe.skipIf(SKIP)("tui: a terminal larger than fx draws", () => {
     TIMEOUT * 3,
   );
 });
+
+describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
+  // The scrollback's rows, trimmed and joined with spaces, so text that a
+  // short pane wraps reads whole.
+  function joinedRows(scrollback: string): string {
+    return scrollback
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .join(" ");
+  }
+
+  function count(text: string, needle: string): number {
+    return text.split(needle).length - 1;
+  }
+
+  async function waitForJoinedCount(
+    s: TmuxSession,
+    needle: string,
+    want: number,
+    timeoutMs = TIMEOUT,
+  ): Promise<string> {
+    const deadline = Date.now() + timeoutMs;
+    let joined = "";
+    while (Date.now() < deadline) {
+      joined = joinedRows(await s.captureFullScrollback());
+      if (count(joined, needle) >= want) return joined;
+      await Bun.sleep(100);
+    }
+    throw new Error(`Timed out waiting for ${want} of ${needle}\n${await s.captureFullScrollback()}`);
+  }
+
+  function shortTerminalEnv(gateway: ReturnType<typeof startFakeGateway>) {
+    return {
+      AI_GATEWAY_API_KEY: "fake-short-terminal-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      NO_COLOR: "1",
+    };
+  }
+
+  test(
+    "a start on a 60x5 pane with an unknown FX_THEME keeps the banner, the whole notice, and every reply row once",
+    async () => {
+      // The banner and the notice are taller than the 1-row transcript area
+      // at the first frame, so its view starts below them; they are owed and
+      // written later, never counted as in scrollback unwritten (FXC-4058).
+      const rows = Array.from({ length: 20 }, (_, i) => `reply-row-${String(i + 1).padStart(2, "0")}`);
+      const gateway = startFakeGateway([fakeGatewayFinalText(rows.join("\n\n"))]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: { ...shortTerminalEnv(gateway), FX_THEME: "nope" },
+        width: 60,
+        height: 5,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Reply with twenty rows.");
+      await waitForJoinedCount(session, rows[rows.length - 1]!, 1);
+      await session.waitForComposer(TIMEOUT);
+      const joined = joinedRows(await session.captureFullScrollback());
+      expect(count(joined, "Run /help for commands")).toBe(1);
+      expect(count(
+        joined,
+        "FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+      )).toBe(1);
+      for (const row of rows) expect(count(joined, row)).toBe(1);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "/new on a 30x5 pane keeps the old session's rows and writes the new session's banner once",
+    async () => {
+      // `/new` scrolls the old rows into scrollback and clears the
+      // transcript, so the new flow starts unwritten: its first view starts
+      // below the banner rows that a 1-row area cannot hold, and those are
+      // owed, not counted as in scrollback.
+      const gateway = startFakeGateway([fakeGatewayFinalText("old-session-reply")]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: shortTerminalEnv(gateway),
+        width: 30,
+        height: 5,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Say something short.");
+      await waitForJoinedCount(session, "old-session-reply", 1);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/new");
+      const joined = await waitForJoinedCount(session, "/help", 2);
+      await session.waitForComposer(TIMEOUT);
+      const settled = joinedRows(await session.captureFullScrollback());
+      expect(count(settled, "/help")).toBe(2);
+      expect(count(settled, "old-session-reply")).toBe(1);
+      expect(count(joined, "/help")).toBe(2);
+    },
+    TIMEOUT * 3,
+  );
+});

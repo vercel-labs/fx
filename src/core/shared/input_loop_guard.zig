@@ -67,8 +67,6 @@ pub const KnownWait = enum {
     copy_command_clipboard,
     /// N904: a clipboard text read runs the clipboard tool.
     paste_clipboard_read,
-    /// N905: the sign-in after `/mcp add` waits for the MCP owner thread.
-    mcp_sign_in_after_add,
     /// N906: closing agents joins their worker threads (`stopSet`).
     close_agent_workers,
     /// N906: closing an instance joins its worker thread (`closeInContext`).
@@ -80,8 +78,6 @@ pub const KnownWait = enum {
     command_threads_stop,
     /// N908: a cancelled sign-in joins its poll thread.
     sign_in_cancel_join,
-    /// N908: a provider switch joins the cancelled catalog fetch.
-    catalog_fetch_cancel_join,
     /// N908: closing an agent awaits its Ctrl+O archive read that still runs
     /// (`Persistence.deinit`), because the read reads through the agent's
     /// store, which the close frees next. N1058 moves it off the loop.
@@ -92,6 +88,16 @@ pub const KnownWait = enum {
     /// or osascript child and waits for it, such as for `/logout`. The E2E
     /// runs turn the Keychain off, so no test reaches it.
     keychain_child,
+    /// N987: `/skills install` from a GitHub source runs `git clone` and
+    /// waits for it (`installFromGitHub`). It needs the network, so no test
+    /// reaches it.
+    skills_install_clone,
+    /// N1008: a scheduled monitor command outside the user's shell
+    /// environment is planned on the input loop at each launch
+    /// (`app_monitor_runtime.pollScheduledCommand`), and planning a git
+    /// command runs safe git's own checks with no deadline
+    /// (`safe_git.runCaptured`). No E2E test schedules such a command.
+    safe_git_check,
 };
 
 /// Marks the calling thread as the input loop until `leave`.
@@ -130,6 +136,13 @@ pub fn noteBlockingWork(kind: WaitKind) void {
 pub fn reportCountForTest() u32 {
     if (comptime !builtin.is_test) @compileError("reportCountForTest is for tests");
     return report_count_for_test.load(.acquire);
+}
+
+/// Tests only: how many listed sites ended without their wait on this
+/// thread, each a panic in the terminal tests.
+pub fn staleReportCountForTest() u32 {
+    if (comptime !builtin.is_test) @compileError("staleReportCountForTest is for tests");
+    return stale_reports_for_test;
 }
 
 /// Starts a wait on a task that has finished, which returns at once, so it
@@ -171,13 +184,15 @@ pub const KnownWaitScope = struct {
     outer_waited: bool,
 
     /// Ends the listed wait. A site that did not wait is stale: in the
-    /// terminal tests that panics, so its fix removes the entry.
+    /// terminal tests that panics, so its fix removes the entry. A wait in a
+    /// listed site inside another is that inner site's own, so the outer
+    /// site still counts only its own waits.
     pub fn end(self: KnownWaitScope) void {
         const site = self.site orelse return;
         const waited = known_wait_waited;
         known_wait = self.outer;
         known_kinds = self.outer_kinds;
-        known_wait_waited = self.outer_waited or waited;
+        known_wait_waited = self.outer_waited;
         if (waited) return;
         if (comptime builtin.is_test) stale_reports_for_test += 1;
         debug_trace.logf("input_loop", "listed wait did not wait site={t}", .{site});
@@ -354,6 +369,32 @@ test "input loop guard passes a wait of its kind at its listed site, and reports
 
     noteBlockingWork(.process_run_child);
     try std.testing.expectEqual(reports + 2, reports_for_test);
+}
+
+test "a listed site inside another keeps its wait to itself, so the outer site that did not wait is stale" {
+    enter();
+    defer leave();
+    const reports = reports_for_test;
+    const stale = stale_reports_for_test;
+
+    const outer = beginKnownWait(.close_agent_workers, &.{.thread_join});
+    const inner = beginKnownWait(.keychain_child, &.{.process_run_child});
+    noteBlockingWork(.process_run_child);
+    inner.end();
+    try std.testing.expectEqual(stale, stale_reports_for_test);
+    outer.end();
+    try std.testing.expectEqual(stale + 1, stale_reports_for_test);
+    try std.testing.expectEqual(reports, reports_for_test);
+
+    // An outer site that waited on its own is not stale.
+    const waiting = beginKnownWait(.close_agent_workers, &.{.thread_join});
+    noteBlockingWork(.thread_join);
+    const nested = beginKnownWait(.keychain_child, &.{.process_run_child});
+    noteBlockingWork(.process_run_child);
+    nested.end();
+    waiting.end();
+    try std.testing.expectEqual(stale + 1, stale_reports_for_test);
+    try std.testing.expectEqual(reports, reports_for_test);
 }
 
 test "input loop guard lists nothing off the input loop" {

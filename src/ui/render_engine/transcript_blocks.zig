@@ -801,7 +801,7 @@ fn nextToolStatusSgr(text: []const u8, index: *usize) ?[]const u8 {
         }
         index.* = end;
         const sequence = text[escape..end];
-        if (sequence.len >= 3 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') return sequence;
+        if (isCompleteSgr(sequence)) return sequence;
     }
     return null;
 }
@@ -1667,7 +1667,7 @@ fn trackToolStatusStyle(style: *assistant_pacer.SgrState, text: []const u8) bool
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
         const end = display_width.ansiSequenceEnd(text, escape);
         const sequence = text[escape..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+        if (isCompleteSgr(sequence)) {
             styled = true;
             style.apply(sequence);
         }
@@ -1763,7 +1763,7 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
 fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
     const end = display_width.ansiSequenceEnd(text, index);
     const sequence = text[index..end];
-    if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+    if (isCompleteSgr(sequence)) {
         for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
         return end;
     }
@@ -2406,7 +2406,9 @@ fn skipTableCellBreak(text: []const u8, style: *assistant_pacer.SgrState, hyperl
             index += 1;
         } else if (text[index] == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, index);
-            _ = trackTableCellEscapes(text[index..end], style, hyperlink);
+            const sequence = text[index..end];
+            style.apply(sequence);
+            link_rows.updateLink(sequence, hyperlink);
             index = end;
         } else break;
     }
@@ -2421,7 +2423,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
         const end = display_width.ansiSequenceEnd(text, start);
         const sequence = text[start..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
+        if (isCompleteSgr(sequence)) styled = true;
         style.apply(sequence);
         if (hyperlink) |link| link_rows.updateLink(sequence, link);
         index = end;
@@ -2446,20 +2448,37 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
             held = open;
         }
     }
-    var kept: std.ArrayList(u8) = .empty;
-    defer kept.deinit(alloc);
-    const text = if (std.mem.find(u8, line.text, notice_osc8_prefix) == null) line.text else text: {
-        try link_rows.appendRowText(alloc, &kept, line.text, &held);
-        break :text kept.items;
-    };
     if (header) {
+        // Only a header line needs its text whole, to wrap it in bold.
+        var kept: std.ArrayList(u8) = .empty;
+        defer kept.deinit(alloc);
+        const text = if (std.mem.find(u8, line.text, notice_osc8_prefix) == null) line.text else text: {
+            try link_rows.appendRowText(alloc, &kept, line.text, &held);
+            break :text kept.items;
+        };
         try assistant_presentation.writeTableHeaderCell(alloc, out, text);
     } else {
-        try out.appendSlice(alloc, text);
+        try link_rows.appendRowText(alloc, out, line.text, &held);
     }
     if (line.close_style) try out.appendSlice(alloc, "\x1b[0m");
     // The padding after the line stays out of the link the line holds.
     if (held != null) try out.appendSlice(alloc, notice_osc8_close);
+}
+
+// From #5728's deep review (FXC-4187): a body cell's line with a link was
+// written into a buffer of its own and then copied into the row, which only
+// a header line needs, so each such line took an allocation more.
+test "a wrapped table body cell's line with a link takes no buffer of its own" {
+    var counting = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const alloc = counting.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, 256);
+    const line: TableCellLine = .{ .text = link_rows.test_link_a ++ "ab" ++ link_rows.link_close ++ " cd", .width = 5 };
+    const before = counting.allocations;
+    try appendTableCellLine(alloc, &out, line, false);
+    try std.testing.expectEqual(before, counting.allocations);
+    try std.testing.expectEqualStrings(line.text, out.items);
 }
 
 /// Cells a card's value lines sit in from its label.
@@ -5410,7 +5429,7 @@ test "a notice link opened after a row's last cell links nothing, and its close 
             errdefer std.debug.print("cell {d}:{d}\n", .{ row, col });
             try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
             if (cell.codepoint != 'o') {
-                try std.testing.expect(!cell.style.flags.underline or cell.codepoint == ' ');
+                try std.testing.expect(!cell.style.flags.underline);
                 continue;
             }
             try std.testing.expectEqual(letters < 2, cell.style.flags.underline);
@@ -9697,7 +9716,7 @@ fn expectOnlyTableEscapes(out: []const u8) !void {
         if (byte == 0x1b) {
             const end = display_width.ansiSequenceEnd(out, index);
             const sequence = out[index..end];
-            const sgr = sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm';
+            const sgr = isCompleteSgr(sequence);
             const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else 0;
             const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
             try std.testing.expect(sgr or link);

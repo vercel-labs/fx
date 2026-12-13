@@ -783,8 +783,10 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (self.transcript_window) |*window| window.reset(alloc);
         if (comptime @hasDecl(@TypeOf(self.*), "discardTranscriptArchive")) self.discardTranscriptArchive();
     }
-    // This call frees every entry, so no resumed row is owed any more.
-    if (comptime @hasField(@TypeOf(self.*), "flow_unwritten")) self.flow_unwritten = false;
+    // The notebook now holds a fresh flow, and the terminal holds none of
+    // its rows: the flow is unwritten until its first stable commit, which
+    // owes the rows above its view (`TranscriptRuntime.flow_unwritten`).
+    if (comptime @hasField(@TypeOf(self.*), "flow_unwritten")) self.flow_unwritten = true;
     for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
     self.notebook.folded_command_blocks.clearRetainingCapacity();
     for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);

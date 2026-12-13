@@ -74,6 +74,7 @@ test {
     _ = @import("core/agent/runtime/resend_strategy.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
+    _ = @import("core/agent/runtime/sent_rules.zig");
     _ = @import("core/agent/runtime/session_callbacks.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");
@@ -135,6 +136,7 @@ test {
     _ = @import("core/app/input_completion_runtime.zig");
     _ = @import("core/app/input_interrupt_runtime.zig");
     _ = @import("core/app/input_paste_runtime.zig");
+    _ = @import("core/app/input_question_runtime.zig");
     _ = @import("core/app/input_selection_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
     _ = @import("core/app/model_cache_runtime.zig");
@@ -407,7 +409,6 @@ test {
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
-    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/menu.zig");
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
@@ -460,6 +461,7 @@ test {
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
     _ = @import("core/rex_rule/rex_cli.zig");
+    _ = @import("core/rule_updates/rule_updates.zig");
     _ = @import("core/runner/config.zig");
     _ = @import("core/runner/config_write.zig");
     _ = @import("core/runner/consent.zig");
@@ -744,6 +746,7 @@ test {
     _ = @import("gateway/host_openai_codex.zig");
     _ = @import("gateway/host_stream_provider.zig");
     _ = @import("gateway/host_xai_grok.zig");
+    _ = @import("gateway/js_host_model_catalog.zig");
     _ = @import("gateway/openai_codex.zig");
     _ = @import("gateway/openai_codex_models.zig");
     _ = @import("gateway/openai_codex_permission_reviewer.zig");
@@ -892,6 +895,7 @@ test {
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/shell_runtime.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
+    _ = @import("ui/terminal/cooked_typeahead.zig");
     _ = @import("ui/terminal/cursor_probe.zig");
     _ = @import("ui/terminal/image_protocol.zig");
     _ = @import("ui/terminal/inline_images.zig");

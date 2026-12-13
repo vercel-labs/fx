@@ -9,7 +9,7 @@ import re
 import unittest
 
 from scripts import ci_check_inventory as inventory
-from scripts.tests.workflow_text import workflow_step
+from scripts.tests.workflow_text import workflow_job, workflow_job_span, workflow_step
 
 
 def workflow() -> str:
@@ -31,8 +31,8 @@ def cut_step(text: str, name: str) -> tuple[str, str]:
 
 def insert_step(text: str, job: str, step: str) -> str:
     """`text` with `step` as the first step of `job`."""
-    header = text.index(f"\n  {job}:\n")
-    steps = text.index("    steps:\n", header) + len("    steps:\n")
+    start, end = workflow_job_span(text, job)
+    steps = text.index("    steps:\n", start, end) + len("    steps:\n")
     return text[:steps] + step + text[steps:]
 
 
@@ -151,6 +151,14 @@ class PlantedBugTests(unittest.TestCase):
         listed["steps"].append({**listed["steps"][0], "step": "A check that was never written"})
         found = inventory.problems(workflow(), listed)
         self.assertIn(f"{listed['steps'][0]['job']}: A check that was never written no longer runs", found)
+
+    def test_a_plant_goes_into_the_job_inside_jobs(self) -> None:
+        # The deep review of #5903: a job's name outside `jobs:` took the plant.
+        decoy = "env:\n  checks:\n    steps:\n      - run: decoy\n"
+        text = f"on: push\n{decoy}jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: real\n"
+        planted = insert_step(text, "checks", "      - run: planted\n")
+        self.assertIn(decoy, planted)
+        self.assertEqual("    runs-on: ubuntu-24.04\n    steps:\n      - run: planted\n      - run: real\n", workflow_job(planted, "checks"))
 
 
 class ReadingTests(unittest.TestCase):

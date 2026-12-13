@@ -261,7 +261,10 @@ fn fetchLiveCatalog(
         .clock = .awake,
         .raw = .fromMilliseconds(list_deadline_ms),
     });
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    // A page can quote the key the request sent, and its parse copies every
+    // string into the arena, so the arena's blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(wiping.allocator());
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1043,6 +1046,29 @@ fn expectRefusedListWiped(body: []const u8) !void {
         .endpoint = "",
     }));
     try expectIds(catalog.items, &fixed_table_ids);
+    model_catalog.freeModelCatalog(scan.allocator(), &catalog);
+    try scan.expectWiped();
+}
+
+test "FXC-4107: a live list page that quotes a secret gives back wiped every block of its parse" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Escaped, the secret is only in the copies the parse decodes, here the
+    // name of a model the catalog leaves out.
+    const page =
+        \\{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-9","displayName":"refused SECRET\u005fMARK","supportedGenerationMethods":["embedContent"]}]}
+    ;
+    var server = try ListServer.init(&.{okAnswer(page)});
+    defer server.deinit();
+    const env = try installBaseUrl(&server);
+    defer env.deinit();
+    try server.start();
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var catalog = try expectCatalog(try model_catalog_provider.fetch(scan.allocator(), .{
+        .access = credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null),
+        .endpoint = "",
+    }));
+    try expectIds(catalog.items, &.{hydrogen_id});
     model_catalog.freeModelCatalog(scan.allocator(), &catalog);
     try scan.expectWiped();
 }

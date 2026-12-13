@@ -401,6 +401,25 @@ pub const PendingUserPrompts = struct {
     pub fn total(self: PendingUserPrompts) usize {
         return self.recorded + self.unrecorded;
     }
+
+    fn add(self: *PendingUserPrompts, other: PendingUserPrompts) void {
+        self.recorded += other.recorded;
+        self.unrecorded += other.unrecorded;
+    }
+};
+
+/// What the exit counts of one worker (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued
+/// or taken as steering (`recorded`, `unrecorded`), and apart from them the steering a request carried that may not
+/// have reached the provider, since no response byte came back (`unconfirmed`). Each steer is in one group only.
+pub const ExitQueueCount = struct {
+    recorded: usize = 0,
+    unrecorded: usize = 0,
+    unconfirmed: PendingUserPrompts = .{},
+
+    /// The prompts no request carried.
+    pub fn total(self: ExitQueueCount) usize {
+        return self.recorded + self.unrecorded;
+    }
 };
 
 pub const QueuedPrompt = struct {
@@ -1036,6 +1055,10 @@ pub const WorkerRuntime = struct {
     /// stops the turn clears it. Guarded by `worker_mutex`.
     turn_wait: wait.TurnWait = .{},
     active_turn_id: u64 = 0,
+    /// The turn that began last, kept after it ends, so the screen knows
+    /// whether a later turn's rows follow a cancel's notice. Guarded by
+    /// `worker_mutex`.
+    last_begun_turn_id: u64 = 0,
     active_tool_calls: collections.StringArrayMap(void) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
     /// not comparable identities; callers guarantee compatible ownership.
@@ -1113,6 +1136,24 @@ pub const WorkerRuntime = struct {
     handed_off_turn_id: u64 = 0,
     /// When true, queued work will not start.
     turn_start_held: bool = false,
+    /// Set once by `closeQueueForExit`, or earlier by `closeQueueForExitDecision`: no queued prompt starts or
+    /// joins the running turn from then on, so every prompt the exit counted stays unsent. The worker waits
+    /// until the exit stops it. Guarded by `worker_mutex`.
+    exit_queue_closed: bool = false,
+    /// The prompts the person typed that a turn took as steering and that no model request has carried yet, by
+    /// whether the session log keeps them (`pendingUserPromptsIn`). They outlive the turn that took them: a
+    /// cancel can end it before its request, and the turn's history keeps the steering, so the next request,
+    /// of any turn, carries it. The exit counts them with the queue, and `deliverModelRequest` clears them as a
+    /// request's first byte is about to leave, from when it may reach the provider. Guarded by `worker_mutex`.
+    steering_unsent: PendingUserPrompts = .{},
+    /// The steering that the latest attempt to send a model request took from `steering_unsent` at its first
+    /// byte. `withdrawModelRequest` gives it back when the client judges that the attempt never reached the
+    /// provider and sends the request again. Guarded by `worker_mutex`.
+    steering_in_flight: PendingUserPrompts = .{},
+    /// The steering of earlier attempts that ended with no response byte and no judgment, such as a cancel while
+    /// fx waited for the response head: the provider may or may not have it. Every later request carries it too,
+    /// so the first response byte of any request (`confirmModelRequest`) delivers it. Guarded by `worker_mutex`.
+    steering_unconfirmed: PendingUserPrompts = .{},
     /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
     test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
     /// Set once by a host that applies each `finish_prompt` this worker
@@ -1645,6 +1686,22 @@ pub const WorkerRuntime = struct {
         return self.turn_marks.isFinal(turn_id);
     }
 
+    /// Whether a turn other than `turn_id` began after it: its rows and
+    /// lines follow `turn_id`'s on the screen, so a notice of `turn_id` says
+    /// "Cancelled" below them, never on them
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
+    pub fn laterTurnBegan(self: *WorkerRuntime, turn_id: u64) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_begun_turn_id != 0 and self.last_begun_turn_id != turn_id;
+    }
+
+    /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
+    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
+        self.active_turn_id = turn_id;
+        self.last_begun_turn_id = turn_id;
+    }
+
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
         return self.worker_cancel_requested.load(.seq_cst);
     }
@@ -2121,7 +2178,7 @@ pub const WorkerRuntime = struct {
     pub fn takeQueuedPromptForTurn(self: *WorkerRuntime, alloc: std.mem.Allocator, turn_id: u64) ?QueuedPrompt {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.queued_prompts.items.len == 0 or self.worker_processing or self.worker_stop_requested) return null;
+        if (self.queued_prompts.items.len == 0 or self.worker_processing or self.worker_stop_requested or self.exit_queue_closed) return null;
         const prompt = self.queued_prompts.orderedRemove(0);
         if (self.queued_prompts.items.len == 0) {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
@@ -2132,7 +2189,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.active_turn_id = turn_id;
+        self.beginActiveTurnLocked(turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
@@ -2701,7 +2758,7 @@ pub const WorkerRuntime = struct {
     pub fn hasPendingPlainSteering(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.worker_processing or self.active_turn_id == 0 or self.worker_stop_requested) return false;
+        if (!self.worker_processing or self.active_turn_id == 0 or self.worker_stop_requested or self.exit_queue_closed) return false;
         var pending = false;
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != self.active_turn_id) continue;
@@ -2745,7 +2802,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         const cancel_requested = self.worker_cancel_requested.load(.seq_cst);
-        if (!self.worker_processing or self.active_turn_id != turn_id) {
+        if (!self.worker_processing or self.active_turn_id != turn_id or self.exit_queue_closed) {
             return if (kind == .cancelled and cancel_requested) .interrupt else .none;
         }
 
@@ -2845,6 +2902,68 @@ pub const WorkerRuntime = struct {
         self.typed_this_turn.appendAssumeCapacity(line);
     }
 
+    /// Counts `prompt`, which a turn takes as steering, until a model request carries it (`steering_unsent`).
+    fn noteSteeringUnsentLocked(self: *WorkerRuntime, prompt: QueuedPrompt) void {
+        const one = pendingUserPromptsIn(&.{prompt}, runtime_profile.host.durable_sessions);
+        self.steering_unsent.recorded += one.recorded;
+        self.steering_unsent.unrecorded += one.unrecorded;
+    }
+
+    /// Whether turn `turn_id`'s model request may go on to open its connection, asked once as the provider
+    /// admits it. False once the exit closed the queue and counted steering that no request carried: the
+    /// request would carry it, so it must not leave, and no counted prompt reaches the model (R3.8). It clears
+    /// nothing: a cancel before the first byte leaves the steering unsent (`deliverModelRequest`).
+    pub fn admitModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return !self.refusedForExitLocked(turn_id, "admission");
+    }
+
+    /// Whether turn `turn_id`'s model request may send its first byte, asked each time an attempt is about to,
+    /// a retry's too. From then on the request may reach the provider, and it carries the steering no request
+    /// carried yet (`steering_unsent`): in its own turn, or in the history of the earlier turn that took it and
+    /// ended first. So the count drops it here, and only here. False, as in `admitModelRequest`, once the exit
+    /// counted that steering.
+    pub fn deliverModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.refusedForExitLocked(turn_id, "delivery")) return false;
+        self.steering_unconfirmed.add(self.steering_in_flight);
+        self.steering_in_flight = self.steering_unsent;
+        self.steering_unsent = .{};
+        return true;
+    }
+
+    /// A response byte of turn `turn_id`'s model request came back: the provider has the request, and with it
+    /// every steer a request carried, so none is in doubt any more.
+    pub fn confirmModelRequest(self: *WorkerRuntime, turn_id: u64) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const delivered = self.steering_in_flight.total() + self.steering_unconfirmed.total();
+        self.steering_in_flight = .{};
+        self.steering_unconfirmed = .{};
+        if (delivered > 0) debug_trace.eventf("worker", "model_request_confirmed", .{ .turn_id = turn_id }, "steering_delivered={d}", .{delivered});
+    }
+
+    /// The client judged that turn `turn_id`'s latest attempt never reached the provider, as on a pooled
+    /// connection the server had closed, and sends the request again. The steering that attempt took at its
+    /// first byte is unsent again: the resend's own first byte drops it, or the exit counts it (R3.8).
+    pub fn withdrawModelRequest(self: *WorkerRuntime, turn_id: u64) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const back = self.steering_in_flight;
+        self.steering_in_flight = .{};
+        self.steering_unsent.add(back);
+        if (back.total() > 0) debug_trace.eventf("worker", "model_request_withdrawn", .{ .turn_id = turn_id }, "steering_unsent={d}", .{self.steering_unsent.total()});
+    }
+
+    fn refusedForExitLocked(self: *const WorkerRuntime, turn_id: u64, stage: []const u8) bool {
+        const pending = self.steering_unsent.total() + self.steering_in_flight.total() + self.steering_unconfirmed.total();
+        if (pending == 0 or !self.exit_queue_closed) return false;
+        debug_trace.eventf("worker", "model_request_refused_for_exit", .{ .turn_id = turn_id }, "stage={s} steering_unsent={d}", .{ stage, self.steering_unsent.total() });
+        return true;
+    }
+
     fn takeSteeringLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, result_alloc: std.mem.Allocator, turn_id: u64) ![]SteeringMessage {
         var steering_count: usize = 0;
         for (self.queued_prompts.items) |prompt| {
@@ -2896,6 +3015,7 @@ pub const WorkerRuntime = struct {
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
             }
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
+            self.noteSteeringUnsentLocked(prompt);
             freeQueuedPrompt(alloc, prompt);
         }
         self.queued_prompts.shrinkRetainingCapacity(kept);
@@ -3534,7 +3654,7 @@ pub const WorkerRuntime = struct {
             // Leftover steering is not work: with only that queued, wait on.
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
-            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.switchHeldLocked() or
+            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.switchHeldLocked() or self.exit_queue_closed or
                 gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
@@ -3559,7 +3679,7 @@ pub const WorkerRuntime = struct {
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!(((self.queued_prompts.items.len == 0 and
                 self.queued_context_compaction == null) or self.turn_start_held or
-                self.switchHeldLocked() or gate_ms != null or self.stopsForRestart()) and
+                self.switchHeldLocked() or self.exit_queue_closed or gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
@@ -3615,7 +3735,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if (self.queued_prompts.items.len == 0 or
-            self.turn_start_held or self.switchHeldLocked() or
+            self.turn_start_held or self.switchHeldLocked() or self.exit_queue_closed or
             self.worker_stop_requested or self.commitGateRemainingMsLocked() != null or
             self.stopsForRestart())
         {
@@ -3630,7 +3750,7 @@ pub const WorkerRuntime = struct {
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if ((self.queued_prompts.items.len == 0 and
             self.queued_context_compaction == null) or self.turn_start_held or
-            self.switchHeldLocked() or self.worker_stop_requested or
+            self.switchHeldLocked() or self.exit_queue_closed or self.worker_stop_requested or
             self.commitGateRemainingMsLocked() != null or self.stopsForRestart())
         {
             return null;
@@ -3647,7 +3767,7 @@ pub const WorkerRuntime = struct {
             self.worker_processing = true;
             self.began_work = true;
             self.noteTurnBegins();
-            self.active_turn_id = task.turn_id;
+            self.beginActiveTurnLocked(task.turn_id);
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
             self.active_context_compaction = true;
@@ -3666,7 +3786,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn takeNextPromptLocked(self: *WorkerRuntime, alloc: std.mem.Allocator) !?QueuedPrompt {
-        if (self.worker_stop_requested or self.queued_prompts.items.len == 0) return null;
+        if (self.worker_stop_requested or self.exit_queue_closed or self.queued_prompts.items.len == 0) return null;
 
         const queued = self.queued_prompts.items[0];
         const transfer_history = self.queued_prompts.items.len == 1;
@@ -3727,7 +3847,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.active_turn_id = job.turn_id;
+        self.beginActiveTurnLocked(job.turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
@@ -3799,7 +3919,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.active_turn_id = turn_id;
+        self.beginActiveTurnLocked(turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "processing_begun", .{ .turn_id = turn_id }, "worker={x} queued={d}", .{ @intFromPtr(self), self.queued_prompts.items.len });
@@ -4134,6 +4254,34 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
+    }
+
+    /// The exit's count of this worker's queue (`countPendingUserPrompts`) and of the steering a turn took but no
+    /// model request carried (`steering_unsent`), also when a cancel already ended that turn, taken in the same
+    /// step that closes the queue: from here no queued prompt starts or joins the running turn, and no request
+    /// with that steering leaves (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it
+    /// counts the steering a request carried with no response byte back (`steering_in_flight`,
+    /// `steering_unconfirmed`), which the exit names as steering that may not have reached the model.
+    pub fn closeQueueForExit(self: *WorkerRuntime) ExitQueueCount {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.exit_queue_closed = true;
+        var counts = pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
+        const steering = self.steering_unsent;
+        counts.add(steering);
+        var unconfirmed = self.steering_in_flight;
+        unconfirmed.add(self.steering_unconfirmed);
+        debug_trace.logf("worker", "queue closed for exit queued={d} steering_unsent={d} steering_unconfirmed={d}", .{ self.queued_prompts.items.len, steering.total(), unconfirmed.total() });
+        return .{ .recorded = counts.recorded, .unrecorded = counts.unrecorded, .unconfirmed = unconfirmed };
+    }
+
+    /// Closes the queue as the person decides to exit, before the exit counts it (`closeQueueForExit`), so no
+    /// turn takes a queued prompt in between.
+    pub fn closeQueueForExitDecision(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.exit_queue_closed = true;
+        debug_trace.logf("worker", "queue closed at exit decision queued={d}", .{self.queued_prompts.items.len});
     }
 
     /// Appends to `ids` the session log's input id of each prompt `countPendingUserPrompts` counts as recorded,
@@ -7289,8 +7437,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .context_compaction => |value| freeBox(alloc, value, freeContextCompaction),
         .finish_prompt => |finished| freeBox(alloc, finished, types.freeFinishedPrompt),
         .session_grant => |grant| {
-            alloc.free(grant.tool_name);
-            alloc.free(grant.target_path);
+            types.freePermissionGrant(alloc, grant);
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .restore_failed_prompt => |text| alloc.free(text),
@@ -7586,6 +7733,7 @@ fn dupeToolResultMemory(
         .output_bytes = memory.output_bytes,
         .stored_output_bytes = memory.stored_output_bytes,
         .truncated = memory.truncated,
+        .view_cap_bytes = memory.view_cap_bytes,
         .model_view_covers_full_file = memory.model_view_covers_full_file,
         .command_output_replay = command_output_replay,
         .command_process_presentation = memory.command_process_presentation,
@@ -7613,6 +7761,20 @@ fn freeToolResultMemory(
     types.freeOpenedRecord(alloc, value.opened_record);
     if (value.display_output) |display| alloc.free(@constCast(display));
     types.freeToolImageViews(alloc, value.tool_image_views);
+}
+
+test "worker dupeToolResultMemory preserves view_cap_bytes" {
+    const alloc = std.testing.allocator;
+    const copy = (try dupeToolResultMemory(alloc, .{
+        .output_handle = "result-1",
+        .preview = "preview",
+        .output_bytes = 24_000,
+        .stored_output_bytes = 24_000,
+        .truncated = true,
+        .view_cap_bytes = 8192,
+    })).?;
+    defer freeToolResultMemory(alloc, copy);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
 }
 
 /// A prompt the user typed. A test of another author's prompt sets `author`.
@@ -7749,6 +7911,29 @@ test "a subagent's continuation of a turn a restart stopped still queues while t
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
+test "the exit's count closes the queue: no steering joins the running turn and no queued prompt starts" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "steer the turn", "model")));
+    const queued = runtime.queuedPromptCount();
+    try std.testing.expect(queued > 0);
+
+    const counted = runtime.closeQueueForExit();
+
+    try std.testing.expectEqual(queued, counted.total());
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .model)) == .none);
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .finalizing)) == .none);
+    try std.testing.expect(runtime.takeQueuedPromptForTurn(alloc, 42) == null);
+    try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
+    try std.testing.expectEqual(queued, runtime.queuedPromptCount());
+    // The exit's stop then ends the worker's wait, which starts nothing.
+    runtime.requestStop();
+    try std.testing.expect((try runtime.waitAndTakeNextPrompt(alloc)) == null);
+    try std.testing.expectEqual(queued, runtime.queuedPromptCount());
+}
+
 test "a shutdown's cancel wakes the worker only with the stop already set, so it starts no queued prompt" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -7880,6 +8065,251 @@ test "a root's session switch holds a subagent's steering and its next turn unti
     try std.testing.expectEqualStrings("typed on the subagent", job.prompt);
 }
 
+test "the exit counts the steering a turn took until a model request carries it, and refuses that request" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "unsaved", "model")));
+    var saved = try makePrompt(alloc, "saved", "model");
+    saved.input_id = 7;
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, saved));
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expectEqual(@as(usize, 2), boundary.continue_turn.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // The exit closes the queue before the request that carries them leaves: it counts both by whether the
+    // session log keeps them, and that request, or a retry of it, never leaves.
+    const counted = runtime.closeQueueForExit();
+    try std.testing.expectEqual(ExitQueueCount{ .recorded = @intFromBool(runtime_profile.host.durable_sessions), .unrecorded = 2 - @as(usize, @intFromBool(runtime_profile.host.durable_sessions)) }, counted);
+    try std.testing.expect(!runtime.admitModelRequest(41));
+    try std.testing.expect(!runtime.admitModelRequest(41));
+}
+
+test "a steer whose turn a cancel ended before its request is counted by the exit, until a later request carries it" {
+    const alloc = std.testing.allocator;
+    const Next = enum { exit, next_turn };
+    for (std.enums.values(Next)) |next| {
+        errdefer std.debug.print("next: {s}\n", .{@tagName(next)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(runtime.beginDirectProcessing(41));
+        try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+        var output = std.heap.ArenaAllocator.init(alloc);
+        defer output.deinit();
+        _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+        // The first Ctrl+C cancels the turn before its request leaves.
+        runtime.finishProcessing();
+
+        switch (next) {
+            // The second Ctrl+C exits: the steer is not in the queue, and still counted.
+            .exit => try std.testing.expectEqual(@as(usize, 1), runtime.closeQueueForExit().unrecorded),
+            // The next turn's request carries the cancelled turn's history, the steer with it.
+            .next_turn => {
+                try std.testing.expect(runtime.beginDirectProcessing(42));
+                try std.testing.expect(runtime.admitModelRequest(42));
+                try std.testing.expect(runtime.deliverModelRequest(42));
+                try std.testing.expectEqual(@as(usize, 0), runtime.closeQueueForExit().total());
+            },
+        }
+    }
+}
+
+test "the exit does not count steering that a model request already carried" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "sent", "model")));
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(runtime.admitModelRequest(41));
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    // A response byte came back, so the provider has the steer.
+    runtime.confirmModelRequest(41);
+
+    const counted = runtime.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 0), counted.total());
+    try std.testing.expectEqual(@as(usize, 0), counted.unconfirmed.total());
+    try std.testing.expect(runtime.admitModelRequest(41));
+    try std.testing.expect(runtime.deliverModelRequest(41));
+}
+
+test "a steer stays counted until a request's first byte, so a cancel after its admission leaves it counted" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    // The provider admits the request, and the first Ctrl+C cancels it while its connection opens.
+    try std.testing.expect(runtime.admitModelRequest(41));
+    runtime.finishProcessing();
+
+    // The second Ctrl+C exits: nothing carried the steer, so the exit counts it, and no request with it leaves.
+    try std.testing.expectEqual(@as(usize, 1), runtime.closeQueueForExit().unrecorded);
+    try std.testing.expect(!runtime.deliverModelRequest(41));
+}
+
+test "a steer whose attempt the client judged never arrived is counted again until the resend's first byte" {
+    const alloc = std.testing.allocator;
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+
+    // The attempt goes out on a pooled connection the server had closed, and the resend cannot connect: the exit
+    // counts the steer, and the resend never carries it.
+    var stale = WorkerRuntime{};
+    defer stale.deinit(alloc);
+    try std.testing.expect(stale.beginDirectProcessing(41));
+    try std.testing.expect(try stale.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    _ = try stale.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(stale.admitModelRequest(41));
+    try std.testing.expect(stale.deliverModelRequest(41));
+    stale.withdrawModelRequest(41);
+    try std.testing.expectEqual(@as(usize, 1), stale.closeQueueForExit().unrecorded);
+    try std.testing.expect(!stale.deliverModelRequest(41));
+
+    // The resend sends its first byte before the exit: it may reach the provider, so the exit counts nothing.
+    var resent = WorkerRuntime{};
+    defer resent.deinit(alloc);
+    try std.testing.expect(resent.beginDirectProcessing(41));
+    try std.testing.expect(try resent.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    _ = try resent.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(resent.deliverModelRequest(41));
+    resent.withdrawModelRequest(41);
+    try std.testing.expect(resent.deliverModelRequest(41));
+    try std.testing.expectEqual(@as(usize, 0), resent.closeQueueForExit().total());
+}
+
+test "the exit counts a steer whose request got no response byte apart from the unsent ones, and a response byte delivers it" {
+    const alloc = std.testing.allocator;
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+
+    // The request left with the steer, and the exit comes while fx waits for the response head: the provider may
+    // or may not have it, so it is not counted as unsent, and nothing with it leaves after.
+    var waiting = WorkerRuntime{};
+    defer waiting.deinit(alloc);
+    try std.testing.expect(waiting.beginDirectProcessing(41));
+    try std.testing.expect(try waiting.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    _ = try waiting.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(waiting.deliverModelRequest(41));
+    const counted = waiting.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 0), counted.total());
+    try std.testing.expectEqual(@as(usize, 1), counted.unconfirmed.unrecorded);
+    try std.testing.expect(!waiting.deliverModelRequest(41));
+
+    // The same steer in a saved session: the session log keeps it, so it counts as recorded, which the exit
+    // leaves out of its words.
+    var saved = WorkerRuntime{};
+    defer saved.deinit(alloc);
+    try std.testing.expect(saved.beginDirectProcessing(41));
+    var kept = try makePrompt(alloc, "typed while it ran", "model");
+    kept.input_id = 7;
+    try std.testing.expect(try saved.admitActiveSteering(alloc, kept));
+    _ = try saved.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(saved.deliverModelRequest(41));
+    const saved_count = saved.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 1), saved_count.unconfirmed.recorded);
+    try std.testing.expectEqual(@as(usize, 0), saved_count.unconfirmed.unrecorded);
+
+    // A response byte came back before the exit: the provider has the steer, and the exit names nothing.
+    var answered = WorkerRuntime{};
+    defer answered.deinit(alloc);
+    try std.testing.expect(answered.beginDirectProcessing(41));
+    try std.testing.expect(try answered.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+    _ = try answered.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(answered.deliverModelRequest(41));
+    answered.confirmModelRequest(41);
+    const answered_count = answered.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 0), answered_count.total());
+    try std.testing.expectEqual(@as(usize, 0), answered_count.unconfirmed.total());
+}
+
+test "the exit names each taken steer once: unsent, in doubt, or not at all once a response byte came back" {
+    // Every run of up to three attempts, each ending in a give-back, a response byte, or nothing (a cancel or an
+    // error before any byte), with the exit's count at every point, also between an attempt's first byte and its
+    // end. A model with each steer in one state says what the count must be.
+    const alloc = std.testing.allocator;
+    const Outcome = enum { withdrawn, confirmed, unjudged };
+    const outcomes = [_]Outcome{ .withdrawn, .confirmed, .unjudged };
+    var runs: usize = 0;
+    var attempts: usize = 0;
+    while (attempts <= 3) : (attempts += 1) {
+        const combos = std.math.pow(usize, outcomes.len, attempts);
+        var combo: usize = 0;
+        while (combo < combos) : (combo += 1) {
+            // The exit comes after `exit_at` of the run's 2 * attempts steps (a first byte, then its end).
+            var exit_at: usize = 0;
+            while (exit_at <= 2 * attempts) : (exit_at += 1) {
+                runs += 1;
+                var output = std.heap.ArenaAllocator.init(alloc);
+                defer output.deinit();
+                var runtime = WorkerRuntime{};
+                defer runtime.deinit(alloc);
+                try std.testing.expect(runtime.beginDirectProcessing(41));
+                try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "typed while it ran", "model")));
+                _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+
+                const State = enum { unsent, in_doubt, delivered };
+                var model: State = .unsent;
+                var in_flight = false;
+                var step: usize = 0;
+                var code = combo;
+                var index: usize = 0;
+                while (index < attempts and step < exit_at) : (index += 1) {
+                    const outcome = outcomes[code % outcomes.len];
+                    code /= outcomes.len;
+                    try std.testing.expect(runtime.deliverModelRequest(41));
+                    if (model == .unsent) model = .in_doubt;
+                    in_flight = true;
+                    step += 1;
+                    if (step == exit_at) break;
+                    switch (outcome) {
+                        .withdrawn => {
+                            runtime.withdrawModelRequest(41);
+                            // Only this attempt is given back: an earlier one that ended with no byte may still
+                            // have reached the provider.
+                            if (model == .in_doubt and !earlierUnjudged(combo, index, outcomes.len)) model = .unsent;
+                        },
+                        .confirmed => {
+                            runtime.confirmModelRequest(41);
+                            model = .delivered;
+                        },
+                        .unjudged => {},
+                    }
+                    in_flight = false;
+                    step += 1;
+                }
+                const counted = runtime.closeQueueForExit();
+                const want_unsent: usize = if (model == .unsent) 1 else 0;
+                const want_doubt: usize = if (model == .in_doubt) 1 else 0;
+                try std.testing.expectEqual(want_unsent, counted.total());
+                try std.testing.expectEqual(want_doubt, counted.unconfirmed.total());
+                // After the count, nothing that carries a steer the exit named leaves.
+                try std.testing.expectEqual(model == .delivered, runtime.deliverModelRequest(41));
+            }
+        }
+    }
+    try std.testing.expect(runs > 100);
+}
+
+/// Test-only: whether an attempt before `index` in run `combo` ended with no byte and no give-back.
+fn earlierUnjudged(combo: usize, index: usize, base: usize) bool {
+    var code = combo;
+    var earlier: usize = 0;
+    while (earlier < index) : (earlier += 1) {
+        if (code % base == 2) return true;
+        code /= base;
+    }
+    return false;
+}
+
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
     const alloc = std.testing.allocator;
     var receipt = SteeringReceipt{};
@@ -7937,6 +8367,7 @@ fn makePromptWithGrant(alloc: std.mem.Allocator, text: []const u8, model: []cons
     var prompt = try makePrompt(alloc, text, model);
     errdefer freeQueuedPrompt(alloc, prompt);
     const grants = try alloc.alloc(types.PermissionGrant, 1);
+    errdefer alloc.free(grants);
     grants[0] = try makeGrant(alloc, tool_name, target_path, 0);
     alloc.free(prompt.grants);
     prompt.grants = grants;
@@ -11494,8 +11925,7 @@ test "pushEvent copies session grants into queue allocator" {
     const target_ptr = grant.target_path.ptr;
 
     try runtime.pushEvent(queue_alloc, .{ .session_grant = grant });
-    source_alloc.free(grant.tool_name);
-    source_alloc.free(grant.target_path);
+    types.freePermissionGrant(source_alloc, grant);
 
     var events = runtime.takeEvents();
     defer freeEventList(queue_alloc, &events);

@@ -76,13 +76,13 @@ fn recordPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 
     return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
 }
 
-/// Saves `entries` as the session's record, or removes the record when there
-/// are no active monitors.
-pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, entries: []const Entry) !void {
+/// Saves `entries` and `next_id` as the session's record, or removes the record
+/// when there are no active monitors.
+pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, next_id: u64, entries: []const Entry) !void {
     const path = try recordPath(alloc, home, session_id);
     defer alloc.free(path);
     if (entries.len == 0) return remove(path);
-    const text = try encode(alloc, entries);
+    const text = try encode(alloc, next_id, entries);
     defer alloc.free(text);
     const folder = try profile_paths.rootPath(alloc, home, &.{folder_name});
     defer alloc.free(folder);
@@ -125,12 +125,18 @@ pub fn load(alloc: Allocator, home: []const u8, session_id: []const u8) ?Loaded 
 }
 
 /// The record's text. Caller owns the result.
-fn encode(alloc: Allocator, entries: []const Entry) ![]u8 {
+fn encode(alloc: Allocator, next_id: u64, entries: []const Entry) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
+    var min_next: u64 = @max(next_id, 1);
     const bounded = entries[0..@min(entries.len, max_entries)];
+    for (bounded) |entry| {
+        if (parseMonitorNumber(entry.id)) |number| min_next = @max(min_next, number +| 1);
+    }
+    try json.objectField("next_id");
+    try json.write(min_next);
     try json.objectField("monitors");
     try json.beginArray();
     for (bounded) |entry| {
@@ -282,30 +288,47 @@ pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
+test "a record an fx that named monitors after their label saved still reads into the restart note" {
+    const alloc = std.testing.allocator;
+    const text = "{\"monitors\":[{\"id\":\"fx-main-ci\",\"label\":\"fx main CI\",\"command\":\"gh pr checks 9 --watch\"},{\"id\":\"1-415-867-5309-call-back\",\"label\":\"+1 415 867 5309 call back\",\"every\":\"1d\",\"prompt\":\"+1 415 867 5309 call back\"}]}";
+    var loaded = decode(alloc, text).?;
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
+    // Such ids are no mon-N number, so the next minted id starts at mon-1.
+    try std.testing.expectEqual(@as(u64, 1), loaded.next_id);
+    const restart = try note(alloc, loaded.entries);
+    defer alloc.free(restart);
+    try std.testing.expect(std.mem.find(u8, restart, "fx main CI") != null);
+}
+
 test "a record reads back what was saved" {
-    const text = try encode(std.testing.allocator, &.{
-        .{ .id = "fx-main-ci", .label = "fx main CI", .command = "gh pr checks 9 --watch", .until = "merged" },
-        .{ .id = "log-a", .label = "log \"a\"", .command = "tail -f build.log" },
+    const text = try encode(std.testing.allocator, 4, &.{
+        .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },
+        .{ .id = "mon-2", .label = "log \"a\"", .command = "tail -f build.log" },
     });
     defer std.testing.allocator.free(text);
     var loaded = decode(std.testing.allocator, text).?;
     defer loaded.deinit();
+    try std.testing.expectEqual(@as(u64, 4), loaded.next_id);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
-    try std.testing.expectEqualStrings("fx-main-ci", loaded.entries[0].id);
-    try std.testing.expectEqualStrings("fx main CI", loaded.entries[0].label);
+    try std.testing.expectEqualStrings("mon-1", loaded.entries[0].id);
+    try std.testing.expectEqualStrings("ci", loaded.entries[0].label);
     try std.testing.expectEqualStrings("merged", loaded.entries[0].until.?);
-    try std.testing.expectEqualStrings("log-a", loaded.entries[1].id);
+    try std.testing.expectEqualStrings("mon-2", loaded.entries[1].id);
     try std.testing.expectEqualStrings("tail -f build.log", loaded.entries[1].command);
     try std.testing.expectEqualStrings("log \"a\"", loaded.entries[1].label);
     try std.testing.expect(loaded.entries[1].until == null);
 }
 
-test "a saved record reads old next_id, mon-N, and shell-N records" {
+test "a saved record keeps next_id, mon-N ids, and until, and reads old shell-N records" {
     const alloc = std.testing.allocator;
-    const old_mon = "{\"next_id\":5,\"monitors\":[{\"id\":\"mon-3\",\"label\":\"PR 123\",\"command\":\"gh pr checks 123 --watch\",\"until\":\"merged\"}]}";
-    var loaded = decode(alloc, old_mon).?;
+    const text = try encode(alloc, 1, &.{
+        .{ .id = "mon-3", .label = "PR 123", .command = "gh pr checks 123 --watch", .until = "merged" },
+    });
+    defer alloc.free(text);
+    var loaded = decode(alloc, text).?;
     defer loaded.deinit();
-    try std.testing.expectEqual(@as(u64, 5), loaded.next_id);
+    try std.testing.expectEqual(@as(u64, 4), loaded.next_id);
     try std.testing.expectEqualStrings("mon-3", loaded.entries[0].id);
     try std.testing.expectEqualStrings("merged", loaded.entries[0].until.?);
 
@@ -340,7 +363,7 @@ test "a text cut at the cap never splits a character" {
     const alloc = std.testing.allocator;
     // Byte 4096 falls inside the two bytes of "é".
     const long = text_utils.repeat("a", max_text_bytes - 1) ++ "\u{e9}b";
-    const text = try encode(alloc, &.{.{ .label = long, .command = long }});
+    const text = try encode(alloc, 1, &.{.{ .label = long, .command = long }});
     defer alloc.free(text);
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
     var loaded = decode(alloc, text).?;
@@ -403,13 +426,14 @@ test "a saved record is loaded, then cleared when the monitors end" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "abc123", &.{.{ .id = "ci", .label = "ci", .command = "true", .until = "ok" }});
+    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true", .until = "ok" }});
     var loaded = load(alloc, home, "abc123").?;
     defer loaded.deinit();
-    try std.testing.expectEqualStrings("ci", loaded.entries[0].id);
+    try std.testing.expectEqual(@as(u64, 3), loaded.next_id);
+    try std.testing.expectEqualStrings("mon-2", loaded.entries[0].id);
     try std.testing.expectEqualStrings("ok", loaded.entries[0].until.?);
     try std.testing.expect(load(alloc, home, "other") == null);
-    try save(alloc, home, "abc123", &.{});
+    try save(alloc, home, "abc123", 3, &.{});
     try std.testing.expect(load(alloc, home, "abc123") == null);
     // Clearing what is gone is fine.
     clear(alloc, home, "abc123");
@@ -441,10 +465,11 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     defer loaded.deinit();
     try std.testing.expect(loaded.entries.len >= 1 and loaded.entries.len <= max_entries);
     try std.testing.expect(loaded.next_id >= 1);
-    const text = try encode(alloc, loaded.entries);
+    const text = try encode(alloc, loaded.next_id, loaded.entries);
     defer alloc.free(text);
     var again = decode(alloc, text).?;
     defer again.deinit();
+    try std.testing.expectEqual(loaded.next_id, again.next_id);
     try std.testing.expectEqual(loaded.entries.len, again.entries.len);
     for (loaded.entries, again.entries) |first, second| {
         try std.testing.expectEqualStrings(first.id, second.id);
@@ -473,13 +498,14 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "scheduled command and reminder records round-trip and stay compatible with legacy records" {
     const alloc = std.testing.allocator;
-    const text = try encode(alloc, &.{
-        .{ .id = "health", .label = "health", .command = "curl -fs https://example.com/health", .every = "5m", .next_run_ms = 1_765_400_000_000 },
-        .{ .id = "triage", .label = "triage", .prompt = "Triage today's CVEs", .every = "1d", .next_run_ms = 1_765_486_400_000 },
+    const text = try encode(alloc, 7, &.{
+        .{ .id = "mon-2", .label = "health", .command = "curl -fs https://example.com/health", .every = "5m", .next_run_ms = 1_765_400_000_000 },
+        .{ .id = "mon-3", .label = "triage", .prompt = "Triage today's CVEs", .every = "1d", .next_run_ms = 1_765_486_400_000 },
     });
     defer alloc.free(text);
     var loaded = decode(alloc, text).?;
     defer loaded.deinit();
+    try std.testing.expectEqual(@as(u64, 7), loaded.next_id);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
     try std.testing.expectEqualStrings("5m", loaded.entries[0].every.?);
     try std.testing.expectEqual(@as(?i64, 1_765_400_000_000), loaded.entries[0].next_run_ms);
