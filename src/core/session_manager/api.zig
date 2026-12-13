@@ -62,6 +62,9 @@ pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
+/// The format version from which a `compacted` line may leave a turn in
+/// progress without its text (`Session.raiseVersion`).
+pub const open_turn_version = schema.open_turn_version;
 /// Largest `data` or `value` accepted in one event; the adapter moves
 /// bodies above its own, smaller threshold into blobs.
 const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
@@ -579,6 +582,13 @@ pub const Session = struct {
         return s.inner.id();
     }
 
+    /// Writes this and every later line of the session with format version
+    /// `v` or newer, so an fx that knows only an older one opens it
+    /// read-only (`schema.version`). The raise outlives the handle.
+    pub fn raiseVersion(s: Session, v: u32) void {
+        s.inner.raiseVersion(v);
+    }
+
     /// Appends a batch and returns the seq of its last line. Returns after
     /// the fsync when the batch holds a durable-class event (D3).
     pub fn append(s: Session, events: []const Event) AppendError!u64 {
@@ -669,6 +679,12 @@ pub const Session = struct {
         return s.inner.keepReportsFrom(from);
     }
 
+    /// Forgets `place`, the kept place a read of the report lines found
+    /// starts no line, so the next place kept replaces it (D115).
+    pub fn forgetReportsFrom(s: Session, place: Cursor) void {
+        s.inner.forgetReportsFrom(place);
+    }
+
     /// The workspace line 1 names: where the session was made (D113). It
     /// never changes, and the handle owns it.
     pub fn createdIn(s: Session) []const u8 {
@@ -748,8 +764,22 @@ pub fn testRecounts() u64 {
     return if (builtin.is_test) session_mod.test_recounts.load(.monotonic) else 0;
 }
 
+/// Test builds: the disk is full, or has room again: every session log
+/// refuses each batch that needs more blocks than it holds, and the open
+/// turn's cancel mark still lands in its reserve (D117).
+pub fn testDiskFull(full: bool) void {
+    if (builtin.is_test) storage.test_disk_full.store(full, .release);
+}
+
+/// Whether a session log keeps a reserve for the cancel mark on this system
+/// (D117).
+pub const reserve_supported = storage.reserve_supported;
+
 /// Test builds: a log whose snapshots read as an older fx wrote them.
 pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;
+
+/// Test builds: a log whose newest snapshot another program edited.
+pub const testLogWithNewestSnapshotEdited = session_mod.testLogWithNewestSnapshotEdited;
 
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
 /// writer and the internals a tracer reads. Empty in the build fx uses. Kept
@@ -1590,6 +1620,42 @@ const api_tests = struct {
         try testing.expectEqualStrings(repaired, try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20)));
     }
 
+    test "an entry without the origin whose log cannot be read again lists no origin, and the listing goes on (D113)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = try movedSession(m);
+        defer gpa.free(id);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        // The entry as an older fx wrote it, with no origin.
+        const entry = (try catalog_mod.decodeRecord(a, try std.mem.concat(a, u8, &.{ try newestPutLine(&f, a, id), "\n" }))).?.put;
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try a.print(
+            "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/x\",\"created\":{d},\"updated\":{d},\"turns\":{d},\"opened\":[0,0,0,0,0],\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"message\",\"turns_key\":\"ended\"",
+            .{ id, entry.created_ms, entry.updated_ms, entry.turns, entry.log.len, entry.log.mtime_ms },
+        ));
+        var root = try f.dir();
+        defer root.close(io);
+        try root.writeFile(io, .{ .sub_path = "index.jsonl", .data = older.items });
+        // The log is no file to read, so nothing can prove where the session
+        // was made.
+        const log_path = try a.print("{s}/log.jsonl", .{id});
+        try root.deleteFile(io, log_path);
+        try root.createDirPath(io, log_path);
+
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try expectListedExactly(listed.items, &.{id});
+        try testing.expectEqualStrings("/x", listed.items[0].workspace);
+        try testing.expect(listed.items[0].origin == null);
+        // The entry stands as it is, so the listing wrote nothing.
+        try testing.expectEqualStrings(older.items, try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20)));
+    }
+
     test "a session ran only in its workspace until it is resumed from another" {
         var f: Fixture = undefined;
         try f.init();
@@ -1614,6 +1680,54 @@ const api_tests = struct {
         const back = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
         try testing.expect(!try back.ranOnlyIn(gpa, "/w"));
         back.release();
+    }
+
+    test "a published session is listed and remembered even when the index never took its first write" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        m.env.options.lock_wait_ms = 0;
+        try m.ready();
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        {
+            const lock = try holdIndexLockOfTest(m);
+            defer releaseIndexLockOfTest(m, lock);
+            _ = try s.append(&.{ .turn_started, piece });
+            const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingSession;
+            defer gpa.free(found);
+            try testing.expectEqualStrings(s.id(), found);
+            try testing.expect(try m.lastOpened(gpa, "/w", .ask) == null);
+            try testing.expect(try m.lastOpened(gpa, "/elsewhere", .app) == null);
+        }
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 1), ids.len);
+        try testing.expectEqualStrings(s.id(), ids[0]);
+        try testing.expectEqual(@as(usize, 1), try indexLines(&f));
+    }
+
+    test "a lost index does not expose children or credit the app for a conversion" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-import";
+        const parent = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer parent.release();
+        _ = try parent.appendAt(&.{ .{ .set = .{ .key = .v1_source, .value = "{}" } }, .turn_started, piece, .turn_committed }, 2000);
+        try parent.publishImport();
+        const child = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = id });
+        defer child.release();
+        _ = try child.append(&.{ .turn_started, piece });
+        var dir = try f.dir();
+        defer dir.close(io);
+        try dir.deleteFile(io, "index.jsonl");
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try expectIdSet(ids, &.{id});
+        try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
     }
 
     test "lastOpened names the app's session from the index, and isBusy sees its writer" {
@@ -2856,9 +2970,11 @@ const api_tests = struct {
         // The index is lost, and a leftover sits in .trash.
         try root.deleteFile(io, "index.jsonl");
         try root.createDirPath(io, ".trash/leftover");
-        const empty = try listIds(m, .all);
-        defer freeIds(empty);
-        try testing.expectEqual(@as(usize, 0), empty.len);
+        const recovered = try listIds(m, .all);
+        defer freeIds(recovered);
+        try testing.expectEqual(healed.len, recovered.len);
+        for (healed, recovered) |expected, actual| try testing.expectEqualStrings(expected, actual);
+        try root.deleteFile(io, "index.jsonl");
         const rebuilt = try m.rebuild();
         try testing.expectEqual(@as(u64, 2), rebuilt.sessions);
         try testing.expectEqual(@as(u64, 1), rebuilt.swept);

@@ -5,6 +5,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
@@ -65,8 +66,8 @@ pub fn Runtime(comptime App: type) type {
         /// The main loop commits each finished turn of a threaded agent
         /// (`app_session_runtime.zig` appendFinishedPrompt) and says so, so
         /// the agent's next turn from mail waits for that commit
-        /// (`WorkerRuntime.enableCommitGate`). A cooperative host starts no
-        /// thread here and keeps the old order.
+        /// (`WorkerRuntime.enableCommitGate`). A cooperative host turns it on
+        /// as it takes work (`takeCooperativeWork`).
         fn enableCommitGate(agent: anytype) void {
             if (comptime @hasField(@TypeOf(agent.*), "worker") and
                 @hasDecl(@TypeOf(agent.worker), "enableCommitGate"))
@@ -92,13 +93,23 @@ pub fn Runtime(comptime App: type) type {
             event_handlers: app_worker_runtime.WorkerEventHandlers,
             flush_frame: *const fn (*App) anyerror!void,
         ) !void {
-            const work = (try agent.worker.tryTakeNextWork(std.heap.c_allocator)) orelse return;
+            const work = (try takeCooperativeWork(agent)) orelse return;
             defer worker_runtime.freeWorkItem(std.heap.c_allocator, work);
             defer agent.worker.finishProcessing();
             processCooperativeWork(app, agent, event_handlers, flush_frame, work) catch |err| {
                 settleCompactionWorkFailure(&agent.worker, work, err);
                 return err;
             };
+        }
+
+        /// The next work of `agent` on a one-thread host, or null while none
+        /// may start. Its loop commits each finished turn a pass after the
+        /// turn pushed it, as a threaded host's does, so the commit gate is
+        /// on here too, with the same limit, before the first turn is taken;
+        /// turning it on again changes nothing.
+        fn takeCooperativeWork(agent: anytype) !?worker_runtime.WorkItem {
+            enableCommitGate(agent);
+            return agent.worker.tryTakeNextWork(std.heap.c_allocator);
         }
 
         fn processCooperativeWork(
@@ -121,11 +132,11 @@ pub fn Runtime(comptime App: type) type {
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
                 } else if (!isNoticeOnlyError(err)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                         .topic = "",
                         .tone = .@"error",
                         .body = body,
@@ -214,15 +225,22 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn runWorkerLoop(app: *App, agent: *AppAgent) void {
+            // Last, after the loop's own last event: the exit waits for this
+            // with its deadline (`Agent.waitWorkerEnded`).
+            defer markWorkerEnded(agent);
             workerLoop(app, agent) catch |err| {
                 const body = formatErrorBody(std.heap.c_allocator, "fx hit an internal error", err) catch return;
                 defer std.heap.c_allocator.free(body);
-                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                     .topic = "",
                     .tone = .@"error",
                     .body = body,
                 } }) catch return;
             };
+        }
+
+        fn markWorkerEnded(agent: anytype) void {
+            if (comptime @hasField(@TypeOf(agent.*), "worker_ended")) agent.worker_ended.set(io_mod.getIo());
         }
 
         fn workerLoop(app: *App, agent: *AppAgent) !void {
@@ -237,11 +255,11 @@ pub fn Runtime(comptime App: type) type {
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
                     } else if (!isNoticeOnlyError(err)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                             .topic = "",
                             .tone = .@"error",
                             .body = body,
@@ -400,7 +418,7 @@ test "formatToolExecutionError includes detail for ImageTooLarge" {
     const Rt = Runtime(DummyApp);
     const msg = try Rt.formatToolExecutionError(alloc, "image_tool", error.ImageTooLarge);
     defer alloc.free(msg);
-    try std.testing.expect(std.mem.find(u8, msg, "image exceeds") != null);
+    try std.testing.expect(std.mem.find(u8, msg, image_attachments.image_too_large_notice) != null);
 }
 
 test "formatToolExecutionError generic error has no detail" {
@@ -571,6 +589,28 @@ test "worker continues after project context selector failures" {
         };
         try std.testing.expectEqual(@as(usize, 1), error_count);
     }
+}
+
+test "on a one-thread host, a prompt typed after a turn finished waits for that turn's commit" {
+    // The browser terminal: its loop commits each finish a pass after the
+    // turn pushed it. A turn that started first saved its first piece while
+    // the finished turn was still open, and the late commit cleared it
+    // (`tests/tla/subagent/MainMail.tla` CommitBeforeNextTurn, Cooperative).
+    var app = TestWorkerApp{};
+    defer app.deinit();
+    const worker = &app.agent().worker;
+    try std.testing.expect((try Runtime(TestWorkerApp).takeCooperativeWork(app.agent())) == null);
+
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    try queuePrompt(&app, "typed after the finish");
+    try std.testing.expect((try Runtime(TestWorkerApp).takeCooperativeWork(app.agent())) == null);
+
+    worker.acknowledgeFinishCommitted();
+    const work = (try Runtime(TestWorkerApp).takeCooperativeWork(app.agent())) orelse return error.TestExpectedWork;
+    defer worker_runtime.freeWorkItem(std.heap.c_allocator, work);
+    defer worker.finishProcessing();
+    try std.testing.expectEqualStrings("typed after the finish", work.prompt.prompt);
 }
 
 test "a turn that yielded ends with a neutral update notice" {

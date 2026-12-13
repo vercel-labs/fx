@@ -91,6 +91,14 @@ class ProcessStateTests(unittest.TestCase):
         finally:
             child.wait()
 
+    def test_a_process_that_its_reaper_takes_is_stopped(self) -> None:
+        # FXC-3651: /proc shows a zombie as dead ("X") while its reaper takes
+        # it, so running() said a tmux server ran again right after it said
+        # the server's zombie had stopped, and the corpus cleanup test failed.
+        for state in ("Z", "X", "x"):
+            with self.subTest(state=state), mock.patch.object(os, "kill"), mock.patch.object(process_state, "process_state", return_value=state):
+                self.assertFalse(process_state.running(12345))
+
     def test_a_reaped_process_is_stopped_even_if_the_signal_check_passes(self) -> None:
         child = subprocess.Popen(["true"])
         child.wait()

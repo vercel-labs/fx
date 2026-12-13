@@ -12,7 +12,7 @@ import pathlib
 import re
 import unittest
 
-from scripts.tests.workflow_text import WORKFLOWS, workflow_files
+from scripts.tests.workflow_text import WORKFLOWS, run_script, workflow_files, workflow_job, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # A script under scripts/, a model's checker under tests/tla/, or a benchmark
@@ -22,11 +22,22 @@ CALLED_SCRIPT = re.compile(
 )
 
 
+SHELLCHECK_STEP = "      - name: Shellcheck Fx scripts\n"
+
+
 def linted_scripts(ci: str) -> set[str]:
-    """The scripts in the Shellcheck job's `scripts=(...)` list."""
-    start = ci.index("          scripts=(\n")
-    end = ci.index("          )\n", start)
-    return set(re.findall(r"(?m)^            (\S+\.sh)$", ci[start:end]))
+    """The scripts in the `scripts=(...)` list of the Shellcheck job's step:
+    the lines between its whole `scripts=(` and `)` lines, read only from that
+    step's own `run:` script, so a copy of the list elsewhere in ci.yml does
+    not stand in for it."""
+    script = run_script(workflow_step(workflow_job(ci, "lint-scripts"), SHELLCHECK_STEP), "        ")
+    start = re.search(r"(?m)^scripts=\($\n", script)
+    if start is None:
+        raise AssertionError("the Shellcheck step has no scripts=( line")
+    end = re.compile(r"(?m)^\)$").search(script, start.end())
+    if end is None:
+        raise AssertionError("the Shellcheck step's scripts=( list has no ) line")
+    return set(re.findall(r"(?m)^  (\S+\.sh)$", script[start.end() : end.start()]))
 
 
 def named_scripts(workflow: str) -> set[str]:
@@ -51,6 +62,22 @@ class ShellcheckListTests(unittest.TestCase):
     def test_ci_lints_every_script_a_workflow_calls(self) -> None:
         linted = linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
         self.assertEqual([], sorted(called_scripts() - linted))
+
+    def test_a_copy_of_the_list_elsewhere_is_not_the_shellcheck_list(self) -> None:
+        # The gate of #6193: the list was read from the first `scripts=(` in
+        # ci.yml, so a copy in an earlier job stood in for the Shellcheck
+        # step's own list after a script dropped out of it.
+        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        start = ci.index("          scripts=(\n")
+        copy = ci[start : ci.index("          )\n", start) + len("          )\n")]
+        dropped = "            scripts/check-agents-boundary.sh\n"
+        self.assertIn(dropped, copy)
+        broken = ci.replace(copy, copy.replace(dropped, "", 1), 1).replace(
+            "\n  lint-scripts:\n", f"\n  lint-copy:\n    runs-on: x\n    steps:\n      - run: |\n{copy}\n  lint-scripts:\n", 1
+        )
+        self.assertIn(dropped, broken)
+        self.assertIn("scripts/check-agents-boundary.sh", linted_scripts(ci))
+        self.assertNotIn("scripts/check-agents-boundary.sh", linted_scripts(broken))
 
     def test_each_kind_of_called_script_is_found(self) -> None:
         workflow = (

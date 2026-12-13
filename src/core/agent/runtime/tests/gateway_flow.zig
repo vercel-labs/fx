@@ -7,7 +7,6 @@ const context_contract = @import("../../../workspace/context_contract.zig");
 const types = @import("../../../shared/types.zig");
 const full_transcript_metadata = @import("../../../output/full_transcript_metadata.zig");
 const token_estimate = @import("../../../shared/token_estimate.zig");
-const recovery_prompt = @import("../../../shared/recovery_prompt.zig");
 const result_store = @import("../../../session/result_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
@@ -245,6 +244,26 @@ fn runWarmedTurn(
     }
     try test_support.runFakePromptWithLifecycle(gateway, hooks, config, job, lifecycle);
     return warmer;
+}
+
+test "a request's admission says Working, and only the provider's reasoning start says Thinking, once" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { completion: FakeCompletion, phases: []const types.TurnPhase }{
+        // A model that does not reason: the admission's Working, then the answer.
+        .{ .completion = .{ .chunks = &.{"answer"}, .content = "answer" }, .phases = &.{ .working, .generating } },
+        // Two encrypted reasoning blocks with no text: Thinking once.
+        .{ .completion = .{ .reasoning_starts = 2, .chunks = &.{"answer"}, .content = "answer" }, .phases = &.{ .working, .thinking, .generating } },
+    };
+    for (cases) |case| {
+        const completions = [_]FakeCompletion{case.completion};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try test_support.runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqualSlices(types.TurnPhase, case.phases, hooks.turn_phases.items);
+    }
 }
 
 test "a completed Claude request arms cache warming with exactly its body" {
@@ -3348,6 +3367,54 @@ test "processQueuedPrompt uses one available capability snapshot for compaction 
     try expectBodyContains(&gateway, 1, "\"maxOutputTokens\":16000");
 }
 
+test "a turn whose compaction cuts out the only text in another script does not hold its reply, through the turn loop" {
+    const alloc = std.testing.allocator;
+    const han = "中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文";
+    const old_assistant = try alloc.alloc(u8, han.len * 1_000);
+    defer alloc.free(old_assistant);
+    for (0..1_000) |i| @memcpy(old_assistant[i * han.len ..][0..han.len], han);
+    const old_user = try alloc.alloc(u8, 48_000);
+    defer alloc.free(old_user);
+    @memset(old_user, 'u');
+    var old_steps = [_]types.ToolExecutionStep{.{ .assistant = old_assistant }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = old_user },
+            .assistant = @constCast("old final reply"),
+            .execution = .{ .tool_steps = &old_steps },
+        } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("recent user") },
+            .assistant = @constCast("recent assistant in plain words"),
+        } },
+    };
+    for ([_]bool{ true, false }) |compacts| {
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = "test-model",
+            .capabilities = .{ .context_window = if (compacts) 32_000 else 1_000_000, .max_output_tokens = 16_000 },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .content = "The earlier assistant work is summarized." },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, if (compacts) &completions else completions[1..]);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.available_capability_overrides = &overrides;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("test-model");
+        job.prompt = @constCast("Please go on with the plain English summary of the work.");
+        job.history = &history;
+        runtime_orchestrator.test_last_language_hold = null;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, if (compacts) 2 else 1), gateway.request_models.items.len);
+        // Carried, the other script holds the reply; cut out, it does not.
+        try std.testing.expectEqual(@as(?bool, !compacts), runtime_orchestrator.test_last_language_hold);
+    }
+}
+
 test "processQueuedPrompt compacts with the selected working model" {
     const alloc = std.testing.allocator;
     const old_user = try alloc.alloc(u8, 48_000);
@@ -4300,7 +4367,7 @@ test "processQueuedPrompt projects bounded output limits into gateway requests" 
         expected_json: ?[]const u8,
     }{
         .{ .context_window = 256_000, .max_output_tokens = 32_000, .expected_json = "\"maxOutputTokens\":32000" },
-        .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576, .expected_json = "\"maxOutputTokens\":32768" },
+        .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576, .expected_json = "\"maxOutputTokens\":65536" },
         .{ .context_window = 256_000, .max_output_tokens = null, .expected_json = null },
     };
 
@@ -5705,6 +5772,32 @@ test "a cancel while a resumed request asks before it resends keeps the text its
     }
 }
 
+test "a provider switch while a resumed request asks before it resends hands its prompt back" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_end_flag = &end_flag;
+    var job = fixture.job();
+    job.resumed.request = .{ .record = quotaWaitRecord() };
+    job.resumed.checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // Nothing goes to the provider the person left, the prompt is back, and
+    // the turn ends as failed, not interrupted: the screen drops an
+    // interrupted turn's events, the restored prompt among them.
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try expectPromptRestored(&hooks, job);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
 /// Counts the steps a host's instrumentation sees start and end, and the
 /// highest step number it saw.
 const StepCount = struct {
@@ -6091,6 +6184,8 @@ test "steering that stops a reply on the wire joins its step, so a one-step turn
 
     try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_MID_REPLY");
     try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_REPLY", "STEER_MID_REPLY" });
+    // The stopped reply's text and the steered reply are two answers.
+    try std.testing.expect(test_support.answerBreakBetweenTexts(&hooks));
 }
 
 test "two steers that each stop a reply on the wire both join its step, so a one-step turn answers them" {
@@ -6264,6 +6359,9 @@ fn expectSteeredAfterEarlierText(hooks: *const FakeAgentRuntimeDeps, gateway: *c
         if (std.mem.find(u8, shown, "EARLIER_RUN_TEXT") != null) break true;
     } else false);
     try expectNewlineBeforeText(hooks, "STEERED_DONE");
+    // The earlier run's text and the steered reply are two answers, so a
+    // host that joins answer text starts the reply as a new one.
+    try std.testing.expect(test_support.answerBreakBetweenTexts(hooks));
     try std.testing.expectEqual(@as(?u32, null), hooks.model_calls.items[0].recovered_on_try);
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
@@ -8365,7 +8463,11 @@ test "processQueuedPrompt retains complete skill content without granting ordina
         hooks.tool_registry = builtin_tools.registry;
         const result: runtime_tool_contracts.ToolExecutionResult = .{
             .model_content_kind = case.kind,
-            .model_output = "SKILL START\n" ++ text_utils.repeat("required instruction\n", 1400) ++ "COMPLETE_SKILL_TAIL",
+            .model_output = "SKILL START\n" ++
+                text_utils.repeat("required instruction\n", 700) ++
+                "COMPLETE_SKILL_MIDDLE\n" ++
+                text_utils.repeat("required instruction\n", 700) ++
+                "COMPLETE_SKILL_TAIL",
         };
         hooks.exec_plans = &.{ .{ .result = result }, .{ .result = result } };
         var fixture = PromptFixture{};
@@ -8376,11 +8478,58 @@ test "processQueuedPrompt retains complete skill content without granting ordina
         try runFakePrompt(&gateway, &hooks, config, fixture.job());
         try std.testing.expectEqual(count, hooks.executed_names.items.len);
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-        if (case.kind == .complete_skill) {
-            try expectBodyContains(&gateway, 1, "COMPLETE_SKILL_TAIL");
-        } else {
-            try expectBodyNotContains(&gateway, 1, "COMPLETE_SKILL_TAIL");
-        }
+        try expectBodyContains(&gateway, 1, "COMPLETE_SKILL_MIDDLE");
+        try expectBodyContains(&gateway, 1, "COMPLETE_SKILL_TAIL");
+        try expectBodyNotContains(&gateway, 1, "<tool_result_preview");
+    }
+
+    // Over max_tool_result_bytes, ordinary results truncate to a head+tail preview
+    // while complete_skill refuses silent truncation (SkillContentLimitExceeded).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(result_dir);
+        const body = "SKILL START\n" ++
+            text_utils.repeat("required instruction\n", 700) ++
+            "COMPLETE_SKILL_MIDDLE\n" ++
+            text_utils.repeat("required instruction\n", 700) ++
+            "COMPLETE_SKILL_TAIL";
+        const calls = [_]ToolCall{toolCall("skill_over", "toolbox", "{\"open\":\"/skills/over\"}")};
+
+        var gw_ord = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "Final" } });
+        defer gw_ord.deinit();
+        var hooks_ord = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks_ord.deinit();
+        hooks_ord.tool_registry = builtin_tools.registry;
+        hooks_ord.exec_plans = &.{.{ .result = .{ .model_content_kind = .ordinary, .model_output = body } }};
+        var fix_ord = PromptFixture{};
+        fix_ord.settings.max_tool_result_bytes = 16 * 1024;
+        var cfg_ord = fix_ord.config();
+        cfg_ord.tool_result_dir = result_dir;
+        cfg_ord.advertised_tool_names = &.{"toolbox"};
+        cfg_ord.advertised_functions = &.{builtin_tools.toolbox.model_schema};
+        try runFakePrompt(&gw_ord, &hooks_ord, cfg_ord, fix_ord.job());
+        try expectBodyContains(&gw_ord, 1, "<tool_result_preview");
+        try expectBodyNotContains(&gw_ord, 1, "COMPLETE_SKILL_MIDDLE");
+        try expectBodyContains(&gw_ord, 1, "COMPLETE_SKILL_TAIL");
+
+        var gw_skill = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "Final" } });
+        defer gw_skill.deinit();
+        var hooks_skill = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks_skill.deinit();
+        hooks_skill.tool_registry = builtin_tools.registry;
+        hooks_skill.exec_plans = &.{.{ .result = .{ .model_content_kind = .complete_skill, .model_output = body } }};
+        var fix_skill = PromptFixture{};
+        fix_skill.settings.max_tool_result_bytes = 16 * 1024;
+        var cfg_skill = fix_skill.config();
+        cfg_skill.tool_result_dir = result_dir;
+        cfg_skill.advertised_tool_names = &.{"toolbox"};
+        cfg_skill.advertised_functions = &.{builtin_tools.toolbox.model_schema};
+        try std.testing.expectError(
+            error.SkillContentLimitExceeded,
+            runFakePrompt(&gw_skill, &hooks_skill, cfg_skill, fix_skill.job()),
+        );
     }
 }
 
@@ -9912,6 +10061,106 @@ test "processQueuedPrompt shows the unconfirmed Ultrafast notice after a reply w
     }
 }
 
+test "processQueuedPrompt adds no blank line before the notice of a cut that ends the turn" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, ultrafast: bool, text: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "after the unconfirmed Ultrafast notice", .ultrafast = true, .text = "The first half" },
+        .{ .name = "after text that ended its line", .ultrafast = false, .text = "The first half\n" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        // No step is left after the cut, so it ends the turn.
+        const replies = [_]FakeCompletion{.{ .chunks = &.{case.text}, .content = case.text, .finish_reason = .length }};
+        var gateway = FakeGateway.init(alloc, &replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+        fixture.settings.ultrafast_mode = case.ultrafast;
+        hooks.default_model_capabilities.supports_ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_fast_mode = true;
+        var config = fixture.config();
+        config.agent_step_limit = 1;
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        const texts = hooks.texts.items;
+        const notice_at = for (texts, 0..) |text, index| {
+            if (std.mem.find(u8, text, "so fx stopped the turn") != null) break index;
+        } else return error.TestExpectedShownText;
+        const before = try std.mem.concat(alloc, u8, texts[0..notice_at]);
+        defer alloc.free(before);
+        if (case.ultrafast) try std.testing.expect(std.mem.find(u8, before, "Ultrafast was requested") != null);
+        try std.testing.expect(std.mem.endsWith(u8, before, "\n"));
+        try std.testing.expect(!std.mem.endsWith(u8, before, "\n\n"));
+    }
+}
+
+test "processQueuedPrompt shows the unconfirmed Ultrafast notice once, after the text the language check held" {
+    const alloc = std.testing.allocator;
+    const accepted = "I will inspect the lockfile next.";
+    const rejected = "我会先检查锁文件和依赖清单。";
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "a completed reply", .shown = accepted, .replies = &.{
+            .{ .chunks = &.{ "I will inspect ", "the lockfile next." }, .content = accepted },
+        } },
+        .{ .name = "cut text the next reply goes on with", .shown = "I will inspect ", .replies = &.{
+            .{ .chunks = &.{"I will inspect "}, .content = "I will inspect ", .finish_reason = .length },
+            .{ .chunks = &.{"the lockfile next."}, .content = "the lockfile next." },
+        } },
+        .{ .name = "a language mismatch retried once", .shown = accepted, .replies = &.{
+            .{ .chunks = &.{rejected}, .content = rejected },
+            .{ .chunks = &.{accepted}, .content = accepted },
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.enable_recovery_checkpoint = true;
+        defer hooks.deinit();
+        hooks.default_model_capabilities.supports_ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_fast_mode = true;
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+        fixture.settings.ultrafast_mode = true;
+        // A reply in another language earlier makes the language check hold
+        // this turn's text until its reply completes.
+        var history = [_]HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("Answer in Chinese.") },
+            .assistant = @constCast(rejected),
+        } }};
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+        job.prompt = @constCast("The lockfile is broken again.");
+        job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        const texts = hooks.texts.items;
+        var notices: usize = 0;
+        var notice_at: usize = 0;
+        var shown_at: ?usize = null;
+        for (texts, 0..) |text, index| {
+            if (std.mem.startsWith(u8, text, "Ultrafast was requested")) {
+                notices += 1;
+                notice_at = index;
+            }
+            if (shown_at == null and std.mem.find(u8, text, case.shown) != null) shown_at = index;
+            try std.testing.expect(std.mem.find(u8, text, rejected) == null);
+        }
+        try std.testing.expectEqual(@as(usize, 1), notices);
+        try std.testing.expect(shown_at != null);
+        try std.testing.expect(shown_at.? < notice_at);
+    }
+}
+
 test "processQueuedPrompt shows the unconfirmed Ultrafast notice when a reconciliation reply with text stops for review" {
     const alloc = std.testing.allocator;
     const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
@@ -10139,6 +10388,169 @@ test "processQueuedPrompt stops for review when uncertain tool reconciliation re
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
     try std.testing.expectEqual(@as(usize, 2), checkpoint.consumed_provider_attempts);
+}
+
+test "processQueuedPrompt starts a new answer after a provider-run tool in the middle of a reply" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, tool: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "code execution", .tool = "code_execution" },
+        .{ .name = "a web search", .tool = "exa_search" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const calls = [_]ToolCall{.{
+            .id = "provider_tool_1",
+            .name = case.tool,
+            .arguments_json = "{}",
+            .provider_result = "{\"result\":\"2\"}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Let me compute."},
+            .streamed_tool_starts = &calls,
+            .streamed_provider_results = &calls,
+            .chunks_after_tool_starts = &.{"The answer is 2."},
+            .content = "Let me compute.The answer is 2.",
+            .tool_calls = &calls,
+            .finish_reason = .stop,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(test_support.answerBreakBetweenTexts(&hooks));
+    }
+}
+
+test "processQueuedPrompt puts a paragraph break in the reply's text after a tool with no row" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, before: []const []const u8, after: []const []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "plain text", .before = &.{"Let me compute."}, .after = &.{"The answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "text that ends its line", .before = &.{"Let me compute.\n"}, .after = &.{"The answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "a break that the text brings", .before = &.{"Let me compute."}, .after = &.{"\n\nThe answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "a line break in a chunk of its own", .before = &.{"Let me compute."}, .after = &.{ "\n", "\nThe answer is 2." }, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "a CRLF split over two chunks", .before = &.{"Let me compute."}, .after = &.{ "\r", "\nThe answer is 2." }, .expected = "Let me compute.\r\n\nThe answer is 2." },
+        .{ .name = "text that ends its line, then a CRLF split over two chunks", .before = &.{"Let me compute.\n"}, .after = &.{ "\r", "\nThe answer is 2." }, .expected = "Let me compute.\n\r\nThe answer is 2." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const calls = [_]ToolCall{.{
+            .id = "provider_tool_1",
+            .name = "code_execution",
+            .arguments_json = "{}",
+            .provider_result = "{\"result\":\"2\"}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{.{
+            .chunks = case.before,
+            .streamed_tool_starts = &calls,
+            .streamed_provider_results = &calls,
+            .chunks_after_tool_starts = case.after,
+            .content = "Let me compute.The answer is 2.",
+            .tool_calls = &calls,
+            .finish_reason = .stop,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        // The source is what ACP, `fx ask` and the saved reply read; the
+        // rendered text is what the TUI, a terminal and a subagent show.
+        const source = try std.mem.join(alloc, "", hooks.assistant_sources.items);
+        defer alloc.free(source);
+        try std.testing.expectEqualStrings(case.expected, source);
+        const rendered = try std.mem.join(alloc, "", hooks.texts.items);
+        defer alloc.free(rendered);
+        // The rendered text drops a carriage return and keeps its line break.
+        const shown = try std.mem.replaceOwned(u8, alloc, case.expected, "\r", "");
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, rendered, shown) != null);
+        // No flush cuts a `\r\n` apart, or a terminal shows the `\r`.
+        for (hooks.texts.items) |text| try std.testing.expect(!std.mem.endsWith(u8, text, "\r"));
+        // The saved reply, which `fx ask --json` gives as `final_output`.
+        try std.testing.expectEqualStrings(case.expected, hooks.finish_assistant_text.?);
+    }
+}
+
+test "processQueuedPrompt keeps the paragraph break when a tool with a row follows a tool with no row" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "provider_code_1", .name = "code_execution", .arguments_json = "{}", .provider_result = "{\"result\":\"2\"}", .provenance = .provider_executed },
+        .{ .id = "provider_search_1", .name = "exa_search", .arguments_json = "{}", .provider_result = "{\"results\":[]}", .provenance = .provider_executed },
+    };
+    const completions = [_]FakeCompletion{.{
+        .chunks = &.{"Let me compute."},
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .chunks_after_tool_starts = &.{"The answer is 2."},
+        .content = "Let me compute.The answer is 2.",
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // The break that waits from the tool with no row still goes into the
+    // reply's text, so ACP, `fx ask --json` and the saved reply keep it. A
+    // row shows no tool update in ACP, so only the text separates there.
+    const source = try std.mem.join(alloc, "", hooks.assistant_sources.items);
+    defer alloc.free(source);
+    try std.testing.expectEqualStrings("Let me compute.\n\nThe answer is 2.", source);
+    try std.testing.expectEqualStrings("Let me compute.\n\nThe answer is 2.", hooks.finish_assistant_text.?);
+}
+
+test "processQueuedPrompt ends a failed turn with an answer break after its text" {
+    const alloc = std.testing.allocator;
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{
+        .chunks = &.{"Let me read it."},
+        .content = "Let me read it.",
+        .tool_calls = &failed,
+        .finish_reason = .provider_error,
+        .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+    };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, step_limit: u32 };
+    const cases = [_]Case{
+        .{ .name = "a cut reply that ends the turn", .step_limit = 1, .replies = &.{
+            .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length },
+        } },
+        .{ .name = "three unreadable tool calls", .step_limit = 8, .replies = &.{ malformed, malformed, malformed } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.agent_step_limit = case.step_limit;
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        // A later turn, such as one for a subagent's report, starts a new
+        // answer only after a break that follows this turn's last text.
+        const texts = hooks.assistant_sources.items.len;
+        try std.testing.expect(texts > 0);
+        const breaks = hooks.answer_break_at.items;
+        try std.testing.expect(breaks.len > 0);
+        try std.testing.expectEqual(texts, breaks[breaks.len - 1]);
+    }
 }
 
 test "a provider-run search row ends when its result streams in, before the answer after it" {
@@ -12974,6 +13386,201 @@ test "processQueuedPrompt waits for the user after a rejected request and resend
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
+test "processQueuedPrompt ends a rejected request's wait on a provider switch and hands its prompt back" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"unsupported parameter\"}}" },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    // The person switches provider while the request waits for them.
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The request was built for the provider the person left: no resend.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    var restored_buf: [256]u8 = undefined;
+    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    try std.testing.expect(logIndex(&hooks, restored) != null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+/// Fails unless the fake host got `job`'s prompt back for its composer.
+fn expectPromptRestored(hooks: *FakeAgentRuntimeDeps, job: QueuedPrompt) !void {
+    var restored_buf: [256]u8 = undefined;
+    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    try std.testing.expect(logIndex(hooks, restored) != null);
+}
+
+test "processQueuedPrompt hands the prompt back when a provider switch ends a content-filter wait" {
+    const alloc = std.testing.allocator;
+    const blocked: FakeCompletion = .{
+        .finish_reason = .content_filter,
+        .provider_failure_detail = "content_filter: filtered",
+    };
+    const completions = [_]FakeCompletion{ blocked, blocked, blocked, blocked, .{ .content = "MUST_NOT_RUN" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    const job = fixture.job();
+
+    // The turn ends on the block, as on a host that cannot ask.
+    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, config, job));
+
+    // The block and its three resends, then the wait the switch ended.
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press Esc and rephrase");
+    try expectPromptRestored(&hooks, job);
+}
+
+test "processQueuedPrompt hands the prompt back when a provider switch ends a still-too-long wait" {
+    const alloc = std.testing.allocator;
+    const model = "provider/still-too-long";
+    const overflow_body =
+        \\{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}
+    ;
+    const completions = [_]FakeCompletion{
+        .{ .status = .bad_request, .err_body = overflow_body },
+        .{ .content = "Compact the prior turn once." },
+        .{ .status = .bad_request, .err_body = overflow_body },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.available_capability_overrides = &.{.{
+        .model = model,
+        .capabilities = .{ .context_window = 128_000, .max_output_tokens = 16_384 },
+    }};
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
+    var prior_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("prior-read"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("notes"),
+        .output_bytes = 5,
+        .stored_output_bytes = 5,
+    }};
+    var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("prior user") },
+        .assistant = @constCast("prior assistant"),
+        .execution = .{ .tool_steps = &prior_steps },
+    } }};
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try std.testing.expectEqualStrings(
+        "Still too long after compacting · press Esc and shorten your message",
+        needUserText(&hooks).?,
+    );
+    try expectPromptRestored(&hooks, job);
+}
+
+test "a provider switch that finishes as the person picks retry ends the wait instead of resending" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.retry};
+    hooks.out_of_credits_choices = &choices;
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    // The switch lands while the out-of-credits picker is up.
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try expectPromptRestored(&hooks, job);
+}
+
+test "a daily limit's picker answers its wait, and a provider switch then sends nothing" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .too_many_requests,
+            .daily_limit = true,
+            .err_body = "Daily limit reached for gemini-4-hydrogen; resets in 5 h 18 min. Switch models or try again after reset.",
+            .retry_after_seconds = 19_104,
+        },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.DailyLimitChoice{.use_api_key};
+    hooks.daily_limit_choices = &choices;
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    var job = fixture.job();
+    job.provider = .google;
+    job.credential_source = .google_subscription;
+    job.model = @constCast("gemini-4-hydrogen");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The Google allowance picker's own choice ends the turn with the prompt
+    // back; the switch's end, which nothing waited for, sends nothing more.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expect(logIndex(&hooks, "event:open_google_api_key_picker") != null);
+    try expectPromptRestored(&hooks, job);
+}
+
 test "processQueuedPrompt ends a rejected request on Esc like any other interrupt" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -13015,6 +13622,47 @@ test "processQueuedPrompt keeps ending a rejected request at once when the host 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expect(needUserText(&hooks) == null);
     try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
+}
+
+const token_pass_denial_body =
+    \\{"error":{"message":"This request requires an active Vercel Token Pass.","type":"no_providers_available"}}
+;
+
+/// Runs a request that `provider` refuses with AI Gateway's Token Pass 403 on
+/// a host that shows the reason and presses Enter at the wait, and returns
+/// the notice of that reason.
+fn tokenPassDenialNotice(hooks: *FakeAgentRuntimeDeps, provider: model_provider.ProviderId) !types.SemanticNotice {
+    var gateway = FakeGateway.init(hooks.alloc, &.{
+        .{ .status = .forbidden, .err_body = token_pass_denial_body },
+        .{ .content = "AFTER_DENIAL" },
+    });
+    defer gateway.deinit();
+    hooks.enable_interactive_notices = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    defer hooks.continue_on_need_user = null;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.provider = provider;
+    try runFakePrompt(&gateway, hooks, config, job);
+    for (hooks.interactive_notices.items) |notice| {
+        if (std.mem.find(u8, notice.body, "requires an active Vercel Token Pass") != null) return notice;
+    }
+    return error.TestExpectedNotice;
+}
+
+test "processQueuedPrompt marks only AI Gateway's own Token Pass 403 as a denial for the team" {
+    var gateway_hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer gateway_hooks.deinit();
+    try std.testing.expect((try tokenPassDenialNotice(&gateway_hooks, .gateway)).gateway_no_active_token_pass);
+
+    // Another provider's reply with the same words says nothing of the AI
+    // Gateway team's pass.
+    var other_hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer other_hooks.deinit();
+    try std.testing.expect(!(try tokenPassDenialNotice(&other_hooks, .codex)).gateway_no_active_token_pass);
 }
 
 const no_plan_message = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx.";
@@ -14057,6 +14705,42 @@ test "processQueuedPrompt ends the turn on a refused login after a refresh when 
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
+test "a cancel during a sign-in wait's own resend saves the line its host decided" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    for ([_]types.CancelQuestion{ .none, .ask }) |decided| {
+        // The login expired, so the request waits for a sign-in; the person
+        // stops it while the wait's own resend is on the wire.
+        const completions = [_]FakeCompletion{
+            .{ .status = .unauthorized, .err_body = expired },
+            .{ .status = .unauthorized, .err_body = expired },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{"token-before"};
+        hooks.credential_refresh_fail_force = true;
+        hooks.cancel_question = decided;
+        var fixture = PromptFixture{};
+        hooks.cancel_on_need_user = &fixture.cancel_flag;
+        hooks.cancel_on_need_user_text = "trying again";
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+        var job = fixture.job();
+        job.credential_source = .fx_login;
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        const last = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+        try std.testing.expect(last == .interrupted);
+        // The saved turn keeps what the live line asked, so a resume shows
+        // the same line.
+        try std.testing.expectEqual(decided, last.interrupted.cancel_question);
+    }
+}
+
 test "processQueuedPrompt waiting for a sign-in resends on its own and finishes when the login works again" {
     const alloc = std.testing.allocator;
     const expired = "{\"error\":{\"message\":\"token expired\"}}";
@@ -14175,6 +14859,92 @@ test "processQueuedPrompt hands the prompt back and opens the model picker when 
     try std.testing.expect(restore_index < picker_index);
     // Shown while the picker was up, and not again when the turn ended.
     try expectWaitingReason(&hooks, "quota used up");
+}
+
+test "processQueuedPrompt opens the provider picker for an AI Gateway 402 and ends the wait on a switch" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .payment_required,
+            .err_body = "{\"error\":{\"message\":\"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.\",\"type\":\"insufficient_funds\"}}",
+        },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.switch_provider};
+    hooks.out_of_credits_choices = &choices;
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.out_of_credits_count);
+    try std.testing.expectEqualStrings("Out of credits", needUserText(&hooks).?);
+    try expectWaitingReason(&hooks, "AI Gateway requires a positive credit balance");
+    var restored_buf: [256]u8 = undefined;
+    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    // The picker opens while the request waits; the switch then hands the
+    // prompt back.
+    const picker_index = logIndex(&hooks, "event:open_provider_picker").?;
+    const restore_index = logIndex(&hooks, restored).?;
+    try std.testing.expect(picker_index < restore_index);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt opens the provider picker at the Google plan's monthly allowance and ends the wait on a switch" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .too_many_requests,
+            .daily_limit = true,
+            .err_body = "Monthly Google AI Ultra plan allowance used up.",
+            .retry_after_seconds = 86_400,
+        },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.DailyLimitChoice{.switch_provider};
+    hooks.daily_limit_choices = &choices;
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    var job = fixture.job();
+    job.provider = .google;
+    job.credential_source = .google_subscription;
+    job.model = @constCast("gemini-4-hydrogen");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // One request to Google, and none after the switch.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.daily_limit_count);
+    var restored_buf: [256]u8 = undefined;
+    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    // The picker opens while the request waits; the switch then hands the
+    // prompt back.
+    const picker_index = logIndex(&hooks, "event:open_provider_picker").?;
+    const restore_index = logIndex(&hooks, restored).?;
+    try std.testing.expect(picker_index < restore_index);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
 test "processQueuedPrompt handles Google daily limit on plan and api-key routes without retry" {
@@ -14857,11 +15627,10 @@ test "completed assistant provider replay survives turn materialization" {
     try std.testing.expectEqualStrings(state, messages.items[messages.items.len - 1].provider_replay.?.parts_json);
 }
 
-/// What a two-turn check scripts around the boundary under test: whether review
-/// mode is on, and the runtime context the first turn reads at each step, so a
-/// later step sees it change. The second turn reads the last of them.
+/// What a two-turn check scripts around the boundary under test: the runtime
+/// context the first turn reads at each step, so a later step sees it change.
+/// The second turn reads the last of them.
 const BoundaryScript = struct {
-    review: bool = false,
     runtime_contexts: []const []const u8 = &.{},
 };
 
@@ -14870,7 +15639,7 @@ const BoundaryScript = struct {
 /// saved, and fails unless the second turn's first request opens with all of
 /// that request, message by message: the provider's prompt cache still covers
 /// it. Unlike `expectNextTurnExtendsLastRequest`, the first turn can run with
-/// review mode on and a runtime context that changes between its steps.
+/// a runtime context that changes between its steps.
 fn expectNextTurnExtendsBoundaryRequest(
     script: BoundaryScript,
     completions: []const FakeCompletion,
@@ -14884,8 +15653,7 @@ fn expectNextTurnExtendsBoundaryRequest(
     defer hooks.deinit();
     hooks.runtime_context_texts = script.runtime_contexts;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.review_enabled = script.review;
+    const config = fixture.config();
     var job = fixture.job();
     job.model = @constCast(unmarked_model);
 
@@ -14915,78 +15683,7 @@ fn expectNextTurnExtendsBoundaryRequest(
     );
 }
 
-const review_prompt = "Review the changes you just made. Re-read any modified files and briefly note any issues (syntax errors, missing imports, logic bugs). If everything looks correct, say so.";
 const two_runtime_contexts = [_][]const u8{ "runtime context one", "runtime context two" };
-
-// No host turns review mode on today (`review_enabled` is false in
-// `app_agent_runtime.zig`), so only a flow test reaches this message.
-test "the next turn extends the request that carried review mode's message" {
-    const calls = [_]ToolCall{toolCall("call_1", "write_file", "{\"path\":\"a\",\"content\":\"x\"}")};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &calls },
-        .{ .content = "Reviewed" },
-    };
-    try expectNextTurnExtendsBoundaryRequest(.{ .review = true }, &completions, 1, review_prompt);
-}
-
-test "review mode's message is saved as fx's own steering, not dropped and not the user's words" {
-    const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{toolCall("call_1", "write_file", "{\"path\":\"a\",\"content\":\"x\"}")};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &calls },
-        .{ .content = "Reviewed" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.review_enabled = true;
-
-    try runFakePrompt(&gateway, &hooks, config, fixture.job());
-
-    const saved = hooks.history_turns.items[0].assistant.execution;
-    try std.testing.expectEqual(@as(usize, 1), saved.steering.len);
-    try std.testing.expectEqual(@as(usize, 1), saved.steering[0].after_tool_step_count);
-    try std.testing.expectEqualStrings(review_prompt, recovery_prompt.fromSaved(saved.steering[0].text).?);
-}
-
-test "review mode asks for no review after a step that wrote nothing" {
-    const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{toolCall("call_1", "read_file", "{\"path\":\"a\"}")};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &calls },
-        .{ .content = "Read it" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.review_enabled = true;
-
-    try runFakePrompt(&gateway, &hooks, config, fixture.job());
-
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-    try expectBodyNotContains(&gateway, 1, review_prompt);
-    try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items[0].assistant.execution.steering.len);
-}
-
-test "the next turn extends a request that carried review mode's message and a changed runtime context" {
-    const calls = [_]ToolCall{toolCall("call_1", "write_file", "{\"path\":\"a\",\"content\":\"x\"}")};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &calls },
-        .{ .content = "Reviewed" },
-    };
-    try expectNextTurnExtendsBoundaryRequest(
-        .{ .review = true, .runtime_contexts = &two_runtime_contexts },
-        &completions,
-        1,
-        "runtime context two",
-    );
-}
 
 test "the next turn extends the request that carried a changed runtime context after the empty-reply nudge" {
     const completions = [_]FakeCompletion{
@@ -15293,9 +15990,9 @@ test "processQueuedPrompt asks the model to act after replies cut before any tex
     // way to fx's own.
     try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
     try expectBodyNotContains(&gateway, 2, "\"maxOutputTokens\"");
-    try expectBodyContains(&gateway, 3, "\"maxOutputTokens\":32768");
+    try expectBodyContains(&gateway, 3, "\"maxOutputTokens\":65536");
     try expectBodyContains(&gateway, 3, "Your last reply reached its output limit before any text or tool call, likely while thinking. Think less and take one small step now");
-    try expectBodyContains(&gateway, 4, "Your last reply reached the output limit of 32768 tokens again before any text or tool call");
+    try expectBodyContains(&gateway, 4, "Your last reply reached the output limit of 65536 tokens again before any text or tool call");
     for (0..5) |index| try expectBodyNotContains(&gateway, index, "Summarize what you just did.");
     try expectShownText(&hooks, "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step.");
     try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
@@ -15782,7 +16479,7 @@ test "processQueuedPrompt runs a cut reply's complete calls and tells the model 
     // fx sent no limit, so the provider's default ran out: the rest of the
     // turn asks for fx's own.
     try expectBodyNotContains(&gateway, 0, "\"maxOutputTokens\"");
-    try expectBodyContains(&gateway, 1, "\"maxOutputTokens\":32768");
+    try expectBodyContains(&gateway, 1, "\"maxOutputTokens\":65536");
     try expectShownText(&hooks, "fx ran its 2 complete tool calls and asked the model to continue in smaller steps.");
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings("Finished in smaller steps", hooks.finish_assistant_text.?);
@@ -15813,11 +16510,11 @@ test "processQueuedPrompt asks again in smaller steps after a reply holding only
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try expectBodyNotContains(&gateway, 1, "call_cut");
     try expectBodyContains(&gateway, 1, "Your last reply reached its output limit before its tool call to write_file was complete, so fx did not run it.");
-    try expectBodyContains(&gateway, 1, "\"maxOutputTokens\":32768");
+    try expectBodyContains(&gateway, 1, "\"maxOutputTokens\":65536");
     try std.testing.expectEqual(@as(usize, 0), hooks.permission_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
-    try expectShownText(&hooks, "Asking the model to do it in smaller steps. The next requests allow 32768 output tokens.");
+    try expectShownText(&hooks, "Asking the model to do it in smaller steps. The next requests allow 65536 output tokens.");
     try std.testing.expectEqualStrings("Finished after the note", hooks.finish_assistant_text.?);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -15837,11 +16534,11 @@ test "processQueuedPrompt ends the turn on the third cut reply in a row and says
 
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try expectBodyContains(&gateway, 1, "Your last reply reached its output limit before its tool call to edit_file was complete");
-    try expectBodyContains(&gateway, 2, "Your last reply reached the output limit of 32768 tokens again before its tool call to edit_file was complete");
+    try expectBodyContains(&gateway, 2, "Your last reply reached the output limit of 65536 tokens again before its tool call to edit_file was complete");
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     try std.testing.expectEqual(types.ProviderCompletionDisposition.length_limited, hooks.finalized_disposition.?);
-    try std.testing.expect(std.mem.find(u8, hooks.finish_assistant_text.?, "The reply reached the output limit of 32768 tokens 3 times in a row before its tool calls were complete, so fx did not run them.") != null);
+    try std.testing.expect(std.mem.find(u8, hooks.finish_assistant_text.?, "The reply reached the output limit of 65536 tokens 3 times in a row before its tool calls were complete, so fx did not run them.") != null);
     try std.testing.expectEqual(@as(usize, 1), hooks.finalization_count);
 }
 
@@ -15865,10 +16562,11 @@ test "processQueuedPrompt starts the cut count again after a step that was not c
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
-test "processQueuedPrompt raises fx's own full-window bound once after a cut reply and keeps a model's own limit" {
+test "processQueuedPrompt raises an unset limit once after a cut reply and keeps bounded or listed limits" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { window: u32, limit: u32, first: []const u8, later: []const u8 }{
-        .{ .window = 1_048_576, .limit = 1_048_576, .first = "\"maxOutputTokens\":32768", .later = "\"maxOutputTokens\":65536" },
+    const cases = [_]struct { window: u32, limit: ?u32, first: ?[]const u8, later: []const u8 }{
+        .{ .window = 1_048_576, .limit = null, .first = null, .later = "\"maxOutputTokens\":65536" },
+        .{ .window = 1_048_576, .limit = 1_048_576, .first = "\"maxOutputTokens\":65536", .later = "\"maxOutputTokens\":65536" },
         .{ .window = 256_000, .limit = 32_000, .first = "\"maxOutputTokens\":32000", .later = "\"maxOutputTokens\":32000" },
     };
     for (cases) |case| {
@@ -15892,7 +16590,11 @@ test "processQueuedPrompt raises fx's own full-window bound once after a cut rep
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
         try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-        try expectBodyContains(&gateway, 0, case.first);
+        if (case.first) |first| {
+            try expectBodyContains(&gateway, 0, first);
+        } else {
+            try expectBodyNotContains(&gateway, 0, "\"maxOutputTokens\"");
+        }
         try expectBodyContains(&gateway, 1, case.later);
         try expectBodyContains(&gateway, 2, case.later);
         try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
@@ -15919,7 +16621,7 @@ test "processQueuedPrompt joins an answer cut at its output limit with the reply
         "Partial answer",
         "Your last reply reached its output limit and was cut off. Its text is above. Continue exactly where it stopped, without repeating it.",
     });
-    try expectShownText(&hooks, "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32768 output tokens.");
+    try expectShownText(&hooks, "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 65536 output tokens.");
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     try std.testing.expectEqual(@as(usize, 1), hooks.finalization_count);
     try std.testing.expectEqualStrings("Partial answer and the rest.", hooks.finish_assistant_text.?);
@@ -16084,12 +16786,12 @@ test "processQueuedPrompt ends the turn on the third reply in a row cut before a
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-    try expectBodyContainsInOrder(&gateway, 2, &.{ "Part one. ", "Part two. ", "reached the output limit of 32768 tokens again and was cut off." });
+    try expectBodyContainsInOrder(&gateway, 2, &.{ "Part one. ", "Part two. ", "reached the output limit of 65536 tokens again and was cut off." });
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     try std.testing.expectEqual(types.ProviderCompletionDisposition.length_limited, hooks.finalized_disposition.?);
     const text = hooks.finish_assistant_text.?;
     try std.testing.expect(std.mem.find(u8, text, "Part one. Part two. Part three.") != null);
-    try std.testing.expect(std.mem.find(u8, text, "The reply reached the output limit of 32768 tokens 3 times in a row before it was complete, so fx stopped the turn.") != null);
+    try std.testing.expect(std.mem.find(u8, text, "The reply reached the output limit of 65536 tokens 3 times in a row before it was complete, so fx stopped the turn.") != null);
 }
 
 test "processQueuedPrompt shows a continued answer's text once when the turn ends on cut replies with no text" {
@@ -16225,26 +16927,6 @@ test "processQueuedPrompt keeps a cut reply's text as its own reply once tools r
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("Read it.", hooks.finish_assistant_text.?);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
-}
-
-test "processQueuedPrompt review continuation appends active review prompt after write tool" {
-    const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{toolCall("call_1", "write_file", "{\"path\":\"a\",\"content\":\"x\"}")};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &calls },
-        .{ .content = "Reviewed" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.review_enabled = true;
-
-    try runFakePrompt(&gateway, &hooks, config, fixture.job());
-
-    try expectBodyContains(&gateway, 1, "Review the changes you just made. Re-read any modified files and briefly note any issues (syntax errors, missing imports, logic bugs). If everything looks correct, say so.");
 }
 
 test "processQueuedPrompt trace records history shape returned tool calls and waits" {

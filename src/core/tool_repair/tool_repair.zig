@@ -164,10 +164,22 @@ fn accepts(
     arguments_json: []const u8,
     object: std.json.ObjectMap,
 ) Allocator.Error!bool {
+    // A tool reads a path as any string, so its own check passes a path
+    // that is a link to itself; the contract says what a path is.
+    if (!pathsHold(contract, object)) return false;
     if (rules.accepts_fn) |check| return check(rules.context, arena, arguments_json);
     var problems: std.ArrayList(Problem) = .empty;
     try findProblems(arena, contract, rules, object, &problems);
     return problems.items.len == 0;
+}
+
+fn pathsHold(contract: Contract, object: std.json.ObjectMap) bool {
+    for (contract.fields) |field| {
+        if (field.expected != .path) continue;
+        const value = object.get(field.name) orelse continue;
+        if (value == .string and !holds(value, .path)) return false;
+    }
+    return true;
 }
 
 fn findProblems(
@@ -204,8 +216,16 @@ fn holds(value: std.json.Value, expected: Expected) bool {
         .number => value == .integer or value == .float or value == .number_string,
         .boolean => value == .bool,
         .object => value == .object,
-        .array, .string_array => value == .array,
+        .array => value == .array,
+        .string_array => value == .array and allStrings(value.array.items),
     };
+}
+
+fn allStrings(items: []const std.json.Value) bool {
+    for (items) |item| {
+        if (item != .string) return false;
+    }
+    return true;
 }
 
 fn isIntegerText(text: []const u8) bool {
@@ -288,6 +308,7 @@ pub fn textAsType(arena: Allocator, text: []const u8, expected: Expected) Alloca
             };
             const wanted: std.meta.Tag(std.json.Value) = if (expected == .object) .object else .array;
             if (std.meta.activeTag(decoded) != wanted) return null;
+            if (expected == .string_array and !allStrings(decoded.array.items)) return null;
             return decoded;
         },
     }
@@ -375,6 +396,11 @@ test "each repair applies only at the field the check named" {
     try expectOutcome("{\"path\":\"[a](https://a)/[b.md](http://b.md)\"}", "{\"path\":\"a/b.md\"}", &.{.markdown_autolink_path});
     // A field the contract does not take is left out only when it holds no value.
     try expectOutcome("{\"path\":\"a\",\"other\":null}", "{\"path\":\"a\"}", &.{.null_for_optional});
+}
+
+test "a string array holds only strings" {
+    try expectOutcome("{\"path\":\"a\",\"patterns\":[1]}", null, &.{});
+    try expectOutcome("{\"path\":\"a\",\"patterns\":\"[0]\"}", "{\"path\":\"a\",\"patterns\":[\"[0]\"]}", &.{.bare_string_for_array});
 }
 
 test "an array written as JSON text is parsed before a bare string is wrapped" {

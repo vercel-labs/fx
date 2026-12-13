@@ -1,6 +1,7 @@
 const std = @import("std");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
@@ -10,6 +11,7 @@ const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const markdown_document = render_engine.markdown_document;
 const question_resolution = render_engine.question_resolution;
+const link_rows = render_engine.link_rows;
 const markdownStyles = question_resolution.markdownStyles;
 const WrappedTextLine = question_resolution.WrappedTextLine;
 const nextWrappedTextLine = question_resolution.nextWrappedTextLine;
@@ -181,13 +183,13 @@ fn composePlainQuestionRows(alloc: Allocator, question: []const u8, cols: u16) !
     var first = true;
     while (first or start < question.len) {
         const line = if (question.len == 0)
-            WrappedTextLine{ .content_end = 0, .next_start = 0 }
+            WrappedTextLine{ .content_start = 0, .content_end = 0, .next_start = 0 }
         else
             nextWrappedTextLine(question, start, content_width);
         if (!first) try out.writer.writeByte('\n');
         try out.writer.writeAll("  ");
         try out.writer.writeAll(ui_render.bold_style);
-        try out.writer.writeAll(question[start..line.content_end]);
+        try out.writer.writeAll(question[line.content_start..line.content_end]);
         try out.writer.writeAll(ui_render.reset_style);
         if (question.len == 0) break;
         first = false;
@@ -326,29 +328,59 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
     }
 
     // Spaces before the cut are dropped, and with them the sequences that go
-    // with them.
+    // with them. The row leaves out a close that closes nothing and an
+    // opener after its last cell (`link_rows.writeRowText`, #5352's deep
+    // review).
     const drawn = row[0..text_end];
+    var held: ?[]const u8 = null;
     // On a blank row the ellipsis stands at the question's indent.
-    try writer.writeAll(if (text_end == 0) "  " else drawn);
-    try writeSequences(writer, tail);
+    if (text_end == 0) try writer.writeAll("  ") else try link_rows.writeRowText(writer, drawn, &held);
+    try writeSequences(writer, tail, &held);
     // A link that the written text leaves open would take in the marker, so
     // it closes first, as the transcript's cuts do.
-    if (render_engine.transcript_blocks.linkOpenAfterParts(&.{ drawn, tail })) try writer.writeAll(link_close);
+    if (held != null) try writer.writeAll(link_close);
     try writer.writeAll("…");
     try writer.writeAll(ui_render.reset_style);
 }
 
-/// Writes the escape sequences of `text`. A mark among them follows no drawn
-/// character, and would join the last one written, so it stays out.
-fn writeSequences(writer: *std.Io.Writer, text: []const u8) !void {
+/// Writes the escape sequences of `text`, which comes after the row's last
+/// character. A mark among them follows no drawn character, and would join
+/// the last one written, and a link that opens there holds no cell, so both
+/// stay out, as does a close while the row holds no link (`held`, which
+/// follows the closes written).
+fn writeSequences(writer: *std.Io.Writer, text: []const u8, held: *?[]const u8) !void {
     var i: usize = 0;
     while (i < text.len) {
         if (text[i] == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, i);
-            try writer.writeAll(text[i..end]);
+            const sequence = text[i..end];
             i = end;
+            if (link_rows.linkSequence(sequence)) |effect| switch (effect) {
+                .open => continue,
+                .close => {
+                    if (held.* == null) continue;
+                    held.* = null;
+                },
+            };
+            try writer.writeAll(sequence);
         } else {
             i += @max(display_width.displayUnitAt(text, i).byte_len, 1);
+        }
+    }
+}
+
+test "a question row cut before its ellipsis closes only a link it holds, at every width" {
+    // From #5352's deep review: the row wrote a close with no link open.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts) |case| {
+        // A question row is one line.
+        if (std.mem.findAny(u8, case.text, "\r\n") != null) continue;
+        for (1..33) |budget| {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try writeRowWithEllipsis(&out.writer, case.text, budget);
+            errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ budget, case.text, out.written() });
+            try link_rows.expectRowsLinkTheirOwnText(out.written());
         }
     }
 }
@@ -516,6 +548,7 @@ fn writeQuestionPanelOptionLine(
     }
 
     const label = questionOptionLabel(entry, opt);
+    const typed_answer = opt.is_freeform_slot and entry.freeform_buffer.len > 0;
     const description = opt.description orelse "";
     const has_description = description.len > 0;
     const description_col = if (has_description) questionDescriptionColumn(row_budget) else 0;
@@ -539,7 +572,7 @@ fn writeQuestionPanelOptionLine(
         while (row_index == 0 or label_start < label.len or description_row != null) : (row_index += 1) {
             const label_available = row_index == 0 or label_start < label.len;
             const label_line = if (!label_available or label.len == 0)
-                WrappedTextLine{ .content_end = label_start, .next_start = label_start }
+                WrappedTextLine{ .content_start = label_start, .content_end = label_start, .next_start = label_start }
             else
                 nextWrappedTextLine(label, label_start, if (row_index == 0) widths.first else widths.continuation);
 
@@ -551,12 +584,12 @@ fn writeQuestionPanelOptionLine(
                 try writer.splatByteAll(' ', prefix_width);
                 try writer.writeAll(option_style);
             }
-            if (label_available) try writeWithoutLeadingMarks(writer, label[label_start..label_line.content_end]);
+            if (label_available) try writeOptionLabelLine(alloc, writer, label[label_line.content_start..label_line.content_end], typed_answer);
             try writer.writeAll(ui_render.reset_style);
 
             if (description_row) |row| {
                 const visible = prefix_width + if (label_available)
-                    display_width.visibleWidth(label[label_start..label_line.content_end])
+                    display_width.visibleWidth(label[label_line.content_start..label_line.content_end])
                 else
                     0;
                 if (visible < description_indent) {
@@ -578,7 +611,7 @@ fn writeQuestionPanelOptionLine(
     var first = true;
     while (first or start < label.len) {
         const line = if (label.len == 0)
-            WrappedTextLine{ .content_end = 0, .next_start = 0 }
+            WrappedTextLine{ .content_start = 0, .content_end = 0, .next_start = 0 }
         else
             nextWrappedTextLine(label, start, if (first) widths.first else widths.continuation);
 
@@ -590,7 +623,7 @@ fn writeQuestionPanelOptionLine(
             try writer.splatByteAll(' ', prefix_width);
             try writer.writeAll(option_style);
         }
-        try writeWithoutLeadingMarks(writer, label[start..line.content_end]);
+        try writeOptionLabelLine(alloc, writer, label[line.content_start..line.content_end], typed_answer);
         try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
         if (label.len == 0) break;
@@ -642,11 +675,26 @@ fn composeDescriptionRows(
         const line = nextWrappedTextLine(description, start, width);
         if (start > 0) try out.writer.writeByte('\n');
         try out.writer.writeAll(ui_render.dim_style);
-        try out.writer.writeAll(description[start..line.content_end]);
+        try out.writer.writeAll(description[line.content_start..line.content_end]);
         try out.writer.writeAll(ui_render.reset_style);
         start = line.next_start;
     }
     return out.toOwnedSlice();
+}
+
+/// Writes one wrapped line of an option's label. A typed answer is the
+/// person's own text, so it is drawn without control codepoints; the line
+/// break that ends the line is not part of it.
+fn writeOptionLabelLine(
+    alloc: Allocator,
+    writer: *std.Io.Writer,
+    line: []const u8,
+    typed_answer: bool,
+) !void {
+    if (!typed_answer) return writeWithoutLeadingMarks(writer, line);
+    const drawn = try text_utils.dupeWithoutControls(alloc, line);
+    defer alloc.free(drawn);
+    try writeWithoutLeadingMarks(writer, drawn);
 }
 
 fn questionOptionLabel(
@@ -681,6 +729,23 @@ fn questionOptionLabelWidths(
         else
             @max(row_budget -| prefix_width, 1),
     };
+}
+
+/// The cursor's reverse cell in a line that ends at `end`: the unit at the
+/// cursor, and any unit with no width, such as a pasted control drawn as
+/// nothing, up to and with the next one that has width, so the cursor shows
+/// on the cell it stands before. It reads each unit once.
+const CursorCell = struct { end: usize, has_width: bool };
+
+fn cursorCell(buffer: []const u8, cursor: usize, end: usize) CursorCell {
+    const line = buffer[0..end];
+    var cell_end = cursor;
+    while (cell_end < end) {
+        const unit = display_width.displayUnitAt(line, cell_end);
+        cell_end = @min(cell_end + @max(unit.byte_len, 1), end);
+        if (unit.cell_width > 0) return .{ .end = cell_end, .has_width = true };
+    }
+    return .{ .end = cell_end, .has_width = false };
 }
 
 fn writeSelectedFreeformOptionLines(
@@ -727,19 +792,22 @@ fn writeSelectedFreeformOptionLines(
         }
 
         if (cursor >= start and cursor < end) {
-            try writer.writeAll(buffer[start..cursor]);
+            try text_utils.writeWithoutControls(writer, buffer[start..cursor]);
             try writer.writeAll(ui_render.reset_style);
             try writer.writeAll(reverse);
-            const cursor_unit = display_width.displayUnitAt(buffer, cursor);
-            const cursor_end = @min(cursor + cursor_unit.byte_len, end);
-            try writer.writeAll(buffer[cursor..cursor_end]);
+            const cell = cursorCell(buffer, cursor, end);
+            const cursor_end = cell.end;
+            try text_utils.writeWithoutControls(writer, buffer[cursor..cursor_end]);
+            if (!cell.has_width and last_width < content_width) {
+                try writer.writeByte(' ');
+            }
             try writer.writeAll(ui_render.reset_style);
             if (cursor_end < end) {
                 try writer.writeAll(ui_render.selected_completion_style);
-                try writer.writeAll(buffer[cursor_end..end]);
+                try text_utils.writeWithoutControls(writer, buffer[cursor_end..end]);
             }
         } else {
-            try writer.writeAll(buffer[start..end]);
+            try text_utils.writeWithoutControls(writer, buffer[start..end]);
         }
 
         if (cursor == end and line.hard_break) {
@@ -919,6 +987,75 @@ test "a question panel draws no mark on a blank before an option label or its de
             }
         }
     };
+}
+
+/// The column of the first cell of `row` that draws `codepoint`, at `cols`
+/// columns, or null when none does.
+fn columnOfForTest(alloc: Allocator, row: []const u8, cols: u16, codepoint: u21) !?u16 {
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+    defer grid.deinit();
+    try grid.feed(row);
+    var col: u16 = 1;
+    while (col <= cols) : (col += 1) {
+        if (grid.cellAt(1, col).?.codepoint == codepoint) return col;
+    }
+    return null;
+}
+
+// From #5544's ship gate (FXC-3840): each wrap of the question panel starts
+// a row at `content_start`, past the zero-width characters that a break left
+// alone. Started at the row's own start, the row drew them, or the break
+// space after them as a blank before its text.
+test "each question panel wrap starts a row past the marks that a break left alone" {
+    const alloc = std.testing.allocator;
+    const bold = ui_render.bold_style;
+    const dim = ui_render.dim_style;
+    const reset = ui_render.reset_style;
+    // The question's rows, 10 columns wide at 12.
+    try std.testing.expectEqual(@as(usize, 10), questionTextWidth(12));
+    const question = try composePlainQuestionRows(alloc, "aaaaaaaaaa \u{0301} bbbbbbbbbb", 12);
+    defer alloc.free(question);
+    try std.testing.expectEqualStrings("  " ++ bold ++ "aaaaaaaaaa" ++ reset ++ "\n  " ++ bold ++ "bbbbbbbbbb" ++ reset, question);
+    // A description's rows.
+    const description = try composeDescriptionRows(alloc, "aaaaaaaaaa \u{0301} bbbbbbbbbb", false, 10);
+    defer alloc.free(description);
+    const description_want = try std.mem.concat(alloc, u8, &.{ dim, "aaaaaaaaaa", reset, "\n", dim, "bbbbbbbbbb", reset });
+    defer alloc.free(description_want);
+    try std.testing.expectEqualStrings(description_want, description);
+
+    // An option's label, alone and beside a description column: the row
+    // after the break hangs under the label's first column.
+    const gap = " \u{0301} ";
+    for ([_]u16{ 20, 60 }) |cols| {
+        const has_description = questionDescriptionColumn(cols) > 0;
+        try std.testing.expectEqual(cols == 60, has_description);
+        const widths = questionOptionLabelWidths(0, cols, has_description);
+        const label = try alloc.alloc(u8, widths.first + gap.len + widths.continuation);
+        defer alloc.free(label);
+        @memset(label[0..widths.first], 'x');
+        @memcpy(label[widths.first..][0..gap.len], gap);
+        @memset(label[widths.first + gap.len ..], 'z');
+        const options = [_]types.QuestionOption{
+            .{ .label = label, .description = if (has_description) "gggg" else null },
+            .{ .label = "No" },
+        };
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick", .options = &options }};
+        try prompt.syncFrom(alloc, &entries);
+        var rows = try OptionRows.init(alloc, prompt.projection().?.current_entry.?, cols);
+        defer rows.deinit(alloc);
+        errdefer std.debug.print("cols {d}: {f}\n", .{ cols, std.zig.fmtString(rows.text) });
+        // The first option's rows.
+        try std.testing.expectEqual(@as(usize, 2), rows.starts[1]);
+        var start: usize = 0;
+        const first_row = nextPanelLine(rows.text, &start);
+        const second_row = nextPanelLine(rows.text, &start);
+        const first_column = try columnOfForTest(alloc, first_row, cols, 'x');
+        try std.testing.expect(first_column != null);
+        try std.testing.expectEqual(first_column, try columnOfForTest(alloc, second_row, cols, 'z'));
+    }
 }
 
 test "a question row leaves out raw zero-width controls before its text and keeps everything after it" {
@@ -1501,11 +1638,12 @@ test "a cut question row writes no sequence of the text it leaves out" {
     try writeRowWithEllipsis(&out.writer, "  \x1b]8;;https://fx.sh\x1b\\docs\x1b]8;;\x1b\\ more", 8);
     try std.testing.expectEqualStrings("  \x1b]8;;https://fx.sh\x1b\\docs" ++ link_close ++ "…" ++ ui_render.reset_style, out.written());
 
-    // A link that opens at the end of a row that fits closes before the
-    // ellipsis.
+    // A link that opens at the end of a row that fits holds no cell, so it
+    // is left out and the ellipsis stays out of it, with no empty link
+    // pair (FXC-3739).
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "  ab\x1b]8;;https://fx.sh\x1b\\", 40);
-    try std.testing.expectEqualStrings("  ab\x1b]8;;https://fx.sh\x1b\\" ++ link_close ++ "…" ++ ui_render.reset_style, out.written());
+    try std.testing.expectEqualStrings("  ab…" ++ ui_render.reset_style, out.written());
 }
 
 test "a base style comes back only after a sequence that ends it" {
@@ -1885,6 +2023,139 @@ test "resolved multiline answers use the same live and replay layout" {
     }
 }
 
+test "a typed answer draws no control codepoint, selected or not" {
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = "go ahead" },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Should we proceed?", .options = &options },
+    };
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    prompt.moveChoice(-1);
+    _ = try prompt.insertFreeformSlice(std.testing.allocator, "q\u{85}x\u{9b}31m o\u{80}k", 64);
+
+    for ([_]bool{ true, false }) |selected| {
+        if (!selected) prompt.moveChoice(-1);
+        const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 60, unbounded_rows);
+        defer std.testing.allocator.free(text);
+        for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}" }) |control| {
+            try std.testing.expect(std.mem.find(u8, text, control) == null);
+        }
+        try std.testing.expect(std.mem.find(u8, text, "qx31m") != null);
+    }
+}
+
+test "a typed answer that is not selected keeps its lines" {
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = "go ahead" },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Should we proceed?", .options = &options },
+    };
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    prompt.moveChoice(-1);
+    _ = try prompt.insertFreeformSlice(std.testing.allocator, "line-one\nx\u{85}y\nline-three", 64);
+    prompt.moveChoice(-1);
+
+    const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 60, unbounded_rows);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "line-onexy") == null);
+    try std.testing.expect(std.mem.find(u8, text, "\u{85}") == null);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var found: usize = 0;
+    while (lines.next()) |line| {
+        for ([_][]const u8{ "line-one", "xy", "line-three" }) |part| {
+            if (std.mem.find(u8, line, part) != null) found += 1;
+        }
+    }
+    try std.testing.expect(found >= 3);
+    try std.testing.expect(std.mem.find(u8, text, "line-one") != null);
+}
+
+test "the answer cursor shows on a control the answer starts or ends with" {
+    const Case = struct { answer: []const u8, left_moves: usize, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .answer = "\u{85}hello", .left_moves = 6, .drawn = reverse_style ++ "h" },
+        .{ .answer = "hello\u{9b}", .left_moves = 1, .drawn = reverse_style ++ " " },
+    };
+    for (cases) |case| {
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(std.testing.allocator);
+        const options = [_]types.QuestionOption{
+            .{ .label = "Yes", .description = "go ahead" },
+            .{ .label = "No", .description = null },
+        };
+        const entries = [_]types.QuestionBatchEntry{
+            .{ .question = "Should we proceed?", .options = &options },
+        };
+        try prompt.syncFrom(std.testing.allocator, &entries);
+        prompt.moveChoice(-1);
+        _ = try prompt.insertFreeformSlice(std.testing.allocator, case.answer, 64);
+        for (0..case.left_moves) |_| prompt.freeformCursorLeft();
+
+        const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 60, unbounded_rows);
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.find(u8, text, case.drawn) != null);
+    }
+}
+
+fn composeAnswerPanelForTest(answer: []const u8, left_moves: usize, row_budget: u16) ![]u8 {
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = "go ahead" },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Should we proceed?", .options = &options },
+    };
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    prompt.moveChoice(-1);
+    _ = try prompt.insertFreeformSlice(std.testing.allocator, answer, 8192);
+    for (0..left_moves) |_| prompt.freeformCursorLeft();
+    return composeQuestionPanelText(std.testing.allocator, prompt.projection().?, row_budget, unbounded_rows);
+}
+
+test "the answer cursor shows on a control right after a full row" {
+    // Option 3 starts after a 7 column prefix, so 40 columns leave 33 for the answer.
+    const full_row = text_utils.repeat("a", 33);
+    const Case = struct { answer: []const u8, left_moves: usize, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .answer = full_row ++ "\u{9b}", .left_moves = 1, .drawn = reverse_style ++ " " },
+        .{ .answer = full_row ++ "\u{85}hello", .left_moves = 6, .drawn = reverse_style ++ "h" },
+        .{ .answer = full_row ++ "\u{85}\nsecond", .left_moves = 8, .drawn = reverse_style ++ " " },
+    };
+    for (cases) |case| {
+        const text = try composeAnswerPanelForTest(case.answer, case.left_moves, 40);
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.find(u8, text, case.drawn) != null);
+    }
+}
+
+test "the answer after a full row of many combining marks reads each unit about once" {
+    const answer = text_utils.repeat("a", 33) ++ text_utils.repeat("\u{301}", 2000) ++ "Z";
+    const reads_before = display_width.unitReadsForTest();
+    const text = try composeAnswerPanelForTest(answer, 0, 40);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Z") != null);
+    try std.testing.expect(display_width.unitReadsForTest() - reads_before < 100 * answer.len);
+}
+
+test "the answer cursor on a long run of controls reads each unit about once" {
+    const answer = text_utils.repeat("\u{85}", 2045) ++ "hello";
+    const reads_before = display_width.unitReadsForTest();
+    const text = try composeAnswerPanelForTest(answer, 2050, 60);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, reverse_style ++ "h") != null);
+    try std.testing.expect(display_width.unitReadsForTest() - reads_before < 100 * answer.len);
+}
+
 test "compose question panel hides placeholder when freeform slot is selected" {
     var prompt = question_prompt.QuestionPrompt{};
     defer prompt.deinit(std.testing.allocator);
@@ -2114,4 +2385,34 @@ test "pasted freeform newlines render as measured continuation rows" {
     try std.testing.expect(std.mem.find(u8, text, "second line") != null);
     try std.testing.expectEqual(@as(u16, 7), try questionPanelRowsForLayout(std.testing.allocator, prompt.projection().?, width, unbounded_rows));
     try expectQuestionPanelRowsMatch(&prompt, width);
+}
+
+test "the question panel draws the control bytes of a question, its labels and descriptions as text" {
+    // From FXC-3645 (R4.6): the panel drew a plain question, each label and a
+    // plain description as they came, so an escape in one reached the
+    // terminal. `ask_user_question` makes its own text safe, but fx's own
+    // questions can hold outside text, such as the daily limit's model name.
+    const alloc = std.testing.allocator;
+    const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
+    for ([_]bool{ false, true }) |markdown| {
+        errdefer std.debug.print("markdown {}\n", .{markdown});
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const options = [_]types.QuestionOption{
+            .{ .label = "one " ++ raw, .description = "first " ++ raw },
+            .{ .label = "two" },
+        };
+        const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick " ++ raw, .markdown = markdown, .options = &options }};
+        try prompt.syncFrom(alloc, &entries);
+        const text = try composeQuestionPanelText(alloc, prompt.projection().?, 160, 40);
+        defer alloc.free(text);
+        for ([_][]const u8{ "\x1b[2J", "\x1b[31m", "\x1b]8;;https://example.com", "\xc2\x9b" }) |control| {
+            errdefer std.debug.print("raw {f} in {f}\n", .{ std.zig.fmtString(control), std.zig.fmtString(text) });
+            try std.testing.expect(std.mem.find(u8, text, control) == null);
+        }
+        for ([_][]const u8{ "\\x1b[2J", "\\u{009b}31m" }) |shown| {
+            errdefer std.debug.print("no {s} in {f}\n", .{ shown, std.zig.fmtString(text) });
+            try std.testing.expect(std.mem.count(u8, text, shown) >= 3);
+        }
+    }
 }

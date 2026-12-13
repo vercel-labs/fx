@@ -4,6 +4,7 @@ const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -43,12 +44,14 @@ const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
 const render_request = @import("../../ui/render_request.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
+const theme_monitor = @import("../../ui/terminal/theme_monitor.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const session_commands = @import("../session/session_commands.zig");
 const render_engine = @import("../../ui/render_engine.zig");
+const app_theme_preview_runtime = @import("app_theme_preview_runtime.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
@@ -106,6 +109,7 @@ const SurfaceFrameShell = struct {
     shadow_vt: ?*vt_emulator.Grid,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
+    frame_presentation: render_engine.frame_builder.FramePresentation,
     paste_events_enabled: bool,
 
     fn init(
@@ -120,6 +124,7 @@ const SurfaceFrameShell = struct {
             .shadow_vt = output.shadow_vt,
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
+            .frame_presentation = output.frame_presentation,
             .paste_events_enabled = paste_events_enabled,
         };
     }
@@ -295,6 +300,15 @@ fn buildPendingCardProjection(
 }
 
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+/// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
+/// shows there whichever kind it is.
+fn statusNoteText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "status_note")) return "";
+    const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
+    return app.status_note.textBefore(io_mod.milliTimestamp(), mcp_said_ms);
+}
+
 fn hookStatusText(app: anytype) []const u8 {
     const App = @TypeOf(app.*);
     if (comptime @hasField(App, "hook_job")) {
@@ -570,13 +584,11 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .named => |name| {
                     shared_theme.setSource(name, .none);
-                    if (was_pinned) watchTerminalMode(app);
-                    return redrawInThemeFrom(app, terminalLight(), rgb, prior_source, true);
+                    return redrawLeavingPin(app, if (was_pinned) watchTerminalMode(app) else null, rgb, prior_source);
                 },
                 .fx => {
                     shared_theme.setSource(null, .none);
-                    if (was_pinned) watchTerminalMode(app);
-                    _ = try redrawInThemeFrom(app, terminalLight(), rgb, prior_source, true);
+                    _ = try redrawLeavingPin(app, if (was_pinned) watchTerminalMode(app) else null, rgb, prior_source);
                     return false;
                 },
             }
@@ -589,16 +601,115 @@ pub fn Runtime(comptime App: type) type {
             return ui_render.themeModeLight();
         }
 
-        /// Leaving a light/dark pin, asks the terminal to report its mode, as
-        /// startup does when the theme is not pinned, so its changes apply.
-        fn watchTerminalMode(app: *App) void {
-            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return;
+        /// Leaving a pin (light, dark, or off), learns the terminal's mode as
+        /// startup does when the theme is not pinned, without its probe that
+        /// waits: the switch draws in the applied theme's mode, and the
+        /// terminal's background (OSC 11) and its color-scheme report redraw
+        /// the theme when they differ (`applyThemeUpdate`). The background
+        /// query goes out now, before the switch's frame can give the
+        /// terminal a theme's own background, so the terminal answers with
+        /// its own (`tests/tla/theme/TerminalColors.tla` ReadOnSwitch). When
+        /// fx never learned the mode and the terminal answers neither,
+        /// `COLORFGBG` settles it, as startup takes it when its probe gets no
+        /// answer (`ui_render.environmentTerminalMode`). It waits for that
+        /// answer, so a stale `COLORFGBG`, as a tmux or ssh session started
+        /// from a terminal of the other mode keeps, draws no theme the
+        /// terminal's reply then changes. With nothing to read, returns the
+        /// mode to apply at once, which the caller notes once its redraw
+        /// holds. During a paste or the native clear probe it writes no
+        /// theme byte, and the loop sends what it held once they end.
+        fn watchTerminalMode(app: *App) ?bool {
+            const unanswered = if (shared_theme.terminalLight() == null) ui_render.environmentTerminalMode() else null;
+            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return unanswered;
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const now_ms = io_mod.milliTimestamp();
+            const may_ask = !themeWritesHeld(app);
+            // A frame since the loop last looked can hold fx's background,
+            // and a query after it would read fx's color.
+            if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
+            switch (monitor.startBackgroundRead(unanswered, may_ask, now_ms)) {
+                // Nothing reads the terminal's replies, so fx asks it nothing,
+                // as the loop never rearms such a monitor.
+                .not_started => return unanswered,
+                .waiting => {},
+                .write_query => {
+                    debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
+                    app.terminal.requestThemeBackground() catch |err| {
+                        debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
+                        monitor.failQuery(now_ms);
+                    };
+                },
+            }
+            if (!may_ask) {
+                // A reply would go into the paste or the probe (R3.8), so fx
+                // writes no theme byte now. Once they end, the loop turns the
+                // notifications on and asks for the color scheme, and then
+                // writes the read's query (`main.zig` `collectThemeFacts`).
+                debug_trace.logf("theme", "theme_writes_held reason=input_hold", .{});
+                monitor.holdSchemeRequest();
+                return null;
+            }
+            // A request a switch held during an earlier hold goes out now,
+            // so the loop does not send it again, as it would once a pin
+            // that came back in the hold ends.
+            _ = monitor.takeHeldSchemeRequest();
             app.terminal.enableThemeNotifications() catch |err| {
                 debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
             };
             app.terminal.requestThemeColorScheme() catch |err| {
                 debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
             };
+            return null;
+        }
+
+        /// Whether fx writes no theme byte now: a paste or the native clear
+        /// probe holds its input, and a reply would go into the held bytes
+        /// (R3.8), as would tmux's color-scheme report, which follows the
+        /// background a frame sets. The loop asks nothing then either
+        /// (`main.zig` `collectThemeFacts`).
+        pub fn themeWritesHeld(app: *const App) bool {
+            if (comptime @hasField(App, "input_runtime")) {
+                if (app.input_runtime.paste.active()) return true;
+            }
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                    const probe = &app.terminal_input_runtime.native_clear_probe;
+                    if (probe.active() or probe.awaitingLateResponse()) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether the next frame keeps the terminal's background: a read of
+        /// the terminal's own waits to ask, and a frame that gave it fx's
+        /// first would make the read find fx's color, so fx would settle on
+        /// a guess (`theme_monitor.Monitor.keepsTerminalBackground`); or a
+        /// hold keeps theme writes (`themeWritesHeld`). Once neither does, a
+        /// frame gives the terminal the theme's (`flushRequestedFrame`).
+        /// Every frame asks it, also the `/new` scrollback handoff's
+        /// (`App.keepsTerminalBackground`).
+        pub fn keepsTerminalBackground(app: *App) bool {
+            if (comptime !@hasField(App, "terminal_input_runtime")) return false;
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            // A frame since the loop last looked can have given the terminal
+            // its own background back, which owes a read, as when one loop
+            // pass draws a give-back and then a replayed switch.
+            if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
+            if (!monitor.keepsTerminalBackground() and !themeWritesHeld(app)) return false;
+            monitor.noteBackgroundKept();
+            return true;
+        }
+
+        /// Redraws after a switch out of a pin in `settled`, the mode that
+        /// settled at once, or the one fx has, and notes `settled` as the
+        /// terminal's only once the redraw holds, since a failed one puts the
+        /// pin back with the theme it leaves on screen.
+        fn redrawLeavingPin(app: *App, settled: ?bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source) !bool {
+            const shown = try redrawInThemeFrom(app, settled orelse terminalLight(), rgb, prior_source, true);
+            if (settled) |light| {
+                if (!shared_theme.variantPinned()) ui_render.noteTerminalMode(light);
+            }
+            return shown;
         }
 
         /// Frees the themes the session kept. The theme on screen can point
@@ -763,6 +874,8 @@ pub fn Runtime(comptime App: type) type {
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
+            // A switch ends a wait for the person's answer, so its pickers show during the turn.
+            const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
             // `/effort ` lists the current model's levels.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             // The model the open `/model` column picked in the text, which the
@@ -856,20 +969,20 @@ pub fn Runtime(comptime App: type) type {
                 provider_picker_annotations = provider_picker_column.annotations[0..count];
                 switch (picker_query.stage) {
                     .provider => {
-                        provider_picker_index = app.input_runtime.picker.provider_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.provider_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.provider_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.provider_column_window_start;
                     },
                     .method => {
-                        provider_picker_index = app.input_runtime.picker.method_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.method_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.method_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.method_column_window_start;
                     },
                     .team => {
-                        provider_picker_index = app.input_runtime.picker.team_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.team_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.team_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.team_column_window_start;
                     },
                     .key_source => {
-                        provider_picker_index = app.input_runtime.picker.key_source_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.key_source_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.key_source_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.key_source_column_window_start;
                     },
                     .api_key => {},
                 }
@@ -890,7 +1003,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
+                .unavailable => app.input_runtime.picker.draft.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -962,6 +1075,12 @@ pub fn Runtime(comptime App: type) type {
 
             const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
+            if (comptime agents.hasAgentField(App, "routed_model")) {
+                if (pending_model == null) {
+                    const shown_provider = provider_runtime.providerOf(app, agent);
+                    statusline.routed_model = agent.routed_model.routedFor(shown_provider.label(), visible_model);
+                }
+            }
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
             else if (comptime @hasDecl(@TypeOf(agent.worker), "ultrafastMode"))
@@ -977,11 +1096,15 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            // Shares the buffer: the footer shows it only without a waiting note.
-            const working_note: []const u8 = if (comptime @hasDecl(App, "hiddenAgentWorkingNote"))
-                (if (waiting_note.len == 0) app.hiddenAgentWorkingNote(waiting_note_buf) else "")
-            else
-                "";
+            // A waiting note takes the subagents' count's place, and the
+            // monitors stay beside it.
+            const background: render_input.BackgroundWork = .{
+                .working_subagents = if (comptime @hasDecl(App, "hiddenSubagentsWorking"))
+                    (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
+                else
+                    0,
+                .monitors = monitorCount(app, agent),
+            };
             return .{
                 .slash_registry = app.slashRegistry(),
                 .stream = visible_stream,
@@ -989,8 +1112,6 @@ pub fn Runtime(comptime App: type) type {
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .shown_wait = wait.shown(&waits, now_ms),
                 .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
-                // Only once it lasts the grace: it keeps no row of its own before.
-                .background_wait = wait.shown(&.{backgroundWait(app)}, now_ms),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -1012,7 +1133,7 @@ pub fn Runtime(comptime App: type) type {
                 .copy_query_active = copy_query != null,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
-                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
+                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.draft.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
                 .model_completions = picker_items,
                 .model_completion_index = picker_index,
                 .model_completion_window_start = picker_window_start,
@@ -1030,7 +1151,7 @@ pub fn Runtime(comptime App: type) type {
                 .file_completion_index = file_selection orelse 0,
                 .file_completion_has_selection = file_selection != null,
                 .file_completion_status = file_status,
-                .file_completion_window_start = app.input_runtime.picker.file_completion_window_start,
+                .file_completion_window_start = app.input_runtime.picker.draft.file_completion_window_start,
                 .file_completion_anchor = file_anchor,
                 .file_completions_loading = file_view.status == .loading,
                 .file_completions_failed = file_view.status == .unavailable,
@@ -1040,9 +1161,10 @@ pub fn Runtime(comptime App: type) type {
                     "",
                 .auth_picker = app.auth.pickerView(),
                 .auth_picker_during_turn = if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn()
+                    app.shell.worker_status_state().waitsForSignIn() or provider_picker_during_turn
                 else
                     false,
+                .provider_picker_during_turn = provider_picker_during_turn,
                 .skills_menu = if (comptime @hasField(App, "skills"))
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
@@ -1055,6 +1177,11 @@ pub fn Runtime(comptime App: type) type {
                     .notes = app.mcp.host_menu_notes,
                     .sign_in_url = app.mcp.hostMenuSignInUrl(),
                     .marker_phase = shimmer_pos,
+                    .reloading = app.mcp.reloading(),
+                } else .{},
+                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                    .state = app.monitor_menu,
+                    .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
@@ -1129,12 +1256,14 @@ pub fn Runtime(comptime App: type) type {
                 .upgrade_status = upgrade_label,
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
-                .working_note = working_note,
+                .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
+                .status_note = statusNoteText(app),
+                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1186,10 +1315,13 @@ pub fn Runtime(comptime App: type) type {
                     items.session_title = app_session_runtime.Runtime(App).cachedSessionTitle(agent);
                 }
             }
-            if (comptime @hasField(App, "monitor_enabled") and agents.hasAgentField(App, "monitors")) {
-                if (app.monitor_enabled) items.monitor_count = agent.monitors.count();
-            }
             return items;
+        }
+
+        /// The running monitors of the agent on screen.
+        fn monitorCount(app: *App, agent: *AppAgent) usize {
+            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
+            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would
@@ -1207,14 +1339,23 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            // A frame kept the terminal's background for a read or a hold
+            // that no longer needs it, so the theme's goes out now, also when
+            // the read's answer changes nothing.
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (!themeWritesHeld(app) and app.terminal_input_runtime.terminal_theme_monitor.takeBackgroundRelease()) {
+                    debug_trace.logf("theme", "theme_background_released", .{});
+                    app.shell.render_requests.request(.footer);
+                }
+            }
             // Owed bytes go out as soon as the terminal takes bytes, before
-            // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
-            // At most one frame is in flight: while an in-flight frame tail is
-            // still owed, plan no new frame; changes coalesce into the next
-            // frame once the tail lands.
-            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
-                if (app.shell.hasOwedFrameBytes()) return;
+            // and without any frame. At most one frame is in flight: while a
+            // frame's tail is still owed, or a busy terminal still cannot take
+            // bytes, plan no new frame; the requests stay, the loop keeps
+            // reading keys, and changes coalesce into the next frame
+            // (`transcript_io.frameMayGoOut`, which fx ask follows too).
+            if (comptime @hasDecl(@TypeOf(app.shell), "frameMayGoOut")) {
+                if (!try app.shell.frameMayGoOut(&app.metrics)) return;
             }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
@@ -1225,12 +1366,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
-            // A busy terminal that took only part of the last write gets no
-            // new frame until it can take bytes again; the requests stay, and
-            // the loop keeps reading keys.
-            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
-                if (!app.shell.terminalTakesBytes()) return;
-            }
+            // The `/theme` list's preview damages the screen before the
+            // frame reads its requests.
+            if (comptime @hasField(App, "theme_preview")) app_theme_preview_runtime.Runtime(App).sync(app, agent);
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
@@ -2073,23 +2211,21 @@ pub fn Runtime(comptime App: type) type {
             const frame_diff_trace = debug_trace.isScopeEnabled("frame_diff");
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
-            if (footer_frame.paint.reset_terminal) {
-                if (comptime @hasField(App, "terminal")) {
-                    if (app.terminal.alternate_screen_owner == .none) {
-                        app.terminal.clearTmuxScreenAndHistory(app.alloc);
-                    }
-                }
-            }
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
                 app.terminal_input_runtime.paste_events_enabled
             else
                 true;
+            const screen_theme = if (comptime @hasField(App, "theme_preview"))
+                (if (render_reconciliation.alternate_screen_owns_rendering) null else app_theme_preview_runtime.Runtime(App).screenTheme(app))
+            else
+                null;
             var frame_shell = SurfaceFrameShell.init(
                 &app.shell,
                 presentation_shell,
                 active_committed_layout,
                 paste_events_enabled,
             );
+            const keep_terminal_background = keepsTerminalBackground(app);
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,
                 &frame_shell,
@@ -2102,6 +2238,7 @@ pub fn Runtime(comptime App: type) type {
                     .scroll_plan = scroll_plan,
                     .document_append = document_append,
                     .terminal_transition = render_reconciliation.terminal_transition,
+                    .proven_clear_floor = if (transcript_transition) |*transition| transition.clear_floor else 0,
                     .body_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintBody },
                     .transcript_tail_painter = if (pending_paint_ctx) |*paint_ctx| .{
                         .ctx = paint_ctx,
@@ -2109,6 +2246,8 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
+                    .screen_theme = screen_theme,
+                    .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
@@ -2120,6 +2259,11 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
             const scroll_commit = result.scrollCommit(scroll_plan);
+            if (comptime @hasField(App, "theme_preview")) {
+                if (screen_theme != null and scroll_commit.physical_terminal_scroll_rows > 0) {
+                    app_theme_preview_runtime.Runtime(App).noteScrolledIntoHistory(app);
+                }
+            }
             if (frame_diff_trace) {
                 debug_trace.logf(
                     "frame_diff",
@@ -2166,6 +2310,8 @@ pub fn Runtime(comptime App: type) type {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
+                // The transcript this frame committed, the screen agent's, holds every notice written to it before.
+                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
@@ -2508,14 +2654,6 @@ pub fn Runtime(comptime App: type) type {
             reason: render_request.Reason,
         ) void {
             activeRenderRequests(app).request(reason);
-        }
-
-        /// fx's own wait that no agent holds: the MCP servers it connects in
-        /// the background (`app_mcp_runtime.State.connectingWait`). The
-        /// activity row shows it only when nothing else takes the row.
-        pub fn backgroundWait(app: *App) ?wait.Wait {
-            if (comptime !@hasField(App, "mcp") or !@hasDecl(@FieldType(App, "mcp"), "connectingWait")) return null;
-            return app.mcp.connectingWait();
         }
 
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
@@ -3413,6 +3551,544 @@ test "freeing the kept themes leaves a static theme on screen as it is" {
     try std.testing.expect(shared_theme.current().dim_style.ptr == terminal_colors.dim_style.ptr);
 }
 
+/// A terminal that counts the theme queries fx writes to it. Test helper.
+const ThemeQueryTerminal = struct {
+    notification_enables: u8 = 0,
+    scheme_queries: u8 = 0,
+    background_queries: u8 = 0,
+    /// Whether writing the background query fails, as on a terminal that
+    /// went away.
+    background_query_fails: bool = false,
+
+    pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
+        self.notification_enables += 1;
+    }
+
+    pub fn requestThemeColorScheme(self: *ThemeQueryTerminal) !void {
+        self.scheme_queries += 1;
+    }
+
+    pub fn requestThemeBackground(self: *ThemeQueryTerminal) !void {
+        self.background_queries += 1;
+        if (self.background_query_fails) return error.BrokenPipe;
+    }
+};
+
+/// A transcript whose retint holds and that records, for each one, the mode
+/// of the theme it left and of the theme it drew. Test helper.
+const RetintRecordingShell = struct {
+    render_requests: RetintFailsApp.Shell.Requests = .{},
+    retints: [8]struct { from_light: bool, to_light: bool } = undefined,
+    retint_count: usize = 0,
+
+    pub fn setCommandOutputRenderPolicy(_: *RetintRecordingShell, _: anytype) void {}
+    pub fn retintEntriesForTheme(self: *RetintRecordingShell, _: std.mem.Allocator, from: shared_theme.Theme, to: shared_theme.Theme) !void {
+        if (self.retint_count < self.retints.len) self.retints[self.retint_count] = .{ .from_light = from.light, .to_light = to.light };
+        self.retint_count += 1;
+    }
+    pub fn redrawEntriesInActiveStyles(_: *RetintRecordingShell, _: std.mem.Allocator) !void {}
+    pub fn markTranscriptContentDirty(_: *RetintRecordingShell) void {}
+    pub fn requestTerminalReset(_: *RetintRecordingShell, _: anytype) !void {}
+};
+
+/// Answers the background read a switch out of a pinned theme wrote:
+/// `replies` (the background reply, a report, or none) with the fence, then
+/// the query's deadline. Applies what settles, as the app does (`main.zig`
+/// `collectThemeFacts`). Test helper.
+fn finishPinExitRead(app: *PinExitTestApp, replies: []const u8) !void {
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    const fence = "\x1b[?1;2c";
+    // The switch timed its read on the clock.
+    const now = io_mod.milliTimestamp();
+    // The switch wrote the query itself, so the loop asks nothing more.
+    try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
+    try std.testing.expect(monitor.takeQueryRequest(now) == null);
+    for (replies) |byte| _ = monitor.feed(byte, now);
+    for (fence) |byte| _ = monitor.feed(byte, now);
+    // Well past the query's deadline.
+    monitor.poll(now + 10_000);
+    if (monitor.takeSettledUpdate()) |update| try Runtime(PinExitTestApp).applyThemeUpdate(app, update.light, update.rgb);
+}
+
+/// An app that keeps its themes as the terminal app does, with a terminal
+/// that counts what fx asks it and the monitor that reads its replies.
+const PinExitTestApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    shell: RetintRecordingShell = .{},
+    pacer: RetintFailsApp.Pacer = .{},
+    metrics: u8 = 0,
+    applied_themes: shared_theme.AppliedThemes = .{},
+    terminal: ThemeQueryTerminal = .{},
+    terminal_input_runtime: ui_input.Runtime = .{},
+    /// The paste the input loop reads, as the app's `input_runtime.paste`.
+    input_runtime: struct { paste: TestPaste = .{} } = .{},
+    /// Whether the committed frames gave the terminal fx's background.
+    shadow_background: bool = false,
+
+    const TestPaste = struct {
+        on: bool = false,
+        pub fn active(self: TestPaste) bool {
+            return self.on;
+        }
+    };
+
+    /// Notes the shadow for the monitor, as `main.zig` does.
+    pub fn noteOwnBackground(self: *PinExitTestApp) void {
+        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(self.shadow_background);
+    }
+
+    /// Starts pinned to `pin` with the terminal's mode `learned`, or none,
+    /// in `env`, as a launch with the theme pinned does.
+    fn startPinned(env: *const std.process.Environ.Map, pin: shared_theme.Pin, learned: ?bool) PinExitTestApp {
+        io_mod.setEnvironMap(env);
+        ui_render.resetTerminalModeForTest();
+        if (learned) |light| ui_render.noteTerminalMode(light);
+        switch (pin) {
+            .off => ui_render.applyTheme(shared_theme.off(false), null),
+            .light, .dark => ui_render.initTheme(pin == .light, null),
+            .none => unreachable,
+        }
+        shared_theme.setSource(null, pin);
+        var app: PinExitTestApp = .{};
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        return app;
+    }
+
+    fn deinit(self: *PinExitTestApp) void {
+        Runtime(PinExitTestApp).releaseAppliedThemes(self);
+        self.terminal_input_runtime.deinit(self.alloc);
+        shared_theme.setSource(null, .none);
+        ui_render.resetTerminalModeForTest();
+        io_mod.resetEnvironForTest();
+    }
+};
+
+test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
+    // From #5329's deep review: a settings change that left a pin during a
+    // bracketed paste wrote the theme notifications and the color-scheme
+    // request, and the terminal's `CSI ?997;1n` went into the paste (R3.8).
+    // After the paste the loop sends what the switch held, and then the read's
+    // query, so the read's guess waits for the report.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]enum { paste, probe }{ .paste, .probe }) |hold| {
+        errdefer std.debug.print("hold {t}\n", .{hold});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const probe = &app.terminal_input_runtime.native_clear_probe;
+        switch (hold) {
+            .paste => app.input_runtime.paste.on = true,
+            .probe => try probe.begin(alloc, 1, 'x'),
+        }
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.notification_enables);
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.scheme_queries);
+
+        switch (hold) {
+            .paste => app.input_runtime.paste.on = false,
+            .probe => _ = probe.settle(),
+        }
+        // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
+        // what the switch held first, and then the read.
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(monitor.takeHeldSchemeRequest());
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(theme_monitor.QueryRequest.response_fence, monitor.takeQueryRequest(now).?);
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+    }
+}
+
+test "a switch whose query cannot be written while a paste's switch holds its scheme request still reads the terminal for the guess" {
+    // From #5860's deep review: a switch during a paste held its scheme
+    // request, and after the paste a second switch's background query failed
+    // to write before that switch sent the held request. The failed read kept
+    // COLORFGBG's guess for the request's report but cleared the mark, so the
+    // loop never read the terminal again and nothing settled the guess
+    // (`tests/tla/theme/ThemeReads.tla` Deadline).
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("COLORFGBG", "0;15");
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+
+        app.input_runtime.paste.on = true;
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        app.input_runtime.paste.on = false;
+        // Before the loop's next pass, the theme is pinned and left again,
+        // and that switch cannot write its query.
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "off");
+        app.terminal.background_query_fails = true;
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist");
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+        // No report comes, so the loop reads the terminal for the guess.
+        app.terminal.background_query_fails = false;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?theme_monitor.QueryRequest, .response_fence), monitor.takeQueryRequest(now));
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, COLORFGBG's light guess settles at the read's
+            // deadline.
+            for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            monitor.poll(now + 10_000);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        }
+    }
+}
+
+test "a switch out of a pinned theme writes no theme byte while nothing reads the terminal's replies" {
+    // From #5329's deep review: with the monitor not started, a reply would
+    // be typed into the composer, and the loop never turns the notifications
+    // on for such a terminal either.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("COLORFGBG", "15;0");
+    var app = PinExitTestApp.startPinned(&env, .off, null);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.enabled = false;
+    try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.background_queries);
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.notification_enables);
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.scheme_queries);
+    // COLORFGBG settles at once.
+    try std.testing.expect(!shared_theme.current().light);
+}
+
+test "a switch out of a pinned theme whose redraw fails notes no terminal mode" {
+    // From #5298's first follow-up: COLORFGBG settles at once with no
+    // terminal to read, but the failed redraw puts the pin back, so the mode
+    // stays unknown (`redrawLeavingPin`).
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("COLORFGBG", "0;15");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    ui_render.resetTerminalModeForTest();
+    defer ui_render.resetTerminalModeForTest();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    var app: RetintFailsApp = .{ .alloc = alloc };
+    try std.testing.expect(!try Runtime(RetintFailsApp).applyThemeSetting(&app, "fx"));
+    try std.testing.expectEqual(shared_theme.Pin.off, shared_theme.sourcePin());
+    try std.testing.expect(shared_theme.terminalLight() == null);
+}
+
+test "a switch out of a pinned theme takes the mode fx learned, else the terminal's, else COLORFGBG's, else the pinned theme's" {
+    // From FXC-3652: a launch with the theme pinned never learns the
+    // terminal's mode, so a switch out of the pin took the pinned theme's,
+    // and in a light terminal `/theme geist` showed geist's dark variant.
+    // From #5298's gate: COLORFGBG waits for the terminal, which may answer.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    const Case = struct { pin: shared_theme.Pin, colorfgbg: ?[]const u8, learned: ?bool, first: bool, light: bool };
+    for ([_]Case{
+        // A terminal that answers neither: COLORFGBG at the read's deadline.
+        .{ .pin = .off, .colorfgbg = "0;15", .learned = null, .first = false, .light = true },
+        .{ .pin = .dark, .colorfgbg = "0;15", .learned = null, .first = false, .light = true },
+        .{ .pin = .off, .colorfgbg = "15;0", .learned = null, .first = false, .light = false },
+        // A mode fx learned comes first.
+        .{ .pin = .off, .colorfgbg = "0;15", .learned = false, .first = false, .light = false },
+        .{ .pin = .dark, .colorfgbg = "15;0", .learned = true, .first = true, .light = true },
+        // With nothing to say, the pinned theme's mode stays the guess.
+        .{ .pin = .off, .colorfgbg = null, .learned = null, .first = false, .light = false },
+        .{ .pin = .light, .colorfgbg = null, .learned = null, .first = true, .light = true },
+    }) |case| {
+        errdefer std.debug.print("pin {t} COLORFGBG {?s} learned {?}\n", .{ case.pin, case.colorfgbg, case.learned });
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        if (case.colorfgbg) |value| try env.put("COLORFGBG", value);
+        var app = PinExitTestApp.startPinned(&env, case.pin, case.learned);
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+        // It draws at once in the mode it has, and asks the terminal: its
+        // color-scheme report and its background.
+        try std.testing.expectEqual(case.first, shared_theme.current().light);
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        try finishPinExitRead(&app, "");
+        try std.testing.expectEqual(case.light, shared_theme.current().light);
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+    }
+}
+
+test "a switch out of a pinned theme in a dark terminal with a light COLORFGBG draws only the dark variant" {
+    // From #5298's gate: COLORFGBG said light, so the switch drew geist's
+    // light variant, and the terminal's dark reply then retinted it. In 256
+    // colors that retint cannot tell inline code from the slots that share
+    // its light color, so the code kept a wrong color.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    const Case = struct { name: []const u8, replies: []const u8 };
+    for ([_]Case{
+        .{ .name = "background reply", .replies = "\x1b]11;rgb:0000/0000/0000\x1b\\" },
+        .{ .name = "color-scheme report", .replies = "\x1b[?997;1n" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("COLORFGBG", "0;15");
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try finishPinExitRead(&app, case.replies);
+        try std.testing.expect(!shared_theme.current().light);
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+        // No retint ever drew the light variant. The reply's background can
+        // redraw the dark one again for its tint, which maps nothing.
+        try std.testing.expect(app.shell.retint_count >= 1);
+        for (app.shell.retints[0..@min(app.shell.retint_count, app.shell.retints.len)]) |retint| {
+            try std.testing.expect(!retint.to_light);
+        }
+    }
+}
+
+test "a switch out of a pinned theme looks at what the terminal shows before it writes its background query" {
+    // The pin's frame has not given the terminal its background back, and
+    // the loop has not looked since: a query now would read fx's color.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]bool{ true, false }) |shadow_background| {
+        errdefer std.debug.print("shadow background {}\n", .{shadow_background});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        app.shadow_background = shadow_background;
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        const queries: u8 = if (shadow_background) 0 else 1;
+        try std.testing.expectEqual(queries, app.terminal.background_queries);
+        // The report still answers, so the mode is the terminal's.
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        const now = io_mod.milliTimestamp();
+        for ("\x1b[?997;2n") |byte| _ = app.terminal_input_runtime.terminal_theme_monitor.feed(byte, now);
+        // Well past the read's deadline.
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now + 10_000);
+        const update = app.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(update.light);
+    }
+}
+
+test "a switch out of a pinned theme follows the terminal's background reply, whatever COLORFGBG says" {
+    // A light terminal that answers OSC 11 but sends no color-scheme report.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]?[]const u8{ null, "15;0" }) |colorfgbg| {
+        errdefer std.debug.print("COLORFGBG {?s}\n", .{colorfgbg});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        if (colorfgbg) |value| try env.put("COLORFGBG", value);
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try std.testing.expect(!shared_theme.current().light);
+        try finishPinExitRead(&app, "\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+        try std.testing.expect(shared_theme.current().light);
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+        // The pinned theme's mode first, then the reply's.
+        try std.testing.expectEqual(@as(usize, 2), app.shell.retint_count);
+        try std.testing.expect(app.shell.retints[1].to_light);
+    }
+}
+
+test "a switch out of a pinned theme into a pair with its own background reads the terminal's background, not fx's" {
+    // From #5298's deep review: the switch only marked the read, the frame
+    // gave the terminal holly's own background, and the next tick then
+    // asked nothing and took COLORFGBG at once. A dark terminal with a
+    // stale light COLORFGBG swapped to holly-light, a light terminal stayed
+    // on holly-dark, and a late dark report drew dark, light, then dark.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\",\"colors\":{\"hint\":\"#11aa11\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\",\"colors\":{\"hint\":\"#aa1111\"}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+
+    // Counts each query fx writes, so the terminal answers only those.
+    const Terminal = struct {
+        background_queries: u8 = 0,
+        fence_queries: u8 = 0,
+        scheme_queries: u8 = 0,
+        pub fn enableThemeNotifications(_: *@This()) !void {}
+        pub fn requestThemeColorScheme(self: *@This()) !void {
+            self.scheme_queries += 1;
+        }
+        pub fn requestThemeBackground(self: *@This()) !void {
+            self.background_queries += 1;
+        }
+        pub fn requestThemeResponseFence(self: *@This()) !void {
+            self.fence_queries += 1;
+        }
+    };
+    const TestApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        shell: RetintRecordingShell = .{},
+        pacer: RetintFailsApp.Pacer = .{},
+        metrics: u8 = 0,
+        applied_themes: shared_theme.AppliedThemes = .{},
+        terminal: Terminal = .{},
+        terminal_input_runtime: ui_input.Runtime = .{},
+        answered_background: u8 = 0,
+        answered_fences: u8 = 0,
+
+        /// One pass of the loop's theme facts (`main.zig` `collectThemeFacts`):
+        /// the shadow holds the shown theme's background once its frame is
+        /// out, a settled update redraws, and a query the monitor asks for
+        /// is written.
+        fn tick(self: *@This(), now_ms: i64) !void {
+            const monitor = &self.terminal_input_runtime.terminal_theme_monitor;
+            monitor.noteOwnBackground(shared_theme.current().background != null);
+            monitor.poll(now_ms);
+            if (monitor.takeSettledUpdate()) |update| try Runtime(@This()).applyThemeUpdate(self, update.light, update.rgb);
+            if (monitor.takeQueryRequest(now_ms)) |request| switch (request) {
+                .response_fence => try self.terminal.requestThemeResponseFence(),
+                .background => try self.terminal.requestThemeBackground(),
+            };
+        }
+
+        /// The terminal answers each query fx wrote, in order: its own
+        /// background when `background` says one, and the fence.
+        fn answer(self: *@This(), background: ?[]const u8, now_ms: i64) void {
+            const monitor = &self.terminal_input_runtime.terminal_theme_monitor;
+            const fence = "\x1b[?1;2c";
+            while (self.answered_fences < self.terminal.fence_queries) : (self.answered_fences += 1) {
+                for (fence) |byte| _ = monitor.feed(byte, now_ms);
+            }
+            while (self.answered_background < self.terminal.background_queries) : (self.answered_background += 1) {
+                if (background) |reply| {
+                    for (reply) |byte| _ = monitor.feed(byte, now_ms);
+                }
+                for (fence) |byte| _ = monitor.feed(byte, now_ms);
+            }
+        }
+    };
+
+    const dark_reply = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const light_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    const Case = struct { name: []const u8, colorfgbg: ?[]const u8, background: ?[]const u8, report: ?[]const u8, light: bool };
+    for ([_]Case{
+        .{ .name = "dark terminal, stale light COLORFGBG", .colorfgbg = "0;15", .background = dark_reply, .report = null, .light = false },
+        .{ .name = "light terminal, no COLORFGBG", .colorfgbg = null, .background = light_reply, .report = null, .light = true },
+        .{ .name = "dark report 30 ms late, no background reply, stale light COLORFGBG", .colorfgbg = "0;15", .background = null, .report = "\x1b[?997;1n", .light = false },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        if (case.colorfgbg) |value| try env.put("COLORFGBG", value);
+        io_mod.setEnvironMap(&env);
+        defer io_mod.resetEnvironForTest();
+        ui_render.resetTerminalModeForTest();
+        defer ui_render.resetTerminalModeForTest();
+        ui_render.applyTheme(shared_theme.off(false), null);
+        shared_theme.setSource(null, .off);
+        defer shared_theme.setSource(null, .none);
+        var app: TestApp = .{};
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        defer {
+            Runtime(TestApp).releaseAppliedThemes(&app);
+            app.terminal_input_runtime.deinit(app.alloc);
+        }
+
+        try std.testing.expect(try Runtime(TestApp).applyThemeSetting(&app, "holly-dark"));
+        // The switch timed its read on the clock. The frame with holly's
+        // background is out; then the terminal's replies come, a report 30
+        // ms after the switch, and the deadline.
+        const now = io_mod.milliTimestamp();
+        try app.tick(now + 1);
+        app.answer(case.background, now + 2);
+        try app.tick(now + 3);
+        if (case.report) |report| {
+            for (report) |byte| _ = app.terminal_input_runtime.terminal_theme_monitor.feed(byte, now + 30);
+        }
+        try app.tick(now + 31);
+        try app.tick(now + 10_000);
+        try app.tick(now + 10_001);
+        app.answer(case.background, now + 10_002);
+        try app.tick(now + 10_003);
+        try app.tick(now + 20_000);
+        // The read ended: nothing waits.
+        try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.due(now + 30_000));
+        try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now + 30_000) == null);
+
+        try std.testing.expectEqual(case.light, shared_theme.current().light);
+        try std.testing.expect(shared_theme.current().background != null);
+        // A dark terminal never drew the light variant on the way.
+        if (!case.light) {
+            for (app.shell.retints[0..@min(app.shell.retint_count, app.shell.retints.len)]) |retint| {
+                try std.testing.expect(!retint.to_light);
+            }
+        }
+    }
+}
+
 test "pending prompt projection waits for a paintable terminal width" {
     const alloc = std.testing.allocator;
     const input_submit_runtime = @import("input_submit_runtime.zig");
@@ -3591,10 +4267,10 @@ test "pending prompt at an occupied band bottom preserves the summary through ad
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-paste.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 168, .rows = 75, .content_bottom = 71, .divider_top_row = 72, .input_row = 73, .divider_bottom_row = 74, .hint_row = 75 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -3609,7 +4285,6 @@ test "pending prompt at an occupied band bottom preserves the summary through ad
     const summary = "  10m 31s (↑177 ↓21k)";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -3717,10 +4392,10 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-full-screen.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -3735,7 +4410,6 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     const summary = "  6m 25s (↑14 ↓30k)";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -3817,10 +4491,10 @@ fn expectPendingCardFramesAfter(
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-card-gap.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -3836,7 +4510,6 @@ fn expectPendingCardFramesAfter(
         _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
     }
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -3852,6 +4525,7 @@ fn expectPendingCardFramesAfter(
         } },
         .steering => {
             app.agent().stream.active = true;
+            app.agent().stream.phase = .thinking;
             app.agent().worker.steering_messages = &.{message};
         },
     }
@@ -3882,11 +4556,12 @@ fn expectPendingCardFramesAfter(
 }
 
 /// The activity row under a pending card: a submitted prompt that waits to
-/// start shows only its bullet until its wait has lasted the grace
-/// (`wait.wait_grace_ms`), and steering joins a turn whose model runs.
+/// start says Working from its first frame, also before its wait has lasted
+/// the grace (`wait.wait_grace_ms`), and steering shows the word of the turn
+/// it joins, here one whose model thinks.
 inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
     return switch (kind) {
-        .submitted_prompt => "•",
+        .submitted_prompt => "• Working",
         .steering => "• Thinking",
     };
 }
@@ -3983,10 +4658,10 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
     var file = try tmp.dir.createFile(std.testing.io, "held-prompts.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = 24;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -3998,7 +4673,6 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
     defer history.deinit(alloc);
     var offset: u64 = 0;
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4032,10 +4706,10 @@ test "a long list of held prompts shows its newest few and a count, so the card 
     var file = try tmp.dir.createFile(std.testing.io, "tall-held-prompts.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = 40;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4047,7 +4721,6 @@ test "a long list of held prompts shows its newest few and a count, so the card 
     defer history.deinit(alloc);
     var offset: u64 = 0;
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4089,10 +4762,10 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-steering-reset.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4108,7 +4781,6 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
         },
     }
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     app.agent().stream.active = true;
@@ -4118,7 +4790,6 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     try @import("../../ui/shell_runtime.zig").requestRedraw(&app.shell, &app.metrics, .reanchor_top);
     try std.testing.expectEqual(@as(u16, 1), app.shell.cursor_col);
     app.shell.render_requests.request(.transcript);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.shell.terminal_reset_pending);
     return rewritePublicationText(alloc, app.shell.shadow_vt.?, "");
@@ -4132,10 +4803,10 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
     var file = try tmp.dir.createFile(std.testing.io, "sent-message.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = 12;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4144,7 +4815,6 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
     defer alloc.free(prompt);
     _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = prompt }, true, &.{});
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     // The turn goes on as a live one does: an answer, its summary, and a
     // notice, each painted, so the prompt's rows are committed history.
@@ -4156,7 +4826,6 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
     try flushTestTranscriptFrame(&app);
 
     try change(&app);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     const bytes = try alloc.alloc(u8, @intCast(try file.length(std.testing.io)));
@@ -4170,7 +4839,6 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
 
 fn flushTestTranscriptFrame(app: *CoordinatorTestApp) !void {
     app.shell.render_requests.request(.transcript);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(app, app.agent());
 }
 
@@ -4185,8 +4853,8 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
 }
 
 /// Every cell from the column after the rail to the column before the right
-/// edge has `fill`, and the rail's column and the last one keep the
-/// terminal's background.
+/// edge has `fill`, the rail's column keeps the terminal's background, and
+/// the last column stays an empty plain cell.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
@@ -4194,7 +4862,8 @@ fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Colo
     while (col < screen.cols) : (col += 1) {
         try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
+    const gap = screen.cellAt(row, screen.cols).?;
+    try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {
@@ -4270,7 +4939,7 @@ test "turning the message background on repaints the sent messages on screen at 
 
 test "pending steering keeps every row above the thinking row after a terminal reset" {
     const alloc = std.testing.allocator;
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     // Two queued messages, stacked.
     const stacked = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
     defer alloc.free(stacked);
@@ -4303,7 +4972,7 @@ test "pending steering after a reset keeps every row when the turn's prompt ends
     const alloc = std.testing.allocator;
     const wrapped_message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
     const prompt_to_footer = "\n┃ run the tests\n\n";
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     const stacked_cards = "┃ SKILL_3_OLDER\n\n┃ SKILL_4_NEWER\n";
     const wrapped_card =
         "┃ let's take it further though, and have astra implement it. have it be super\n" ++
@@ -4329,10 +4998,10 @@ test "pending steering on a full screen paints below the summary and leaves no f
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-steering-full-screen.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4347,7 +5016,6 @@ test "pending steering on a full screen paints below the summary and leaves no f
     const summary = "  6m 25s (↑14 ↓30k)";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4390,10 +5058,10 @@ fn expectTallPendingPromptReachesScrollback(rows: u16, preview_tail: usize) !voi
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-banner-paste.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4407,7 +5075,6 @@ fn expectTallPendingPromptReachesScrollback(rows: u16, preview_tail: usize) !voi
     const banner = "BANNER_ROW · Run /help for commands";
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, banner, .unknown_raw);
     app.shell.render_requests.request(.first_frame);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &offset);
     defer alloc.free(first);
@@ -4888,26 +5555,26 @@ test "file picker receipt aborts preserve authority and uncertain writes revoke 
         defer app.input_runtime.deinit(alloc);
         try app.input_runtime.textReplacementState().replace(alloc, "@file");
         const picker = &app.input_runtime.picker;
-        _ = picker.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
+        _ = picker.draft.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
         const values = [_]file_index.SearchResult{.{ .path = "file.txt", .kind = .file, .matched_spans = &.{} }};
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.shell.render_requests.request(.footer);
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.selected(0) != null);
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        try std.testing.expect(picker.draft.file_completion.selected(0) != null);
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.fault = fault;
         app.shell.render_requests.request(.footer);
         if (fault == .preparation_error) {
             try std.testing.expectError(error.TestPreparationFailure, Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent()));
         } else try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared != null);
-        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.file_completion.selected(0) != null);
+        try std.testing.expect(picker.draft.file_completion.prepared != null);
+        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.draft.file_completion.selected(0) != null);
         app.fault = .committed;
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared == null);
-        try std.testing.expectEqualStrings("file.txt", picker.file_completion.selected(0).?.path);
+        try std.testing.expect(picker.draft.file_completion.prepared == null);
+        try std.testing.expectEqualStrings("file.txt", picker.draft.file_completion.selected(0).?.path);
     }
 }
 
@@ -5399,6 +6066,11 @@ const CoordinatorTestTerminalClient = struct {
 const CoordinatorTestApp = struct {
     alloc: std.mem.Allocator,
     terminal: shell_runtime.TerminalState = .{},
+    /// The pipe whose read end `init` makes the terminal's stdin, so no test
+    /// reads the test process's own: at end of file it always reads as input
+    /// waiting, and a frame stopped before it drew (FXC-3654). No end is
+    /// written, so the terminal stays idle; `deinit` closes both.
+    idle_input: [2]std.posix.fd_t = .{ -1, -1 },
     shell: transcript_runtime.TranscriptRuntime,
     metrics: types.Metrics = .{},
     input_runtime: core_input_runtime.Runtime = .{},
@@ -5445,7 +6117,23 @@ const CoordinatorTestApp = struct {
         return coordinator_test_slash_registry;
     }
 
+    /// `app` with an idle stdin of its own (`idle_input`). Every test builds
+    /// its app here; `deinit` checks that.
+    fn init(app: CoordinatorTestApp) !CoordinatorTestApp {
+        var opened = app;
+        if (comptime @import("builtin").target.os.tag == .wasi) return opened;
+        opened.idle_input = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        opened.terminal.stdin_fd = opened.idle_input[0];
+        return opened;
+    }
+
     fn deinit(self: *CoordinatorTestApp) void {
+        if (comptime @import("builtin").target.os.tag != .wasi) {
+            std.debug.assert(self.idle_input[0] >= 0 and self.terminal.stdin_fd == self.idle_input[0]);
+        }
+        for (self.idle_input) |fd| {
+            if (fd >= 0) _ = std.c.close(fd);
+        }
         if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
         self.agent().submission.freeHeld(self.alloc);
         self.shell.deinit(self.alloc);
@@ -5462,7 +6150,7 @@ const CoordinatorTestApp = struct {
 
     pub fn prepareDirectoryCompletion(self: *CoordinatorTestApp) void {
         const completion = @import("../input/file_completion_state.zig");
-        const state = &self.input_runtime.picker.file_completion;
+        const state = &self.input_runtime.picker.draft.file_completion;
         const rows = completion.Rows.copy(self.alloc, self.file_completion_values) catch {
             state.stage(self.alloc, .{ .state = .ready }, .unavailable, null);
             return;
@@ -5543,6 +6231,23 @@ const CoordinatorTestApp = struct {
         return &self.main_agent;
     }
 };
+
+test "CoordinatorTestApp.init gives the app an idle stdin of its own" {
+    // From #5295's deep review (FXC-3669): under `zig build test` stdin is
+    // an open pipe, so no other test there would see a fixture that reads
+    // the test process's own stdin, which at end of file reads as input
+    // waiting and stops each frame before it draws (FXC-3654).
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var app = try CoordinatorTestApp.init(.{ .alloc = std.testing.allocator, .shell = .{} });
+    defer app.deinit();
+    try std.testing.expectEqual(app.idle_input[0], app.terminal.stdin_fd);
+    try std.testing.expect(!Runtime(CoordinatorTestApp).transcriptInputPending(&app));
+    // A byte on the fixture's own pipe is input the app sees, whatever fd the
+    // pipe got: fd 0 itself when the test binary starts with stdin closed.
+    const byte = [_]u8{'x'};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(app.idle_input[1], &byte, 1));
+    try std.testing.expect(Runtime(CoordinatorTestApp).transcriptInputPending(&app));
+}
 
 // A worker that takes only the request it waits on, as `WorkerRuntime` does:
 // an answer for any other id is `.stale`, and one with nothing waiting is
@@ -5785,7 +6490,7 @@ fn initCoordinatorProjectionTestApp(
     alloc: std.mem.Allocator,
     file: std.Io.File,
 ) !CoordinatorTestApp {
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -5804,7 +6509,7 @@ fn initCoordinatorProjectionTestApp(
         .terminal_client = .{
             .source_running = true,
         },
-    };
+    });
     errdefer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -5827,36 +6532,33 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     app.file_completion_values = &first;
     try app.input_runtime.textReplacementState().replace(alloc, "@txt");
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expect(app.input_runtime.picker.file_completion.selected(0) == null);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try std.testing.expect(app.input_runtime.picker.draft.file_completion.selected(0) == null);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.file_completion.selected(0).?.path);
+    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.draft.file_completion.selected(0).?.path);
     var grid: std.ArrayList(u8) = .empty;
     defer grid.deinit(alloc);
     try app.shell.shadow_vt.?.snapshot(&grid);
     try std.testing.expect(std.mem.find(u8, grid.items, "c.txt") != null);
     const picker = &app.input_runtime.picker;
-    picker.file_completion.navigate(&picker.file_completion_index, &picker.file_completion_window_start, 1);
+    picker.draft.file_completion.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, 1);
     const next = [_]file_index.SearchResult{.{ .path = "a.txt", .kind = .file, .matched_spans = &.{} }} ++ first;
     app.file_completion_values = &next;
-    picker.file_completion.retry();
+    picker.draft.file_completion.retry();
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     // A catalog owns the frame while the completion stays staged.
     app.input_runtime.help_menu.active = true;
     completion.reconcileFilePicker(&app, (&app).agent());
     const prepared_revision = completion.filePickerView(&app).receipt.?.revision;
     app.shell.render_requests.request(.footer);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expect(picker.file_completion.prepared != null);
-    try std.testing.expect(picker.file_completion.selected(picker.file_completion_index) == null);
+    try std.testing.expect(picker.draft.file_completion.prepared != null);
+    try std.testing.expect(picker.draft.file_completion.selected(picker.draft.file_completion_index) == null);
     app.input_runtime.help_menu.active = false;
     app.shell.render_requests.request(.footer);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expectEqual(prepared_revision, completion.filePickerView(&app).receipt.?.revision);
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     try std.testing.expectEqual(@as(usize, 2), app.file_completion_calls);
 }
 
@@ -5867,7 +6569,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
         .output_tokens = 20_000,
     };
     const started_ms = io_mod.milliTimestamp() - 12_000;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .pacer = .{
@@ -5875,7 +6577,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
             .completed_token_progress = progress,
             .completed_turn_started_ms = started_ms,
         },
-    };
+    });
     defer app.deinit();
 
     var upgrade_status_buf: [64]u8 = undefined;
@@ -5932,11 +6634,11 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
 
 test "core.app_render_runtime switches footer from Generating to done in the same tick the summary row is written" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .pacer = .{ .real = .{} },
-    };
+    });
     defer app.deinit();
 
     const pacer = &app.pacer.real.?;
@@ -6023,11 +6725,11 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
 
 test "core.app_render_runtime hides loading after active tool cancellation" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .main_agent = .{ .stream = .{ .active = true } },
-    };
+    });
     defer app.deinit();
     app.agent().worker.cancel_requested = true;
     _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
@@ -6064,11 +6766,11 @@ test "core.app_render_runtime hides loading after active tool cancellation" {
 
 test "core.app_render_runtime keeps loading while cancellation continues the turn" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .main_agent = .{ .stream = .{ .active = true } },
-    };
+    });
     defer app.deinit();
     app.agent().worker.cancel_requested = true;
     app.agent().worker.cancel_continues_turn = true;
@@ -6091,13 +6793,13 @@ test "core.app_render_runtime keeps loading while cancellation continues the tur
 
 test "core.app_render_runtime keeps configured controls visible while model capabilities load" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .model_cache_loading = true,
         .fast_mode = true,
         .main_agent = .{ .effort = types.ReasoningEffort.literal("xhigh") },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
 
@@ -6135,13 +6837,13 @@ test "core.app_render_runtime keeps configured controls visible while model capa
 
 test "core.app_render_runtime hides an effort a listed model does not offer while its catalog reloads" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .model_cache_loading = true,
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .main_agent = .{ .effort = types.ReasoningEffort.literal("xhigh") },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
 
@@ -6165,11 +6867,11 @@ test "core.app_render_runtime hides an effort a listed model does not offer whil
 
 test "core.app_render_runtime footer fast indicator follows the agent in context, not the screen's fast mode" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     app.fast_mode = false;
@@ -6194,11 +6896,11 @@ test "core.app_render_runtime footer fast indicator follows the agent in context
 
 test "core.app_render_runtime reads the active model's capabilities once for the footer" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
 
@@ -6221,12 +6923,12 @@ test "core.app_render_runtime reads the active model's capabilities once for the
 test "core.app_render_runtime reads the visible model's capabilities once for the effort picker" {
     const alloc = std.testing.allocator;
     const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .gateway_metadata = .{ .reasoning_efforts = .fromSlice(&levels), .supports_fast_mode = true },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 ");
@@ -6249,12 +6951,12 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
 test "core.app_render_runtime reads the visible model's capabilities once for the speed picker" {
     const alloc = std.testing.allocator;
     const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .gateway_metadata = .{ .reasoning_efforts = .fromSlice(&levels), .supports_fast_mode = true },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 high ");
@@ -6276,12 +6978,12 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
 
 test "core.app_render_runtime keeps the screen model's fast support in the settings menu during a pick for another model" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .gateway_metadata = .{ .supports_fast_mode = true },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model zai/glm-5.3 ");
@@ -6318,7 +7020,7 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
 
     for (cases) |case| {
         for ([_]bool{ true, false }) |catalog_loading| {
-            var app = CoordinatorTestApp{
+            var app = try CoordinatorTestApp.init(.{
                 .alloc = std.testing.allocator,
                 .shell = .{},
                 .model_cache_loading = catalog_loading,
@@ -6326,7 +7028,7 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
                 .intrinsic_fast_model = if (case.intrinsic_fast) case.model else null,
                 .gateway_metadata_model = if (catalog_loading) null else case.model,
                 .gateway_metadata = .{ .supports_fast_mode = case.supports_fast_mode },
-            };
+            });
             defer app.deinit();
             try app.selected_model.appendSlice(std.testing.allocator, case.model);
 
@@ -6349,12 +7051,12 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
 }
 
 test "core.app_render_runtime keeps a bound fast preference stable after catalog hydration" {
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = std.testing.allocator,
         .shell = .{},
         .fast_mode = true,
         .gateway_metadata_model = "anthropic/claude-fable-5",
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(std.testing.allocator, "anthropic/claude-fable-5");
 
@@ -6376,10 +7078,10 @@ test "core.app_render_runtime keeps a bound fast preference stable after catalog
 
 test "core.app_render_runtime projects only the visible inline completion suffix" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
-    };
+    });
     defer app.deinit();
     app.shell.layout.cols = 80;
     const skills = [_]skill_runtime.Skill{.{
@@ -6411,10 +7113,10 @@ test "core.app_render_runtime projects only the visible inline completion suffix
 
 test "core.app_render_runtime projects an inline slash completion suffix after text" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
-    };
+    });
     defer app.deinit();
     app.shell.layout.cols = 80;
     try app.input_runtime.textReplacementState().replace(alloc, "explain /he");
@@ -6439,12 +7141,12 @@ test "core.app_render_runtime projects an inline slash completion suffix after t
 
 test "core.app_render_runtime projects Opus 4.8 one million token context to footer" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
         .main_agent = .{ .total_input_tokens = 43_000 },
-    };
+    });
     defer app.deinit();
 
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
@@ -6473,14 +7175,14 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
 
 test "core.app_render_runtime uses Gateway context window from resolved capabilities" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
         .gateway_metadata_model = "provider/new-long-context",
         .gateway_metadata = .{ .context_window = 750_000 },
         .main_agent = .{ .total_input_tokens = 12_000 },
-    };
+    });
     defer app.deinit();
 
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
@@ -6494,11 +7196,11 @@ test "core.app_render_runtime uses Gateway context window from resolved capabili
 
 test "core.app_render_runtime request owner authorizes explicit frame causes" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .main_agent = .{ .stream = .{ .active = true } },
-    };
+    });
     defer app.deinit();
 
     app.shell.shimmer_active = true;
@@ -6529,7 +7231,7 @@ test "core.app_render_runtime requested-frame flush commits and acknowledges one
     var file = try tmp.dir.createFile(std.testing.io, "requested-frame.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -6545,7 +7247,7 @@ test "core.app_render_runtime requested-frame flush commits and acknowledges one
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -6659,7 +7361,6 @@ fn flushRebasedPublicationFrame(app: *CoordinatorTestApp, file: std.Io.File, phy
     const before = app.shell.transcriptCommitDiagnostic().history_visual_offset;
     const rows_before = std.mem.count(u8, history.items, "\n");
     app.shell.render_requests.request(.transcript);
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     try Runtime(CoordinatorTestApp).flushRequestedFrame(app, agents.screenAgentOf(app));
     const bytes = try readCoordinatorFrameBytes(app.alloc, file, offset);
     defer app.alloc.free(bytes);
@@ -6763,10 +7464,10 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "cancel-publication.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 100, .rows = 30, .content_bottom = 26, .divider_top_row = 27, .input_row = 28, .divider_bottom_row = 29, .hint_row = 30 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -6806,7 +7507,7 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     const finished = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(finished);
     try std.testing.expectEqualStrings(cancelled, finished);
-    try std.testing.expect(app.shell.transcript_commit_state.stable.flow_materialized);
+    try std.testing.expect(try app.shell.stableViewShownForTest(alloc));
     try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
     const quiet = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(quiet);
@@ -6864,10 +7565,10 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
     var file = try tmp.dir.createFile(std.testing.io, "rewrite-publication.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = if (retry.utf8) 18 else 16;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .rows = rows, .cols = 80, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -6888,7 +7589,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
     var exported: std.ArrayList(u8) = .empty;
     defer exported.deinit(alloc);
     var read_offset: u64 = 0;
-    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
     app.shell.render_requests.request(.first_frame);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     const first = try readCoordinatorFrameBytes(alloc, file, &read_offset);
@@ -6927,7 +7627,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
     if (retry.viewer) {
         try std.testing.expectEqual(@as(usize, 0), app.shell.committedRetentionIdentity().?.publication_entries.len);
         try app_lifecycle.openFullTranscript(alloc, &app.terminal, &app.shell, &app.metrics);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const opened = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(opened);
@@ -6969,7 +7668,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
             try physical.resize(cols, physical.rows);
             app.shell.layout.cols = cols;
             app.shell.render_requests.request(.resize);
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         }
         try app_lifecycle.closeFullTranscript(alloc, &app.terminal, &app.shell, &app.metrics);
@@ -6997,7 +7695,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
             projection.install(&app.shell);
         }
         try std.testing.expect(app.shell.committedRetentionIdentity() == null);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const frame = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(frame);
@@ -7026,7 +7723,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         const exported_before_attempt = exported.items.len;
         var sink = PublicationFaultSink{ .file = file, .remaining = cut };
         app.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PublicationFaultSink.write };
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent()) catch |err| {
             if (err != error.WriteFailed) return err;
         };
@@ -7056,7 +7752,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.render_requests.request(.resize);
     }
     for (0..8) |_| {
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(next);
@@ -7073,7 +7768,6 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
             var buffer: [32]u8 = undefined;
             const line = try std.mem.print(&buffer, "N{d}\n", .{index});
             _ = try store.writeRecordedTranscriptClassifiedAtomic(&app.shell, alloc, &app.metrics, line, .unknown_raw);
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
             const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
             defer alloc.free(next);
@@ -7230,12 +7924,10 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         try std.testing.expectEqual(read_offset, try file.length(std.testing.io));
         try std.testing.expectEqual(case.origin, app.shell.owned_top_row);
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
-        try std.testing.expect(app.shell.installed_flow_unwritten);
+        try std.testing.expect(app.shell.flow_unwritten);
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
-        // A unit-test stdin can be closed; suppress that unrelated poll on retries.
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const first = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(first);
@@ -7255,7 +7947,6 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         var frames: usize = 0;
         while (!resumedHistoryWritten(&app)) : (frames += 1) {
             if (frames == 10) return error.TestResumedHistoryNeverWritten;
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
             const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
             defer alloc.free(next);
@@ -7264,7 +7955,6 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
             physical_scroll_rows += next_stats.scroll_rows;
         }
         for (0..3) |_| {
-            app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         }
         try std.testing.expectEqual(.stable, app.shell.transcriptCommitDiagnostic().state);
@@ -7283,7 +7973,6 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         read_offset = try file.length(std.testing.io);
         try app.shell.writeTranscript(alloc, &app.metrics, "\nAFTER_RESUME", true);
         app.shell.render_requests.request(.transcript);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const appended = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(appended);
@@ -7328,7 +8017,7 @@ const ResumeGrowth = enum {
 
 /// The resumed flow's first frame committed and no history row is owed.
 fn resumedHistoryWritten(app: *const CoordinatorTestApp) bool {
-    return !app.shell.installed_flow_unwritten and
+    return !app.shell.flow_unwritten and
         !app.shell.historyCatchupPending() and
         app.shell.transcriptCommitDiagnostic().state == .stable;
 }
@@ -7406,7 +8095,6 @@ fn publishResumedHistory(
         };
         const rows_before = std.mem.count(u8, scrollback.items, "\n");
         app.shell.render_requests.request(.transcript);
-        app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
         defer alloc.free(bytes);
@@ -7528,7 +8216,7 @@ test "core.app_render_runtime first requested startup frame commits through the 
         .divider_bottom_row = 11,
         .hint_row = 12,
     };
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7536,7 +8224,7 @@ test "core.app_render_runtime first requested startup frame commits through the 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -7570,7 +8258,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
         .path = "/skills/pure-core/SKILL.md",
         .source = .global_fx,
     }};
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7586,7 +8274,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
@@ -7699,7 +8387,7 @@ test "core.app_render_runtime settings help and resume menus share the inline fo
     var file = try tmp.dir.createFile(std.testing.io, "inline-catalog-menus.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7715,7 +8403,7 @@ test "core.app_render_runtime settings help and resume menus share the inline fo
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -7772,7 +8460,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
             .history_len = 1,
         };
     }
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7788,7 +8476,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     app.agent().session_persistence.session_picker.active = true;
@@ -7832,7 +8520,7 @@ test "core.app_render_runtime compaction row shows its count and its own clock i
     for ([_]u16{ 120, 28 }) |cols| {
         var file = try tmp.dir.createFile(std.testing.io, "compaction-row-vt.log", .{ .read = true });
         defer file.close(io_mod.getIo());
-        var app = CoordinatorTestApp{
+        var app = try CoordinatorTestApp.init(.{
             .alloc = alloc,
             .shell = .{
                 .stdout_file = file,
@@ -7848,7 +8536,7 @@ test "core.app_render_runtime compaction row shows its count and its own clock i
                 .owned_top_row = 1,
                 .viewport_top_row = 1,
             },
-        };
+        });
         defer app.deinit();
         try app.selected_model.appendSlice(alloc, "test-model");
         try app.shell.initBacking(alloc);
@@ -7914,7 +8602,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         };
     }
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7930,7 +8618,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     app.skills.items = @constCast(&skills);
@@ -8040,7 +8728,7 @@ test "core.app_render_runtime active setup hub stays on the inline transcript su
     var file = try tmp.dir.createFile(std.testing.io, "setup-inline.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8056,7 +8744,7 @@ test "core.app_render_runtime active setup hub stays on the inline transcript su
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     app.auth.openPicker(alloc);
@@ -8091,7 +8779,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     var file = try tmp.dir.createFile(std.testing.io, "models-screen.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8107,7 +8795,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "current/model");
     app.model_cache.menu.active = true;
@@ -8186,7 +8874,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     };
     var review = try diff_mod.FileReview.init(alloc, "", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8202,7 +8890,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
@@ -8286,7 +8974,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     };
     var review = try diff_mod.FileReview.init(alloc, "before\n", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8302,7 +8990,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8417,7 +9105,7 @@ test "core.app_render_runtime restores file review before rendering a generic ap
     };
     var review = try diff_mod.FileReview.init(alloc, "", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8433,7 +9121,7 @@ test "core.app_render_runtime restores file review before rendering a generic ap
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8482,7 +9170,7 @@ test "core.app_render_runtime generic approval exits the full transcript screen 
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8498,7 +9186,7 @@ test "core.app_render_runtime generic approval exits the full transcript screen 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8544,7 +9232,7 @@ test "core.app_render_runtime question prompt exits the full transcript screen b
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8560,7 +9248,7 @@ test "core.app_render_runtime question prompt exits the full transcript screen b
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8633,7 +9321,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
     };
     var review = try diff_mod.FileReview.init(alloc, "", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8649,7 +9337,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8698,7 +9386,7 @@ test "core.app_render_runtime lifecycle rewrite recovers normal buffer after fil
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8714,7 +9402,7 @@ test "core.app_render_runtime lifecycle rewrite recovers normal buffer after fil
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8813,7 +9501,7 @@ test "core.app_render_runtime full transcript defers repaint until its page is r
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8829,7 +9517,7 @@ test "core.app_render_runtime full transcript defers repaint until its page is r
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8879,7 +9567,7 @@ test "core.app_render_runtime full transcript resize defers history reset until 
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8895,7 +9583,7 @@ test "core.app_render_runtime full transcript resize defers history reset until 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8976,7 +9664,7 @@ test "core.app_render_runtime exits terminal-only full transcript state before n
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8992,7 +9680,7 @@ test "core.app_render_runtime exits terminal-only full transcript state before n
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9056,7 +9744,7 @@ test "core.app_render_runtime approval screen failure denies after leaving alter
             .scope = .workspace_files,
         },
     };
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9072,7 +9760,7 @@ test "core.app_render_runtime approval screen failure denies after leaving alter
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9123,7 +9811,7 @@ fn openLargeApprovalRequest(app: *CoordinatorTestApp, alloc: std.mem.Allocator, 
 /// An app on a 240x72 terminal with a file approval request for
 /// `large_approval_file`, whose screen paints over 16 KiB.
 fn initLargeApprovalTestApp(app: *CoordinatorTestApp, alloc: std.mem.Allocator, file: std.Io.File, review: *const diff_mod.FileReview) !void {
-    app.* = CoordinatorTestApp{
+    app.* = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9131,7 +9819,7 @@ fn initLargeApprovalTestApp(app: *CoordinatorTestApp, alloc: std.mem.Allocator, 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     errdefer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9331,7 +10019,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "busy-rows.log", .{ .read = true });
     defer file.close(io_mod.getIo());
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9339,7 +10027,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9425,7 +10113,7 @@ test "owed bytes go out once the terminal reads, with no frame to draw" {
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "idle-drain.log", .{ .read = true });
     defer file.close(io_mod.getIo());
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9433,7 +10121,7 @@ test "owed bytes go out once the terminal reads, with no frame to draw" {
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     var tty = transcript_io.TestTty{ .file = file, .budget = 0 };
     app.shell.test_tty = &tty;
@@ -9512,7 +10200,7 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
         .divider_bottom_row = 11,
         .hint_row = 12,
     };
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9520,7 +10208,7 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
             .owned_top_row = 8,
             .viewport_top_row = 8,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);

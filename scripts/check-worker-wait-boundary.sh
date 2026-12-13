@@ -4,8 +4,8 @@
 # waitForChangeTimeout, and waitForChangeUntil. A threaded host waits on the
 # condition there; a one-thread host, the browser terminal, has no other
 # thread to wake it, so those methods run the app's pulse instead. Production
-# code, above each file's first top-level test, waits on worker_cond nowhere
-# else. scripts/check_boundaries.py holds the rule and runs the check.
+# code, everything outside each file's top-level tests, waits on worker_cond
+# nowhere else. scripts/check_boundaries.py holds the rule and runs the check.
 
 set -euo pipefail
 

@@ -19,12 +19,14 @@
 // was accepted), 2 a toolchain or harness failure.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 // runFx runs FX_BIN, which defaults to the same zig-out/bin/fx as `binary`.
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 import { runTeardownSync } from "../../../evals/eval-helpers";
+import { processRuns } from "../../../e2e/tmux-helpers";
+import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 
 const helpers = await targetHelpers();
 const { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, startFakeGateway, FAKE_GATEWAY_MODEL } = helpers;
@@ -127,12 +129,9 @@ function readEvents(providerHome: string): Array<Record<string, unknown>> {
 }
 
 async function waitForFile(file: string, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(file)) return;
-    await Bun.sleep(20);
+  if (!(await waitForCondition(() => existsSync(file), timeoutMs, 20))) {
+    throw new Error(`no ${file} within ${timeoutMs} ms; its folder holds:\n${shownFileState(dirname(file))}`);
   }
-  throw new Error(`no ${file} within ${timeoutMs} ms`);
 }
 
 async function waitForEvent(providerHome: string, ev: string, timeoutMs = 30_000) {
@@ -174,17 +173,8 @@ function commandPids(events: Array<Record<string, unknown>>): number[] {
 }
 
 // Whether the process runs. A zombie has ended, but kill -0 still finds it, so
-// the process state is read instead.
-function alive(pid: number): boolean {
-  try {
-    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
-    return state !== "" && !state.startsWith("Z");
-  } catch (error) {
-    // ps exits 1 for a process that is gone.
-    rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
-    return false;
-  }
-}
+// the process state is read instead (`processRuns`).
+const alive = processRuns;
 
 // The provider's log and the driver's steps as model events. The trace hides the
 // steps fx cannot see (a refused create, a stop before the start, a SIGKILL that

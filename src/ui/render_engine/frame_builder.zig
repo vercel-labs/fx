@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const frame_layout = @import("frame_layout.zig");
+const frame_recolor = @import("frame_recolor.zig");
 const frame_retention = @import("frame_retention.zig");
 const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const frame_surface = @import("frame_surface.zig");
@@ -37,9 +38,14 @@ pub const TraceCounters = struct {
 pub const RetainedTranscriptBody = frame_retention.RetainedTranscriptBody;
 pub const TranscriptBodyDisposition = frame_retention.TranscriptBodyDisposition;
 
-pub const FramePresentation = enum {
-    styled,
-    neutral,
+pub const FramePresentation = frame_surface.FramePresentation;
+
+/// A frame shown in another theme than the one its rows were drawn in, as
+/// while the `/theme` list previews a theme: the cells take `recolor`'s
+/// colors and the terminal takes the theme's own text color and background.
+pub const ScreenTheme = struct {
+    recolor: *const frame_recolor.Recolor,
+    colors: terminal_diff.ScreenColors,
 };
 
 pub const BuildFrameOptions = struct {
@@ -51,13 +57,20 @@ pub const BuildFrameOptions = struct {
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: terminal_diff.FrameTerminalTransition = .none,
+    /// The first row under the transcript rows the shadow proves when the
+    /// frame starts, or 0 when it proves none. The clear before the frame's
+    /// scroll never starts above it, so it never erases a proven row
+    /// (`tests/tla/screen_proof/ScreenProof.tla` Clears).
+    proven_clear_floor: u16 = 0,
     body_painter: ?SurfacePainter = null,
     /// Paints a bounded prompt tail after retained transcript rows and before
     /// footer/activity surfaces. It never replaces the transcript body owner.
     transcript_tail_painter: ?SurfacePainter = null,
     footer_painter: ?SurfacePainter = null,
     activity_painter: ?SurfacePainter = null,
-    presentation: FramePresentation = .styled,
+    screen_theme: ?ScreenTheme = null,
+    /// `terminal_diff.FrameCommitInput.keep_terminal_background`.
+    keep_terminal_background: bool = false,
     trace_counters: ?*TraceCounters = null,
     observation: ?FrameObservation = null,
 };
@@ -105,6 +118,7 @@ pub fn buildAndFlushFrame(
             committed_layout,
             shadow,
             plan.layout,
+            options.proven_clear_floor,
         ),
         options.terminal_transition,
         terminal_diff.FrameReset.fromPlanWithPasteEvents(
@@ -112,6 +126,7 @@ pub fn buildAndFlushFrame(
             shell.history_reset_uses_ris,
             paste_events_enabled,
         ),
+        shell.frame_presentation,
     );
     defer movement.deinit(alloc);
 
@@ -119,7 +134,8 @@ pub fn buildAndFlushFrame(
     defer surface.deinit();
 
     try paintFrameSurface(&surface, &movement, &options);
-    if (options.presentation == .neutral) surface.neutralizeFxOwnedPresentation();
+    if (options.screen_theme) |screen| surface.recolorFxOwnedPresentation(screen.recolor, retainedArea(options.transcript_body));
+    if (shell.frame_presentation == .neutral) surface.neutralizeFxOwnedPresentation();
     _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
     try surface.validate();
@@ -134,8 +150,11 @@ pub fn buildAndFlushFrame(
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
         .prepared_movement = &movement,
+        .presentation = shell.frame_presentation,
+        .keep_terminal_background = options.keep_terminal_background,
         .sink = shell.frameSink(),
         .metrics = metrics,
+        .screen_colors = if (options.screen_theme) |screen| screen.colors else null,
     });
     if (options.trace_counters) |counters| counters.frame_commits += 1;
 
@@ -145,7 +164,28 @@ pub fn buildAndFlushFrame(
     return result;
 }
 
+fn retainedArea(transcript_body: TranscriptBodyDisposition) ?frame_layout.FrameRect {
+    return switch (transcript_body) {
+        .paint => null,
+        .retain => |retained| retained.source_area,
+    };
+}
+
+/// The first row the clear before the frame's scroll erases, or 0 for no
+/// clear: the row under the committed layout's transcript, but never above
+/// `proven_floor`. A floor past the screen leaves no row to clear.
 fn alignmentClearStartRow(
+    committed_layout: frame_layout.CommittedLayoutSnapshot,
+    shadow: *const vt_emulator.Grid,
+    target: types.Layout,
+    proven_floor: u16,
+) u16 {
+    const start = layoutClearStartRow(committed_layout, shadow, target);
+    if (start == 0 or proven_floor == 0) return start;
+    return if (proven_floor > target.rows) 0 else @max(start, proven_floor);
+}
+
+fn layoutClearStartRow(
     committed_layout: frame_layout.CommittedLayoutSnapshot,
     shadow: *const vt_emulator.Grid,
     target: types.Layout,
@@ -388,6 +428,7 @@ const TestShell = struct {
     shadow: vt_emulator.Grid,
     shadow_vt: ?*vt_emulator.Grid,
     history_reset_uses_ris: bool = false,
+    frame_presentation: FramePresentation = .styled,
     recorded_invalidations: paint_plan.FrameInvalidationSet = paint_plan.FrameInvalidationSet.empty(),
     has_committed_frame: bool = false,
     committed_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
@@ -786,6 +827,7 @@ test "buildAndFlushFrame neutral presentation keeps repaint controls without sty
     var shell = try TestShell.init(std.testing.allocator, sink.sink());
     shell.bind();
     defer shell.deinit();
+    shell.frame_presentation = .neutral;
 
     var plan = testPlan();
     plan.synchronized_update = true;
@@ -799,7 +841,6 @@ test "buildAndFlushFrame neutral presentation keeps repaint controls without sty
         .plan = plan,
         .scroll_plan = testScrollPlan(0),
         .body_painter = .{ .ctx = &body, .paint = PaintCtx.painter },
-        .presentation = .neutral,
     });
 
     try std.testing.expect(result.is_committed());
@@ -1343,6 +1384,7 @@ test "traceRetainedTranscriptChanges skips scan without counters when frame_diff
         0,
         .none,
         .none,
+        .styled,
     );
     defer movement.deinit(alloc);
 

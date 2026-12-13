@@ -10,6 +10,7 @@ const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const agent_stream_provider = @import("../stream_provider.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
@@ -207,6 +208,9 @@ pub const ParallelRunOptions = struct {
     format_ctx: *anyopaque,
     format_error: ParallelFormatErrorFn,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    /// A one-thread host's pulse, which `runSequentialCalls` runs before each
+    /// call: such a host learns of a cancel that came during a call only there.
+    cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     attempt_observer: ?ParallelAttemptObserver = null,
 };
 
@@ -229,7 +233,7 @@ pub fn runSequentialCalls(
     alloc: Allocator,
     calls: []const ToolCall,
     options: ParallelRunOptions,
-) Allocator.Error!ParallelRunResult {
+) anyerror!ParallelRunResult {
     const attempts = try alloc.alloc(ParallelToolAttempt, calls.len);
     var initialized: usize = 0;
     errdefer {
@@ -239,14 +243,26 @@ pub fn runSequentialCalls(
 
     var first_cancelled_index: ?usize = null;
     for (calls, 0..) |call, index| {
-        const attempt: ParallelToolAttempt = if (cancelRequested(options.cancel_flag)) cancelled: {
+        // Once a call is cancelled, every later one is too, with no pulse:
+        // a pulse error then would fail a run that is already cancelled.
+        const attempt: ParallelToolAttempt = if (first_cancelled_index != null or try turnCancelled(options)) cancelled: {
             if (first_cancelled_index == null) first_cancelled_index = index;
             break :cancelled .cancelled;
         } else completed: {
+            // Freed only after the result below copies it.
+            var failure_output: ?[]const u8 = null;
+            defer if (failure_output) |output| alloc.free(output);
             const execution = options.execute(options.exec_ctx, alloc, call, index) catch |err| blk: {
+                // A call the turn's cancel ended is cancelled, as in
+                // `runParallelCalls`; a host's tool can end before its pulse
+                // has read that cancel.
+                if (err == error.Cancelled and try turnCancelled(options)) {
+                    first_cancelled_index = index;
+                    break :completed .cancelled;
+                }
                 const output = options.format_error(options.format_ctx, alloc, call.name, err) catch
                     try fmt_rt.allocPrint(alloc, "Tool execution failed: {s}", .{@errorName(err)});
-                defer alloc.free(output);
+                failure_output = output;
                 break :blk ToolExecutionResult{
                     .status = .failure,
                     .model_output = output,
@@ -418,6 +434,12 @@ fn observeParallelAttempt(
 
 fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
     return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
+}
+
+/// Whether the turn was cancelled, read after the one-thread host's pulse.
+fn turnCancelled(options: ParallelRunOptions) anyerror!bool {
+    const flag = options.cancel_flag orelse return false;
+    return agent_stream_provider.cancelledAfterPulse(flag, options.cooperative_pulse);
 }
 
 pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, index: usize) !ToolExecutionResult {
@@ -1036,6 +1058,141 @@ test "parallel read-only execution reports no active call when cancellation foll
     try std.testing.expect(run.first_cancelled_index == null);
     try std.testing.expect(run.attempts[0] == .completed);
     try std.testing.expect(run.attempts[1] == .completed);
+}
+
+/// Sets the cancel flag in the first pulse after a call ran, as a one-thread
+/// host's pulse does once it reads a cancel that came during that call.
+const CancelAfterCallPulse = struct {
+    fixture: *ParallelTestFixture,
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancelAfterCallPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        if (self.fixture.max_in_flight.load(.seq_cst) > 0) self.fixture.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-3795: a sequential run pulses before each call, and a cancel the pulse learns of starts no next call" {
+    // The turn's arena, as the orchestrator passes: it also holds each call's
+    // own result after the run copies it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const calls = [_]ToolCall{
+        toolCall("first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+    };
+    const plans = [_]ParallelTestPlan{
+        .{ .output = "first output" },
+        .{ .output = "must not execute" },
+    };
+    var fixture = ParallelTestFixture{ .plans = &plans };
+    var pulse: CancelAfterCallPulse = .{ .fixture = &fixture };
+
+    const run = try runSequentialCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .cooperative_pulse = .{ .ctx = &pulse, .run = CancelAfterCallPulse.run },
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+    try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+/// Sets the cancel flag in the first pulse after a call ran, and fails every
+/// pulse after the cancel, as a host whose pulse breaks once it was cancelled.
+const FailingAfterCancelPulse = struct {
+    fixture: *ParallelTestFixture,
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingAfterCancelPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        if (self.fixture.cancel_flag.load(.seq_cst)) return error.TestPulseAfterCancel;
+        if (self.fixture.max_in_flight.load(.seq_cst) > 0) self.fixture.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-4240: a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const calls = [_]ToolCall{
+        toolCall("first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+        toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
+    };
+    const plans = [_]ParallelTestPlan{
+        .{ .output = "first output" },
+        .{ .output = "must not execute" },
+        .{ .output = "must not execute" },
+    };
+    var fixture = ParallelTestFixture{ .plans = &plans };
+    var pulse: FailingAfterCancelPulse = .{ .fixture = &fixture };
+
+    const run = try runSequentialCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .cooperative_pulse = .{ .ctx = &pulse, .run = FailingAfterCancelPulse.run },
+    });
+
+    // One pulse before the first call and one that learns of the cancel.
+    try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+    try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expect(run.attempts[2] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+test "FXC-4370: a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
+    for ([_]bool{ true, false }) |turn_cancelled| {
+        errdefer std.debug.print("failed case: turn_cancelled={}\n", .{turn_cancelled});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        const calls = [_]ToolCall{
+            toolCall("first", "read_file", "{\"path\":\"a\"}"),
+            toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+        };
+        // The host ends the first call with error.Cancelled; only the pulse
+        // after it reads the turn's cancel, when there is one.
+        const plans = [_]ParallelTestPlan{
+            .{ .err = error.Cancelled },
+            .{ .output = "second output" },
+        };
+        var fixture = ParallelTestFixture{ .plans = &plans };
+        var pulse: CancelAfterCallPulse = .{ .fixture = &fixture };
+
+        const run = try runSequentialCalls(alloc, &calls, .{
+            .exec_ctx = &fixture,
+            .execute = parallelTestExecute,
+            .format_ctx = &fixture,
+            .format_error = parallelTestFormatError,
+            .cancel_flag = &fixture.cancel_flag,
+            .cooperative_pulse = if (turn_cancelled) .{ .ctx = &pulse, .run = CancelAfterCallPulse.run } else null,
+        });
+
+        if (turn_cancelled) {
+            // One pulse before the first call and one after its error.
+            try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+            try std.testing.expect(run.attempts[0] == .cancelled);
+            try std.testing.expect(run.attempts[1] == .cancelled);
+            try std.testing.expectEqual(@as(?usize, 0), run.first_cancelled_index);
+        } else {
+            try std.testing.expectEqual(.failure, run.attempts[0].completed.execution.status);
+            try std.testing.expectEqualStrings("second output", run.attempts[1].completed.execution.model_output);
+            try std.testing.expect(run.first_cancelled_index == null);
+        }
+    }
 }
 
 fn checkParallelRunAllocationFailures(alloc: Allocator) !void {

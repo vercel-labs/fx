@@ -5,6 +5,7 @@ const notification_contract = @import("notification_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 
 const macos_player_path = "/usr/bin/afplay";
@@ -279,12 +280,15 @@ fn unsupportedStartWaiter(_: ?*anyopaque, _: Process) std.Thread.SpawnError!void
 fn spawnSoundProcess(_: ?*anyopaque, argv: []const []const u8) std.process.SpawnError!Process {
     const waiter = try std.heap.c_allocator.create(ChildWaiter);
     errdefer std.heap.c_allocator.destroy(waiter);
-    const spawned = process_group.spawn(io_mod.getIo(), .{
+    const known = input_loop_guard.beginKnownWait(.sound_cue_spawn, &.{.process_spawn});
+    const started = process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-    }, .{}) catch |err| return switch (err) {
+    }, .{});
+    known.end();
+    const spawned = started catch |err| return switch (err) {
         // The door's list is full, so the sound does not start, as when the
         // system has no room for another process.
         error.TooManyChildren => error.SystemResources,

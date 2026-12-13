@@ -8,6 +8,7 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
+const regex = @import("../regex/regex.zig");
 
 const config = hooks.config;
 const match = hooks.match;
@@ -53,7 +54,9 @@ test "a hook matcher compiles or is refused, and a compiled matcher answers any 
     const fuzz_seed = @import("fuzz_seed");
     // Each pattern with an empty name, a name in a list, and a tool name a pattern can match.
     const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "Edit" }}, &.{.{ .bytes = "mcp__fs__write" }} };
-    const seeds = fuzz_seed.slicesThen(.{ "", "Bash|Edit", "mcp__.*__write" }, tails);
+    // `(a|b-ac|d)c` holds a plain name inside a group. A split that ignored groups would spell out `b-ac`, which
+    // the pattern finds inside it (`ac`) but does not match whole.
+    const seeds = fuzz_seed.slicesThen(.{ "", "Bash|Edit", "mcp__.*__write", "(a|b-ac|d)c", "Read|my-tool" }, tails);
     try fuzz_seed.expectSeedsReadWhole({}, fuzzCompile, &seeds);
     try testing.fuzz({}, fuzzCompile, .{ .corpus = &(seeds ++ @import("fuzz_corpus").hook_matcher_compile.*) });
 }
@@ -94,6 +97,26 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
         },
         .regex => {},
     }
+    // Each name the matcher spells out whole it also matches, so a hook that runs for a name an older fx gave a
+    // tool names that name itself.
+    for (matcher.spelledNames()) |spelled| {
+        try testing.expect(spelled.len > 0);
+        try testing.expect(matcher.matches(spelled));
+    }
+    // A regular expression searches anywhere in a value, so the check above passes for any piece of its own text.
+    // A spelled name is a whole alternative at the top of the pattern, so the pattern anchored at both ends matches
+    // it whole too.
+    if (matcher.spelledNames().len == 0) return;
+    const anchored = try std.mem.concat(alloc, u8, &.{ "^(", pattern, ")$" });
+    defer alloc.free(anchored);
+    var whole = regex.compile(alloc, anchored) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // Four more bytes or one more group can pass the regular expression's limits, and an empty part of a name
+        // list is no regular expression; the checks above still hold.
+        error.InvalidPattern, error.PatternTooLong => return,
+    };
+    defer whole.deinit(alloc);
+    for (matcher.spelledNames()) |spelled| try testing.expect(whole.matches(spelled));
 }
 
 test "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {

@@ -13,6 +13,7 @@ const host_model_catalog = @import("host_model_catalog.zig");
 const xai_grok = @import("xai_grok.zig");
 const xai_grok_models = @import("xai_grok_models.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,7 +64,8 @@ fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchIn
         .body => |body| body,
         .failure => |failure| return .{ .failure = failure },
     };
-    defer alloc.free(body);
+    // The host sent the account's token, which each answer can quote.
+    defer secret.zeroAndFree(alloc, body);
 
     // Modalities only enrich the list; without them every model reads as text-only.
     const modalities_url = xai_grok_models.modalitiesUrl(alloc) catch |err| {
@@ -80,7 +82,7 @@ fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchIn
             break :blk null;
         },
     };
-    defer if (modalities) |value| alloc.free(value);
+    defer if (modalities) |value| secret.zeroAndFree(alloc, value);
     return xai_grok_models.catalogFromBodies(alloc, body, modalities);
 }
 
@@ -288,6 +290,32 @@ test "host Grok catalog joins the subscription list and modalities through the h
     try std.testing.expectEqualStrings("https://api.x.ai/v1/language-models", fake.urls[1]);
     try std.testing.expectEqual(@as(usize, 2), catalog.items.len);
     try std.testing.expectEqualStrings("grok-4.5", catalog.items[0].id);
+}
+
+test "FXC-4107: host Grok catalog gives back wiped every block of both answers, which quote a secret" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Each answer outgrows the 16 KiB read, and quotes the secret in a field
+    // the catalog does not keep.
+    const padding: [40_000]u8 = @splat('x');
+    const models = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"data\":[" ++
+        "{\"id\":\"grok-4.5\",\"model\":\"grok-4.5\",\"api_backend\":\"responses\",\"context_window\":500000,\"supports_reasoning_effort\":false,\"reasoning_efforts\":[]}]}";
+    const modalities = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"models\":[" ++
+        "{\"id\":\"grok-4.5\",\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]}]}";
+    var fake = FakeTransport{ .responses = &.{
+        .{ .status = 200, .body = models },
+        .{ .status = 200, .body = modalities },
+    } };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try modelCatalogProvider(&context).fetch_fn(&context, scan.allocator(), .{
+        .access = .host_managed,
+        .endpoint = "",
+        .view = .picker,
+    });
+    if (result == .catalog) model_catalog.freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try scan.expectWiped();
 }
 
 test "host Grok catalog loads without modalities and refuses unmanaged access" {

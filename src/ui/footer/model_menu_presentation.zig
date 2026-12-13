@@ -340,7 +340,8 @@ const FactColumns = struct {
                 const text: []const u8 = formatTokenCount(&buf, tokens) catch "";
                 columns.output_digits = @max(columns.output_digits, text.len);
             }
-            columns.speed = @max(columns.speed, speedFacts(&buf, itemSpeed(item, projection.token_pass)).len);
+            var speed_buf: [speed_cell_bytes]u8 = undefined;
+            columns.speed = @max(columns.speed, display_width.visibleWidthIgnoringAnsi(speedFacts(&speed_buf, itemSpeed(item, projection.token_pass), "")));
         }
         // Under the Token Pass heading the tag says nothing new.
         columns.token_pass = tab_has_token_pass and headings == .hidden;
@@ -386,9 +387,10 @@ const FactColumns = struct {
         }
     }
 
-    /// Writes `item`'s cells, each padded to its column. Spaces are written
-    /// only before a fact, so a row never ends in padding.
-    fn appendCells(self: FactColumns, alloc: Allocator, out: *std.ArrayList(u8), item: model_cache_runtime.ModelMenuItem) !void {
+    /// Writes `item`'s cells, each padded to its column, in a row drawn in
+    /// `row_style`. Spaces are written only before a fact, so a row never
+    /// ends in padding.
+    fn appendCells(self: FactColumns, alloc: Allocator, out: *std.ArrayList(u8), item: model_cache_runtime.ModelMenuItem, row_style: []const u8) !void {
         var cells: CellWriter = .{ .alloc = alloc, .out = out };
         if (self.token_pass) {
             try cells.cell(if (item.token_pass) token_pass_fact else "", token_pass_fact.len);
@@ -400,7 +402,8 @@ const FactColumns = struct {
         if (self.output_digits > 0) {
             try cells.cell(try tokenCell(&buf, item.capabilities.max_output_tokens, self.output_digits, output_label), self.output_digits + output_label.len);
         }
-        if (self.speed > 0) try cells.cell(speedFacts(&buf, itemSpeed(item, self.token_pass_team)), self.speed);
+        var speed_buf: [speed_cell_bytes]u8 = undefined;
+        if (self.speed > 0) try cells.cell(speedFacts(&speed_buf, itemSpeed(item, self.token_pass_team), row_style), self.speed);
     }
 };
 
@@ -419,7 +422,7 @@ const CellWriter = struct {
             try self.out.appendSlice(self.alloc, text);
             self.pending = 0;
         }
-        self.pending += cell_width -| text.len;
+        self.pending += cell_width -| display_width.visibleWidthIgnoringAnsi(text);
     }
 };
 
@@ -445,21 +448,22 @@ fn itemSpeed(item: model_cache_runtime.ModelMenuItem, token_pass_team: bool) mod
     return capabilities;
 }
 
-/// The speed options a model has, as one cell: `Fast` for a model that
-/// always runs fast, and `Fast mode` or `Ultrafast mode` for options it offers.
-fn speedFacts(buf: *[32]u8, capabilities: model_capabilities.Capabilities) []const u8 {
+/// Bytes of the longest speed cell: `Fast`, a space, the Ultrafast yellow,
+/// the mark, and the row's style after it.
+const speed_cell_bytes = 128;
+
+/// The speed options a model has, as one cell in a row drawn in `row_style`:
+/// `Fast` for a model that always runs fast, then the footer's ⚡︎ for a speed
+/// option it offers, yellow when that includes Ultrafast mode.
+fn speedFacts(buf: *[speed_cell_bytes]u8, capabilities: model_capabilities.Capabilities, row_style: []const u8) []const u8 {
     var writer: std.Io.Writer = .fixed(buf);
-    const facts = [_]struct { on: bool, text: []const u8 }{
-        .{ .on = capabilities.intrinsic_fast, .text = fast_fact },
-        .{ .on = capabilities.supports_fast_mode, .text = fast_mode_fact },
-        .{ .on = capabilities.supports_ultrafast_mode, .text = ultrafast_mode_fact },
-    };
-    var any = false;
-    for (facts) |fact| {
-        if (!fact.on) continue;
-        if (any) writer.writeAll(", ") catch break;
-        writer.writeAll(fact.text) catch break;
-        any = true;
+    if (capabilities.intrinsic_fast) writer.writeAll(fast_fact) catch return "";
+    if (!capabilities.supports_fast_mode and !capabilities.supports_ultrafast_mode) return writer.buffered();
+    if (capabilities.intrinsic_fast) writer.writeAll(" ") catch return "";
+    if (capabilities.supports_ultrafast_mode) {
+        writer.print("{s}{s}{s}", .{ ui_render.ultrafastMarkerStyle(), ui_render.fast_marker, row_style }) catch return "";
+    } else {
+        writer.writeAll(ui_render.fast_marker) catch return "";
     }
     return writer.buffered();
 }
@@ -493,29 +497,28 @@ fn composeTitleRow(
     errdefer row.deinit(alloc);
     const indent_width: usize = if (width <= 2) 0 else 2;
     if (indent_width > 0) try row.appendSlice(alloc, "  ");
-    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    const row_style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
+    try row.appendSlice(alloc, row_style);
 
     var cells: std.ArrayList(u8) = .empty;
     defer cells.deinit(alloc);
-    if (columns) |c| try c.appendCells(alloc, &cells, item);
+    if (columns) |c| try c.appendCells(alloc, &cells, item, row_style);
 
     const id_budget = if (columns) |c| c.start - indent_width - fact_gap else @as(usize, width) -| indent_width;
     try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, label, id_budget);
 
     if (cells.items.len > 0) {
         try row_text.appendSpacesToColumn(alloc, &row, columns.?.start);
-        try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+        try row.appendSlice(alloc, row_style);
         try row.appendSlice(alloc, cells.items);
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
-// A `-fast` model always runs fast, so it reads "Fast". "Fast mode" and "Ultrafast mode"
-// name speed options the model offers, so they are not mistaken for a fast model.
+// A `-fast` model always runs fast, so it reads "Fast". A speed option the model
+// offers shows as the footer's mark, so the row reads as one model, not a fast variant.
 const fast_fact = "Fast";
-const fast_mode_fact = "Fast mode";
-const ultrafast_mode_fact = "Ultrafast mode";
 // Listed first, so a narrow row cuts the other facts and keeps this one.
 const token_pass_fact = "Token Pass";
 
@@ -636,7 +639,14 @@ test "model menu renders provider tabs and compact model facts" {
     try std.testing.expect(std.mem.find(u8, title.items, "anthropic/claude-opus-4.8") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "●") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "○") == null);
-    try std.testing.expect(std.mem.find(u8, title.items, "1M context   128K output   Fast mode, Ultrafast mode") != null);
+    // A model that offers both Fast and Ultrafast mode shows one yellow ⚡︎,
+    // the footer's Ultrafast mark, and the row's own style after it.
+    try std.testing.expect(std.mem.find(u8, title.items, "1M context   128K output   " ++ yellow ++ "⚡︎") != null);
+    const marker_then_row_style = try std.mem.concat(alloc, u8, &.{ yellow, "⚡︎", ui_render.selected_completion_style, ui_render.reset_style });
+    defer alloc.free(marker_then_row_style);
+    try std.testing.expect(std.mem.find(u8, title.items, marker_then_row_style) != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Fast mode") == null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Ultrafast") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Anthropic") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Current") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Reasoning") == null);
@@ -1101,7 +1111,9 @@ test "model menu keeps only compact facts beside the model" {
     var title = try composeModelMenuRow(alloc, projection, 2, 100, rows);
     defer title.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, title.items, "anthropic/claude-opus-4.8") != null);
-    try std.testing.expect(std.mem.find(u8, title.items, "1M context   128K output   Fast mode") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "1M context   128K output   ⚡︎") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, yellow) == null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Fast mode") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Anthropic") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Current") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Reasoning") == null);
@@ -1109,7 +1121,7 @@ test "model menu keeps only compact facts beside the model" {
     try std.testing.expect(std.mem.find(u8, title.items, "Tools") == null);
 }
 
-test "model menu labels -fast models Fast and models that offer Fast mode as Fast mode" {
+test "model menu labels -fast models Fast and marks models that offer Fast mode with ⚡︎" {
     const alloc = std.testing.allocator;
     const items = [_]model_cache_runtime.ModelMenuItem{
         .{
@@ -1146,18 +1158,20 @@ test "model menu labels -fast models Fast and models that offer Fast mode as Fas
 
     var regular = try composeModelMenuRow(alloc, projection, 2, 100, rows);
     defer regular.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, regular.items, "1M context   Fast mode") != null);
+    try std.testing.expect(std.mem.find(u8, regular.items, "1M context   ⚡︎") != null);
+    try std.testing.expect(std.mem.find(u8, regular.items, "Fast mode") == null);
 
     var always_fast = try composeModelMenuRow(alloc, projection, 3, 100, rows);
     defer always_fast.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, always_fast.items, "anthropic/claude-opus-4.8-fast") != null);
     try std.testing.expect(std.mem.find(u8, always_fast.items, "1M context   Fast") != null);
     try std.testing.expect(std.mem.find(u8, always_fast.items, "Fast mode") == null);
+    try std.testing.expect(std.mem.find(u8, always_fast.items, "⚡︎") == null);
 
     var fast_with_option = try composeModelMenuRow(alloc, projection, 4, 100, rows);
     defer fast_with_option.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, fast_with_option.items, "openai/gpt-6-luna-fast") != null);
-    try std.testing.expect(std.mem.find(u8, fast_with_option.items, "1M context   Fast, Fast mode") != null);
+    try std.testing.expect(std.mem.find(u8, fast_with_option.items, "1M context   Fast ⚡︎") != null);
 }
 
 test "model menu tags Token Pass models for a team with Token Pass and leaves their Fast mode out" {
@@ -1190,7 +1204,7 @@ test "model menu tags Token Pass models for a team with Token Pass and leaves th
     defer featured.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, featured.items, "zai/glm-5.3") != null);
     try std.testing.expect(std.mem.find(u8, featured.items, "200K context") != null);
-    try std.testing.expect(std.mem.find(u8, featured.items, "Fast mode") == null);
+    try std.testing.expect(std.mem.find(u8, featured.items, "⚡︎") == null);
     try std.testing.expect(std.mem.find(u8, featured.items, "Token Pass") == null);
 
     var other = try composeModelMenuRow(alloc, projection, 6, 100, rows);
@@ -1206,7 +1220,7 @@ test "model menu tags Token Pass models for a team with Token Pass and leaves th
     var tagged = try composeModelMenuRow(alloc, searched, 2, 100, searched_rows);
     defer tagged.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, tagged.items, "Token Pass   200K context") != null);
-    try std.testing.expect(std.mem.find(u8, tagged.items, "Fast mode") == null);
+    try std.testing.expect(std.mem.find(u8, tagged.items, "⚡︎") == null);
     var untagged = try composeModelMenuRow(alloc, searched, 3, 100, searched_rows);
     defer untagged.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, untagged.items, "zai/glm-5.3-fast") != null);
@@ -1290,12 +1304,12 @@ test "model menu facts line up in columns through the VT and drop whole columns 
             }
         }
         try std.testing.expectEqual(case.output, output_column != null);
-        try std.testing.expectEqual(case.speed, (try gridColumnOf(alloc, &grid, 8, "Fast mode")) != null);
+        try std.testing.expectEqual(case.speed, (try gridColumnOf(alloc, &grid, 8, "⚡︎")) != null);
         if (case.speed) {
-            try std.testing.expectEqual(try gridColumnOf(alloc, &grid, 8, "Fast mode"), try gridColumnOf(alloc, &grid, 10, "Fast"));
+            try std.testing.expectEqual(try gridColumnOf(alloc, &grid, 8, "⚡︎"), try gridColumnOf(alloc, &grid, 10, "Fast"));
         }
         // The Token Pass model that offers Fast mode leaves it out.
-        try std.testing.expect((try gridColumnOf(alloc, &grid, 4, "Fast")) == null);
+        try std.testing.expect((try gridColumnOf(alloc, &grid, 4, "⚡︎")) == null);
     }
 
     // At 120 columns the cells read as the design shows them.
@@ -1306,7 +1320,7 @@ test "model menu facts line up in columns through the VT and drop whole columns 
     const expected = [_]struct { row: u16, text: []const u8 }{
         .{ .row = 4, .text = "moonshotai/kimi-k3                  1M context   128K output" },
         .{ .row = 5, .text = "zai/glm-5.3-flash                   1M context   131K output" },
-        .{ .row = 8, .text = "openai/gpt-6.1-terra             1.05M context   128K output   Fast mode" },
+        .{ .row = 8, .text = "openai/gpt-6.1-terra             1.05M context   128K output   ⚡︎" },
         .{ .row = 9, .text = "amazon/nova-pro                   300K context     8K output" },
         .{ .row = 10, .text = "anthropic/claude-opus-5.5-fast      1M context   128K output   Fast" },
     };
@@ -1314,6 +1328,56 @@ test "model menu facts line up in columns through the VT and drop whole columns 
         text.clearRetainingCapacity();
         try wide.rowTextTrimmed(line.row, &text);
         try std.testing.expectEqualStrings(line.text, std.mem.trimStart(u8, text.items, " "));
+    }
+}
+
+const yellow = "\x1b[38;2;255;204;0m";
+
+test "model menu marks Fast mode with the footer's ⚡︎ and Ultrafast mode with its yellow ⚡︎, in one column" {
+    const alloc = std.testing.allocator;
+    const items = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("openai/gpt-6-sol"), .provider = "openai", .capabilities = .{ .context_window = 500_000 } },
+        .{ .id = @constCast("openai/gpt-6-astra"), .provider = "openai", .capabilities = .{ .context_window = 272_000, .supports_fast_mode = true } },
+        .{ .id = @constCast("openai/gpt-6-luna"), .provider = "openai", .capabilities = .{ .context_window = 272_000, .supports_ultrafast_mode = true } },
+        .{ .id = @constCast("openai/gpt-6.1-terra"), .provider = "openai", .capabilities = .{ .context_window = 500_000, .supports_fast_mode = true, .supports_ultrafast_mode = true } },
+    };
+    const projection: ModelMenuProjection = .{ .active = true, .load_state = .ready, .items = &items };
+    // Grid rows: 1 header, 2 gap, 3-6 the models; row 3 is selected.
+    var grid = try renderMenuGrid(alloc, projection, 100, 20);
+    defer grid.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    const expected = [_][]const u8{
+        "openai/gpt-6-sol       500K context",
+        "openai/gpt-6-astra     272K context   ⚡︎",
+        "openai/gpt-6-luna      272K context   ⚡︎",
+        "openai/gpt-6.1-terra   500K context   ⚡︎",
+    };
+    for (expected, 3..) |line, row| {
+        text.clearRetainingCapacity();
+        try grid.rowTextTrimmed(@intCast(row), &text);
+        try std.testing.expectEqualStrings(line, std.mem.trimStart(u8, text.items, " "));
+    }
+
+    const marker_column = (try gridColumnOf(alloc, &grid, 4, "⚡︎")).?;
+    const marker_col: u16 = @intCast(marker_column + 1);
+    // Fast mode alone takes the row's own color, as the footer's ⚡︎ takes the status line's.
+    const id_style = grid.cellAt(4, 3).?.style;
+    try std.testing.expect(grid.cellAt(4, marker_col).?.style.fg.eql(id_style.fg));
+    // Ultrafast mode, alone or with Fast mode, takes the footer's yellow.
+    const footer_yellow: vt_emulator.Color = .{ .rgb = .{ .r = 255, .g = 204, .b = 0 } };
+    try std.testing.expect(grid.cellAt(5, marker_col).?.style.fg.eql(footer_yellow));
+    try std.testing.expect(grid.cellAt(6, marker_col).?.style.fg.eql(footer_yellow));
+
+    // NO_COLOR keeps the ⚡︎ in its column and draws it plain.
+    vt_emulator.colors_enabled = false;
+    defer vt_emulator.colors_enabled = true;
+    var plain = try renderMenuGrid(alloc, projection, 100, 20);
+    defer plain.deinit();
+    for (4..7) |row| {
+        try std.testing.expectEqual(@as(?usize, marker_column), try gridColumnOf(alloc, &plain, @intCast(row), "⚡︎"));
+        const marker = plain.cellAt(@intCast(row), marker_col).?;
+        try std.testing.expect(marker.codepoint == 0x26a1 and marker.style.eql(.{}));
     }
 }
 
@@ -1418,7 +1482,7 @@ test "model menu groups Token Pass models under their own heading until a search
     try std.testing.expect(std.mem.find(u8, first.items, "/") != null);
 }
 
-test "model menu for a team without Token Pass shows no Token Pass heading or tag and keeps Fast mode" {
+test "model menu for a team without Token Pass shows no Token Pass heading or tag and keeps the Fast mode ⚡︎" {
     const alloc = std.testing.allocator;
     var projection: ModelMenuProjection = .{ .active = true, .load_state = .ready, .items = &column_test_items };
 
@@ -1437,7 +1501,7 @@ test "model menu for a team without Token Pass shows no Token Pass heading or ta
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(3, &text);
     try std.testing.expectEqualStrings(
-        "moonshotai/kimi-k3                  1M context   128K output   Fast mode",
+        "moonshotai/kimi-k3                  1M context   128K output   ⚡︎",
         std.mem.trimStart(u8, text.items, " "),
     );
 
@@ -1449,7 +1513,7 @@ test "model menu for a team without Token Pass shows no Token Pass heading or ta
     try searched.rowTextTrimmed(3, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "kimi-k3") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "Token Pass") == null);
-    try std.testing.expect(std.mem.find(u8, text.items, "1M context   128K output   Fast mode") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "1M context   128K output   ⚡︎") != null);
 }
 
 test "model menu shows catalog display names when provided and shows_display_names is true" {

@@ -643,7 +643,12 @@ export interface FxEngineTurnResult {
   usage: FxUsage;
 }
 
-/** A steer: resolves to `{ id }` once accepted, and carries the same `id` at once. */
+/**
+ * A steer, which carries its `id` at once. It resolves to `{ id }` once the turn takes it at a boundary, and in a
+ * session with persistence once its acceptance is stored too, or to `{ id, withdrawn: true }` after `withdraw()`. It
+ * rejects with "the turn ended before it took the steer" when the turn ends first, as a cancel or an abort ends it,
+ * so the model never saw it. A steer sent while a tool runs waits for that tool, so don't await it inside the tool.
+ */
 export type FxSteer = Promise<{ id: string; withdrawn?: true }> & { readonly id: string };
 
 /** One engine turn: an async iterable of its events with one consumer. Breaking out of the iterator cancels the turn. */
@@ -653,7 +658,11 @@ export interface FxEngineTurn {
   readonly result: Promise<FxEngineTurnResult>;
   /** Stops the turn. `{ reason: "handoff" }` stores nothing more, so the next agent continues it; it needs persistence. */
   cancel(options?: { reason?: "handoff" }): void;
-  /** Appends guidance at the next safe model boundary. */
+  /**
+   * Appends guidance at the next safe model boundary. An `id` names one steer of the turn: a steer with the `id` of an
+   * earlier steer in the turn, open, taken, or withdrawn, rejects at once with "Invalid or repeated input id". One the
+   * turn refused before accepting it, such as when its queue is full, holds no `id`. The next turn takes the `id` again.
+   */
   steer(input: FxSteeringInput, id?: string): FxSteer;
   /** Takes a steer back before the model sees it. */
   withdraw(id: string): Promise<"withdrawn" | "already_placed">;
@@ -709,6 +718,7 @@ export interface FxProviderCredentials {
 /** Runs on AI Gateway, the default. */
 export interface FxGatewayProvider {
   provider?: "gateway" | undefined;
+  googlePlan?: undefined;
   credentials?: undefined;
   onCredentials?: undefined;
   refreshLock?: undefined;
@@ -717,6 +727,7 @@ export interface FxGatewayProvider {
 /** Runs on a user's plan instead of AI Gateway. */
 interface FxSubscriptionProvider<Provider extends "codex" | "grok"> {
   provider: Provider;
+  googlePlan?: undefined;
   /** Credentials for the provider's requests, asked for in whichever process runs the turn. `sessionId` is set for model requests and absent for the model list. */
   credentials: (request: { provider: Provider; sessionId?: string }) => FxProviderCredentials | Promise<FxProviderCredentials>;
   /** Receives credentials libfx refreshed, so the host can save them. */
@@ -735,11 +746,36 @@ export type FxCodexProvider = FxSubscriptionProvider<"codex">;
 /** Runs on a Grok plan instead of AI Gateway. */
 export type FxGrokProvider = FxSubscriptionProvider<"grok">;
 
+/** A short-lived Google AI Ultra plan access token supplied by a local host. */
+export interface FxGooglePlanCredentials {
+  accessToken: string;
+  apiKey?: never;
+  refreshToken?: never;
+}
+
 /** Runs on Google's Gemini API with a Gemini API key instead of AI Gateway. */
 export interface FxGoogleProvider {
   provider: "google";
+  googlePlan?: false | undefined;
   /** The Gemini API key for the provider's requests, asked for in whichever process runs the turn. */
   credentials: (request: { provider: "google"; sessionId?: string }) => FxApiKeyCredentials | Promise<FxApiKeyCredentials>;
+  onCredentials?: undefined;
+  refreshLock?: undefined;
+}
+
+/**
+ * Runs on a user's Google AI Ultra plan with a short-lived access token
+ * supplied by a local host. The host owns user consent, account selection,
+ * renewal, and sign-out; libfx never runs Google OAuth, never reads fx's saved
+ * login, and never switches to an API key. Do not ship Google's desktop OAuth
+ * client secret to a browser.
+ */
+export interface FxGooglePlanProvider {
+  provider: "google";
+  /** Explicitly selects Google's per-user quota plan endpoint instead of the Gemini API key route. */
+  googlePlan: true;
+  /** The short-lived Google OAuth access token for plan requests, asked for in whichever process runs the turn. */
+  credentials: (request: { provider: "google"; sessionId?: string }) => FxGooglePlanCredentials | Promise<FxGooglePlanCredentials>;
   onCredentials?: undefined;
   refreshLock?: undefined;
 }
@@ -783,6 +819,7 @@ export interface FxApiKeyCredentials {
 /** Runs on a custom provider instead of AI Gateway. */
 export interface FxCustomProvider {
   provider: FxCustomProviderDefinition;
+  googlePlan?: undefined;
   /** The API key for the provider's requests, asked for in whichever process runs the turn. Omit it for a server that needs no key. */
   credentials?: ((request: { provider: string; sessionId?: string }) => FxApiKeyCredentials | Promise<FxApiKeyCredentials>) | undefined;
   onCredentials?: undefined;
@@ -795,7 +832,7 @@ export type FxEngineOptions = FxSharedOptions<FxEngineEvent> & FxModelChoice & F
     /** The AI Gateway credential. Required. */
     apiKey: string;
   })
-  | ((FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
+  | ((FxGoogleProvider | FxGooglePlanProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
     /** The AI Gateway credential, unused by this provider's turns. */
     apiKey?: string | undefined;
     /** The provider's own model. Required: fx's built-in model is an AI Gateway id. Spaces around an ID are trimmed, and an ID of only spaces names no model. */
@@ -831,7 +868,7 @@ export declare function memory(options?: MemoryOptions): Durability;
 // Durable agents
 
 /** Options for `createFxAgent()`. */
-export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
+export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxGoogleProvider | FxGooglePlanProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
   /** Every host tool sets `idempotent`. */
   tools?: FxAgentTools;
   /** The AI Gateway credential. Without it, libfx uses `AI_GATEWAY_API_KEY`, then on Vercel the deployment's OIDC token. */
@@ -1157,7 +1194,7 @@ export declare function encodeXtermKeyEvent(event: FxKeyEventLike): string | nul
 /** Whether this JavaScript runtime provides JavaScript Promise Integration (JSPI). */
 export declare function supportsJspi(): boolean;
 
-/** Sorted, unique chat model IDs, language models and routers, from one bounded Gateway request. */
+/** Sorted, unique chat model IDs, language models, routers, and virtual models, from one bounded Gateway request. */
 export declare function listModels(options: FxListModelsOptions): Promise<string[]>;
 
 /** The version of the WebAssembly SDK API. */
