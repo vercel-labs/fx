@@ -5041,10 +5041,11 @@ pub const Session = struct {
                 break;
             }
         }
-        // Every host saves a compaction only after the commit of each turn
-        // that finished before it (`tests/tla/subagent/MainMail.tla`
-        // CommitBeforeCompaction), so an open log turn is the running turn's
-        // own. One another host turn owns means that order broke: a reload
+        // Every host with a session log saves a compaction only after the
+        // commit of each turn that finished before it
+        // (`tests/tla/subagent/MainMail.tla` CommitBeforeCompaction), so an
+        // open log turn is the running turn's own. The browser terminal has
+        // no session log. One another host turn owns means that order broke: a reload
         // would show the finished turn after the summary that covers it
         // (`tests/tla/session/HistoryReadBack.tla` readback-late-compact-first).
         // The line only names it, since naming no turn instead breaks the

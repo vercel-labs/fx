@@ -6829,7 +6829,12 @@ test "a compaction the worker hands over waits behind the finish it pushed befor
         defer runtime.worker_mutex.unlock(io_mod.getIo());
         while (runtime.worker_events.pending().len < 2) try runtime.waitForChange();
     }
-    const taken = runtime.takeEvents();
+    var taken = runtime.takeEvents();
+    var taken_owned = true;
+    errdefer if (taken_owned) {
+        for (taken.items) |event| freeWorkerEvent(alloc, event);
+        taken.deinit(alloc);
+    };
     try std.testing.expectEqual(@as(usize, 2), taken.items.len);
     try std.testing.expect(taken.items[0] == .finish_prompt);
     try std.testing.expect(taken.items[1] == .context_compaction);
@@ -6837,6 +6842,7 @@ test "a compaction the worker hands over waits behind the finish it pushed befor
     const notice: types.SemanticNotice = .{ .topic = "", .tone = .neutral, .body = "newer" };
     try runtime.pushEvent(alloc, .{ .error_text = &notice });
     try runtime.giveBackEvents(alloc, taken, 0, .{ .head_segment = null, .budget_stop = false });
+    taken_owned = false;
     var events = runtime.takeEvents();
     defer events.deinit(alloc);
     defer for (events.items) |event| freeWorkerEvent(alloc, event);
