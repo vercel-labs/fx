@@ -4399,7 +4399,7 @@ pub fn buildProjection(
     };
 }
 
-pub fn buildProjectionWithResolver(
+fn buildProjectionWithResolver(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
     details: []const ToolDetailRecord,
@@ -4425,7 +4425,10 @@ pub fn buildProjectionWithResolver(
     };
 }
 
-fn buildProjectionWithDiffResolverInterruptible(
+/// Builds the projection and polls `checkpoint` as it goes, so the page
+/// worker's build stops at its next checkpoint once its page is no longer
+/// wanted (R2.1).
+pub fn buildProjectionWithDiffResolverInterruptible(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
     details: []const ToolDetailRecord,
