@@ -1560,6 +1560,7 @@ pub fn Runtime(comptime App: type) type {
                         .body = connected_body,
                         .detail = "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services",
                     });
+                    continueSignInWaiters(app, agent, target);
                     try switchProvider(app, agent, target, false, .post_oauth);
                 },
                 .activate_source => |source| {
@@ -1609,6 +1610,7 @@ pub fn Runtime(comptime App: type) type {
                 .vercel => unreachable,
                 .switch_provider => |target| {
                     app.auth.closePicker(app.alloc);
+                    continueSignInWaiters(app, agent, target);
                     try switchProvider(app, agent, target, false, .post_oauth);
                 },
                 .activate_source => |source| {
@@ -2290,12 +2292,37 @@ pub fn Runtime(comptime App: type) type {
 
         /// A prompt held for sign-in continues once a switch or sign-in applied.
         fn resumePromptAfterPreparation(app: *App, agent: *AppAgent) !void {
+            retryPromptHeldForSignIn(app, agent);
+            try resumePromptAfterAuth(app, agent);
+        }
+
+        /// A switch that a completed sign-in started applied. The sign-in
+        /// already continued every request that waited for it
+        /// (`continueSignInWaiters` in `finishSubscriptionSignIn` and
+        /// `finishGoogleSignIn`), so only `agent`'s own prompt and wait go on
+        /// here, and no request is continued twice.
+        fn resumeOwnPromptAfterPreparation(app: *App, agent: *AppAgent) !void {
+            retryPromptHeldForSignIn(app, agent);
+            continueSignInWaiters(app, agent, null);
+            if (comptime @hasDecl(App, "resumePromptAfterAuth")) {
+                try app.resumePromptAfterAuth(agent);
+            }
+        }
+
+        fn retryPromptHeldForSignIn(app: *App, agent: *AppAgent) void {
             if (comptime agents.hasAgentField(App, "submission")) {
                 if (agent.submission.pending) |pending| {
                     if (pending.phase == .awaiting_auth) requestPromptRetryAfterAuth(app, agent);
                 }
             }
-            try resumePromptAfterAuth(app, agent);
+        }
+
+        /// Whether a completed sign-in started the switch `task` prepared.
+        fn startedBySignIn(task: *const auth_runtime.ProviderPreparation) bool {
+            return switch (task.input.intent) {
+                .provider => |request| request.origin == .post_oauth,
+                .team => false,
+            };
         }
 
         /// The notice for a credential that did not load, shared by a resumed
@@ -2334,14 +2361,14 @@ pub fn Runtime(comptime App: type) type {
         /// that passed its credential check waits to start, or a provider's preparation runs, none opens and none
         /// changes the credential: the prompt keeps the credential its check chose, as a provider switch waits for
         /// it (`startProviderSwitch`). A sign-in also waits for active and queued work, as it would switch the
-        /// provider under it. Two sign-ins are let through: the one that renews the request a sign-in holds, on
-        /// that request's provider (`renewsWaitingRequest`), and, past a preparation, the one a prompt in
+        /// provider under it. Two sign-ins are let through: the one that renews `agent`'s own request that waits
+        /// for it, on that request's provider (`renewsOwnWaitingRequest`), and, past a preparation, the one a prompt in
         /// `awaiting_auth` waits for, which has not passed its check (such a prompt does not block it either).
         /// Returns true when it refused and said why.
         fn refuseCredentialChange(app: *App, agent: *AppAgent, change: CredentialChange) !bool {
             switch (change) {
                 .sign_in => |provider| {
-                    if (renewsWaitingRequest(app, agent, provider)) return false;
+                    if (renewsOwnWaitingRequest(app, agent, provider)) return false;
                     const busy: ?SignInRefusal = if (pendingPromptBlocksPreparation(app, agent))
                         .prompt_waits
                     else if (signInWorkBusy(app, agent, provider))
@@ -2497,7 +2524,7 @@ pub fn Runtime(comptime App: type) type {
                 .team => try finishTeamPreparation(app, agent, task),
             };
             if (applied) {
-                try resumePromptAfterPreparation(app, agent);
+                if (startedBySignIn(task)) try resumeOwnPromptAfterPreparation(app, agent) else try resumePromptAfterPreparation(app, agent);
                 return;
             }
             if (task.input.intent == .provider) {
@@ -3512,8 +3539,17 @@ pub fn Runtime(comptime App: type) type {
         /// on another provider waits for its own sign-in still. Each agent is
         /// asked once.
         fn continueRequestsWaitingForSignIn(app: *App, agent: *AppAgent) void {
+            continueSignInWaiters(app, agent, signInProviderOf(app, agent));
+        }
+
+        /// Continues each request that waits for the sign-in of `provider`,
+        /// each once (`signInWaiters`). A sign-in that must switch `agent` to
+        /// `provider` continues them at once, before the switch, since the
+        /// login it saved is all they wait for: a switch that fails, such as
+        /// on a model list that does not answer, holds back none of them.
+        fn continueSignInWaiters(app: *App, agent: *AppAgent, provider: ?model_provider.ProviderId) void {
             if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) return;
-            var waiters = signInWaiters(app, agent, signInProviderOf(app, agent));
+            var waiters = signInWaiters(app, agent, provider);
             while (waiters.next()) |waiter| {
                 debug_trace.logf("auth", "signed in; continuing the waiting request", .{});
                 waiter.worker.requestRecoveryContinue();
@@ -3616,12 +3652,23 @@ pub fn Runtime(comptime App: type) type {
             return app.shell.worker_status_state().waitsForSignIn();
         }
 
+        /// `agent`'s own request waits for the sign-in of `provider`, the one
+        /// `agent` runs on: a sign-in renews the credential that request sends
+        /// with, so `agent`'s own waiting turn does not hold it back. Another
+        /// agent's wait does not lift the admission, which guards `agent`'s own
+        /// work, preparation, and admitted prompt (`refuseCredentialChange`,
+        /// R4.8); `renewsWaitingRequest` answers for a sign-in that completed.
+        fn renewsOwnWaitingRequest(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
+            if (comptime !provider_runtime.supported(App)) return false;
+            return provider_runtime.providerOf(app, agent).eql(provider) and requestWaitsForSignIn(app, agent);
+        }
+
         /// `agent` runs on `provider`, and a request waits for `provider`'s
         /// sign-in: `agent`'s, or a hidden agent's, such as the turn a `/fork`
-        /// left waiting beside the fork on screen. Signing in again renews
-        /// the credential that request sends with and switches nothing, so
-        /// the active request does not block it, and no provider switch, with
-        /// its model list fetch, stands between the sign-in and that request.
+        /// left waiting beside the fork on screen. A sign-in that completed
+        /// renews the credential that request sends with and switches
+        /// nothing, so no provider switch, with its model list fetch, stands
+        /// between the sign-in and that request.
         fn renewsWaitingRequest(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
             if (!provider_runtime.providerOf(app, agent).eql(provider)) return false;
@@ -4122,7 +4169,7 @@ const SignInWaitersApp = struct {
         self.provider_selection.deinit();
     }
 
-    fn writeDomainNotice(self: *SignInWaitersApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *SignInWaitersApp, notice: types.SemanticNotice, _: bool) !void {
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
     }
@@ -4238,6 +4285,234 @@ test "a sign-in for the provider a hidden agent waits on renews that wait, with 
     // No agent waits: a sign-in for the fork's own provider renews nothing.
     app.waiting.clearRetainingCapacity();
     try std.testing.expect(!R.renewsWaitingRequest(&app, &fork.agent, .codex));
+}
+
+test "a hidden agent's wait for a sign-in does not let the fork on screen sign in past its own preparation, work, or admitted prompt" {
+    const alloc = std.testing.allocator;
+    const R = Runtime(SignInWaitersApp);
+    const Guard = enum { preparation, active_work, admitted_prompt };
+    for (std.enums.values(Guard)) |guard| {
+        var app = try SignInWaitersApp.init(alloc);
+        defer app.deinit();
+        var fork_id = "fork".*;
+        var fork: SignInWaitersApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+        try app.host(&fork, .gateway);
+        app.screen_owner = &fork.agent;
+        // `/fork` left the first instance's turn waiting for the Vercel
+        // sign-in, hidden. The fork on screen, on the same provider, does not
+        // wait, and holds something the admission guards.
+        try app.waiting.append(alloc, &app.main_agent);
+        switch (guard) {
+            .preparation => app.auth.provider_preparation = .provider,
+            .active_work => fork.agent.stream.active = true,
+            .admitted_prompt => {
+                fork.agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+                fork.agent.submission.pending.?.phase = .adopted;
+                fork.agent.submission.pending.?.credential_admitted = true;
+            },
+        }
+        defer fork.agent.submission.pending = null;
+
+        try std.testing.expect(try R.refuseCredentialChange(&app, &fork.agent, .{ .sign_in = .gateway }));
+        const refusal = switch (guard) {
+            .preparation => "Provider preparation is still in progress.",
+            .active_work, .admitted_prompt => "Vercel sign-in is unavailable until active and queued work finishes.",
+        };
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, refusal) != null);
+        try std.testing.expect(!SignInWaitersApp.continued(&app.main_agent));
+    }
+}
+
+test "the agent that waits for a sign-in may sign in past a preparation" {
+    const alloc = std.testing.allocator;
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    var fork_id = "fork".*;
+    var fork: SignInWaitersApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+    try app.host(&fork, .gateway);
+    app.screen_owner = &fork.agent;
+    app.auth.provider_preparation = .provider;
+    try app.waiting.append(alloc, &fork.agent);
+
+    const R = Runtime(SignInWaitersApp);
+    try std.testing.expect(!try R.refuseCredentialChange(&app, &fork.agent, .{ .sign_in = .gateway }));
+    // A sign-in for a provider the waiting agent does not run on is no renewal.
+    try std.testing.expect(try R.refuseCredentialChange(&app, &fork.agent, .{ .sign_in = .codex }));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Provider preparation is still in progress.") != null);
+}
+
+/// The first instance, hidden, and a fork on screen, with the real auth
+/// runtime and a model catalog, so a sign-in that switches the fork runs the
+/// real switch. The first instance runs on the app's provider.
+const SignInSwitchApp = struct {
+    const ChildAgent = SignInWaitersApp.ChildAgent;
+
+    alloc: std.mem.Allocator = std.testing.allocator,
+    workspace_root: []const u8,
+    auth: auth_runtime.Runtime = .{},
+    provider_selection: provider_runtime.Runtime,
+    main_agent: agents.Agent = .{},
+    child_agents: std.ArrayList(*ChildAgent) = .empty,
+    screen_owner: ?*agents.Agent = null,
+    model_cache: struct {
+        models_path: []const u8 = "/models",
+
+        fn reset(_: *@This()) void {}
+
+        fn resetForProviderChange(_: *@This()) void {}
+
+        fn adoptOwnedCatalog(
+            _: *@This(),
+            _: credentials.CatalogAccess,
+            catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
+            _: bool,
+            _: model_provider.ProviderId,
+        ) void {
+            model_catalog.freeModelCatalog(std.testing.allocator, catalog);
+            catalog.* = .empty;
+        }
+    } = .{},
+    shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+    transcript: std.ArrayList(u8) = .empty,
+    waiting: std.ArrayList(*const agents.Agent) = .empty,
+    /// The target's model list answers 503.
+    catalog_unavailable: bool = false,
+
+    fn deinit(self: *SignInSwitchApp) void {
+        for (self.child_agents.items) |child| {
+            if (child.agent.session_persistence.session_preferences) |*preferences| preferences.deinit(self.alloc);
+        }
+        self.child_agents.deinit(self.alloc);
+        self.auth.deinit(self.alloc);
+        self.provider_selection.deinit();
+        self.transcript.deinit(self.alloc);
+        self.waiting.deinit(self.alloc);
+    }
+
+    pub fn writeDomainNotice(self: *SignInSwitchApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.transcript.appendSlice(self.alloc, notice.body);
+        try self.transcript.append(self.alloc, '\n');
+    }
+
+    fn flushBeforeBlockingExternalWork(_: *SignInSwitchApp) !void {}
+
+    fn urlOpener(_: *SignInSwitchApp) host.UrlOpener {
+        return host.unavailable_url_opener;
+    }
+
+    pub fn startModelCacheWarmup(_: *SignInSwitchApp) void {}
+
+    pub fn providerCatalog(self: *SignInSwitchApp, _: model_provider.ProviderId) ?model_catalog.Provider {
+        return .{ .context = self, .fetch_fn = fetchCatalog };
+    }
+
+    fn fetchCatalog(raw: ?*anyopaque, a: std.mem.Allocator, _: model_catalog.FetchInput) std.mem.Allocator.Error!model_catalog.ProviderResult {
+        const self: *SignInSwitchApp = @ptrCast(@alignCast(raw.?));
+        if (self.catalog_unavailable) return .{ .failure = .{ .category = .http_status, .http_status = .service_unavailable, .retryable = true } };
+        var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+        errdefer model_catalog.freeModelCatalog(a, &entries);
+        try entries.append(a, .{ .id = try a.dupe(u8, "gpt-5.6-sol"), .model_type = try a.dupe(u8, "language") });
+        return .{ .catalog = entries };
+    }
+
+    pub fn agentWaitsForSignIn(self: *SignInSwitchApp, agent: *agents.Agent) bool {
+        return std.mem.findScalar(*const agents.Agent, self.waiting.items, agent) != null;
+    }
+
+    /// Hosts `child` on `provider` and puts it on screen.
+    fn showFork(self: *SignInSwitchApp, child: *ChildAgent, provider: model_provider.ProviderId) !void {
+        child.agent.session_persistence.session_preferences = .{
+            .provider = provider,
+            .model = try self.alloc.dupe(u8, "openai/gpt-5"),
+            .effort = .auto,
+            .fast_mode = false,
+        };
+        try self.child_agents.append(self.alloc, child);
+        self.screen_owner = &child.agent;
+    }
+
+    /// Waits for the switch's preparation and applies what it found.
+    fn finishPreparation(self: *SignInSwitchApp, agent: *agents.Agent) !void {
+        const task = self.auth.provider_preparation orelse return error.TestExpectedPreparation;
+        if (task.thread) |thread| thread.join();
+        task.thread = null;
+        try Runtime(SignInSwitchApp).collectProviderPreparationFacts(self, agent);
+    }
+
+    /// A HOME with a saved Codex login, as a completed Codex sign-in leaves.
+    fn saveCodexLogin(home: *@import("../auth/stored_login_testing.zig").StoredLoginHome) !void {
+        try home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = ".fx/chatgpt-auth.json",
+            .data = "{\"version\":1,\"access_token\":\"codex-token\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_1\"}",
+            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        });
+    }
+};
+
+test "a sign-in continues a hidden agent's request on its provider even when the switch of the fork on screen fails" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try SignInSwitchApp.saveCodexLogin(&home);
+    const Failure = enum { catalog_unavailable, fork_busy };
+    for (std.enums.values(Failure)) |failure| {
+        var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+        defer app.deinit();
+        // `/fork` left the first instance's turn waiting for its Codex
+        // sign-in, hidden, and put the fork on screen, on the Gateway.
+        try app.provider_selection.replaceSelection(.codex, "gpt-5.6-sol");
+        var fork_id = "fork".*;
+        var fork: SignInSwitchApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+        try app.showFork(&fork, .gateway);
+        try app.waiting.append(alloc, &app.main_agent);
+        switch (failure) {
+            .catalog_unavailable => app.catalog_unavailable = true,
+            .fork_busy => fork.agent.stream.active = true,
+        }
+
+        try Runtime(SignInSwitchApp).finishSubscriptionSignIn(&app, &fork.agent, .codex);
+        if (failure == .catalog_unavailable) try app.finishPreparation(&fork.agent);
+
+        // The fork stays on the Gateway, and the turn that waited for the
+        // login goes on with it.
+        try std.testing.expect(provider_runtime.providerOf(&app, &fork.agent).eql(.gateway));
+        try std.testing.expect(app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
+        try std.testing.expect(!fork.agent.worker.recovery_continue_requested.load(.seq_cst));
+    }
+}
+
+test "a sign-in that switches the fork on screen continues each waiting request once" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try SignInSwitchApp.saveCodexLogin(&home);
+    var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+    defer app.deinit();
+    // The first instance's turn waits for its Codex sign-in, hidden. The
+    // fork on screen, on the Gateway, waits for its own sign-in.
+    try app.provider_selection.replaceSelection(.codex, "gpt-5.6-sol");
+    var fork_id = "fork".*;
+    var fork: SignInSwitchApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+    try app.showFork(&fork, .gateway);
+    try app.waiting.appendSlice(alloc, &.{ &app.main_agent, &fork.agent });
+
+    try Runtime(SignInSwitchApp).finishSubscriptionSignIn(&app, &fork.agent, .codex);
+    // The sign-in continues the hidden turn at once, and its worker takes
+    // the answer. The fork's turn waits for the switch.
+    try std.testing.expect(app.main_agent.worker.recovery_continue_requested.swap(false, .seq_cst));
+    try std.testing.expect(!fork.agent.worker.recovery_continue_requested.load(.seq_cst));
+
+    try app.finishPreparation(&fork.agent);
+
+    try std.testing.expect(provider_runtime.providerOf(&app, &fork.agent).eql(.codex));
+    // The applied switch continues the fork's turn, and not the hidden one
+    // a second time.
+    try std.testing.expect(fork.agent.worker.recovery_continue_requested.load(.seq_cst));
+    try std.testing.expect(!app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
 }
 
 test "a sign-in code that expires closes the recovery of every agent that waits for it, with one notice" {
