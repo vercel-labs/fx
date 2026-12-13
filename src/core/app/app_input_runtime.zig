@@ -98,6 +98,7 @@ const input_full_transcript_runtime = @import("input_full_transcript_runtime.zig
 const input_selection_runtime = @import("input_selection_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 test {
     _ = file_picker_path;
@@ -392,18 +393,18 @@ pub fn Runtime(comptime App: type) type {
         fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
             const maybe_text = readClipboardText(app) catch |err| {
                 debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .@"error",
                     .body = clipboardReadFailureBody(err),
-                }, true);
+                });
                 return false;
             };
             defer if (maybe_text) |owned| app.alloc.free(owned);
             const text: []const u8 = maybe_text orelse "";
             if (text.len == 0) {
                 debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
-                try app.writeDomainNotice(miss.notice(), true);
+                try status_note.showOn(app, miss.notice());
                 return false;
             }
             debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
@@ -843,11 +844,11 @@ pub fn Runtime(comptime App: type) type {
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
                 .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.no_text_notice,
-            }, true);
+            });
         }
 
         fn terminalInputWaiting(app: *App) bool {
@@ -1233,11 +1234,11 @@ pub fn Runtime(comptime App: type) type {
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             debug_trace.logf("images", "event=clipboard_read_dropped reason=key_field_takes_keys outcome={s}", .{@tagName(finished.outcome)});
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
                 .body = if (finished.outcome == .image) input_paste_runtime.key_field_image_notice else input_paste_runtime.key_field_paste_notice,
-            }, true);
+            });
         }
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
@@ -3705,11 +3706,11 @@ pub fn Runtime(comptime App: type) type {
             // gives the draft back.
             if (app.input_runtime.help_menu_draft != null) {
                 _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft");
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "help",
                     .tone = .warning,
                     .body = "nothing ran: help keeps your draft; run a command from help with an empty composer",
-                }, true);
+                });
                 app.shell.render_requests.request(.footer);
                 return true;
             }
@@ -16586,13 +16587,14 @@ test "app_input_runtime keeps a paste but not a same-epoch enter after it" {
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
 }
 
-test "app_input_runtime a cursor answer that waited behind a paste which filled the launch hold follows it with no notice" {
+test "app_input_runtime a cursor answer that waits behind a paste follows it with no notice, owed or not" {
     const alloc = std.testing.allocator;
     for ([_]bool{ true, false }) |owed| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         // The launch cursor wait stopped because a paste filled its hold, so the terminal's answer came right after the
-        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer.
+        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer, so fx drops the
+        // answers, but they are terminal reports, not input the person typed, so no note says input was ignored.
         const launch = &app.terminal_input_runtime.terminal_launch_cursor;
         launch.noteAsked(0);
         launch.giveUp(if (owed) .hold_full else .no_answer);
@@ -16601,7 +16603,7 @@ test "app_input_runtime a cursor answer that waited behind a paste which filled 
 
         try std.testing.expectEqualStrings("pasted", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-        try std.testing.expectEqual(@as(usize, if (owed) 0 else 1), app.notice_write_count);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
         try std.testing.expect(!launch.owed.any());
     }
 }

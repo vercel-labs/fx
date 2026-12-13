@@ -31,14 +31,17 @@ else
 /// every captured wait when it settles the entry; the poll still drives the
 /// cancel, yield, steering and quiet checks, which have no wake signal.
 const captured_wait_poll_ms: i64 = 10;
-/// Tests set a long poll, so a run that misses its wake-up shows as slow.
+/// The wake-up tests set a poll longer than their commands run, so on a
+/// loaded runner a woken wait still runs no poll out, and one that missed its
+/// wake-up runs one out, which `test_wait_poll_timeouts` counts.
 var test_captured_wait_poll_ms: ?i64 = null;
 /// How many captured waits ran a whole poll out in tests, so a test can tell
 /// a wait that the worker woke from one that only its poll ended, without
 /// reading a clock (`RULES.md` R7.3).
 var test_wait_poll_timeouts = std.atomic.Value(usize).init(0);
-/// Tests set a long termination grace, so a stop that grants it where it
-/// should kill at once shows as slow.
+/// Tests set a long termination grace, so on a loaded runner it runs out only
+/// when a stop grants it where it should kill at once, and the stop's `core`
+/// trace lines show which one it did.
 var test_termination_grace_ms: ?i64 = null;
 
 /// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
@@ -3017,6 +3020,26 @@ test "captured managed execution capacity rejects before spawn" {
 test "steering yield returns a captured command running and keeps it running" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "managed-execution");
+    defer debug_trace.resetForTest();
+    defer debug_trace.shutdown();
+    const Trace = struct {
+        fn has(trace_alloc: std.mem.Allocator, path: []const u8, line: []const u8) !bool {
+            var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+            defer file.close(io_mod.getIo());
+            const text = try io_mod.readFileToEnd(trace_alloc, &file, 1024 * 1024);
+            defer trace_alloc.free(text);
+            return std.mem.find(u8, text, line) != null;
+        }
+    };
+
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     var yield_flag = std.atomic.Value(bool).init(true);
@@ -3034,18 +3057,25 @@ test "steering yield returns a captured command running and keeps it running" {
     };
     input.authority = testAuthority(input);
     const started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
+    // It returns for steering, not at `yield_time_ms` or when the command
+    // ends, and after the grace time.
+    try std.testing.expect(try Trace.has(alloc, trace_path, "run yielded for steering execution=managed-steer-yield "));
     try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
-    // It returns after the grace time, long before `yield_time_ms`.
-    const returned_after_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expect(returned_after_ms >= steerYieldGraceMs());
-    try std.testing.expect(returned_after_ms < 3_000);
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms >= steerYieldGraceMs());
+    // Each poll the wait ran out lasted a whole poll, so a wait that yields
+    // once the grace has passed runs out no more polls than the grace holds,
+    // on a runner of any speed (`RULES.md` R7.3).
+    const start_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;
+    try std.testing.expect(start_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
     // A follow-up wait yields too, and the command still runs.
     var followed = try runtime.waitOrYield(alloc, input.execution_id, 30_000, null, &yield_flag);
     defer followed.deinit(alloc);
+    try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
     try std.testing.expectEqual(SnapshotState.running, followed.snapshot.state);
     try runtime.commitDelivery(followed.snapshot.execution_id, followed.reservation_id);
 

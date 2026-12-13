@@ -9,7 +9,12 @@
 (* sends a setup request (`session/new`, `session/load` or               *)
 (* `session/resume`), may send a prompt, may cancel it with              *)
 (* `session/cancel`, and may close its input. The load may end with the    *)
-(* catalog, fail, or never end.                                           *)
+(* catalog, fail, or never end. While the prompt runs, the client may also *)
+(* change the session's mode (`session/set_config_option`), whose reply    *)
+(* the reader writes from the catalog, and a turn whose catalog the reader *)
+(* never took loads it on its own thread and adopts it. The reply reads    *)
+(* the catalog under the lock the adoption takes                           *)
+(* (`CapabilityResolver.lockAdoption`).                                    *)
 (*                                                                         *)
 (* Designs:                                                                *)
 (*   "current" - fx before `catalog_update`, and fx today for a client     *)
@@ -53,6 +58,9 @@
 (*                           at about the same time (fx before it): the    *)
 (*                           wait checked the cancel flag only while the   *)
 (*                           load ran.                                     *)
+(*   "unlocked-mode-reply" - the mode reply reads the catalog without the  *)
+(*                           adoption lock (fx #5871), so it can read while *)
+(*                           the turn's thread replaces it.                *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -61,6 +69,7 @@ CONSTANTS Design,   \* "current" | "update"
                     \* | "send-on-failure" | "no-wake" | "adopt-during-prompt"
                     \* | "cancel-ignored" | "no-wake-after-turn"
                     \* | "turn-after-wait-ended" | "cancel-after-load-missed"
+                    \* | "unlocked-mode-reply"
 
 VARIABLES pipe,      \* lines the client sent that fx has not read
           sentKinds, \* the kinds of every line the client sent, in order
@@ -74,12 +83,16 @@ VARIABLES pipe,      \* lines the client sent that fx has not read
           log,       \* what fx wrote: replies and updates, in order
           shown,     \* the options the client last got
           tookDuringPrompt,
-          subagentsBusy \* subagents work, so the prompt does not refresh
-                        \* the catalog (`mayRefreshCatalog`)
+          subagentsBusy, \* subagents work, so the prompt does not refresh
+                         \* the catalog (`mayRefreshCatalog`)
+          adoptLock,     \* "free" | "reader" | "turn": who holds the
+                         \* resolver's adoption lock
+          readingReply,  \* the reader reads the catalog for a mode reply
+          turnAdopting   \* the turn's thread replaces the catalog
 
-vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
-Kinds == {"setup", "prompt", "cancel", "eof"}
+Kinds == {"setup", "prompt", "cancel", "eof", "mode"}
 Options == {"none", "current", "full"}
 
 \* What the reply or update lists: the catalog once fx holds it, else the
@@ -98,6 +111,9 @@ TypeOK ==
     /\ shown \in Options
     /\ tookDuringPrompt \in BOOLEAN
     /\ subagentsBusy \in BOOLEAN
+    /\ adoptLock \in {"free", "reader", "turn"}
+    /\ readingReply \in BOOLEAN
+    /\ turnAdopting \in BOOLEAN
 
 Init ==
     /\ pipe = <<>>
@@ -111,11 +127,14 @@ Init ==
     /\ shown = "none"
     /\ tookDuringPrompt = FALSE
     /\ subagentsBusy \in BOOLEAN
+    /\ adoptLock = "free"
+    /\ readingReply = FALSE
+    /\ turnAdopting = FALSE
 
 Sent(k) == \E i \in 1..Len(sentKinds) : sentKinds[i] = k
 TurnRuns == prompt \in {"running", "running_after_wait_ended"}
-\* The reader is not inside a prompt's wait for the load.
-ReaderFree == rphase = "reading" /\ prompt /= "waiting"
+\* The reader is not inside a prompt's wait for the load or a mode reply.
+ReaderFree == rphase = "reading" /\ prompt /= "waiting" /\ ~readingReply
 EofSent == Sent("eof")
 
 Write(kind, options) ==
@@ -130,10 +149,11 @@ Send(k) ==
     /\ IF k = "setup" THEN sentKinds = <<>>
        ELSE IF k = "prompt" THEN Sent("setup") /\ ~Sent("prompt")
        ELSE IF k = "cancel" THEN Sent("prompt") /\ ~Sent("cancel")
+       ELSE IF k = "mode" THEN Sent("prompt") /\ ~Sent("mode")
        ELSE Sent("setup")
     /\ pipe' = Append(pipe, k)
     /\ sentKinds' = Append(sentKinds, k)
-    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 LoadEnds(result) ==
     /\ load = "running"
@@ -141,7 +161,7 @@ LoadEnds(result) ==
     /\ IF Mutant = "load-thread-sends" /\ result = "ok"
        THEN Write("update", "full")
        ELSE UNCHANGED <<log, shown>>
-    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 -----------------------------------------------------------------------------
 (* The reader's thread. *)
@@ -171,7 +191,7 @@ HandleSetup ==
        ELSE /\ held' = IF load /= "running" THEN load ELSE held
             /\ Write("reply", OptionsOf(held'))
             /\ followUp' = (load = "running" \/ Mutant = "unchanged")
-    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 \* The load a follow-up waits for ended. The reader wakes for it while it
 \* waits for input, or, with "no-wake", only when a line arrives.
@@ -185,7 +205,7 @@ HandleLanded ==
     /\ Mutant /= "no-wake-after-turn" \/ prompt /= "done" \/ pipe /= <<>>
     /\ TakeLoad
     /\ followUp' = FALSE
-    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 \* `beforePrompt`: a prompt sent while a follow-up waits takes the load
 \* first. While the load runs, the reader waits in the prompt (`waiting`),
@@ -206,7 +226,7 @@ HandlePrompt ==
                  /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
        ELSE /\ prompt' = "running"
             /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
-    /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy>>
+    /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 \* The prompt's wait ends: the load ended, or the watch read the prompt's
 \* `session/cancel` or EOF. A cancel or EOF the watch read ends the prompt
@@ -228,7 +248,7 @@ PromptWaitEnds ==
        ELSE /\ TakeLoad
             /\ followUp' = FALSE
             /\ prompt' = "running"
-    /\ UNCHANGED <<pipe, sentKinds, load, rphase, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, load, rphase, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 \* The reader reads the `session/cancel`; a running turn ends cancelled.
 ReadCancel ==
@@ -236,13 +256,14 @@ ReadCancel ==
     /\ pipe /= <<>> /\ Head(pipe) = "cancel"
     /\ pipe' = Tail(pipe)
     /\ prompt' = IF TurnRuns THEN "done" ELSE prompt
-    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 \* The prompt's own thread.
 PromptEnds ==
     /\ TurnRuns
+    /\ ~turnAdopting
     /\ prompt' = "done"
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 \* The reader reads EOF, and fx ends.
 ReadEof ==
@@ -250,7 +271,45 @@ ReadEof ==
     /\ pipe /= <<>> /\ Head(pipe) = "eof"
     /\ pipe' = Tail(pipe)
     /\ rphase' = "exited"
-    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
+
+\* A mode change (`handleSetConfigOption`). Its reply lists the catalog, read
+\* under the adoption lock; while a turn runs, this is the one request the
+\* reader answers (`isModeConfigChange`). The read ends in a later step, so
+\* the turn's thread can act in between.
+ModeReplyBegin ==
+    /\ ReaderFree
+    /\ pipe /= <<>> /\ Head(pipe) = "mode"
+    /\ Mutant = "unlocked-mode-reply" \/ adoptLock = "free"
+    /\ pipe' = Tail(pipe)
+    /\ readingReply' = TRUE
+    /\ adoptLock' = IF Mutant = "unlocked-mode-reply" THEN adoptLock ELSE "reader"
+    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, turnAdopting>>
+
+ModeReplyEnd ==
+    /\ readingReply
+    /\ readingReply' = FALSE
+    /\ adoptLock' = IF adoptLock = "reader" THEN "free" ELSE adoptLock
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, turnAdopting>>
+
+\* A turn whose catalog the reader never took, such as one that started
+\* while subagents worked, loads it on its own thread and adopts it under
+\* the lock (`CapabilityResolver.adopt`).
+TurnAdoptBegin ==
+    /\ TurnRuns
+    /\ held = "none" /\ load /= "running"
+    /\ ~turnAdopting
+    /\ adoptLock = "free"
+    /\ turnAdopting' = TRUE
+    /\ adoptLock' = "turn"
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, readingReply>>
+
+TurnAdoptEnd ==
+    /\ turnAdopting
+    /\ held' = load
+    /\ turnAdopting' = FALSE
+    /\ adoptLock' = "free"
+    /\ UNCHANGED <<pipe, sentKinds, load, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, readingReply>>
 
 Done ==
     /\ rphase = "exited"
@@ -267,6 +326,10 @@ Next ==
     \/ PromptEnds
     \/ ReadCancel
     \/ ReadEof
+    \/ ModeReplyBegin
+    \/ ModeReplyEnd
+    \/ TurnAdoptBegin
+    \/ TurnAdoptEnd
     \/ Done
 
 \* fx's threads are fair; the client and the load are not.
@@ -279,6 +342,9 @@ FairSpec ==
     /\ WF_vars(PromptEnds)
     /\ WF_vars(ReadCancel)
     /\ WF_vars(ReadEof)
+    /\ WF_vars(ModeReplyBegin)
+    /\ WF_vars(ModeReplyEnd)
+    /\ WF_vars(TurnAdoptEnd)
 
 -----------------------------------------------------------------------------
 (* Invariants & Properties *)
@@ -299,6 +365,9 @@ NoUpdateOnFailure ==
 
 \* The reader never changes the catalog a running turn reads.
 CatalogStillDuringPrompt == ~tookDuringPrompt
+
+\* A mode reply never reads the catalog while the turn's thread replaces it.
+ReplyNeverReadsAdoption == ~(readingReply /\ turnAdopting)
 
 \* The setup reply goes out though the load never ends.
 ReplyNeverWaits == Sent("setup") ~> (\E i \in 1..Len(log) : log[i].kind = "reply")

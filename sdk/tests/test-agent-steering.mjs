@@ -2,6 +2,7 @@
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, supportsJspi } from "../node.js";
@@ -334,6 +335,143 @@ try {
     }
   }
   console.log(`${backend} steer settlement passed: a steer taken between two tool steps resolved before the second tool, one waiting at a cancel or close was handed back, and one withdrawn before the take settled as withdrawn`);
+
+  // The native core answers `libfx/steer` and `libfx/withdraw` after it sends
+  // their journal events, so the turn can end before the answer reaches the
+  // engine. Here the answer comes only after the turn's result, and the call
+  // still settles.
+  if (backend === "native") {
+    const realAddon = createRequire(import.meta.url)(addon);
+    // The addon holds the core's answers to the requests that name `method`
+    // until `release()`; they then go out ahead of the core's next output.
+    const holdAnswers = (method) => {
+      const ids = new Set();
+      const held = [];
+      let carry = Buffer.alloc(0);
+      let released = false;
+      const holding = Object.create(realAddon);
+      holding.writeCore = (core, data) => {
+        for (const line of Buffer.from(data).toString("utf8").split("\n")) {
+          if (line && JSON.parse(line).method === method) ids.add(JSON.parse(line).id);
+        }
+        return realAddon.writeCore(core, data);
+      };
+      holding.drainCore = (core) => {
+        for (;;) {
+          const chunk = realAddon.drainCore(core);
+          const bytes = Buffer.concat([carry, chunk]);
+          const end = bytes.lastIndexOf(10) + 1;
+          carry = bytes.subarray(end);
+          const lines = bytes.subarray(0, end).toString("utf8").split("\n").slice(0, -1).filter((line) => {
+            const message = JSON.parse(line);
+            if (released || message.method !== undefined || !ids.has(message.id)) return true;
+            held.push(line);
+            return false;
+          });
+          if (released) lines.unshift(...held.splice(0));
+          if (lines.length || !chunk.length) return Buffer.from(lines.map((line) => `${line}\n`).join(""));
+        }
+      };
+      return { addon: holding, held, release() { released = true; } };
+    };
+    const journalIn = (stored) => ({
+      async load() { return { journal: [] }; },
+      async append({ data }) {
+        stored.push(...JSON.parse(new TextDecoder().decode(data)).events);
+        return { cursor: String(stored.length) };
+      },
+    });
+    const withTimeout = async (promise, label) => {
+      let timer;
+      try {
+        return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), 10000); })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    // The turn takes the steer at the boundary after the first tool and
+    // ends; the core's answer to the steer comes after that.
+    {
+      const label = "the steer's answer after the turn ended";
+      const id = "steer-answer-after-end";
+      const hold = holdAnswers("libfx/steer");
+      const stored = [];
+      let turn;
+      let steered;
+      const answering = await createFxEngine({
+        ...toolOptions([
+          { name: "first", async execute() { steered = turn.steer("ANSWER_AFTER_END_STEER", id); steered.catch(() => {}); return "FIRST_DONE"; } },
+          { name: "second", async execute() { return "SECOND_DONE"; } },
+        ]),
+        nativeAddon: hold.addon,
+        persistence: journalIn(stored),
+      });
+      try {
+        turn = answering.prompt("TWO_STEPS please");
+        const events = [];
+        for await (const event of turn) events.push(event);
+        assert.equal((await turn.result).stopReason, "end_turn", `the turn ends (${label})`);
+        assert.equal(hold.held.length, 1, `the core's answer to the steer waits until the turn ended (${label})`);
+        assert.ok(events.some((event) => event.type === "user_message" && event.id === id), `the turn took the steer (${label})`);
+        assert.ok(stored.some((event) => event.type === "input_accepted" && event.data?.id === id), `the journal stored the steer's acceptance (${label})`);
+        hold.release();
+        // The checkpoint's answer is the core's next output, which the held answer goes out ahead of.
+        await answering.checkpoint();
+        assert.deepEqual(await withTimeout(steered, `the steer (${label})`), { id }, `the steer resolves with its id (${label})`);
+      } finally {
+        await answering.close().catch(() => {});
+      }
+    }
+
+    // The host withdraws the steer while the tool runs, and the turn ends
+    // without it, so its end hands the steer back; the core's answer to the
+    // withdrawal comes after that.
+    {
+      const label = "the withdrawal's answer after the turn ended";
+      const id = "steer-withdrawal-after-end";
+      const text = "WITHDRAWAL_AFTER_END_STEER";
+      const hold = holdAnswers("libfx/withdraw");
+      const stored = [];
+      let turn;
+      let steered;
+      let withdrawal;
+      const withdrawing = await createFxEngine({
+        ...toolOptions([
+          {
+            name: "hold",
+            async execute() {
+              steered = turn.steer(text, id);
+              steered.catch(() => {});
+              withdrawal = turn.withdraw(id);
+              withdrawal.catch(() => {});
+              return "HELD";
+            },
+          },
+        ]),
+        nativeAddon: hold.addon,
+        persistence: journalIn(stored),
+      });
+      try {
+        const firstRequest = toolBodies.length;
+        turn = withdrawing.prompt("WITHDRAW_FIRST please");
+        const events = [];
+        for await (const event of turn) events.push(event);
+        assert.equal((await turn.result).stopReason, "end_turn", `the turn goes on without the steer (${label})`);
+        assert.equal(hold.held.length, 1, `the core's answer to the withdrawal waits until the turn ended (${label})`);
+        assert.ok(stored.some((event) => event.type === "input_withdrawn" && event.data?.id === id), `the journal stored the withdrawal (${label})`);
+        hold.release();
+        await withdrawing.checkpoint();
+        assert.equal(await withTimeout(withdrawal, `the withdrawal (${label})`), "withdrawn", `the model never saw the steer (${label})`);
+        await assert.rejects(steered, /the turn ended before it took the steer/, `the turn's end handed the steer back (${label})`);
+        assert.ok(!events.some((event) => event.type === "user_message" && event.id === id), `the steer never joined the turn (${label})`);
+        assert.ok(toolBodies.slice(firstRequest).every((body) => !body.includes(text)), `no request carries the steer (${label})`);
+      } finally {
+        await withdrawing.close().catch(() => {});
+      }
+    }
+    console.log("native late answers passed: a steer and a withdrawal whose answers came after the turn ended still settled");
+  }
 } finally {
   toolServer.closeAllConnections();
   await new Promise((resolveClose) => toolServer.close(resolveClose));

@@ -3,6 +3,7 @@
     {"name": "snapshot_state", "module": "session_manager", "test": "a snapshot state decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 1000000},
     {"name": "monitor_every", "module": "fx", "test": "a monitor every duration parses or is refused on fuzzed bytes", "iterations": 400000},
+    {"name": "monitor_id", "module": "fx", "test": "monitor id slugging produces valid, non-reserved ids for arbitrary bytes", "iterations": 400000},
     {"name": "kept_sign_outs", "module": "fx", "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "dropped_logins", "module": "fx", "test": "a dropped logins file parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "gemini_interactions_stream", "module": "fx", "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly", "iterations": 400000},
@@ -229,6 +230,7 @@
     {"name": "sgr_state", "module": "fx", "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip", "iterations": 100000},
     {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states", "iterations": 1000000},
     {"name": "theme_retint_rewrite", "module": "fx", "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans", "iterations": 200000},
-    {"name": "tool_result_view_cap", "module": "fx", "test": "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes", "iterations": 500000}
+    {"name": "tool_result_view_cap", "module": "fx", "test": "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes", "iterations": 500000},
+    {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000}
   ]
 }
