@@ -919,24 +919,41 @@ describe("modern MCP stdio compatibility", () => {
       expect(result.code).toBe(0);
       expect(cut).not.toContain("InvalidContent");
       expect(cut).not.toContain("<tool_result_handle>");
-      expect(cut).toContain("[mcp tool result truncated for fixture/");
+      expect(cut).toContain("<tool_result_preview stored_bytes=");
+      expect(cut).toContain("... [omitted ");
+      expect(cut).toContain("Full result was not saved (--no-save); no handle is available.");
       expect(cut).toContain("SBXF2_TAIL:hello");
       expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(16 * 1024);
     }, 45_000);
 
-    test("fx ask --no-save matches saved MCP 16 KiB head+tail views for 40 KiB and 100 KiB results", async () => {
-      for (const padBytes of [40 * 1024, 100 * 1024]) {
-        const makeSizedRoot = (label: string) => {
+    test("fx ask --no-save matches saved MCP 16 KiB head+tail views byte-for-byte for text and structured results", async () => {
+      const stripPreview = (text: string) => {
+        const startTagEnd = text.indexOf('">\n');
+        const endTag = text.lastIndexOf("\n</tool_result_preview>\n");
+        expect(startTagEnd).toBeGreaterThan(0);
+        expect(endTag).toBeGreaterThan(startTagEnd);
+        return text.slice(startTagEnd + 3, endTag);
+      };
+
+      const cases: Array<{ name: string; env: Record<string, string>; expectCut: boolean; mustContain: string[] }> = [
+        { name: "text-40k", env: { FX_MCP_RESULT_PAD_BYTES: String(40 * 1024), FX_MCP_RESULT_TEXT: "SBXF2_TAIL" }, expectCut: true, mustContain: ["SBXF2_TAIL:hello"] },
+        { name: "text-100k", env: { FX_MCP_RESULT_PAD_BYTES: String(100 * 1024), FX_MCP_RESULT_TEXT: "SBXF2_TAIL" }, expectCut: true, mustContain: ["SBXF2_TAIL:hello"] },
+        { name: "struct-only-40k", env: { FX_MCP_MODE: "structured_only_line", FX_MCP_LINE_BYTES: String(40 * 1024) }, expectCut: true, mustContain: ['"structuredContent":{"blob":"sss'] },
+        { name: "struct-summary-40k", env: { FX_MCP_MODE: "structured_summary_line", FX_MCP_LINE_BYTES: String(40 * 1024) }, expectCut: true, mustContain: ["Summary: structured payload attached.", "STRUCT_HEAD", "STRUCT_TAIL"] },
+        { name: "struct-only-8k", env: { FX_MCP_MODE: "structured_only_line", FX_MCP_LINE_BYTES: String(8 * 1024) }, expectCut: false, mustContain: ['"structuredContent":{"blob":"sss'] },
+      ];
+
+      for (const c of cases) {
+        const makeCaseRoot = (label: string) => {
           const root = createRoot(label, MODERN_FIXTURE);
           const profilePath = join(root.home, ".fx", "mcp.json");
           const profile = JSON.parse(readFileSync(profilePath, "utf8"));
-          profile.mcp.fixture.environment.FX_MCP_RESULT_PAD_BYTES = String(padBytes);
-          profile.mcp.fixture.environment.FX_MCP_RESULT_TEXT = "SBXF2_TAIL";
+          Object.assign(profile.mcp.fixture.environment, c.env);
           writeFileSync(profilePath, JSON.stringify(profile));
           return root;
         };
 
-        const savedRoot = makeSizedRoot(`mcp-parity-saved-${padBytes}`);
+        const savedRoot = makeCaseRoot(`mcp-parity-saved-${c.name}`);
         let savedOut = "";
         gateway = startFakeGateway([
           fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
@@ -954,7 +971,7 @@ describe("modern MCP stdio compatibility", () => {
         gateway.stop();
         expect(savedRun.code).toBe(0);
 
-        const unsavedRoot = makeSizedRoot(`mcp-parity-unsaved-${padBytes}`);
+        const unsavedRoot = makeCaseRoot(`mcp-parity-unsaved-${c.name}`);
         let unsavedOut = "";
         gateway = startFakeGateway([
           fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
@@ -974,24 +991,24 @@ describe("modern MCP stdio compatibility", () => {
 
         expect(Buffer.byteLength(savedOut)).toBeLessThanOrEqual(16 * 1024);
         expect(Buffer.byteLength(unsavedOut)).toBeLessThanOrEqual(16 * 1024);
-        expect(savedOut).toContain("<tool_result_preview handle=");
-        expect(savedOut).toContain("<tool_result_handle>");
-        expect(unsavedOut).not.toContain("<tool_result_handle>");
-        expect(unsavedOut).toContain("[mcp tool result truncated for fixture/");
-
-        const parsedUnsaved = JSON.parse(unsavedOut);
-        expect(parsedUnsaved.result.truncated).toBe(true);
-        expect(parsedUnsaved.result.cap_bytes).toBe(16 * 1024);
-        const unsavedInner: string = parsedUnsaved.result.content[0].text;
-        const markerIndex = unsavedInner.indexOf("\n... [mcp tool result truncated for fixture/");
-        expect(markerIndex).toBeGreaterThan(1024);
-        expect(unsavedInner).toContain("SBXF2_TAIL:hello");
-        expect(savedOut).toContain("SBXF2_TAIL:hello");
-        // Both views start from the same result text head and end with the same tail text.
-        expect(savedOut).toContain(unsavedInner.slice(0, 256));
-        expect(savedOut).toContain(unsavedInner.slice(-256));
+        for (const needle of c.mustContain) {
+          expect(savedOut).toContain(needle);
+          expect(unsavedOut).toContain(needle);
+        }
+        if (!c.expectCut) {
+          expect(unsavedOut).toBe(savedOut);
+          expect(unsavedOut).not.toContain("<tool_result_preview");
+        } else {
+          expect(savedOut).toContain("<tool_result_preview handle=");
+          expect(savedOut).toContain("<tool_result_handle>");
+          expect(unsavedOut).toContain("<tool_result_preview stored_bytes=");
+          expect(unsavedOut).not.toContain("<tool_result_handle>");
+          expect(unsavedOut).toContain("Full result was not saved (--no-save); no handle is available.");
+          // Byte-for-byte identical preview (head, omission marker, and tail).
+          expect(stripPreview(unsavedOut)).toBe(stripPreview(savedOut));
+        }
       }
-    }, 60_000);
+    }, 90_000);
   });
 
   test(
