@@ -82,6 +82,10 @@ pub const KnownWait = enum {
     sign_in_cancel_join,
     /// N908: a provider switch joins the cancelled catalog fetch.
     catalog_fetch_cancel_join,
+    /// N908: closing an agent awaits its Ctrl+O archive read that still runs
+    /// (`Persistence.deinit`), because the read reads through the agent's
+    /// store, which the close frees next.
+    archive_read_agent_close,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
     /// N964, macOS only: a Keychain read, write, or delete runs a `security`

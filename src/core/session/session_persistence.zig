@@ -1954,14 +1954,28 @@ pub const TranscriptArchiveRead = struct {
     }
 
     /// For the owner's end, before the store the readers read through goes:
-    /// stops every read and awaits it.
+    /// stops every read and awaits it. An agent's close runs it on the input
+    /// loop, where a read that has not ended yet is the listed wait
+    /// `archive_read_agent_close`: it ends at its next turn, after the cancel.
     pub fn deinit(self: *TranscriptArchiveRead) void {
         self.cancel();
         while (self.retired_head) |task| {
             self.retired_head = task.next;
-            if (task.future) |*future| future.await(io_mod.getIo());
+            if (task.future) |*future| awaitForEnd(task, future);
             task.deinit();
         }
+    }
+
+    fn awaitForEnd(task: *Task, future: *std.Io.Future(void)) void {
+        if (task.done.load(.acquire)) {
+            const finished_wait = input_loop_guard.beginFinishedWait(true);
+            future.await(io_mod.getIo());
+            finished_wait.end();
+            return;
+        }
+        const known = input_loop_guard.beginKnownWait(.archive_read_agent_close, &.{.task_await});
+        future.await(io_mod.getIo());
+        known.end();
     }
 };
 
@@ -2835,6 +2849,53 @@ test "a Ctrl+O archive read cancelled on the input loop returns while the read s
     input_loop_guard.leave();
     try std.testing.expect(read.retired_head == null);
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(read.completed() == null);
+}
+
+test "closing an agent while its Ctrl+O archive read runs waits only at the listed site" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+
+    // As `Persistence.deinit` does when an agent closes: the read sees the
+    // cancel once the hold ends, and the close waits for it.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(!read.busy());
+    try std.testing.expect(read.retired_head == null);
+}
+
+test "a cancelled Ctrl+O archive read with no newer read is never handed over once it ends" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+
+    try std.testing.expect(read.completed() == null);
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expect(!read.busy());
     try std.testing.expect(read.completed() == null);
 }
 
