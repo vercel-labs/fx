@@ -1639,9 +1639,7 @@ fn capturedCommandRow(
     call: ToolCall,
     args: std.json.ObjectMap,
 ) StartedCommandRow {
-    // The shell drops a null placeholder such as "null" before it runs
-    // (src/tools/shell/shell.zig elideKnownNullFields), so the row names no command.
-    const command = tool_args.nullablePlaceholderStringArg(args, "command") orelse {
+    const command = capturedCommand(args) orelse {
         debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
         return .unnamed;
     };
@@ -1701,7 +1699,7 @@ pub fn formatRunCommandActivity(
 
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const detail = (try formatRunCommandDetailBounded(
         alloc,
         command,
@@ -2254,7 +2252,7 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
         return try alloc.dupe(u8, call.name);
     };
     if (isCapturedCommandCall(registry, call, args)) {
-        const command = tool_args.optionalStringArg(args, "command") orelse
+        const command = capturedCommand(args) orelse
             return try alloc.dupe(u8, call.name);
         return formatRunCommandPermissionLabel(alloc, command);
     }
@@ -2384,9 +2382,16 @@ fn runCommandCompatibilitySource(
 ) !?RunCommandCompatibilitySource {
     const args = tool_args.parseToolArgsObject(alloc, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const matched = (try tool_dispatch.matchRunCommandCompatibility(registry, command)) orelse return null;
     return .{ .tool = matched.tool, .command = command };
+}
+
+/// The command a call that `isCapturedCommandCall` names runs, as its tool
+/// reads it: the shell drops a null placeholder such as "null" before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields), so such a call names none.
+fn capturedCommand(args: std.json.ObjectMap) ?[]const u8 {
+    return tool_args.nullablePlaceholderStringArg(args, "command");
 }
 
 /// Whether `call` runs a command, such as a shell `run`, which can start a
