@@ -3260,7 +3260,9 @@ pub const Runtime = struct {
         // No worker can start now, so the tokens stay kept and the next start
         // revokes them.
         _ = self.sign_in_flow.cancel(alloc);
+        self.sign_in_flow.awaitRetired(null);
         self.revokeDiscardedSignIn(alloc, .keep_only);
+        self.revokeLateSignIns(alloc, .keep_only);
         self.sign_in_flow.deinit(alloc);
         if (self.team_sign_in) |*request| request.deinit(alloc);
         self.team_sign_in = null;
@@ -4043,6 +4045,8 @@ pub const Runtime = struct {
         source: credentials.Source,
     ) !bool {
         self.exitSignInStage(alloc);
+        // Before the start, so the attempt's late tokens are revoked as it.
+        self.sign_in_flow.source = source;
         const started = switch (source) {
             .fx_login => try self.sign_in_flow.start(alloc, self.oauth_transport),
             .chatgpt_subscription => try chatgpt_oauth.startSignIn(&self.sign_in_flow, alloc, self.oauth_transport),
@@ -4080,6 +4084,7 @@ pub const Runtime = struct {
 
         self.exitSignInStage(alloc);
         const box = if (check) |value| try boxTeamCheck(alloc, value) else null;
+        self.sign_in_flow.source = .fx_login;
         const started = try self.sign_in_flow.startTeamSignIn(alloc, self.oauth_transport, .{
             .team_id = owned.target.id,
             .checker = if (box) |value| value.checker() else null,
@@ -4150,7 +4155,10 @@ pub const Runtime = struct {
     }
 
     pub fn pollSignInTransition(self: *Self, alloc: Allocator) login_flow.SignInTransition {
-        return self.sign_in_flow.pollTransition(alloc);
+        const transition = self.sign_in_flow.pollTransition(alloc);
+        // A cancelled sign-in that its provider granted after the cancel.
+        self.revokeLateSignIns(alloc, .now);
+        return transition;
     }
 
     pub fn pulseSignIn(self: *Self, alloc: Allocator) void {
@@ -4539,11 +4547,23 @@ pub const Runtime = struct {
     /// not ask for it.
     /// The tokens are kept first (`pending_revocation`), so a revocation
     /// that does not finish now runs again at the next start.
-    fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: enum { now, keep_only }) void {
-        var discarded = self.sign_in_flow.takeDiscarded() orelse return;
+    fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: RevokeWhen) void {
+        const discarded = self.sign_in_flow.takeDiscarded() orelse return;
+        self.revokeDroppedSignIn(alloc, discarded, self.sign_in_source, when);
+    }
+
+    /// Revokes the tokens each cancelled sign-in got from its provider after
+    /// the cancel, once its worker ended, as the source it signed in to.
+    fn revokeLateSignIns(self: *Self, alloc: Allocator, when: RevokeWhen) void {
+        while (self.sign_in_flow.takeLate()) |late| self.revokeDroppedSignIn(alloc, late.tokens, late.source, when);
+    }
+
+    const RevokeWhen = enum { now, keep_only };
+
+    fn revokeDroppedSignIn(self: *Self, alloc: Allocator, dropped: login_flow.DiscardedSignIn, source: credentials.Source, when: RevokeWhen) void {
+        var discarded = dropped;
         defer discarded.deinit(alloc);
         if (comptime host_target.is_wasm) return;
-        const source = self.sign_in_source;
         const target = (RemoteRevocation.ofDiscardedSignIn(source, discarded) catch null) orelse {
             debug_trace.logf("auth", "dropped sign-in tokens not revoked source={t} reason=unrevocable", .{source});
             return;
@@ -4760,9 +4780,10 @@ pub const Runtime = struct {
     /// API key save get until then, and the rest ends with the process. A
     /// revocation left this way whose tokens are kept (`pending_revocation`) is
     /// retried at the next start; a key save left this way did not happen. A
-    /// sign-in still running is cancelled and its tokens kept for the next
-    /// start to revoke, as `deinit` does; when its worker does not end, the
-    /// exit's deadline ends fx (`closer.beginExit`).
+    /// sign-in still running is cancelled, its worker gets until the
+    /// deadline, and the tokens its provider granted are kept for the next
+    /// start to revoke, as `deinit` does; a worker still running then ends
+    /// with the process.
     pub fn waitForExit(self: *Self, alloc: Allocator, deadline_ms: i64) void {
         const io = io_mod.getIo();
         for (self.remote_revocation_tasks.items) |task| {
@@ -4789,7 +4810,11 @@ pub const Runtime = struct {
             io_mod.sleep(api_key_save_exit_poll_ms * std.time.ns_per_ms);
         }
         _ = self.sign_in_flow.cancel(alloc);
+        // A cancelled sign-in's worker gets until the deadline, so tokens its
+        // provider granted after the cancel are kept for the next start.
+        self.sign_in_flow.awaitRetired(deadline_ms);
         self.revokeDiscardedSignIn(alloc, .keep_only);
+        self.revokeLateSignIns(alloc, .keep_only);
     }
 
     /// For process exit, which never waits: prompt refreshes still running,

@@ -78,8 +78,6 @@ pub const KnownWait = enum {
     /// N906: a close stops the commands, awaits their stops, and joins their
     /// threads (`stopAllAndJoin`). Bounded since #5433.
     command_threads_stop,
-    /// N908: a cancelled sign-in joins its poll thread.
-    sign_in_cancel_join,
     /// N908: a provider switch joins the cancelled catalog fetch.
     catalog_fetch_cancel_join,
     /// N908: closing an agent awaits its Ctrl+O archive read that still runs
