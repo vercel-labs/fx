@@ -498,6 +498,7 @@ pub const TopLevelRegistry = struct {
     interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
     notes: PackedSpan = .{ .off = 0, .len = 0 },
     exclude_mods: bool = false,
+    exclude_session_current: bool = false,
 
     pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
         return packCatalog(spec, .{}).registry;
@@ -509,12 +510,25 @@ pub const TopLevelRegistry = struct {
         return copy;
     }
 
+    /// The registry without `fx session current`, as help and completion show
+    /// it while the `child_cooperation` experiment is off.
+    pub fn withoutSessionCurrent(self: TopLevelRegistry) TopLevelRegistry {
+        var copy = self;
+        copy.exclude_session_current = true;
+        return copy;
+    }
+
     pub fn specOptions(self: TopLevelRegistry, spec: PackedTopLevelSpec) PackedOptionList {
         return .{ .blob = self.blob, .items = self.options[spec.options_start..][0..spec.options_len] };
     }
 
     pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
-        return self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        const subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        // `current` is the session command's last subcommand, so leaving it out takes no copy.
+        if (self.exclude_session_current and spec.kind == .session and subcommands.len > 0 and
+            std.mem.eql(u8, subcommands[subcommands.len - 1].name(self.blob), "current"))
+            return subcommands[0 .. subcommands.len - 1];
+        return subcommands;
     }
 
     pub fn subcommandOptions(self: TopLevelRegistry, sub: PackedSubcommand) PackedOptionList {

@@ -2457,6 +2457,8 @@ test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, an
       action: "run",
       command: "printf 'IDS=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
     } }, "call_ids"));
+  Object.assign(fixture.settings, { experimental: { child_cooperation: true } });
+  fixture.save();
   let client: AcpClient | undefined;
   try {
     // The outer fx's values: its chat reaches the command only as
