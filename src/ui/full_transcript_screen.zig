@@ -6194,10 +6194,24 @@ test "a paged command record steps over a run of tabs past the row's end at once
     };
 }
 
-const TaggedCommandByte = struct {
+/// Bytes of one stream that a `CommandByteReader` holds, until it moves on.
+const TaggedCommandRun = struct {
     stream: command_output_content.Stream,
-    byte: u8,
+    bytes: []const u8,
 };
+
+/// The most bytes a reader decodes between two takes, so the bytes it takes
+/// count as work at least once for each checkpoint quota (R2.1).
+const command_record_piece_bytes: usize = 4096;
+
+/// The first bytes of `run` that one decode takes: through its first line
+/// end, since a record ends only there, and at most
+/// `command_record_piece_bytes`. The decoder ends a line only at a `\n`.
+fn commandRecordPiece(run: []const u8) []const u8 {
+    const limit = @min(run.len, command_record_piece_bytes);
+    const end = if (std.mem.findScalar(u8, run[0..limit], '\n')) |newline| newline + 1 else limit;
+    return run[0..end];
+}
 
 const CommandByteReader = struct {
     source: CommandFrameReader,
@@ -6223,18 +6237,25 @@ const CommandByteReader = struct {
         self.* = undefined;
     }
 
-    fn next(self: *CommandByteReader, alloc: Allocator) !?TaggedCommandByte {
-        try build_checkpoint.tick(self.checkpoint);
+    /// The bytes of one stream that come next, as many as the current frame
+    /// or replay page holds, without taking them, so a reader takes a run at
+    /// once and leaves the rest for its next call (`take`). Null at the end.
+    fn peekRun(self: *CommandByteReader, alloc: Allocator) !?TaggedCommandRun {
+        if (builtin.is_test) test_command_byte_reader_steps += 1;
+        const run = try self.peekWholeRun(alloc) orelse return null;
+        if (builtin.is_test and test_command_reader_one_byte) return .{ .stream = run.stream, .bytes = run.bytes[0..1] };
+        return run;
+    }
+
+    fn peekWholeRun(self: *CommandByteReader, alloc: Allocator) !?TaggedCommandRun {
         if (self.source == .replay) {
-            const byte = try self.source.replay.nextByte() orelse return null;
-            return .{ .stream = byte.stream, .byte = byte.value };
+            const run = try self.source.replay.peekRun() orelse return null;
+            return .{ .stream = run.stream, .bytes = run.bytes };
         }
         while (true) {
             if (self.frame) |frame| {
                 if (self.frame_offset < frame.payload.len) {
-                    const byte = frame.payload[self.frame_offset];
-                    self.frame_offset += 1;
-                    return .{ .stream = frame.stream, .byte = byte };
+                    return .{ .stream = frame.stream, .bytes = frame.payload[self.frame_offset..] };
                 }
                 alloc.free(frame.payload);
                 self.frame = null;
@@ -6243,13 +6264,31 @@ const CommandByteReader = struct {
             self.frame = try self.source.next(alloc) orelse return null;
         }
     }
+
+    /// Takes the first `count` bytes of the run that `peekRun` returned. Each
+    /// counts as one unit of work, as when the readers took one byte at a
+    /// time (R2.1).
+    fn take(self: *CommandByteReader, count: usize) !void {
+        if (self.source == .replay) {
+            self.source.replay.takeRun(count);
+        } else {
+            self.frame_offset += count;
+        }
+        try build_checkpoint.consume(self.checkpoint, count);
+    }
 };
+
+/// The runs the Ctrl+O command readers ask for, for the test that they read a
+/// stored record in runs, not one byte at a time.
+threadlocal var test_command_byte_reader_steps: usize = 0;
+/// The readers take one byte at a time, as before they read runs, for the
+/// test that both ways draw the same rows.
+threadlocal var test_command_reader_one_byte: bool = false;
 
 const RecordOrderReader = struct {
     bytes: CommandByteReader,
     decoders: [2]command_output_content.Decoder = .{ .{}, .{} },
     open: [2]bool = .{ false, false },
-    pending_byte: ?TaggedCommandByte = null,
     created: ?command_output_content.Stream = null,
     finished: bool = false,
 
@@ -6270,16 +6309,7 @@ const RecordOrderReader = struct {
     fn nextRecord(self: *RecordOrderReader, alloc: Allocator) !?command_output_content.Stream {
         if (self.finished) return null;
         while (true) {
-            if (self.pending_byte) |tagged| {
-                self.pending_byte = null;
-                try self.consume(tagged);
-                if (self.created) |stream| {
-                    self.created = null;
-                    return stream;
-                }
-                continue;
-            }
-            const tagged = try self.bytes.next(alloc) orelse {
+            const run = try self.bytes.peekRun(alloc) orelse {
                 inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
                     var sink = RecordOrderSink{ .reader = self, .stream = stream };
                     try self.decoders[@backingInt(stream)].finish(&sink);
@@ -6291,24 +6321,21 @@ const RecordOrderReader = struct {
                 }
                 return null;
             };
-            const index = @backingInt(tagged.stream);
+            const index = @backingInt(run.stream);
+            // A record opens at its first byte, which stays for the next call.
             if (!self.open[index]) {
                 self.open[index] = true;
-                self.pending_byte = tagged;
-                return tagged.stream;
+                return run.stream;
             }
-            try self.consume(tagged);
+            const piece = commandRecordPiece(run.bytes);
+            var sink = RecordOrderSink{ .reader = self, .stream = run.stream };
+            try self.decoders[index].append(piece, &sink);
+            try self.bytes.take(piece.len);
             if (self.created) |stream| {
                 self.created = null;
                 return stream;
             }
         }
-    }
-
-    fn consume(self: *RecordOrderReader, tagged: TaggedCommandByte) !void {
-        const one = [_]u8{tagged.byte};
-        var sink = RecordOrderSink{ .reader = self, .stream = tagged.stream };
-        try self.decoders[@backingInt(tagged.stream)].append(&one, &sink);
     }
 };
 
@@ -6372,13 +6399,17 @@ const StreamGenerationReader = struct {
 
     fn nextRecord(self: *StreamGenerationReader, alloc: Allocator) !?RecordGeneration {
         if (self.finished) return null;
-        while (try self.bytes.next(alloc)) |tagged| {
-            if (tagged.stream != self.stream) continue;
+        while (try self.bytes.peekRun(alloc)) |run| {
+            if (run.stream != self.stream) {
+                try self.bytes.take(run.bytes.len);
+                continue;
+            }
             if (!self.open) self.beginRecord();
             self.terminated = false;
-            const one = [_]u8{tagged.byte};
+            const piece = commandRecordPiece(run.bytes);
             var sink = StreamGenerationSink{ .reader = self };
-            try self.decoder.append(&one, &sink);
+            try self.decoder.append(piece, &sink);
+            try self.bytes.take(piece.len);
             if (self.terminated) return self.takeCompleted(true);
         }
         var sink = StreamGenerationSink{ .reader = self };
@@ -6471,17 +6502,23 @@ const StreamProjectionReader = struct {
         self.target_generation = expected.final_generation;
         self.emit = expected.valid and should_emit;
         self.projector.reset();
-        while (try self.bytes.next(alloc)) |tagged| {
-            if (tagged.stream != self.stream) continue;
+        while (try self.bytes.peekRun(alloc)) |run| {
+            if (run.stream != self.stream) {
+                try self.bytes.take(run.bytes.len);
+                continue;
+            }
             if (!self.open) self.beginRecord();
             self.terminated = false;
-            const one = [_]u8{tagged.byte};
+            const piece = commandRecordPiece(run.bytes);
             var sink = StreamProjectionSink{ .reader = self, .alloc = alloc };
-            try self.decoder.append(&one, &sink);
+            try self.decoder.append(piece, &sink);
+            try sink.flush();
+            try self.bytes.take(piece.len);
             if (self.terminated) return self.completeRecord(alloc, expected, true);
         }
         var sink = StreamProjectionSink{ .reader = self, .alloc = alloc };
         try self.decoder.finish(&sink);
+        try sink.flush();
         self.finished = true;
         if (!self.open) return error.CommandProjectionRecordMissing;
         return self.completeRecord(alloc, expected, false);
@@ -6515,13 +6552,30 @@ const StreamProjectionReader = struct {
 const StreamProjectionSink = struct {
     reader: *StreamProjectionReader,
     alloc: Allocator,
+    /// The decoder hands the text on one codepoint at a time, so the sink
+    /// joins the codepoints of a piece and hands the record runs, which it
+    /// steps over at once, such as a run of tabs at the row's end (#6015).
+    /// The reader hands them on after each piece, which ends at the line's
+    /// end at the latest (`flush`). The sink holds only text of the record's
+    /// last generation, which no `replaceLine` follows.
+    held: [command_record_piece_bytes]u8 = undefined,
+    held_len: usize = 0,
 
     pub fn appendText(self: *StreamProjectionSink, bytes: []const u8) !void {
         if (!self.reader.open) self.reader.beginRecord();
         self.reader.visible = true;
-        if (self.reader.emit and self.reader.generation == self.reader.target_generation) {
-            try self.reader.projector.append(self.alloc, bytes);
-        }
+        if (!self.reader.emit or self.reader.generation != self.reader.target_generation) return;
+        if (bytes.len > self.held.len - self.held_len) try self.flush();
+        if (bytes.len > self.held.len) return self.reader.projector.append(self.alloc, bytes);
+        @memcpy(self.held[self.held_len..][0..bytes.len], bytes);
+        self.held_len += bytes.len;
+    }
+
+    /// Hands the record the text the sink holds.
+    fn flush(self: *StreamProjectionSink) !void {
+        if (self.held_len == 0) return;
+        defer self.held_len = 0;
+        try self.reader.projector.append(self.alloc, self.held[0..self.held_len]);
     }
 
     pub fn finishLine(self: *StreamProjectionSink) !void {
@@ -6536,6 +6590,223 @@ const StreamProjectionSink = struct {
         self.reader.projector.reset();
     }
 };
+
+/// A command record's stored output for the reader tests: written through a
+/// replay capture in `chunks`, or as a command result's envelope.
+const CommandReaderFixture = struct {
+    tmp: std.testing.TmpDir,
+    session_path: []u8,
+    result_dir: []u8,
+    replay_capability: session_child_store.SessionChildCapability,
+    result_capability: session_child_store.SessionChildCapability,
+    capture_arena: std.heap.ArenaAllocator,
+    replay: types.CommandOutputReplayDescriptor,
+    result_handle: []u8,
+
+    const Chunk = struct { stream: command_output_content.Stream, bytes: []const u8 };
+
+    fn init(alloc: Allocator, chunks: []const Chunk) !*CommandReaderFixture {
+        const self = try alloc.create(CommandReaderFixture);
+        errdefer alloc.destroy(self);
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "results");
+        var session_dir = try self.tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
+        defer session_dir.close(io_mod.getIo());
+        self.session_path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "session");
+        errdefer alloc.free(self.session_path);
+        self.result_dir = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "results");
+        errdefer alloc.free(self.result_dir);
+        self.replay_capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, self.session_path, .writable, .{});
+        errdefer self.replay_capability.deinit();
+        self.result_capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, self.result_dir, .tool_results, .writable);
+        errdefer self.result_capability.deinit();
+        self.capture_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        errdefer self.capture_arena.deinit();
+
+        const capture_alloc = self.capture_arena.allocator();
+        const capture = try command_replay_store.Capture.create(capture_alloc, 8, &self.replay_capability);
+        for (chunks) |chunk| capture.appendAccepted(capture_alloc, chunk.stream, chunk.bytes);
+        const replay = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+        self.replay = switch (replay) {
+            .available => |value| value,
+            .unavailable => return error.TestExpectedAvailableReplay,
+        };
+
+        var envelope: std.ArrayList(u8) = .empty;
+        defer envelope.deinit(alloc);
+        try envelope.appendSlice(alloc, "exit_code=0\n");
+        for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
+            try envelope.print(alloc, "<{t}>\n", .{stream});
+            for (chunks) |chunk| if (chunk.stream == stream) try envelope.appendSlice(alloc, chunk.bytes);
+            try envelope.print(alloc, "\n</{t}>\n", .{stream});
+        }
+        self.result_handle = try result_store.storeLargeResultManaged(alloc, &self.result_capability, "command-reader", "shell", envelope.items);
+        return self;
+    }
+
+    /// `text` on stdout, written in chunks of 4 KiB, as a command writes it.
+    fn initStdout(alloc: Allocator, text: []const u8) !*CommandReaderFixture {
+        var chunks: std.ArrayList(Chunk) = .empty;
+        defer chunks.deinit(alloc);
+        var at: usize = 0;
+        while (at < text.len) : (at += 4096) try chunks.append(alloc, .{ .stream = .stdout, .bytes = text[at..@min(at + 4096, text.len)] });
+        return init(alloc, chunks.items);
+    }
+
+    fn deinit(self: *CommandReaderFixture, alloc: Allocator) void {
+        result_store.deleteManaged(&self.result_capability, self.result_handle) catch {};
+        alloc.free(self.result_handle);
+        self.replay_capability.delete(.command_artifacts, self.replay.handle) catch {};
+        self.capture_arena.deinit();
+        self.result_capability.deinit();
+        self.replay_capability.deinit();
+        alloc.free(self.result_dir);
+        alloc.free(self.session_path);
+        self.tmp.cleanup();
+        alloc.destroy(self);
+    }
+
+    const Source = enum { replay, result };
+
+    fn source(self: *CommandReaderFixture, which: Source) struct { *session_child_store.SessionChildCapability, StoredResult } {
+        return switch (which) {
+            .replay => .{ &self.replay_capability, .{ .kind = .command_replay, .handle = self.replay.handle, .framed_bytes = self.replay.framed_bytes, .preview = null } },
+            .result => .{ &self.result_capability, .{ .kind = .command_result, .handle = self.result_handle, .preview = null } },
+        };
+    }
+
+    /// The rows the merged source draws, and how many it counts.
+    fn rows(self: *CommandReaderFixture, alloc: Allocator, which: Source, cols: u16) !struct { bytes: []u8, total: u32, measured: u32, whole: bool } {
+        const capability, const stored = self.source(which);
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        const whole = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored);
+        var measure = ProjectionRowWalker.initMeasure(cols, null);
+        _ = try appendMergedCommandSource(alloc, &measure, capability, .{}, stored);
+        return .{ .total = walker.totalRows(), .measured = measure.totalRows(), .whole = whole, .bytes = try walker.toOwnedSlice() };
+    }
+};
+
+// FXC-4309: each Ctrl+O command reader took a stored record one byte at a
+// time, five readers for each pass, so 1 MiB of tabs took about 2 s a pass in
+// a debug build.
+test "the Ctrl+O command readers read a stored record in runs, not one byte at a time" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "abc");
+    try text.appendNTimes(alloc, '\t', 1024 * 1024);
+    try text.appendSlice(alloc, "\nRECORD_END\n");
+    const fixture = try CommandReaderFixture.initStdout(alloc, text.items);
+    defer fixture.deinit(alloc);
+    for (std.enums.values(CommandReaderFixture.Source)) |which| {
+        errdefer std.debug.print("source {t}\n", .{which});
+        const capability, const stored = fixture.source(which);
+        var walker = ProjectionRowWalker.initMeasure(80, null);
+        const before = test_command_byte_reader_steps;
+        _ = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored);
+        const steps = test_command_byte_reader_steps - before;
+        errdefer std.debug.print("{d} reader steps for {d} bytes\n", .{ steps, text.items.len });
+        // Five readers, each a piece of up to 4 KiB at a time.
+        try std.testing.expect(steps < text.items.len / 100);
+    }
+}
+
+// FXC-4309: a reader decodes at most `command_record_piece_bytes` between two
+// takes, and each take counts its bytes as work, so a long record still polls
+// for input once for each quota of work, as when the readers took one byte at
+// a time (R2.1).
+test "the Ctrl+O command readers poll for input once for each 4 KiB that they read" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendNTimes(alloc, 'x', 256 * 1024);
+    try text.append(alloc, '\n');
+    const fixture = try CommandReaderFixture.initStdout(alloc, text.items);
+    defer fixture.deinit(alloc);
+    for (std.enums.values(CommandReaderFixture.Source)) |which| {
+        errdefer std.debug.print("source {t}\n", .{which});
+        const capability, const stored = fixture.source(which);
+        var probe = PendingAtPollProbe{ .at = std.math.maxInt(usize) };
+        var checkpoint = BuildCheckpoint.init(&probe, PendingAtPollProbe.pending);
+        var reader = try StreamGenerationReader.init(alloc, capability, stored, .stdout, &checkpoint);
+        defer reader.deinit(alloc);
+        const opened = probe.polls;
+        while (try reader.nextRecord(alloc)) |_| {}
+        const polls = probe.polls - opened;
+        errdefer std.debug.print("{d} polls for {d} bytes\n", .{ polls, text.items.len });
+        try std.testing.expect(polls + 1 >= text.items.len / 4096);
+    }
+}
+
+// FXC-4309: the projection sink holds a piece's text until the piece ends, so
+// the text that the decoder hands on only at the end, a cut escape written
+// out as text, must still reach the rows.
+test "the Ctrl+O command readers draw a cut escape at a record's end" {
+    const alloc = std.testing.allocator;
+    const fixture = try CommandReaderFixture.initStdout(alloc, "abc\x1b[31");
+    defer fixture.deinit(alloc);
+    for (std.enums.values(CommandReaderFixture.Source)) |which| {
+        errdefer std.debug.print("source {t}\n", .{which});
+        const rows = try fixture.rows(alloc, which, 80);
+        defer alloc.free(rows.bytes);
+        errdefer std.debug.print("rows {any}\n", .{rows.bytes});
+        try std.testing.expect(std.mem.find(u8, rows.bytes, "abc") != null);
+        try std.testing.expect(std.mem.find(u8, rows.bytes, "[31") != null);
+    }
+}
+
+// FXC-4309: the readers take runs now, and a record still ends where it ended
+// when they took one byte at a time: at a line end, in the stream it is in,
+// whether a replay page, a stored result's page, or a frame cuts it.
+test "the Ctrl+O command readers draw the same rows from runs as from one byte at a time" {
+    const alloc = std.testing.allocator;
+    defer test_command_reader_one_byte = false;
+    var prng = std.Random.DefaultPrng.init(0x4309);
+    const random = prng.random();
+    const atoms = [_][]const u8{ "ab", "cd ", " ", "word ", "\t", "\t\t", "\x1b[31m", "\x1b[0m", "\x1b]8;;https://example.com/\x1b\\", "\x1b]8;;\x1b\\", "\u{65e5}", "e\u{301}", "\r", "\r\n", "\n", "\n", "\x1b[" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var chunks: std.ArrayList(CommandReaderFixture.Chunk) = .empty;
+    defer chunks.deinit(alloc);
+    for (0..12) |case| {
+        text.clearRetainingCapacity();
+        chunks.clearRetainingCapacity();
+        const size = random.intRangeAtMost(usize, 1, 40_000);
+        while (text.items.len < size) {
+            if (random.uintLessThan(u8, 40) == 0) {
+                // A run of tabs that crosses page and frame edges.
+                try text.appendNTimes(alloc, '\t', random.intRangeAtMost(usize, 100, 20_000));
+            } else {
+                try text.appendSlice(alloc, atoms[random.uintLessThan(usize, atoms.len)]);
+            }
+        }
+        var at: usize = 0;
+        while (at < text.items.len) {
+            const len = @min(random.intRangeAtMost(usize, 1, 9_000), text.items.len - at);
+            const stream: command_output_content.Stream = if (random.uintLessThan(u8, 4) == 0) .stderr else .stdout;
+            try chunks.append(alloc, .{ .stream = stream, .bytes = text.items[at..][0..len] });
+            at += len;
+        }
+        const fixture = try CommandReaderFixture.init(alloc, chunks.items);
+        defer fixture.deinit(alloc);
+        for (std.enums.values(CommandReaderFixture.Source)) |which| for ([_]u16{ 1, 7, 80 }) |cols| {
+            errdefer std.debug.print("case {d}, source {t}, {d} columns\n", .{ case, which, cols });
+            test_command_reader_one_byte = true;
+            const one_byte = try fixture.rows(alloc, which, cols);
+            defer alloc.free(one_byte.bytes);
+            test_command_reader_one_byte = false;
+            const runs = try fixture.rows(alloc, which, cols);
+            defer alloc.free(runs.bytes);
+            try std.testing.expectEqualStrings(one_byte.bytes, runs.bytes);
+            try std.testing.expectEqual(one_byte.total, runs.total);
+            try std.testing.expectEqual(one_byte.measured, runs.measured);
+            try std.testing.expectEqual(one_byte.whole, runs.whole);
+        };
+    }
+}
 
 fn appendMergedCommandSource(
     alloc: Allocator,
