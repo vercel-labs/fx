@@ -68,10 +68,11 @@ const UNREACHED_STATES: Record<string, string> = {
 // hang fails here with fx killed and its wait printed.
 const CHILD_EXIT_BOUND_S = 15;
 
-// How long the driver waits for fx to show a case's needle, on its terminal
-// or in its stderr file, before it gives up: fx shows each needle here within
-// about a second, so only fx that never reaches the state the case hangs up
-// in reaches this, and the case then fails with fx killed.
+// How long the driver reads fx on its live terminal: until fx shows a case's
+// needle, on its terminal or in its stderr file, or in `open` mode until fx
+// ends. fx shows each needle here within about a second, so only fx that never
+// reaches the state the case hangs up in reaches this, and the case then fails
+// with fx killed.
 const NEEDLE_BOUND_S = 8;
 
 const PTY_DRIVER = [
@@ -131,7 +132,7 @@ const PTY_DRIVER = [
   "elif mode == 'open':",
   "    buf = bytearray()",
   "    sent_input = False",
-  "    deadline = time.monotonic() + 8.0",
+  `    deadline = time.monotonic() + ${NEEDLE_BOUND_S}`,
   "    while proc.poll() is None and time.monotonic() < deadline:",
   "        r, _, _ = select.select([master], [], [], 0.05)",
   "        if r:",
@@ -175,18 +176,17 @@ const PTY_DRIVER = [
   "            needle_in = 'on its terminal' if needle in buf else 'in its stderr file' if needle in err_buf else None",
   "            if needle_in:",
   "                needle_ms = round((time.monotonic() - started_at) * 1000)",
-  "                os.close(master)",
-  "                if mode in ('ask_stream', 'wait_needle'):",
-  "                    sys.stdout.write('PTY_CLOSED\\n')",
-  "                    sys.stdout.flush()",
   "                break",
   "        elif len(buf) > 0:",
-  "            os.close(master)",
   "            break",
   "        if ended: break",
   "    else:",
   "        needle_timed_out = bool(needle)",
-  "        os.close(master)",
+  "    # Every way out of the wait closes the terminal, so fx that waits on it sees the hang-up.",
+  "    os.close(master)",
+  "    if needle_in and mode in ('ask_stream', 'wait_needle'):",
+  "        sys.stdout.write('PTY_CLOSED\\n')",
+  "        sys.stdout.flush()",
   "    if err_file is not None: err_file.close()",
   "    needle_missing = bool(needle) and needle_ms is None",
   "closed_at = time.monotonic()",
@@ -1431,6 +1431,22 @@ describe.skipIf(!PYTHON)("the driver's log line", () => {
       expect(ends[0]).toEndWith(", ended by signal 9 (SIGKILL), which the driver did not send");
     } finally {
       log.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe.skipIf(!PYTHON)("the driver's needle wait", () => {
+  test("a child that closes its stderr before its needle and reads its terminal ends on the hang-up, not by the driver's kill", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-planted-")));
+    // Its stderr has a terminal of its own, so closing it ends the wait. Only the closed stdin terminal ends the read.
+    const planted = join(root, "closes-stderr-then-reads");
+    writeFileSync(planted, "#!/bin/sh\nexec 2>&-\nwhile read -r _; do :; done\nexit 3\n", { mode: 0o700 });
+    try {
+      await expect(runPty({ mode: "separate_err", bin: planted, argv: [], cwd: root, env: {}, needle: "READY" })).rejects.toThrow(
+        'never showed "READY" on its terminal or in its stderr file before it ended 3,',
+      );
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }, 30_000);
