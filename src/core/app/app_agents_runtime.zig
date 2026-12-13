@@ -2587,18 +2587,16 @@ pub fn Runtime(comptime App: type) type {
             return changed;
         }
 
-        /// The footer note for hidden subagents that work, such as "1
-        /// subagent working", so the agent on screen shows that work goes on
-        /// elsewhere; empty when none does. One that waits for the user is
-        /// in the waiting note, or on screen, instead.
-        pub fn workingNote(app: *App, buf: []u8) []const u8 {
+        /// How many hidden subagents work, which the footer counts so the
+        /// agent on screen shows that work goes on elsewhere. One that waits
+        /// for the user is in the waiting note, or on screen, instead.
+        pub fn workingCount(app: *App) usize {
             var count: usize = 0;
             for (app.child_agents.items) |child| {
                 if (child.agent.role != .subagent or child == app.agent_on_screen) continue;
                 if (stateOf(app, child) == .working) count += 1;
             }
-            if (count == 0) return "";
-            return std.mem.print(buf, "{d} subagent{s} working", .{ count, if (count == 1) "" else "s" }) catch "";
+            return count;
         }
 
         /// How many of the agent on screen's own subagents have a turn going
