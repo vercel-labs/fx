@@ -7875,27 +7875,28 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
                 .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
             );
             defer thread.join();
-            var result: ?CommandExecutionResult = null;
-            var cancelled = false;
-            if (executeCommand(.{
+            const outcome = executeCommand(.{
                 .max_command_output_bytes = 4096,
                 .cancel_flag = &cancel,
                 .timeout_ms = timeout_ms,
                 .timeout_started_ms = started_ms,
-            }, std.testing.allocator, self.command, self.workspace)) |value| {
-                result = value;
-                cancelled = value.cancelled;
-            } else |err| switch (err) {
-                error.Cancelled => cancelled = true,
-                else => {
-                    try std.testing.expectEqual(error.Cancelled, err);
-                    cancelled = true;
-                },
+            }, std.testing.allocator, self.command, self.workspace);
+            defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
+            // A slow start ends before the trap: the cancel comes before the
+            // shell runs, or late, after the deadline. Any other error is real.
+            if (!absoluteFileExists(self.ready_path)) {
+                if (outcome) |_| {} else |err| switch (err) {
+                    error.Cancelled, error.CancelledBeforeExecution, error.TimeoutExpired => {},
+                    else => return err,
+                }
+                return false;
             }
-            defer if (result) |value| std.testing.allocator.free(value.output);
-            if (!absoluteFileExists(self.ready_path)) return false;
 
-            try std.testing.expect(cancelled);
+            if (outcome) |value| {
+                try std.testing.expect(value.cancelled);
+            } else |err| {
+                try std.testing.expectEqual(error.Cancelled, err);
+            }
             try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
             try std.testing.expect(absoluteFileExists(self.term_path));
             const term_text = try readAbsoluteFile(std.testing.allocator, self.term_path, 64);
