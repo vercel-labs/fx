@@ -39,7 +39,7 @@ function sleepingChild(): number {
 
 // The process group of this test process, as `ps` names it.
 function ownGroup(): number {
-  const ps = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(process.pid)]);
+  const ps = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(process.pid)], { timeout: 5_000 });
   return Number(ps.stdout.toString().trim());
 }
 
