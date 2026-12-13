@@ -65,8 +65,10 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const action_text = decoder.requiredString(args, "action") catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action = std.meta.stringToEnum(Action, action_text) orelse
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"action\" must be start, list, or stop") };
-    const command_raw = (decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
-    const command = if (tool_args.isNullPlaceholderText(command_raw)) "" else command_raw;
+    // Checks the field's type; `monitorStartCommand` reads it as admission does.
+    _ = decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) };
+    const start_command = tool_args.monitorStartCommand(args);
+    const command = start_command orelse "";
     const label = (decoder.optionalString(args, "label") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const id = (decoder.optionalString(args, "id") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const until_raw = (decoder.optionalString(args, "until") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
@@ -78,7 +80,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const prompt = if (tool_args.isNullPlaceholderText(prompt_raw)) "" else prompt_raw;
 
     var every_ms: i64 = 0;
-    const has_command = std.mem.trim(u8, command, " \t\r\n").len > 0;
+    const has_command = start_command != null;
     const has_prompt = std.mem.trim(u8, prompt, " \t\r\n").len > 0;
 
     switch (action) {
@@ -594,7 +596,13 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     const action = std.meta.stringToEnum(Action, tool_args.optionalStringArg(args, "action") orelse return null) orelse return null;
     return switch (action) {
-        .start => .{
+        .start => if (tool_args.monitorStartCommand(args) == null) .{
+            .activity_kind = .command,
+            .action_label = "Starting monitor",
+            .completed_action_label = "Started monitor",
+            .label_arg_kind = .none,
+            .label_arg_default = "reminder",
+        } else .{
             .activity_kind = .command,
             .action_label = "Starting monitor",
             .completed_action_label = "Started monitor",
@@ -676,6 +684,25 @@ test "start reads its command and label, and a missing label is the command" {
     const plain = try testDecode("{\"action\":\"start\",\"command\":\"tail -f build.log\"}");
     defer plain.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("tail -f build.log", plain.as(Input).label);
+}
+
+test "a reminder start's row names a reminder, also when its command is a null placeholder" {
+    const cases = [_][]const u8{
+        "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check CI\"}",
+        "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Check CI\"}",
+        "{\"action\":\"start\",\"command\":\" NULL \",\"every\":\"1h\",\"prompt\":\"Check CI\"}",
+    };
+    for (cases) |arguments| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, arguments, .{});
+        defer parsed.deinit();
+        const row = presentation(parsed.value.object) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?[]const u8, null), tool_dispatch.presentationLabelValue(row, parsed.value.object));
+        try std.testing.expectEqualStrings("reminder", row.label_arg_default);
+    }
+    var command = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"action\":\"start\",\"command\":\"tail -f build.log\"}", .{});
+    defer command.deinit();
+    const row = presentation(command.value.object) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("tail -f build.log", tool_dispatch.presentationLabelValue(row, command.value.object).?);
 }
 
 test "a long label is cut and a control byte in it never survives" {

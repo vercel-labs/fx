@@ -6906,11 +6906,11 @@ test "clearTranscript frees entries and command output blocks" {
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, "hidden-command-line\n", true);
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     runtime.clearTranscript(alloc);
 
     // Every entry is gone, so no resumed row is owed any more.
-    try std.testing.expect(!runtime.installed_flow_unwritten);
+    try std.testing.expect(!runtime.flow_unwritten);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.folded_command_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
@@ -13790,7 +13790,7 @@ test "a rewrite inside rows owed behind the live view still gets every row writt
     defer runtime.deinit(alloc);
     // A resumed flow's first frame paints the live view and owes every row
     // above it.
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
     const first = runtime.transcript_commit_state.stable;
     try std.testing.expectEqual(@as(u32, 0), first.history_visual_offset);

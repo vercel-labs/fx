@@ -2636,6 +2636,30 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
     return result.tool_name;
 }
 
+/// The tool message a saved result of a step whose calls are `calls` gives
+/// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
+/// only what deciding the user's answer needed.
+pub fn savedResultChatMessage(
+    scratch: Allocator,
+    calls: []const core_types.ToolCall,
+    result: core_types.PersistedToolResult,
+) Allocator.Error!core_types.ChatMessage {
+    const ran_tool = try savedRanToolName(scratch, calls, result);
+    const memory = toolResultMemory(result);
+    return .{
+        .role = .tool,
+        .content = result.output,
+        .tool_call_id = result.tool_call_id,
+        .tool_name = result.tool_name,
+        .tool_result_status = result.status,
+        .tool_result_memory = memory,
+        // A turn resumed from its checkpoint keeps each result's time.
+        .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
+        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, result.status, result.output),
+        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, result.status, result.output, memory),
+    };
+}
+
 pub fn appendExecutionMemoryChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2668,22 +2692,7 @@ pub fn appendExecutionMemoryChatMessages(
             .standalone_response = step.tool_calls.len == 0,
         });
         for (step.tool_results) |result| {
-            const ran_tool = try savedRanToolName(scratch_state.allocator(), step.tool_calls, result);
-            const memory = toolResultMemory(result);
-            const is_answer = try core_types.isUserAnswer(scratch_state.allocator(), ran_tool, result.status, result.output);
-            const answer_source = try core_types.userAnswerSource(scratch_state.allocator(), ran_tool, result.status, result.output, memory);
-            try messages.append(alloc, .{
-                .role = .tool,
-                .content = result.output,
-                .tool_call_id = result.tool_call_id,
-                .tool_name = result.tool_name,
-                .tool_result_status = result.status,
-                .tool_result_memory = memory,
-                // A turn resumed from its checkpoint keeps each result's time.
-                .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
-                .user_answer = is_answer,
-                .user_answer_source = answer_source,
-            });
+            try messages.append(alloc, try savedResultChatMessage(scratch_state.allocator(), step.tool_calls, result));
         }
         for (step.tool_results) |result| {
             for (result.permission_feedback) |feedback| {

@@ -36,6 +36,7 @@ test {
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
+    _ = @import("core/cli/ask_tool_call_json.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/config/configured_provider.zig");
@@ -43,6 +44,7 @@ test {
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
+    _ = @import("core/session/session_display_metadata.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/upgrade/update_target.zig");
@@ -146,6 +148,7 @@ test {
     _ = @import("ui/render_engine/transcript_blocks.zig");
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
+    _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

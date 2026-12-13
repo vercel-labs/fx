@@ -1204,14 +1204,7 @@ pub fn Handlers(comptime App: type) type {
             }
             switch (monitor.schedule.parseSlashCommand(rest)) {
                 .list => {
-                    const text = try shown.monitors.listText(app.alloc);
-                    defer app.alloc.free(text);
-                    const trimmed = std.mem.trimEnd(u8, text, "\n");
-                    var lines = std.mem.splitScalar(u8, trimmed, '\n');
-                    while (lines.next()) |line| {
-                        if (line.len == 0) continue;
-                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = line }, true);
-                    }
+                    try openQueryMenuOverDraft(app, openMonitorMenu, .{});
                 },
                 .stop => |id| {
                     const stopped = app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
@@ -1326,6 +1319,10 @@ pub fn Handlers(comptime App: type) type {
 
         fn openMcpMenu(app: *App) !void {
             app.openMcpHostMenu();
+        }
+
+        fn openMonitorMenu(app: *App) !void {
+            try app_monitor_runtime.Runtime(App).openMenu(app);
         }
 
         fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
@@ -1712,6 +1709,11 @@ pub fn Handlers(comptime App: type) type {
                     if (comptime !(@hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))) return false;
                     app.mcp.closeHostMenu();
                     clearQueryAndGiveBackDraft(app, reason, "mcp");
+                },
+                .monitors => {
+                    if (comptime !@hasField(App, "monitor_menu")) return false;
+                    app_monitor_runtime.Runtime(App).closeMenu(app);
+                    clearQueryAndGiveBackDraft(app, reason, "monitors");
                 },
                 .skills => {
                     if (comptime !@hasField(App, "skills")) return false;
@@ -2339,6 +2341,11 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const SessionRuntime = app_session_runtime.Runtime(App);
     const agent = agents.screenAgentOf(app);
+    if (std.mem.trim(u8, rest, " \t\r\n").len == 0) {
+        const start = try SessionRuntime.startTitleRename(app, agent);
+        try SessionRuntime.announceTitleRenameStart(app, agent, start);
+        return;
+    }
     // A rename to the current title is still saved, so it pins the title;
     // only the notice changes.
     const previous_title: ?[]u8 = if (SessionRuntime.cachedSessionTitle(agent)) |title|
@@ -2350,7 +2357,7 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
         if (err == error.EmptyTitle) {
             // Usage lines name the command; a topic tag would repeat it.
             try app.writeDomainNotice(
-                .{ .topic = "", .tone = .@"error", .body = "usage: /rename <title>" },
+                .{ .topic = "", .tone = .@"error", .body = "usage: /rename [title]" },
                 true,
             );
             return;
@@ -2385,6 +2392,10 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
         return;
     };
 
+    // The person's own title wins over one a bare `/rename` still waits for.
+    if (comptime agents.hasAgentField(@TypeOf(app.*), "session_persistence")) {
+        agent.session_persistence.title_generation.dropRename("person_named");
+    }
     app.shell.render_requests.request(.footer);
     const title = SessionRuntime.cachedSessionTitle(agent) orelse "";
     const unchanged = if (previous_title) |previous| std.mem.eql(u8, previous, title) else false;

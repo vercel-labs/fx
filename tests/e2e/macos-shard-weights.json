@@ -60,7 +60,7 @@
   { "file": "tui-effort-menu.test.ts", "weight": 221 },
   { "file": "tui-file-picker.test.ts", "weight": 95 },
   { "file": "tui-full-detail.test.ts", "weight": 60 },
-  { "file": "tui-full-transcript-brutal.test.ts", "weight": 54 },
+  { "file": "tui-full-transcript-brutal.test.ts", "weight": 57 },
   { "file": "tui-gateway-stream-lifecycle.test.ts", "weight": 570 },
   { "file": "tui-hooks.test.ts", "weight": 154 },
   { "file": "tui-host-instances.test.ts", "weight": 317 },

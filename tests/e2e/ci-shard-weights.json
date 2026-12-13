@@ -56,7 +56,7 @@
   { "file": "tui-custom-connection-errors.test.ts", "weight": 16 },
   { "file": "tui-file-picker.test.ts", "weight": 69 },
   { "file": "tui-full-detail.test.ts", "weight": 57 },
-  { "file": "tui-full-transcript-brutal.test.ts", "weight": 38 },
+  { "file": "tui-full-transcript-brutal.test.ts", "weight": 40 },
   { "file": "tui-gateway-stream-lifecycle.test.ts", "weight": 528 },
   { "file": "tui-host-instances.test.ts", "weight": 317 },
   { "file": "tui-input-line-delete.test.ts", "weight": 27 },
