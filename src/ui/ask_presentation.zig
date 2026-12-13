@@ -67,6 +67,10 @@ const giveback = struct {
     var own_mode_saved = std.atomic.Value(bool).init(false);
     var own_mode: std.posix.termios = undefined;
     var quiet_mode: std.posix.termios = undefined;
+    /// The terminal on which the approval prompt turned bracketed paste mode
+    /// on while it waits for its line (`beginPasteMode`), or -1. A close
+    /// signal and a suspend turn it off, and a resume on again.
+    var paste_mode_fd = std.atomic.Value(std.posix.fd_t).init(-1);
     /// While `suspendHandler` is installed: the action it replaced, and the
     /// forecast for the stop it raises. The forecast is read at the install,
     /// before any raise; the handler cannot trace, so `restartAfterResume`
@@ -134,6 +138,9 @@ const giveback = struct {
         // Signal context cannot recover from a failed tcsetattr; without the
         // quiet mode a late answer is echoed, as before this hold existed.
         if (quiet_held.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, quiet_mode) catch {};
+        // The approval prompt still waits for its line: pastes are marked again.
+        const paste_fd = paste_mode_fd.load(.acquire);
+        if (paste_fd >= 0) _ = std.c.write(paste_fd, paste_mode_on.ptr, paste_mode_on.len);
         const action = actionOf(suspendHandler);
         std.posix.sigaction(std.posix.SIG.TSTP, &action, null);
         resumed.store(true, .release);
@@ -161,10 +168,31 @@ pub fn giveBackTerminal() void {
     // Signal context cannot recover from a failed tcsetattr either; a
     // terminal that takes no mode has hung up or gone.
     if (giveback.own_mode_saved.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, giveback.own_mode) catch {};
+    // The approval prompt's bracketed paste mode goes off with fx, or while
+    // it is stopped. Signal context cannot recover from a failed write.
+    const paste_fd = giveback.paste_mode_fd.load(.acquire);
+    if (paste_fd >= 0) _ = std.c.write(paste_fd, paste_mode_off.ptr, paste_mode_off.len);
     if (!giveback.prepared.load(.acquire)) return;
     const bytes = giveback.sequence(giveback.colors.load(.acquire));
     // Signal context cannot recover from a failed write.
     _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+}
+
+const paste_mode_on = "\x1b[?2004h";
+const paste_mode_off = "\x1b[?2004l";
+
+/// Turns bracketed paste mode on on terminal `fd` while the approval prompt
+/// waits for its line, so a paste comes between `ESC [ 200 ~` and
+/// `ESC [ 201 ~` and never answers it by itself. `endPasteMode` turns it
+/// off; until then a close signal or a suspend does (`giveBackTerminal`).
+pub fn beginPasteMode(fd: std.posix.fd_t) void {
+    _ = std.c.write(fd, paste_mode_on.ptr, paste_mode_on.len);
+    giveback.paste_mode_fd.store(fd, .release);
+}
+
+pub fn endPasteMode() void {
+    const fd = giveback.paste_mode_fd.swap(-1, .acq_rel);
+    if (fd >= 0) _ = std.c.write(fd, paste_mode_off.ptr, paste_mode_off.len);
 }
 
 /// The tools and workspace a started command's row is read against
