@@ -3702,5 +3702,58 @@ class NeedOnceTests(unittest.TestCase):
         self.assertEqual(set(kinds), seen)
 
 
+class ScratchListMemoryTests(unittest.TestCase):
+    """The last lists zig_facts made for each call and dropped in the file's
+    arena (#6072's review): resolve's list of an import's parts, the `++`
+    each visit of a join names, each pass's copy of a cycle member's names,
+    and each pass's copies of the names a cycle joins again. Each file is
+    compared with one of the same size that does not use the list."""
+
+    def growth(self, base: str, variant: str) -> int:
+        tool = str(zig_facts.tool())
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in (("base", base), ("variant", variant)):
+                path = pathlib.Path(folder) / f"{name}.zig"
+                path.write_text(text)
+                listing = pathlib.Path(folder) / f"{name}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out")]))
+        return peaks[1] - peaks[0]
+
+    def test_many_calls_through_an_import_hold_no_more_memory(self) -> None:
+        # Each call's callee is resolved; through an import, to a list of
+        # its parts, which resolve made for each call.
+        calls = "fn f() void {\n" + '    std.debug.print("", .{});\n' * 150000 + "}\n"
+        self.assertLess(self.growth("const std = struct {};\n" + calls, 'const std = @import("std");\n' + calls), 8 * 1024)
+
+    def test_joins_that_name_a_join_hold_no_more_memory(self) -> None:
+        # Each visit of a `++` whose part names another `++` made a list of
+        # them.
+        lines = "".join(f'    _ = @field(w, b ++ "x{i}");\n' for i in range(150000))
+        body = "fn f(w: anytype) void {\n" + lines + "}\n"
+        self.assertLess(self.growth('const b = "";\n' + body, 'const b = "" ++ "";\n' + body), 4 * 1024)
+
+    def test_a_ring_of_joins_holds_no_more_memory(self) -> None:
+        # Each pass over a ring of 140 `++` copied each member's names.
+        def ring(size: int) -> str:
+            joins = "".join(f'const j{i} = if (c) "n{i}" else j{(i + 1) % size} ++ "";\n' for i in range(size))
+            return "const c = true;\n" + joins + "fn f(w: anytype) void {\n    _ = @field(w, j0);\n}\n"
+
+        self.assertLess(self.growth(ring(2), ring(140)), 8 * 1024)
+
+    def test_names_a_cycle_joins_again_hold_no_more_memory(self) -> None:
+        # Each pass over a cycle copied again every name its hubs join,
+        # though each hub has them all from the first pass.
+        def cycle(hubs: int) -> str:
+            names = "".join(f'if (c) "n{i}" else ' for i in range(100))
+            ring = 'const j0 = if (c) "n0" else (if (c) j1 else h0) ++ "";\n'
+            ring += "".join(f'const j{i} = if (c) "n{i}" else j{(i + 1) % 100} ++ "";\n' for i in range(1, 100))
+            hub = "".join(f'const h{m} = ({names}if (c) j{m % 100} else h{(m + 1) % hubs}) ++ "";\n' for m in range(hubs))
+            return "const c = true;\n" + ring + hub + "fn f(w: anytype) void {\n    _ = @field(w, j0);\n}\n"
+
+        self.assertLess(self.growth(cycle(1), cycle(200)), 4 * 1024)
+
+
 if __name__ == "__main__":
     unittest.main()
