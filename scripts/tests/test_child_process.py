@@ -112,6 +112,11 @@ def to_main(signum: int) -> None:
     signal.pthread_kill(threading.main_thread().ident, signum)
 
 
+def handlers() -> dict[int, object]:
+    """This process's actions for the signals that the tests change."""
+    return {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+
 def alive(pid: int) -> bool:
     """Whether `pid` runs. A zombie counts as gone, since some sandboxes have
     no first process that reaps orphans (scripts/tests/process_state.py)."""
@@ -158,6 +163,10 @@ def read_pid(fifo: pathlib.Path) -> int:
 
 class Scratch(unittest.TestCase):
     def setUp(self) -> None:
+        # The first cleanup runs last, after every restore: a later test in
+        # this process runs with the actions that this one leaves.
+        found = handlers()
+        self.addCleanup(lambda: self.assertEqual(found, handlers(), "the test left a signal's action changed"))
         self.folder = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.folder)], check=False))
         self.pids: list[int] = []
@@ -577,8 +586,11 @@ class SignalTests(Scratch):
             patch = mock.patch.object(child_process, name, seconds)
             patch.start()
             self.addCleanup(patch.stop)
-        self.originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in self.originals.items()])
+        # A test sets self.originals to the handlers it installs, so the
+        # restore keeps its own copy of the ones the test found (FXC-4227).
+        found = handlers()
+        self.originals = dict(found)
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in found.items()])
 
     @contextlib.contextmanager
     def signals_at(self, *plan: tuple[str, int]):
@@ -722,6 +734,9 @@ class SignalTests(Scratch):
         calls: list[int] = []
         signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
         signal.signal(signal.SIGINT, lambda number, _frame: calls.append(number))
+        # The Child leaves an ignored SIGTERM alone, as a run under
+        # `trap '' TERM` has it, and then no "restoring SIGTERM" step comes.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         self.originals = {number: signal.getsignal(number) for number in self.originals}
         pid_file = self.folder / "pid"
         fds = set(os.listdir("/dev/fd"))
