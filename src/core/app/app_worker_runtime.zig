@@ -48,6 +48,60 @@ const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
 /// milliseconds, and hundreds can be queued at once. Every slice costs a
 /// frame, so a shorter budget makes the whole turn slower.
 pub const interactive_drain_budget_ns: i128 = 32 * std.time.ns_per_ms;
+
+/// What one agent's drain may apply in a loop pass.
+pub const DrainAllowance = union(enum) {
+    /// Events until this many nanoseconds pass; the first is always applied.
+    budget_ns: i128,
+    /// No event this pass; the queue waits for a later one.
+    none,
+};
+
+/// One loop pass's drain budget, shared by every agent the pass ticks, so N
+/// busy subagents cannot hold keys N times longer than one. The agent on
+/// screen and one hidden agent, which the caller rotates from pass to pass,
+/// still apply one event after it is spent, so no agent's queue stalls.
+pub const DrainPass = struct {
+    deadline_ns: i128,
+    screen_key: usize,
+    guaranteed_key: ?usize,
+
+    pub fn begin(now_ns: i128, budget_ns: i128, screen_key: usize, guaranteed_key: ?usize) DrainPass {
+        return .{ .deadline_ns = now_ns + budget_ns, .screen_key = screen_key, .guaranteed_key = guaranteed_key };
+    }
+
+    pub fn allowanceFor(self: DrainPass, now_ns: i128, agent_key: usize) DrainAllowance {
+        const left_ns = self.deadline_ns - now_ns;
+        if (left_ns > 0) return .{ .budget_ns = left_ns };
+        if (agent_key == self.screen_key or agent_key == self.guaranteed_key) return .{ .budget_ns = 0 };
+        return .none;
+    }
+};
+
+/// The hidden agent whose drain a pass guarantees: one of the `waiting_count`
+/// hidden agents with queued events, a different one each pass in turn.
+pub fn guaranteedDrainIndex(waiting_count: usize, pass_number: u64) ?usize {
+    if (waiting_count == 0) return null;
+    return @intCast(pass_number % waiting_count);
+}
+
+test "a drain pass shares one budget and still lets the screen and one hidden agent apply an event" {
+    const pass = DrainPass.begin(1_000, 32, 7, 9);
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 7));
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 8));
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_032, 7));
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_040, 9));
+    try std.testing.expectEqual(DrainAllowance.none, pass.allowanceFor(1_032, 8));
+    const no_guarantee = DrainPass.begin(0, 0, 7, null);
+    try std.testing.expectEqual(DrainAllowance.none, no_guarantee.allowanceFor(0, 8));
+}
+
+test "the guaranteed hidden drain visits every waiting agent in turn" {
+    try std.testing.expectEqual(@as(?usize, null), guaranteedDrainIndex(0, 5));
+    var seen: [3]bool = @splat(false);
+    for (0..3) |pass| seen[guaranteedDrainIndex(3, pass).?] = true;
+    try std.testing.expect(seen[0] and seen[1] and seen[2]);
+}
 const InputRuntime = core_input_runtime.Runtime;
 
 const CancelledEventAdmission = enum {
@@ -1296,14 +1350,46 @@ pub fn Runtime(comptime App: type) type {
             try tickWithDrainBudget(app, agent, event_handlers, budget_ns);
         }
 
+        /// `tickWithinBudget` with a loop pass's allowance: `none` leaves the
+        /// queue for a later pass but still syncs and animates the agent.
+        pub fn tickWithinAllowance(
+            app: *App,
+            agent: *AppAgent,
+            event_handlers: WorkerEventHandlers,
+            allowance: DrainAllowance,
+        ) !void {
+            switch (allowance) {
+                .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
+                .none => try tickWithDrain(app, agent, event_handlers, .none),
+            }
+        }
+
         fn tickWithDrainBudget(
             app: *App,
             agent: *AppAgent,
             event_handlers: WorkerEventHandlers,
             budget_ns: ?i128,
         ) !void {
+            try tickWithDrain(app, agent, event_handlers, .{ .events = budget_ns });
+        }
+
+        const Drain = union(enum) {
+            /// Apply events, until the budget when there is one.
+            events: ?i128,
+            none,
+        };
+
+        fn tickWithDrain(
+            app: *App,
+            agent: *AppAgent,
+            event_handlers: WorkerEventHandlers,
+            drain: Drain,
+        ) !void {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
-            try drainEvents(app, agent, event_handlers, budget_ns);
+            switch (drain) {
+                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns),
+                .none => {},
+            }
             syncState(app, agent, event_handlers.tool_lifecycle);
             try finishCancelNotice(app, agent);
 
