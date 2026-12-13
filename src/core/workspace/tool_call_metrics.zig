@@ -807,11 +807,16 @@ test "records from many threads keep both rings bounded and in order" {
     defer resetForTest();
 
     const thread_count = 8;
-    const per_thread = 12_500;
-    // A 1 MiB value: every failed call copies its head and tail.
-    const big = try std.testing.allocator.alloc(u8, 1024 * 1024);
-    defer std.testing.allocator.free(big);
-    @memset(big, 'x');
+    // 1,072 failed calls fill the failure ring 33 times, and 3,200 calls
+    // fill the window 50 times.
+    const per_thread = 400;
+    // Each thread records its own letter, in a value twice as long as the
+    // part of it a kept failure holds, so every failed call copies a head and
+    // a tail, and a reader can tell a slot that two calls wrote from a whole one.
+    const value_len = 2 * max_failure_field_len;
+    const values = try std.testing.allocator.alloc([value_len]u8, thread_count);
+    defer std.testing.allocator.free(values);
+    for (values, 0..) |*value, index| @memset(value, threadLetter(index));
 
     const Worker = struct {
         fn run(thread_index: usize, value: []const u8) void {
@@ -824,15 +829,30 @@ test "records from many threads keep both rings bounded and in order" {
             }
         }
     };
-    const Reader = struct {
-        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), kept_buf: []FailedToolCall) void {
+    // One reader for each ring, so each takes its snapshots as fast as the
+    // lock lets it, and a snapshot taken without the lock overlaps writes.
+    const WindowReader = struct {
+        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32)) void {
             var window: [ring_capacity]ToolCallMetric = undefined;
             while (!done.load(.acquire)) {
-                const window_n = snapshot(&window);
-                if (!idsAscendPerThread(ToolCallMetric, window[0..window_n])) _ = errors.fetchAdd(1, .monotonic);
+                const calls = window[0..snapshot(&window)];
+                if (!idsAscendPerThread(ToolCallMetric, calls)) _ = errors.fetchAdd(1, .monotonic);
+                for (calls) |*call| {
+                    if (!holdsOnlyItsThreadLetter(call.callId(), &.{ call.args(), call.result() })) _ = errors.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+    const FailureReader = struct {
+        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), kept_buf: []FailedToolCall) void {
+            while (!done.load(.acquire)) {
                 const kept_n = snapshotFailures(kept_buf);
                 if (kept_n > failure_ring_capacity) _ = errors.fetchAdd(1, .monotonic);
-                if (!idsAscendPerThread(FailedToolCall, kept_buf[0..kept_n])) _ = errors.fetchAdd(1, .monotonic);
+                const calls = kept_buf[0..kept_n];
+                if (!idsAscendPerThread(FailedToolCall, calls)) _ = errors.fetchAdd(1, .monotonic);
+                for (calls) |*call| {
+                    if (!holdsOnlyItsThreadLetter(call.callId(), &.{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() })) _ = errors.fetchAdd(1, .monotonic);
+                }
             }
         }
     };
@@ -843,18 +863,23 @@ test "records from many threads keep both rings bounded and in order" {
     var errors = std.atomic.Value(u32).init(0);
     var threads: [thread_count]std.Thread = undefined;
     // Every thread joins once when this block ends, so a failing assertion
-    // below cannot join one twice. The reader's defer runs after the workers'
-    // because it is registered first, and it sets `done` before it joins.
+    // below cannot join one twice. The readers' defers run after the workers'
+    // because they are registered first, and each sets `done` before it joins.
     {
-        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, kept_buf });
+        const window_reader = try std.Thread.spawn(.{}, WindowReader.run, .{ &done, &errors });
         defer {
             done.store(true, .release);
-            reader.join();
+            window_reader.join();
+        }
+        const failure_reader = try std.Thread.spawn(.{}, FailureReader.run, .{ &done, &errors, kept_buf });
+        defer {
+            done.store(true, .release);
+            failure_reader.join();
         }
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
-        for (&threads, 0..) |*thread, index| {
-            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, big });
+        for (&threads, values, 0..) |*thread, *value, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, @as([]const u8, value) });
             started += 1;
         }
     }
@@ -867,9 +892,26 @@ test "records from many threads keep both rings bounded and in order" {
     const kept_n = snapshotFailures(kept_buf);
     try std.testing.expectEqual(failure_ring_capacity, kept_n);
     for (kept_buf[0..kept_n]) |call| {
-        try std.testing.expectEqual(@as(u32, 1024 * 1024), call.args.total_bytes);
+        try std.testing.expectEqual(@as(u32, value_len), call.args.total_bytes);
+        try std.testing.expect(call.args.omittedBytes() > 0);
         try std.testing.expect(call.args.head().len + call.args.tail().len <= max_failure_field_len);
     }
+}
+
+/// The letter a thread of the many-threads test records.
+fn threadLetter(thread_index: usize) u8 {
+    return @intCast('a' + thread_index);
+}
+
+/// Whether each part holds only the letter of the thread that `id`,
+/// `t<thread>-<seq>`, names: no slot mixes two calls.
+fn holdsOnlyItsThreadLetter(id: []const u8, parts: []const []const u8) bool {
+    const dash = std.mem.findScalar(u8, id, '-') orelse return false;
+    const thread_index = std.fmt.parseInt(u3, id[1..dash], 10) catch return false;
+    for (parts) |part| {
+        for (part) |byte| if (byte != threadLetter(thread_index)) return false;
+    }
+    return true;
 }
 
 /// Whether each thread's calls appear in the order it made them; IDs are

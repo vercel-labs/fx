@@ -271,36 +271,10 @@ pub const Status = struct {
     /// The key the shared owner runs this server under; null for a server
     /// that runs in this session.
     share_key: ?share_key.Key = null,
-    /// fx is making the server's first connect attempt since it loaded the server's config: `state` is
-    /// `connecting`, and no attempt ended before (`FirstConnect`). The status line counts only these
-    /// (`status_words.connecting`).
-    first_connect: bool = false,
     /// An attempt since fx loaded the server's config failed and none made it ready, and fx waits to try again or
     /// tries again now (`noteKeepsFailing`). The status line names it (`status_words.attention`).
     keeps_failing: bool = false,
 };
-
-/// Where a server is in its first connect attempt since fx loaded its config.
-const FirstConnect = enum { not_started, under_way, over };
-
-/// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
-/// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
-/// failed, or idle. A server first seen ready, in a backoff, or failed has had its attempt, as when it joined a
-/// shared owner that ran it; only idle waits for one.
-/// A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at least a second
-/// (`request.reconnectDelay`).
-fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
-    switch (phase) {
-        .connecting => if (first.* == .not_started) {
-            first.* = .under_way;
-        },
-        .idle => if (first.* == .under_way) {
-            first.* = .over;
-        },
-        .ready, .backoff, .failed => first.* = .over,
-    }
-    return phase == .connecting and first.* == .under_way;
-}
 
 /// What a server's attempts since fx loaded its config did.
 const Attempts = struct { failed: bool = false, ready: bool = false };
@@ -308,7 +282,8 @@ const Attempts = struct { failed: bool = false, ready: bool = false };
 /// Notes the server's engine phase at a publish, and says whether the server keeps failing: an attempt failed,
 /// none made it ready, and fx waits to try again or tries again now, so the status line stays steady from one
 /// attempt to the next. A server that was ready and went down reconnects without the note, and an engine that
-/// gave up says `failed`. A publish sees every phase, as for `noteFirstConnect`.
+/// gave up says `failed`. A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at
+/// least a second (`request.reconnectDelay`).
 fn noteKeepsFailing(attempts: *Attempts, phase: engine.Phase) bool {
     switch (phase) {
         .ready => attempts.ready = true,
@@ -709,8 +684,11 @@ pub const Runtime = struct {
     /// Lives until `deinit`: every server list a reload makes stays, since
     /// other threads may still read the one they had. Only the list and its
     /// changed strings are kept; the rest of a config goes once the engine
-    /// copied it.
+    /// copied it. Over `arena_wiping`: the engine configs kept here hold a
+    /// server's headers and client secret.
     arena: std.heap.ArenaAllocator,
+    /// `gpa`, wiping each block of `arena` before it goes back (`RULES.md` R4.8).
+    arena_wiping: secret.Wiping,
     /// Replaced by `reload` on the owner thread under `mutex`; other threads
     /// read it under `mutex` (`servers`).
     resolved: config.Resolved,
@@ -1039,11 +1017,8 @@ pub const Runtime = struct {
         /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
-        /// A reload keeps it only for a server whose config did not change, so an added or changed server
-        /// makes a first connect attempt again.
-        first_connect: FirstConnect = .not_started,
-        /// What the attempts since fx loaded the server's config did. A reload keeps it as `first_connect` is
-        /// kept.
+        /// What the attempts since fx loaded the server's config did. A reload keeps it only for a server whose
+        /// config did not change, so an added or changed server starts over.
         attempts: Attempts = .{},
     };
 
@@ -1089,7 +1064,8 @@ pub const Runtime = struct {
             .gpa = gpa,
             .io = io,
             .options = options,
-            .arena = .init(gpa),
+            .arena = undefined,
+            .arena_wiping = .init(gpa),
             .resolved = undefined,
             .engine = undefined,
             .flags = &.{},
@@ -1097,6 +1073,7 @@ pub const Runtime = struct {
             .tools_epochs = &.{},
             .snapshot_arena = .init(gpa),
         };
+        r.arena = .init(r.arena_wiping.allocator());
         errdefer r.arena.deinit();
         errdefer r.snapshot_arena.deinit();
         const arena = r.arena.allocator();
@@ -1108,7 +1085,10 @@ pub const Runtime = struct {
                 .backend = store.backend,
             } },
         };
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const resolved = try config.resolve(scratch.allocator(), configs, inherited, r.options.workspace_root, io_mod.homeDir());
         const n = resolved.servers.len;
@@ -2774,7 +2754,10 @@ pub const Runtime = struct {
         mod_pins: ModPinsArg,
         mods_root: ModsRootArg,
     ) !Reloaded {
-        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(r.gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const s = scratch.allocator();
         const next = try config.resolve(s, configs, inherited, r.options.workspace_root, io_mod.homeDir());
@@ -3179,7 +3162,6 @@ pub const Runtime = struct {
             }
             const st = r.statusOf(i) orelse continue;
             o.state = State.ofPhase(st.phase);
-            o.first_connect = noteFirstConnect(&r.flags[i].first_connect, st.phase);
             o.keeps_failing = noteKeepsFailing(&r.flags[i].attempts, st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
@@ -3197,7 +3179,6 @@ pub const Runtime = struct {
                 o.signing_in = r.loginFor(i) != null;
                 if (try r.unreadText(a, i)) |why| {
                     o.state = .failed;
-                    o.first_connect = false;
                     o.keeps_failing = false;
                     o.needs_login = false;
                     o.last_error = why;
@@ -3692,11 +3673,10 @@ pub const Runtime = struct {
     }
 
     /// Gives server `i` the login flags `fresh`. A login changes how the server signs in, not what its
-    /// connect attempts since fx loaded its config did, so `first_connect` and `attempts` stay: a check
-    /// that runs while it connects is no first attempt, and one that keeps failing keeps its note.
+    /// connect attempts since fx loaded its config did, so `attempts` stays: one that keeps failing keeps its
+    /// note.
     fn setLoginFlags(r: *Runtime, i: usize, fresh: Flags) void {
         var flags = fresh;
-        flags.first_connect = r.flags[i].first_connect;
         flags.attempts = r.flags[i].attempts;
         r.flags[i] = flags;
     }
@@ -4010,29 +3990,6 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
     return fmt_rt.bufPrint(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
-test "only a server's first connect attempt since fx loaded its config counts, and an added or changed server's counts again" {
-    var first: FirstConnect = .not_started;
-    // A server fx has not started yet waits idle, which is no attempt.
-    try std.testing.expect(!noteFirstConnect(&first, .idle));
-    try std.testing.expect(noteFirstConnect(&first, .connecting));
-    try std.testing.expect(noteFirstConnect(&first, .connecting));
-    // The attempt failed: neither the backoff nor any attempt after it counts, also one that gets ready.
-    try std.testing.expect(!noteFirstConnect(&first, .backoff));
-    try std.testing.expect(!noteFirstConnect(&first, .connecting));
-    try std.testing.expect(!noteFirstConnect(&first, .ready));
-    try std.testing.expect(!noteFirstConnect(&first, .connecting));
-    // Ready, failed, or stopped idle ends the first attempt as well.
-    for ([_]engine.Phase{ .ready, .failed, .idle }) |end| {
-        var again: FirstConnect = .not_started;
-        try std.testing.expect(noteFirstConnect(&again, .connecting));
-        try std.testing.expect(!noteFirstConnect(&again, end));
-        try std.testing.expect(!noteFirstConnect(&again, .connecting));
-    }
-    // A reload gives an added or changed server new flags, so its first attempt counts.
-    var reloaded = (Runtime.Flags{}).first_connect;
-    try std.testing.expect(noteFirstConnect(&reloaded, .connecting));
-}
-
 /// Test only: runs the owner's steps until server `i`'s phase is `phase`, then publishes.
 fn ownerStepsUntil(r: *Runtime, i: usize, phase: engine.Phase) !void {
     const deadline = io_mod.milliTimestamp() + 10_000;
@@ -4043,7 +4000,7 @@ fn ownerStepsUntil(r: *Runtime, i: usize, phase: engine.Phase) !void {
     try r.publish();
 }
 
-test "a sign-in that ends after its server's connect settled keeps the first attempt over, so the next reconnect is not counted" {
+test "a sign-in that ends after its server's connect settled keeps what the attempts did, so the next reconnect does not keep failing" {
     sign_in_events.reset();
     defer sign_in_events.reset();
     var f: Fixture = undefined;
@@ -4055,9 +4012,7 @@ test "a sign-in that ends after its server's connect settled keeps the first att
     defer r.deinit();
     try r.engine.needTools("fake");
     try ownerStepsUntil(&r, 0, .connecting);
-    try testing.expect(r.snapshot[0].first_connect);
     try ownerStepsUntil(&r, 0, .ready);
-    try testing.expect(!r.snapshot[0].first_connect);
 
     // The server answered the sign-in's check request: the sign-in ends now, after the connect it made settled.
     const l = try r.gpa.create(Login);
@@ -4080,18 +4035,8 @@ test "a sign-in that ends after its server's connect settled keeps the first att
     // Then the server drops, and fx connects it again before the next publish.
     try r.reconnectOf("fake");
     try ownerStepsUntil(&r, 0, .connecting);
-    try testing.expect(!r.snapshot[0].first_connect);
     try testing.expect(!r.snapshot[0].keeps_failing);
     try ownerStepsUntil(&r, 0, .ready);
-}
-
-test "a server first seen ready, waiting to retry, or failed has no first attempt left to count" {
-    // As when it joined a shared owner that ran it.
-    for ([_]engine.Phase{ .ready, .backoff, .failed }) |seen| {
-        var first: FirstConnect = .not_started;
-        try std.testing.expect(!noteFirstConnect(&first, seen));
-        try std.testing.expect(!noteFirstConnect(&first, .connecting));
-    }
 }
 
 test "a server first seen failed keeps failing in the try a call starts again" {
@@ -5580,6 +5525,35 @@ test "the /mcp menu's rows pair each status with its own server's target, and a 
     try testing.expectEqualStrings(b_url, after[0].target orelse return error.TestExpectedTarget);
 }
 
+test "a token from the environment that a server's header carries is wiped from every block the runtime gives back" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // The token reaches the runtime only through the map the test hands in,
+    // never through fx's own environment.
+    try f.inherited.put("WIPE_CHECK_MCP_TOKEN", "SECRET_MARK-env-token");
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "web",
+        .transport = .http,
+        .url = "https://web.example.invalid/mcp",
+        .bearer_token_env = @constCast("WIPE_CHECK_MCP_TOKEN"),
+    }};
+    var options = f.options();
+    // With sharing on, the runtime keeps a copy of the engine configs too.
+    options.share = .{ .fx_home = f.home, .spawn_owner = false };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var r: Runtime = undefined;
+        try r.startOwner(scan.allocator(), testing.io, &configs, &f.inherited, options, false);
+        defer r.deinit();
+        // A reload resolves the configs again.
+        _ = try r.applyReload(&configs, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    }
+    try scan.expectWiped();
+}
+
 test "a reload that removes a server takes it out of the statuses in the same step, before it says the sign-in it ended" {
     sign_in_events.reset();
     defer sign_in_events.reset();
@@ -6430,7 +6404,7 @@ test "a login another fx logged out of keeps what the server's connect attempts 
     try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
     defer r.deinit();
     // A stepped-up login whose server's connect attempts failed.
-    r.flags[0] = .{ .needs_login = true, .signed_in = true, .tried = credentials.digest(credential), .first_connect = .over, .attempts = .{ .failed = true } };
+    r.flags[0] = .{ .needs_login = true, .signed_in = true, .tried = credentials.digest(credential), .attempts = .{ .failed = true } };
     r.flags[0].login.set(.{ .kind = .more_scopes, .at_ms = 1_765_045_200_000 });
     // Another fx logs out of it, and this fx signs out too when it next asks for the tools.
     try testing.expect(try store.remove(testing.allocator, key));
@@ -6439,8 +6413,7 @@ test "a login another fx logged out of keeps what the server's connect attempts 
     var req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
     try r.handle(&req);
     try testing.expect(!r.flags[0].needs_login and !r.flags[0].signed_in);
-    // Its next try is no first attempt, and it still keeps failing until one makes it ready.
-    try testing.expectEqual(FirstConnect.over, r.flags[0].first_connect);
+    // It still keeps failing until an attempt makes it ready.
     try testing.expect(r.flags[0].attempts.failed and !r.flags[0].attempts.ready);
     r.endToolWaiters(0, .failed);
 }

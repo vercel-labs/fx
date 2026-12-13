@@ -18906,10 +18906,12 @@ fn recoveringAppendBaseForShown(shown: []const u8) !?TranscriptRuntime.Transitio
 }
 
 /// The text of the screen row an append base starts on, as the shadow holds
-/// it, and the text of the first row the append writes there.
+/// it, the text of the first row the append writes there, and whether the
+/// shadow row's cells, style included, are the cells that row writes.
 const RewrittenRowForTest = struct {
     shown: std.ArrayList(u8) = .empty,
     written: []const u8 = "",
+    same_cells: bool = false,
 
     fn deinit(self: *RewrittenRowForTest) void {
         self.shown.deinit(std.testing.allocator);
@@ -18925,7 +18927,7 @@ fn recoveringAppendBaseForShownWith(
     const alloc = std.testing.allocator;
     const committed_flow =
         "recover-row-01\nrecover-row-02\nrecover-row-03\nrecover-row-04\n" ++
-        "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08\n";
+        recovering_rows_5_to_8 ++ "\n";
     const target_flow = committed_flow ++
         "recover-row-09\nrecover-row-10\nrecover-row-11\nrecover-row-12\n";
     const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = 4 };
@@ -19021,13 +19023,24 @@ fn recoveringAppendBaseForShownWith(
         const shadow = runtime.shadow_vt orelse return error.TestExpectedShadowVt;
         try shadow.rowTextTrimmed(resolved.cursor_row, &row.shown);
         const rest = source.bytes[resolved.flow_len..];
-        row.written = try alloc.dupe(u8, rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len]);
+        const first_row = rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len];
+        var written = try vt_emulator.Grid.init(alloc, shadow.cols, 1);
+        defer written.deinit();
+        try written.feed(first_row);
+        row.same_cells = vt_emulator.Grid.rowsMatchAt(shadow.*, resolved.cursor_row, written, 1);
+        var written_text: std.ArrayList(u8) = .empty;
+        defer written_text.deinit(alloc);
+        try written.rowTextTrimmed(1, &written_text);
+        row.written = try written_text.toOwnedSlice(alloc);
     };
     return base;
 }
 
 const recovering_rows_1_to_4 =
     "recover-row-01\nrecover-row-02\nrecover-row-03\nrecover-row-04\n";
+/// Row 8 is bold, so a row compare sees its style.
+const recovering_rows_5_to_8 =
+    "recover-row-05\nrecover-row-06\nrecover-row-07\n\x1b[1mrecover-row-08\x1b[22m";
 
 test "a recovery whose proven rows reach the screen's last row starts its append at that row" {
     // With no footer the area's last row is the screen's: the row under the
@@ -19036,7 +19049,7 @@ test "a recovery whose proven rows reach the screen's last row starts its append
     var rewritten: RewrittenRowForTest = .{};
     defer rewritten.deinit();
     const resumed = (try recoveringAppendBaseForShownWith(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8,
         .none,
         &rewritten,
     )) orelse return error.TestExpectedRecoveringAppendBase;
@@ -19048,17 +19061,18 @@ test "a recovery whose proven rows reach the screen's last row starts its append
     // The append writes the last row again with the cells it holds.
     try std.testing.expectEqualStrings("recover-row-08", rewritten.shown.items);
     try std.testing.expectEqualStrings(rewritten.shown.items, rewritten.written);
+    try std.testing.expect(rewritten.same_cells);
 }
 
 test "a recovery appends under the rows the shadow proves from its progress" {
     // The area shows rows 5 to 8, the receipt's progress: the append starts
     // under them.
     const resumed = (try recoveringAppendBaseForShown(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8,
     )) orelse return error.TestExpectedRecoveringAppendBase;
     try std.testing.expectEqual(@as(u32, 4), resumed.visual_offset);
     try std.testing.expectEqual(@as(u16, 4), resumed.visual_rows);
-    try std.testing.expectEqual(@as(usize, 2 * recovering_rows_1_to_4.len), resumed.flow_len);
+    try std.testing.expectEqual(recovering_rows_1_to_4.len + recovering_rows_5_to_8.len + 1, resumed.flow_len);
     try std.testing.expectEqual(@as(u16, 5), resumed.cursor_row);
     try std.testing.expect(resumed.history_replay == null);
 }
@@ -19079,7 +19093,7 @@ test "a recovery whose area shows other rows than its progress appends every row
     // One row before the progress, then one row after it.
     try expectRecoveryAppendsFromAreaTop(recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07");
     try expectRecoveryAppendsFromAreaTop(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08\nrecover-row-09",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8 ++ "\nrecover-row-09",
     );
 }
 

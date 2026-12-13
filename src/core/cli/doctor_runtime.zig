@@ -23,6 +23,8 @@ const project_config = @import("../mcp/project_config.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const types = @import("../shared/types.zig");
+const control_names = @import("../tooling/control_names.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const model_provider = @import("../config/model_provider.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
@@ -135,6 +137,12 @@ const CollectOptions = struct {
     summarize_hooks: HookSummaryFn = hook_verbs.loadSummary,
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
+    /// fx's tools, so a rule or a profile that names none of them gets a
+    /// warning; null warns only of a name fx no longer uses.
+    tools: ?tool_dispatch.Registry = null,
+    /// The configured MCP servers' names, for the advice of a rule warning
+    /// (`control_names.Known`).
+    mcp_servers: []const []const u8 = &.{},
 };
 
 /// The checks of `options.areas` that read only this machine, except the
@@ -223,6 +231,8 @@ pub fn collect(
         try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
         try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);
         try appendUnknownSettingChecks(&checks, alloc, paths);
+        try appendPermissionRuleChecks(&checks, alloc, detailed.settings.permission_rules, .{ .tools = options.tools, .mcp_servers = options.mcp_servers });
+        try appendProfileToolChecks(&checks, alloc, snapshot.workspace_root, options.tools);
     }
     if (areas.contains(.mcp)) {
         try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
@@ -253,6 +263,48 @@ fn appendWorkspaceChecks(snapshot: *Snapshot, checks: *std.ArrayList(Check), all
     if (areas.contains(.git)) snapshot.in_git_repository = try appendGitCheck(checks, alloc, snapshot.workspace_root);
     if (areas.contains(.skills)) try appendSkillChecks(checks, alloc, snapshot.workspace_root, options.skill_root_policy);
     try appendModAssetChecks(checks, alloc, home_fx_dir, areas);
+}
+
+/// One warning for each configured permission rule written with a name fx
+/// no longer uses, or naming no tool of fx (`control_names.writeRuleWarning`).
+fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, rules: types.PermissionRuleSet, known: control_names.Known) !void {
+    for (rules.rules, 0..) |rule, index| {
+        var text: std.Io.Writer.Allocating = .init(alloc);
+        errdefer text.deinit();
+        const warned = control_names.writeRuleWarning(&text.writer, "The", rule, rules.rules[0..index], known) catch return error.OutOfMemory;
+        if (!warned) {
+            text.deinit();
+            continue;
+        }
+        try appendCheckOwnedStaticFix(checks, alloc, .config, .warn, try text.toOwnedSlice(), profile_paths.displayText("change the rule under \"permission\" in ~/.fx/settings.json"));
+    }
+}
+
+/// One warning for each entry of a profile's `tools` that names a tool fx no
+/// longer uses, or no tool of fx (`control_names.writeProfileWarning`), for
+/// every profile `fx --profile` and a subagent could start.
+fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, tools: ?tool_dispatch.Registry) !void {
+    const known = tools orelse tool_dispatch.Registry{ .tools = &.{} };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const roots = try profiles.Roots.init(arena, io_mod.homeDir(), workspace_root);
+    const entries = try profiles.list(arena, roots);
+    for (entries) |entry| {
+        const listed = entry.tools orelse continue;
+        for (listed) |name| {
+            // With no list of fx's tools, only a retired name is found.
+            if (tools == null and !control_names.isRetired(if (name.len > 1 and name[0] == '!') name[1..] else name)) continue;
+            var text: std.Io.Writer.Allocating = .init(alloc);
+            errdefer text.deinit();
+            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, known) catch return error.OutOfMemory;
+            if (!warned) {
+                text.deinit();
+                continue;
+            }
+            try appendCheckOwnedStaticFix(checks, alloc, .profiles, .warn, try text.toOwnedSlice(), "change tools in that profile's profile.json");
+        }
+    }
 }
 
 fn appendConfigDiagnosticChecks(

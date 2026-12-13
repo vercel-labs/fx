@@ -950,7 +950,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           const record = join(home, ".fx", "monitors", `${closedId}.json`);
           expect(existsSync(record)).toBe(true);
           const savedRecord = JSON.parse(readFileSync(record, "utf8"));
-          expect(savedRecord.monitors[0].id).toBe("mon-1");
+          expect(savedRecord.monitors[0].id).toBe("sleeper");
           expect(savedRecord.monitors[0].label).toBe("sleeper");
           const stopDeadline = Date.now() + 15_000;
           while (true) {
@@ -977,7 +977,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         });
         const noteReq = resumeBodies.find((body) => body.includes("were running in this session before it closed"));
         expect(noteReq).toBeDefined();
-        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain(String.raw`\"id\":\"sleeper\"`.replace(/\\/g, "\\\\\\"));
         expect(noteReq).toContain("sleeper");
         expect(noteReq).toContain("sleep 600");
       } finally {
@@ -1061,9 +1061,9 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
 
       const inst1Reqs = bodies.filter((b) => b.includes("START_INST_1"));
       const inst2Reqs = bodies.filter((b) => b.includes("START_INST_2"));
-      expect(inst1Reqs.some((b) => b.includes("mon-1") && b.includes("INST1_FIRED_NOW"))).toBe(true);
+      expect(inst1Reqs.some((b) => b.includes("inst1-job") && b.includes("INST1_FIRED_NOW"))).toBe(true);
       expect(inst1Reqs.some((b) => b.includes("INST2_FIRED_NOW"))).toBe(false);
-      expect(inst2Reqs.some((b) => b.includes("mon-1") && b.includes("INST2_FIRED_NOW"))).toBe(true);
+      expect(inst2Reqs.some((b) => b.includes("inst2-job") && b.includes("INST2_FIRED_NOW"))).toBe(true);
       expect(inst2Reqs.some((b) => b.includes("INST1_FIRED_NOW"))).toBe(false);
     },
     120_000,
@@ -1138,7 +1138,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           const record2 = join(home, ".fx", "monitors", `${secondId}.json`);
           expect(existsSync(record2)).toBe(true);
           const saved2 = JSON.parse(readFileSync(record2, "utf8"));
-          expect(saved2.monitors[0].id).toBe("mon-1");
+          expect(saved2.monitors[0].id).toBe("second-job");
           expect(saved2.monitors[0].label).toBe("second-job");
         });
 
@@ -1157,7 +1157,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         );
         const noteReq = resumeBodies.find((b) => b.includes("were running in this session before it closed"));
         expect(noteReq).toBeDefined();
-        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain(String.raw`\"id\":\"second-job\"`.replace(/\\/g, "\\\\\\"));
         expect(noteReq).toContain("second-job");
       } finally {
         cleanupIsolatedTestHome(reuse.home);
@@ -1194,7 +1194,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         writeFileSync(join(workspace, "go-after"), "1");
         await session.waitForText("SECOND_GOT_AFTER_CLOSE", 30_000);
       });
-      expect(bodies.some((b) => b.includes("mon-1") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
+      expect(bodies.some((b) => b.includes("survivor") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
     },
     120_000,
   );
@@ -1459,6 +1459,28 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
           expect(second).toMatch(/\bask · /);
           await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a --profile whose tools name a tool fx no longer uses or no tool at all says so when it starts",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-profile-names-")));
+      try {
+        writeProfile(home, "worker", { description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool"] });
+        await withHost(touchOrLetter, { args: "--profile worker", reuse: { home, workspace } }, async ({ session }) => {
+          const flat = (pane: string) => pane.replace(/\s+/g, " ");
+          const shown = await session.waitForPane((pane) => flat(pane).includes("Profile worker lists toolbx") && flat(pane).includes("Profile worker lists mcp_select_tool"), 15_000);
+          expect(flat(shown)).toContain("Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?");
+          expect(flat(shown)).toContain("Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
+          expect(flat(shown)).not.toContain("lists read_file");
         });
       } finally {
         cleanupIsolatedTestHome(home);
