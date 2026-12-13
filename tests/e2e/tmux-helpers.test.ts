@@ -157,9 +157,12 @@ test("a pane's status reads tmux's answer, and a tmux error that is not a gone s
 
 tmuxTest("a session that ended while its server still runs reads as dead with its exit status", async () => {
   const socketName = `fx-pane-gone-${process.pid}-${Date.now().toString(36)}`;
-  const keeper = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+  // Both are made inside the try, so a failed second create still stops the server.
+  let keeper: TmuxSession | undefined;
+  let ended: TmuxSession | undefined;
   try {
+    keeper = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
     expect(await ended.waitForSessionEnd()).toBe(true);
     expect(keeper.isAlive()).toBe(true);
     expect(ended.paneStatus()).toEqual({ dead: true, status: 3 });
@@ -233,10 +236,12 @@ tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws t
 // forgets one that ended by itself, as a session a test quits does.
 tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the launch scripts of both", async () => {
   const socketName = `fx-run-end-${process.pid}-${Date.now().toString(36)}`;
-  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
-  const launchScripts = [running["launchScriptPath"], ended["launchScriptPath"]];
+  let running: TmuxSession | undefined;
+  let ended: TmuxSession | undefined;
   try {
+    running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+    const launchScripts = [running["launchScriptPath"], ended["launchScriptPath"]];
     expect(await ended.waitForSessionEnd()).toBe(true);
     expect(running.isAlive()).toBe(true);
     expect(launchScripts.every((path) => existsSync(path))).toBe(true);
@@ -402,8 +407,11 @@ tmuxTest("a wait on a live session or a kept dead pane adds no ended-session not
       expect(cursorMessage).not.toContain("has ended");
     }
   } finally {
-    await kept.kill();
-    await live.kill();
+    try {
+      await kept.kill();
+    } finally {
+      await live.kill();
+    }
   }
 });
 
@@ -425,8 +433,11 @@ tmuxTest("waitForCursor's timeout names an ended session, and a live session's r
     };
     expect(await live.waitForCursor(() => false, 200).then(() => null, (err: unknown) => err)).toBe(readError);
   } finally {
-    await live.kill();
-    await ended.kill();
+    try {
+      await live.kill();
+    } finally {
+      await ended.kill();
+    }
   }
 });
 
@@ -608,22 +619,28 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
     const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8", timeout: 10_000 }), panePid);
     expect(paneChild).not.toBe(pid);
   } finally {
-    await session.kill();
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await session.kill();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
 tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or no server", async () => {
   const socketName = `fx-roe-format-${process.pid}-${Date.now().toString(36)}`;
-  const first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
   try {
-    expect(first.remainOnExitFormat().length).toBeGreaterThan(0);
+    first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const [one, two] = [first, second];
+    expect(one.remainOnExitFormat().length).toBeGreaterThan(0);
     // The server still runs, and tmux exits 0 for a target it cannot find.
-    await first.kill();
-    expect(() => first.remainOnExitFormat()).toThrow(`tmux found no pane ${first.name}:0.0`);
-    await second.kill();
-    expect(() => second.remainOnExitFormat()).toThrow(/no server running|error connecting/);
+    await one.kill();
+    expect(() => one.remainOnExitFormat()).toThrow(`tmux found no pane ${one.name}:0.0`);
+    await two.kill();
+    expect(() => two.remainOnExitFormat()).toThrow(/no server running|error connecting/);
   } finally {
     await stopSessionsAndServer(socketName, second, first);
   }
@@ -1501,8 +1518,11 @@ tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's 
     expect(settledPane).toContain("REPLY_TEXT_DONE");
     expect(settledPane).not.toContain("Generating (");
   } finally {
-    await session?.kill();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await session?.kill();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2272,8 +2292,11 @@ test.skipIf(!tmuxAvailable())(
       expect(turnSettled(settledPane)).toBe(true);
       expect(calls).toBe(4);
     } finally {
-      await tui?.kill();
-      f.close();
+      try {
+        await tui?.kill();
+      } finally {
+        f.close();
+      }
     }
   },
   60_000,
@@ -2452,8 +2475,11 @@ test.skipIf(!tmuxAvailable())(
         results.push({ name: c.name, liveSettled, doneSettled: turnSettled(await tui.capturePane()) });
       } finally {
         released = true;
-        await tui?.kill();
-        f.close();
+        try {
+          await tui?.kill();
+        } finally {
+          f.close();
+        }
       }
     }
     expect(results).toEqual(cases.map((c) => ({ name: c.name, liveSettled: false, doneSettled: true })));
@@ -2768,8 +2794,11 @@ tmuxTest("a TmuxSession pane's environment has no fxChildEnv mark as a variable"
     expect(lines).toContain(`HOME=${root}`);
     expect(lines).toContain("FX_SOUND=0");
   } finally {
-    await session?.kill();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await session?.kill();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }, 20_000);
 
