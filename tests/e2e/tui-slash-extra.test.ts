@@ -16,7 +16,8 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
 } from "../evals/eval-helpers";
-import { catalogMenuItemCount, readTrace } from "./tui-render-assertions";
+import { runTrace, traceEndNoticeCount } from "./trace-report";
+import { catalogMenuItemCount, catalogMenuShown, readTrace } from "./tui-render-assertions";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -254,7 +255,7 @@ describe.skipIf(!tmuxAvailable())("tui: copy history", () => {
         await session.sendText("/copy older");
         await session.waitForText("No assistant reply to copy.", 5_000);
         await session.sendText("/copy");
-        await session.waitForPane((pane) => (pane.match(/No assistant reply to copy\./g) ?? []).length >= 2, 5_000);
+        await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy") === false, 5_000);
         await session.sendKeys("Up");
         await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy") ?? false, 5_000);
         await session.sendKeys("Up");
@@ -270,6 +271,76 @@ describe.skipIf(!tmuxAvailable())("tui: copy history", () => {
       }
     },
     TIMEOUT,
+  );
+});
+
+/** The pane's last row with text: the footer's status line. */
+function statusLine(pane: string): string {
+  return pane.trimEnd().split("\n").at(-1) ?? "";
+}
+
+/** Fails unless `text` shows on the status line and on no row above it, where the transcript is. */
+function expectOnlyOnStatusLine(pane: string, text: string): void {
+  const rows = pane.trimEnd().split("\n");
+  expect(statusLine(pane)).toContain(text);
+  expect(rows.slice(0, -1).join("\n")).not.toContain(text);
+}
+
+// A short note, such as the answer to /copy or the end of /trace, shows in the footer's status line and goes after
+// a few seconds; the transcript never holds it (`src/core/output/status_note.zig`).
+describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
+  test(
+    "a /copy note shows in the status line, never in the transcript, and goes away",
+    async () => {
+      const home = createIsolatedTestHome();
+      try {
+        session = await TmuxSession.create({ env: { HOME: home }, width: 100, height: 24 });
+        await session.waitForComposer(10_000);
+        await session.sendText("/copy");
+        const pane = await session.waitForText("No assistant reply to copy.", 5_000);
+        expectOnlyOnStatusLine(pane, "No assistant reply to copy.");
+        await session.waitForPane((current) => !current.includes("No assistant reply to copy."), 10_000);
+        expect(await session.captureFullScrollback()).not.toContain("No assistant reply to copy.");
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trace starts and ends in the status line, and the transcript keeps only a saved trace's path",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      try {
+        session = await TmuxSession.create({ env: { HOME: home, TMPDIR: tmpDir }, width: 200, height: 24 });
+        await session.waitForComposer(10_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+        const pane = await session.capturePane();
+        expect(traceEndNoticeCount(statusLine(pane))).toBe(1);
+        expect(traceEndNoticeCount(pane.trimEnd().split("\n").slice(0, -1).join("\n"))).toBe(0);
+        await session.waitForPane((current) => traceEndNoticeCount(current) === 0, 12_000);
+        const scrollback = await session.captureFullScrollback();
+        expect(traceEndNoticeCount(scrollback)).toBe(0);
+        // Linux copies no trace to the clipboard, so the trace is saved, and the transcript names its whole path.
+        if (process.platform === "linux") expect(scrollback.replace(/\s+/g, "")).toContain(`Tracesavedat${report.path}.`);
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
   );
 });
 
@@ -1429,7 +1500,7 @@ describe.skipIf(!tmuxAvailable())("tui: active session transitions", () => {
 
         await session.sendText("start an active turn");
         await session.waitForPane(
-          (pane) => pane.includes("Thinking") && gateway.requests.length === 1,
+          (pane) => pane.includes("Working") && gateway.requests.length === 1,
           10_000,
         );
         await session.sendText("/clear");
@@ -1588,10 +1659,12 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // Nothing listens on port 9, so the background start fails at once.
+      // fx never starts a server that is turned off, so nothing on the screen
+      // changes by itself, such as the activity row that counts the seconds
+      // while fx connects a server.
       writeFileSync(
         join(home, ".fx", "mcp.json"),
-        JSON.stringify({ mcpServers: { docs: { type: "http", url: "http://127.0.0.1:9/mcp" } } }),
+        JSON.stringify({ mcpServers: { docs: { type: "http", url: "http://127.0.0.1:9/mcp", enabled: false } } }),
       );
 
       try {
@@ -1613,7 +1686,7 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
         await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         await session.sendKeys("Escape");
         const closed = await session.waitForPane(
-          (pane) => !pane.includes("MCP servers"),
+          (pane) => !catalogMenuShown(pane, "MCP servers"),
           5_000,
         );
         expect(hasEmptyComposer(closed)).toBe(true);

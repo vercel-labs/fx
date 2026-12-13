@@ -580,16 +580,16 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
 
 test "the core keeps the model's laws on arbitrary event sequences" {
     const fuzz_seed = @import("fuzz_seed");
-    try std.testing.fuzz({}, fuzzCore, .{
-        .corpus = &(.{
-            // The draws `driveCore` reads, in order. The reported session: a turn starts with support
-            // unknown, its request holds only an earlier image while the catalog is down, and the catalog
-            // check answers unknown.
-            comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
-            // An image attached now while the catalog is down still fails.
-            comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
-        } ++ @import("fuzz_corpus").image_route.*),
-    });
+    const seeds = [_][]const u8{
+        // The draws `driveCore` reads, in order. The reported session: a turn starts with support
+        // unknown, its request holds only an earlier image while the catalog is down, and the catalog
+        // check answers unknown.
+        comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
+        // An image attached now while the catalog is down still fails.
+        comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCore, &seeds);
+    try std.testing.fuzz({}, fuzzCore, .{ .corpus = &(seeds ++ @import("fuzz_corpus").image_route.*) });
 }
 
 test "the core keeps the model's laws on seeded random event sequences" {

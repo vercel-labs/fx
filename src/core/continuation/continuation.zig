@@ -2,7 +2,8 @@
 //!
 //! fx reports how the process left a turn (`Stop`) and, for each tool call
 //! the stop left running, whether its result was recorded. The module answers
-//! each call and says whether the model reads fx's resume notice. The CLI's
+//! each call, says whether a question the stop left open is asked again, and
+//! says whether the model reads fx's resume notice. The CLI's
 //! session replay and resume and the libfx journal carry out its answers, so
 //! the same stop gives the model the same turn on every host.
 //!
@@ -42,6 +43,27 @@ pub fn answer(recorded: Recorded) Answer {
     };
 }
 
+/// Where an agent's questions go: to the person, or, for a subagent, to its
+/// parent as a message.
+pub const Asker = enum { person, parent };
+
+/// What a turn that goes on does with a question the stop left open.
+pub const OpenQuestion = enum {
+    /// Ask it again before the turn's first request, and its answer is the
+    /// call's result. Asking has no effect outside fx (D118).
+    ask_again,
+    /// Keep the answer that it may have partly run: a message to a parent
+    /// may have gone out, and is not safe to send twice (RULES.md R3.3).
+    keep_answer,
+};
+
+pub fn openQuestion(asker: Asker) OpenQuestion {
+    return switch (asker) {
+        .person => .ask_again,
+        .parent => .keep_answer,
+    };
+}
+
 pub const Notice = enum {
     /// The model reads nothing new.
     none,
@@ -75,6 +97,11 @@ pub const unfinished_call_output = "fx stopped while this tool was running, so i
 test "continuation: a recorded call keeps its result and any other may have partly run" {
     try std.testing.expectEqual(Answer.recorded, answer(.recorded));
     try std.testing.expectEqual(Answer.may_have_partly_run, answer(.unrecorded));
+}
+
+test "continuation: a question the stop left open is asked again only when it goes to the person" {
+    try std.testing.expectEqual(OpenQuestion.ask_again, openQuestion(.person));
+    try std.testing.expectEqual(OpenQuestion.keep_answer, openQuestion(.parent));
 }
 
 test "continuation: an interrupted turn reads the resume notice once" {

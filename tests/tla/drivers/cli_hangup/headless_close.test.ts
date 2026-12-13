@@ -462,7 +462,7 @@ test("fx ask sends no web_fetch lookup or connect once its close saved", async (
   try {
     await within(eventually(() => existsSync(dnsReady), TIMEOUT), "web_fetch at its lookup");
     // Under strace, fx is strace's only child.
-    const fxPid = useStrace ? Number(execFileSync("pgrep", ["-P", String(child.pid)]).toString().trim()) : child.pid!;
+    const fxPid = useStrace ? Number(execFileSync("pgrep", ["-P", String(child.pid)], { timeout: 10_000 }).toString().trim()) : child.pid!;
     process.kill(fxPid, "SIGTERM");
     await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save");
     const closedAt = Date.now() / 1000;

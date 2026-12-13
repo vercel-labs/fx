@@ -666,6 +666,14 @@ const FetchBridge = struct {
         self.ready.?.notify();
     }
 
+    /// fx aborts the open request itself once it takes the host's cancel
+    /// (`acp_runner.Config.host_fetch_abort`); `sdk/engine.js` `cancel()`
+    /// leaves it open for that.
+    fn abortForCore(raw: *anyopaque) void {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw));
+        self.abort();
+    }
+
     fn shutdown(self: *FetchBridge) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -806,6 +814,7 @@ const Runtime = struct {
                 .home_override = self.home,
                 .workspace_root_override = self.workspace_root,
                 .host_attachments = self.attachments.store(),
+                .host_fetch_abort = .{ .context = &self.fetch, .abort_fn = FetchBridge.abortForCore },
             },
             jsonrpc.Reader.initCallback(self, Runtime.readInput),
             jsonrpc.Writer.initCallback(self, Runtime.writeOutput),
@@ -901,7 +910,7 @@ fn releaseRuntimeSlot() void {
 
 fn ensureThreadedIo() void {
     if (threaded_io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-        threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{});
+        threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{ .async_limit = io_mod.process_async_limit });
         io_mod.setIo(threaded_io.?.io());
         // Node.js owns the environment and may grow it at any time, which
         // can move and free libc's array, so it is read at each use.
@@ -1011,6 +1020,7 @@ const CreateError = error{
     TooManyRuntimes,
     InvalidApiKey,
     InvalidProvider,
+    InvalidGooglePlan,
     InvalidConfiguredProvider,
     InvalidModel,
     InvalidEffort,
@@ -1051,6 +1061,12 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     errdefer releaseRuntimeSlot();
     const alloc = std.heap.c_allocator;
     const provider = try getProvider(env, options);
+    const google_plan = getNamedBool(env, options, "googlePlan") catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        else => return error.InvalidGooglePlan,
+    };
+    const is_google = if (provider) |value| value == .google else false;
+    if (google_plan != null and !is_google) return error.InvalidGooglePlan;
     const configured_providers = getNamedString(env, options, "configuredProviders", alloc, max_configured_providers_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
@@ -1147,7 +1163,10 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     });
     runtime.codex_context = .{ .transport = runtime.stream_context.transport };
     runtime.grok_context = .{ .transport = runtime.stream_context.transport };
-    runtime.google_context = .{ .transport = runtime.stream_context.transport };
+    runtime.google_context = .{
+        .transport = runtime.stream_context.transport,
+        .route = if (google_plan orelse false) .plan else .api_key,
+    };
     if (configured_providers) |json| {
         var context = host_chat_completions.Context.init(alloc, runtime.stream_context.transport, json) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1180,6 +1199,7 @@ fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
         error.TooManyRuntimes => throw(env, "LIBFX_NATIVE_LIMIT", "too many active native runtimes"),
         error.InvalidApiKey => throw(env, "LIBFX_INVALID_ARGUMENT", "apiKey is required and must be a bounded string"),
         error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", invalid_provider_message.ptr),
+        error.InvalidGooglePlan => throw(env, "LIBFX_INVALID_ARGUMENT", "googlePlan must be a boolean and needs provider \"google\""),
         error.InvalidConfiguredProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "configuredProviders must validly define the selected provider, without credentials"),
         error.InvalidModel => throw(env, "LIBFX_INVALID_ARGUMENT", "model must be a bounded string"),
         error.InvalidEffort => throw(env, "LIBFX_INVALID_ARGUMENT", "effort must be a bounded string"),
@@ -1609,6 +1629,9 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     var supports_google: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_google), "could not create Google capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGoogle", supports_google), "could not export Google capability")) return null;
+    var supports_google_plan: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_get_boolean(env, true, &supports_google_plan), "could not create Google plan capability")) return null;
+    if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGooglePlan", supports_google_plan), "could not export Google plan capability")) return null;
     var supports_configured: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_configured), "could not create configured provider capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsConfiguredProvider", supports_configured), "could not export configured provider capability")) return null;

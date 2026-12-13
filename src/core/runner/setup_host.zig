@@ -16,7 +16,9 @@ const config_write = @import("config_write.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -108,6 +110,8 @@ pub const Host = struct {
     home: []const u8,
     loaded: config.Fingerprint,
     base: vercel.BaseUrl,
+    /// A test sets `env.vercel_token` to give a fixed token. Null reads
+    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (R4.8).
     env: vercel.Env,
     os: std.Target.Os.Tag,
     files: vercel.Files,
@@ -161,8 +165,10 @@ pub fn fxCommandWord(alloc: std.mem.Allocator, fx_bin: []const u8) std.mem.Alloc
     return alloc.print("{f}", .{text_utils.terminalSafe(word)});
 }
 
+/// The installed fx that a fix command runs (`self_exe.installedPath`), so a
+/// command given after an update replaced fx on disk still names a file.
 pub fn runningBinaryPath(arena: std.mem.Allocator) []const u8 {
-    return std.process.executablePathAlloc(io_mod.getIo(), arena) catch "fx";
+    return self_exe.installedPathAlloc(arena) catch "fx";
 }
 
 fn binaryOf(host: *const Host, arena: std.mem.Allocator) []const u8 {
@@ -216,6 +222,9 @@ const Parsed = union(enum) {
 pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
     while (true) {
         var login = try localLogin(host, call);
+        // The token is a copy on the call's arena, which gives its blocks back
+        // unwiped, and no result holds it (R4.8).
+        defer login.token.wipe(call.arena);
         const first = switch (try arriveResolved(host, call, &login)) {
             .transition => |found| found,
             .done => |result| return result,
@@ -246,8 +255,18 @@ fn needsFlight(decision: setup.Decision) bool {
     };
 }
 
+/// The login environment for one check. The token borrows the process
+/// environment, which libfx's host can change at any time, so it is read here
+/// and `vercel.load` copies it at once.
+fn loginEnv(host: *const Host) vercel.Env {
+    var env = host.env;
+    if (env.vercel_token == null) env.vercel_token = io_mod.getenv("VERCEL_TOKEN");
+    return env;
+}
+
+/// The login's token is a copy on the call's arena; the caller frees it with `Token.wipe`.
 fn localLogin(host: *Host, call: Call) std.mem.Allocator.Error!HostLogin {
-    const auth = try vercel.load(call.arena, host.env, host.os, host.files, host.trace, host.clock.unixS());
+    const auth = try vercel.load(call.arena, loginEnv(host), host.os, host.files, host.trace, host.clock.unixS());
     return switch (auth) {
         .missing => .{ .state = .none, .token = unused_token },
         .expired => .{ .state = .expired, .token = unused_token },
@@ -329,7 +348,7 @@ fn effectiveDestination(
 ) std.mem.Allocator.Error!EffectiveDestination {
     const team_ref: ?[]const u8 = if (intent.team) |slug|
         slug
-    else if (try vercel.loadCliTeamId(arena, host.env, host.os, host.files, host.trace)) |cli_id|
+    else if (try vercel.loadCliTeamId(arena, loginEnv(host), host.os, host.files, host.trace)) |cli_id|
         cli_id
     else if (token_hash) |hash|
         try host.slot.checkedDefaultTeam(hash, arena)
@@ -833,8 +852,8 @@ fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure
 pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "fx did not run this command: could not read settings {f} ({s}). Fix it and try again.",
-        .{ try outsideValue(arena, settings_path), @errorName(err) },
+        "fx did not run this command: could not read settings {f} ({f}). Fix it and try again.",
+        .{ try outsideValue(arena, settings_path), error_words.of(err) },
     );
 }
 
@@ -842,7 +861,7 @@ pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, er
 /// `terminalSafe` writes it, as `outsideValue` does, for `refusalWithDetail`.
 fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return arena.print("the workspace folder {f} could not be resolved: {s}", .{ text_utils.terminalSafe(workspace_root), @errorName(err) });
+    return arena.print("the workspace folder {f} could not be resolved: {f}", .{ text_utils.terminalSafe(workspace_root), error_words.of(err) });
 }
 
 fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
@@ -1099,6 +1118,13 @@ const TestEnv = struct {
                 .data = body,
             });
         }
+        self.host.env = .{ .home = self.home_path };
+    }
+
+    /// Makes `data` the Vercel CLI's auth.json and the only login source.
+    fn writeAuthJson(self: *TestEnv, data: []const u8) !void {
+        try self.tmp.dir.createDirPath(testing.io, ".local/share/com.vercel.cli");
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = ".local/share/com.vercel.cli/auth.json", .data = data });
         self.host.env = .{ .home = self.home_path };
     }
 
@@ -1546,6 +1572,67 @@ test "E5, E6, E14, E15, and terminal-safe outside text hold" {
     try testing.expect(std.mem.find(u8, env_evil.capture.captured(), leak_token) == null);
 }
 
+const wipe_probe = "vca_fake_wipe_probe_3485";
+// The same token with its first letter JSON-escaped: the file's bytes never hold it, only
+// the parse that decodes it and the copy that the setup keeps.
+const wipe_probe_escaped = "\\u0076" ++ wipe_probe[1..];
+
+fn readyAt(result: Result, team_id: []const u8, project_id: []const u8) bool {
+    return switch (result) {
+        .ready => |destination| std.mem.eql(u8, team_id, destination.team_id) and std.mem.eql(u8, project_id, destination.project_id),
+        else => false,
+    };
+}
+
+fn refusedWith(result: Result, text: []const u8) bool {
+    return switch (result) {
+        .refused => |texts| std.mem.eql(u8, text, texts.model),
+        else => false,
+    };
+}
+
+// These run in ReleaseFast too, where a free does not overwrite a block, so a copy of the
+// token that the call's arena gives back unwiped stays in the scanned block (R4.8).
+test "a login read from auth.json leaves no copy of its token in the call's freed arena, plain or escaped" {
+    inline for (.{ wipe_probe, wipe_probe_escaped }) |written| {
+        const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+        const env = try TestEnv.create(testing.allocator, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+        defer env.destroy();
+        try env.writeAuthJson("{\"token\":\"" ++ written ++ "\",\"expiresAt\":1900000000}");
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_probe };
+        var arena = std.heap.ArenaAllocator.init(scan.allocator());
+        const ready = readyAt(try env.run(arena.allocator(), env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+        arena.deinit();
+
+        try testing.expect(ready);
+        try scan.expectWiped();
+    }
+}
+
+test "an auth.json that fails its check leaves no copy of its token in the call's freed arena" {
+    const cases = .{
+        .{ "{\"token\":\"" ++ wipe_probe ++ "\",\"expiresAt\":1}", e6_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":1}", e6_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":\"soon\"}", e5_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\"", e5_text },
+    };
+    inline for (cases) |case| {
+        const env = try TestEnv.create(testing.allocator, &.{}, &.{});
+        defer env.destroy();
+        try env.writeAuthJson(case[0]);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_probe };
+        var arena = std.heap.ArenaAllocator.init(scan.allocator());
+        const refused = refusedWith(try env.run(arena.allocator(), env.repo_a, "session-a", 5), case[1]);
+        arena.deinit();
+
+        try testing.expect(refused);
+        try testing.expectEqual(@as(usize, 0), env.server.servedCount());
+        try scan.expectWiped();
+    }
+}
+
 test "unset project goes back to fx-sandbox and asks again, and same effective values make no REST call" {
     const alloc = testing.allocator;
     const steps = [_]Step{
@@ -1705,21 +1792,21 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
 
     const workspace = try workspaceRefusalText(a, "/w\x1b\"x", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: the file was not found",
         workspace.model,
     );
     try testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: the file was not found",
         workspace.display.?,
     );
 
     const settings = try settingsErrorText(a, "/home/a\x1b\"/settings.json", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (FileNotFound). Fix it and try again.",
+        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (the file was not found). Fix it and try again.",
         settings.model,
     );
     try testing.expectEqualStrings(
-        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (FileNotFound). Fix it and try again.",
+        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (the file was not found). Fix it and try again.",
         settings.display.?,
     );
 }

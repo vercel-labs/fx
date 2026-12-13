@@ -70,15 +70,12 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
                 .status = if (complete.is_error) .tool_failure else .success,
             };
         },
-        .protocol_failure => |failure| .{
-            .model_output = try render_owned_protocol_error(
-                alloc,
-                options.tool_name,
-                failure,
-                options.max_tool_result_bytes,
-            ),
-            .status = .protocol_failure,
-        },
+        .protocol_failure => |failure| try render_owned_protocol_error(
+            alloc,
+            options.tool_name,
+            failure,
+            options.max_tool_result_bytes,
+        ),
     };
 }
 
@@ -537,7 +534,7 @@ fn render_owned_protocol_error(
     tool_name: []const u8,
     failure: tools_feature.ProtocolError,
     max_tool_result_bytes: usize,
-) ![]const u8 {
+) !tool_mcp_runtime.CallResult {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
@@ -549,12 +546,29 @@ fn render_owned_protocol_error(
         failure.message,
         failure.data_json,
     );
-    return tool_result_limits.prepareModelOutput(
+    const full = raw.writer.buffered();
+    const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(
         alloc,
         tool_name,
-        raw.writer.buffered(),
+        full,
         max_tool_result_bytes,
     );
+    const model_output = prepared.model_output;
+    errdefer alloc.free(model_output);
+    // When the model view cuts the error text (such as --no-save with a cap
+    // below the reply), extract the cause from the full uncut server reply now.
+    const status_detail: ?[]const u8 = if (full.len > max_tool_result_bytes) blk: {
+        const detail = try invalidParamsCause(scratch, full) orelse
+            try protocolErrorWithoutData(full);
+        const masked = try text_utils.maskSecrets(scratch, detail);
+        const encoded = try text_utils.encodeTerminalSafeInline(scratch, masked, 256);
+        break :blk if (encoded.bytes.len == 0) null else try alloc.dupe(u8, encoded.bytes);
+    } else null;
+    return .{
+        .model_output = model_output,
+        .status = .protocol_failure,
+        .status_detail = status_detail,
+    };
 }
 
 /// The words every protocol error text starts with, before its code: this file writes them in
@@ -842,11 +856,12 @@ fn serialize_cut(
     return try build_truncated_envelope(alloc, server_name, tool_name, inner, original_bytes, max_tool_result_bytes);
 }
 
-/// The longest start of `text`, ending in the cut marker, whose truncated
-/// envelope fits `max_tool_result_bytes`, or the marker alone when none does.
-/// Each try is measured from the slices it would join, so the search builds
-/// and traces only the text it returns (test "the cut of an answer over the
-/// cap writes one trace line, not one per try"). The text lives in `arena`.
+/// The longest head+tail view of `text`, with the cut marker in the middle,
+/// whose truncated envelope fits `max_tool_result_bytes`, or the marker alone
+/// when none does. Each try is measured from the slices it would join, so the
+/// search builds and traces only the text it returns (test "the cut of an
+/// answer over the model's cap writes one trace line, not one per try"). The
+/// text lives in `arena`.
 fn fitted_text(
     arena: Allocator,
     server_name: []const u8,
@@ -865,8 +880,19 @@ fn fitted_text(
     var best_bytes: ?usize = null;
     while (low <= high) {
         const mid = low + (high - low) / 2;
-        const parts = tool_result_limits.truncatedParts(truncation_source, mid, marker);
-        const pieces: []const []const u8 = if (parts.cut) &.{ parts.kept, marker } else &.{parts.kept};
+        var pieces_buf: [3][]const u8 = undefined;
+        const pieces: []const []const u8 = if (truncation_source.len <= mid) blk: {
+            pieces_buf[0] = truncation_source;
+            break :blk pieces_buf[0..1];
+        } else if (tool_result_limits.planHeadTailSplit(truncation_source, mid, marker.len)) |split| blk: {
+            pieces_buf[0] = truncation_source[0..split.head_end];
+            pieces_buf[1] = marker;
+            pieces_buf[2] = truncation_source[split.tail_start..];
+            break :blk pieces_buf[0..3];
+        } else blk: {
+            pieces_buf[0] = text_utils.utf8PrefixByBytes(marker, mid);
+            break :blk pieces_buf[0..1];
+        };
         if (truncated_envelope_length(server_name, tool_name, pieces, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes) {
             best_bytes = mid;
             low = mid + 1;
@@ -876,13 +902,20 @@ fn fitted_text(
         }
     }
     const fitting_bytes = best_bytes orelse return marker;
-    return tool_result_limits.truncateText(arena, .{
-        .text = truncation_source,
-        .max_bytes = fitting_bytes,
-        .marker = marker,
-        .trace_scope = "mcp",
-        .trace_label = tool_name,
-    });
+    if (truncation_source.len <= fitting_bytes) return try arena.dupe(u8, truncation_source);
+    debug_trace.logfDynamic(
+        "mcp",
+        "model-facing tool result truncated label={s} original_bytes={d} cap_bytes={d}",
+        .{ tool_name, truncation_source.len, fitting_bytes },
+    );
+    if (tool_result_limits.planHeadTailSplit(truncation_source, fitting_bytes, marker.len)) |split| {
+        return try std.mem.concat(arena, u8, &.{
+            truncation_source[0..split.head_end],
+            marker,
+            truncation_source[split.tail_start..],
+        });
+    }
+    return try arena.dupe(u8, text_utils.utf8PrefixByBytes(marker, fitting_bytes));
 }
 
 /// Whether an envelope reaches the model as it is. A longer one is cut to its text.
@@ -2571,4 +2604,108 @@ test "a command's data is the whole envelope's data, the text items beside struc
 
 test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_command_data, mcp_command_data_buffer_bytes);
+}
+
+test "capped MCP results keep both head and tail on valid UTF-8 boundaries with the cut marker in the middle" {
+    const alloc = std.testing.allocator;
+    const cap: usize = 16 * 1024;
+    for ([_]usize{ 40 * 1024, 100 * 1024 }) |size| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try text.appendSlice(alloc, "MCP_HEAD_MARK\n");
+        try text.appendNTimes(alloc, 'a', size / 2);
+        try text.appendSlice(alloc, "MCP_MID_OMITTED");
+        try text.appendNTimes(alloc, 'b', size / 2);
+        try text.appendSlice(alloc, "\nMCP_TAIL_MARK");
+        var resp_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer resp_buf.deinit();
+        try resp_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+        try text_utils.writeJsonCompact(text.items, &resp_buf.writer);
+        try resp_buf.writer.writeAll("}]}}");
+
+        var extracted = try extract(alloc, .{
+            .server_name = "fixture",
+            .tool_name = "mcp_fixture_dump",
+            .response = resp_buf.writer.buffered(),
+            .max_tool_result_bytes = cap,
+            .protocol = .modern,
+            .view = .model,
+        });
+        defer extracted.deinit(alloc);
+
+        try std.testing.expectEqual(tool_mcp_runtime.CallStatus.success, extracted.status);
+        try std.testing.expect(extracted.model_output.len <= cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(extracted.model_output));
+        const head_pos = std.mem.find(u8, extracted.model_output, "MCP_HEAD_MARK") orelse return error.MissingHead;
+        const marker_pos = std.mem.find(u8, extracted.model_output, "[mcp tool result truncated for fixture/mcp_fixture_dump:") orelse return error.MissingMarker;
+        const tail_pos = std.mem.find(u8, extracted.model_output, "MCP_TAIL_MARK") orelse return error.MissingTail;
+        try std.testing.expect(head_pos < marker_pos and marker_pos < tail_pos);
+        try std.testing.expect(std.mem.find(u8, extracted.model_output, "MCP_MID_OMITTED") == null);
+    }
+
+    // Multi-byte UTF-8 (2-, 3-, and 4-byte codepoints) never split across boundaries.
+    for ([_][]const u8{ "\xc3\xa9", "\xe2\x9c\x93", "\xf0\x9f\x9a\x80" }) |glyph| {
+        var utf8_text: std.ArrayList(u8) = .empty;
+        defer utf8_text.deinit(alloc);
+        try utf8_text.appendSlice(alloc, "H");
+        for (0..8000) |_| try utf8_text.appendSlice(alloc, glyph);
+        try utf8_text.appendSlice(alloc, "T");
+        var resp_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer resp_buf.deinit();
+        try resp_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+        try text_utils.writeJsonCompact(utf8_text.items, &resp_buf.writer);
+        try resp_buf.writer.writeAll("}]}}");
+
+        var extracted = try extract(alloc, .{
+            .server_name = "fixture",
+            .tool_name = "mcp_fixture_utf8",
+            .response = resp_buf.writer.buffered(),
+            .max_tool_result_bytes = cap,
+            .protocol = .modern,
+            .view = .model,
+        });
+        defer extracted.deinit(alloc);
+        try std.testing.expect(extracted.model_output.len <= cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(extracted.model_output));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, extracted.model_output, .{});
+        defer parsed.deinit();
+        const inner = parsed.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(inner));
+        try std.testing.expect(std.mem.startsWith(u8, inner, "H"));
+        try std.testing.expect(std.mem.endsWith(u8, inner, "T"));
+    }
+}
+
+test "a 20 KiB zod invalid-params refusal capped at 16 KiB keeps the exact cause from the full reply and head+tail model output" {
+    const alloc = std.testing.allocator;
+    const cap: usize = 16 * 1024;
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(alloc);
+    try msg.appendSlice(alloc, "Invalid arguments for tool search: [{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"");
+    try msg.appendNTimes(alloc, 'z', 20 * 1024);
+    try msg.appendSlice(alloc, "ZOD_TAIL_END\"}]");
+
+    var resp_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer resp_buf.deinit();
+    try resp_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":");
+    try text_utils.writeJsonCompact(msg.items, &resp_buf.writer);
+    try resp_buf.writer.writeAll("}}");
+
+    var extracted = try extract(alloc, .{
+        .server_name = "fixture",
+        .tool_name = "mcp_fixture_search",
+        .response = resp_buf.writer.buffered(),
+        .max_tool_result_bytes = cap,
+        .protocol = .modern,
+        .view = .model,
+    });
+    defer extracted.deinit(alloc);
+
+    try std.testing.expectEqual(tool_mcp_runtime.CallStatus.protocol_failure, extracted.status);
+    try std.testing.expect(extracted.model_output.len <= cap);
+    try std.testing.expect(std.mem.find(u8, extracted.model_output, "ZOD_TAIL_END") != null);
+    try std.testing.expectEqualStrings(
+        "arguments rejected: limit is a string, the schema wants a number",
+        extracted.status_detail orelse return error.MissingStatusDetail,
+    );
 }

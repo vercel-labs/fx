@@ -96,7 +96,7 @@ ACP_SESSIONS = r"""fn writeModelOption(w: *std.Io.Writer) !void {
 }
 """
 
-MAIN = 'pub const version = "0.0.14";\n'
+VERSION_FILE = 'pub const version = "0.0.14";\n'
 COMMAND_SPECS = 'pub const old_spelling_removal = "0.0.17";\n'
 
 ACP_SERVER = """\
@@ -115,6 +115,17 @@ export interface FxModelOptions {
 ENV = """\
 const model = io_mod.getenv("FX_MODEL");
 const home = io_mod.getenv("HOME");
+"""
+
+DOCTOR_AREAS = """\
+pub const Area = enum {
+    install,
+    sessions,
+
+    pub inline fn command(comptime area: Area) []const u8 {
+        return "fx doctor " ++ @tagName(area);
+    }
+};
 """
 
 ENV_SETTINGS = """\
@@ -151,9 +162,10 @@ class CheckCliShapeTests(unittest.TestCase):
             check_cli_shape.SETTINGS_KEYS: SETTINGS_KEYS,
             check_cli_shape.ACP_SESSIONS: ACP_SESSIONS,
             check_cli_shape.ACP_SERVER: ACP_SERVER,
-            check_cli_shape.MAIN: MAIN,
+            check_cli_shape.VERSION_FILE: VERSION_FILE,
             check_cli_shape.COMMAND_SPECS: COMMAND_SPECS,
             check_cli_shape.LIBFX_TYPES: LIBFX_TYPES,
+            check_cli_shape.DOCTOR_AREAS: DOCTOR_AREAS,
             "src/env.zig": ENV,
         }
         self.registry = registry()
@@ -500,6 +512,57 @@ class CheckCliShapeTests(unittest.TestCase):
         except check_cli_shape.ShapeSourceError:
             pass
 
+    def test_a_text_that_sends_the_person_to_doctor_names_an_area(self) -> None:
+        self.files["src/env.zig"] += "\n".join([
+            "// A comment may say fx doctor.",
+            'const title = "fx doctor";',
+            'const prefix = "fx doctor: ";',
+            'const named = "run `fx doctor sessions` for recovery guidance";',
+            'const fix = "fx doctor sessions --fix";',
+            'const bare = "run `fx doctor` for recovery guidance";',
+            'const again = "run fx doctor again";',
+            'const flag = "fx doctor --deep";',
+            'const unknown = "run fx doctor mcp again";',
+            'test "tests pin any text" {',
+            '    _ = "run fx doctor again";',
+            "}",
+            "",
+        ])
+        problems = self.run_check()
+        self.assertEqual([("doctor", line) for line in (8, 9, 10, 11)], [(p.check, p.number) for p in problems], [p.render() for p in problems])
+
+    def test_doctor_area_names_are_the_enum_fields_only(self) -> None:
+        source = "\n".join([
+            "pub const Area = enum {",
+            "    /// This fx, and any other fx on PATH.",
+            "    install,",
+            "    sessions, // the saved sessions",
+            "",
+            "    pub fn heading(area: Area) []const u8 {",
+            "        return switch (area) {",
+            '            .install => "Install",',
+            '            .sessions => "Sessions",',
+            "        };",
+            "    }",
+            "};",
+            "",
+        ])
+        self.assertEqual(["install", "sessions"], check_cli_shape.doctor_area_names(source))
+        real = check_cli_shape.zig_text.read(REPO_ROOT / check_cli_shape.DOCTOR_AREAS)
+        self.assertEqual(
+            ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"],
+            check_cli_shape.doctor_area_names(real),
+        )
+
+    def test_doctor_areas_with_an_empty_enum_is_a_source_error(self) -> None:
+        with self.assertRaises(check_cli_shape.ShapeSourceError):
+            check_cli_shape.doctor_area_names("pub const Area = enum {\n    pub fn heading() void {}\n};\n")
+
+    def test_doctor_areas_without_their_enum_is_a_source_error(self) -> None:
+        self.files[check_cli_shape.DOCTOR_AREAS] = "pub const Area = u8;\n"
+        with self.assertRaises(check_cli_shape.ShapeSourceError):
+            self.run_check()
+
     def test_real_tree_passes(self) -> None:
         problems = check_cli_shape.Checker(REPO_ROOT).run()
         self.assertEqual([], [problem.render() for problem in problems])
@@ -513,27 +576,27 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertOnly(self.run_check(), "names", 'ACP config option "fast" needs a run_options row')
 
     def test_old_spellings_must_go_once_fx_reaches_their_removal(self) -> None:
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.17"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.17 drops the old spellings")
 
     def test_removal_check_passes_when_no_spelling_is_scheduled(self) -> None:
         self.edit(check_cli_shape.COMMAND_SPECS, 'pub const old_spelling_removal = "0.0.17";\n', "")
         self.assertEqual([], self.run_check())
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.18"')
         self.assertEqual([], self.run_check())
 
     def test_a_scheduled_removal_still_fails_at_its_version(self) -> None:
         self.edit(check_cli_shape.COMMAND_SPECS, '"0.0.17"', '"0.0.18"')
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.18"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.18 drops the old spellings")
 
     def test_the_versions_are_read_from_the_bytes_of_their_files(self) -> None:
         # The deep review of #4337: check_removal read main.zig and
         # command_specs.zig with read_text(), which fails on a byte that is not
         # UTF-8, where the check reads every other Zig file as its bytes.
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.17"')
         self.run_check()
-        for path in (check_cli_shape.MAIN, check_cli_shape.COMMAND_SPECS):
+        for path in (check_cli_shape.VERSION_FILE, check_cli_shape.COMMAND_SPECS):
             target = self.root / path
             target.write_bytes(b"// \xff\n" + target.read_bytes())
         self.assertOnly(check_cli_shape.Checker(self.root).run(), "removal", "fx 0.0.17 drops the old spellings")

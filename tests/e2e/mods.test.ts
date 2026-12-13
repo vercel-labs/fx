@@ -2,13 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
+import { acceptedLineCounts, onlySessionId } from "./saved-sessions";
+import { bearer, fxLoginPath, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
+import { runTrace } from "./trace-report";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -676,6 +680,30 @@ describe("fx mod add", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("git gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      // A git first on PATH that notes what it was given, then runs the real git.
+      const found = spawnSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" });
+      expect(found.status).toBe(0);
+      const realGit = found.stdout.trim();
+      const bin = join(f.home, "bin");
+      const seenPath = join(f.home, "git-seen.txt");
+      writeFile(bin, "git", `#!/bin/sh\nprintf 'socket=%s token=%s prompt=%s\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GIT_TERMINAL_PROMPT" >> '${seenPath}'\nexec '${realGit}' "$@"\n`, true);
+      // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+      const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+      const added = await runFx(["mod", "add", "--yes", `file://${repo}`], {
+        cwd: f.workspace, env: { ...f.env, ...outer, PATH: `${bin}:${process.env.PATH ?? ""}` }, timeoutMs: 20000,
+      });
+      expect(added.code, added.stderr).toBe(0);
+      const seen = readFileSync(seenPath, "utf8").trim().split("\n");
+      expect(seen.length).toBeGreaterThan(0);
+      // Each git fx ran still got the rest of what fx gives it, such as its prompts turned off.
+      for (const line of seen) expect(line).toBe("socket= token= prompt=0");
+    } finally { f.close(); }
+  }, 60000);
+
   test("a git ref after @ pins the mod at that tag", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
@@ -1139,7 +1167,7 @@ describe("mod providers", () => {
       expect(ask.stderr).toBe(`fx ask: ${help}\n`);
       expect(f.requests).toHaveLength(0);
 
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain(help);
       expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in mod glm");
 
@@ -1248,7 +1276,7 @@ describe("mod providers", () => {
       expect((await fxMod(f, ["add", "--yes", b])).code).toBe(0);
 
       expect((await askGlm(f, "hello")).code).not.toBe(0);
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "config"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain("provider glm is defined by both mod alpha and mod beta; neither loaded.");
     } finally { f.close(); }
   }, 60000);
@@ -1614,8 +1642,8 @@ function spawnAsk(f: Fixture) {
   return runFx(["ask", "--json", "--provider", "local", "--model", "local-model", "run helper"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
 }
 
-function doctorJson(f: Fixture) {
-  return runFx(["doctor", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+function doctorJson(f: Fixture, areas: string[]) {
+  return runFx(["doctor", ...areas, "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
 }
 
 /** The theme escapes of a one-line `fx ask` run in a terminal that accepts colors. */
@@ -1680,7 +1708,7 @@ describe("mod clashes and order", () => {
       expect(sentSince(f, 0)).toContain("is defined by multiple mods (alpha, beta)");
       expect(sentSince(f, 0)).not.toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("BETA_HELPER_MARKER");
-      const doctor = await doctorJson(f);
+      const doctor = await doctorJson(f, ["config"]);
       expect(doctor.stdout).toContain("profile 'helper' is defined by multiple mods (alpha, beta), so neither loads");
 
       expect((await fxMod(f, ["off", "beta"])).code).toBe(0);
@@ -1689,7 +1717,7 @@ describe("mod clashes and order", () => {
       expect(loaded.code, loaded.stderr).toBe(0);
       expect(sentSince(f, before)).toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, before)).not.toContain("BETA_HELPER_MARKER");
-      expect((await doctorJson(f)).stdout).not.toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).not.toContain("is defined by multiple mods");
     } finally {
       f.close();
     }
@@ -1710,7 +1738,7 @@ describe("mod clashes and order", () => {
       expect(sentSince(f, 0)).toContain("HOME_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("PROJECT_HELPER_MARKER");
-      expect((await doctorJson(f)).stdout).not.toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).not.toContain("is defined by multiple mods");
 
       rmSync(join(f.home, ".fx", "agents", "helper"), { recursive: true });
       const before = f.requests.length;
@@ -1735,7 +1763,7 @@ describe("mod clashes and order", () => {
       expect(escapes).toContain("themed");
       expect(escapes).not.toContain("38;2;255;0;0");
       expect(escapes).not.toContain("38;2;0;255;0");
-      const doctor = await doctorJson(f);
+      const doctor = await doctorJson(f, ["themes"]);
       expect(doctor.stdout).toContain("theme 'clash' is defined by multiple mods (alpha, beta), so neither loads");
     } finally {
       f.close();
@@ -1755,7 +1783,7 @@ describe("mod clashes and order", () => {
       expect(escapes).toContain("38;2;0;0;255");
       expect(escapes).not.toContain("38;2;255;0;0");
       expect(escapes).not.toContain("38;2;0;255;0");
-      expect((await doctorJson(f)).stdout).not.toContain("theme 'clash' is defined by multiple mods");
+      expect((await doctorJson(f, ["themes"])).stdout).not.toContain("theme 'clash' is defined by multiple mods");
     } finally {
       f.close();
     }
@@ -1896,7 +1924,7 @@ describe("mods change a running fx", () => {
       for (const mod of mods) symlinkSync(mod.target, mod.link);
 
       const first = f.requests.length;
-      await session.sendText("first under locked pins");
+      await sendInOneRead(session, "first under locked pins");
       await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
       const trace = readFileSync(tracePath, "utf8");
       const at = (event: string) => Number(trace.split("\n").find(line => line.includes(`event=${event} turn_id=`))?.split(" ")[0]);
@@ -1924,7 +1952,7 @@ describe("mods change a running fx", () => {
 
   // The same hold as the test above: a prompt sent now waits about 5 s for its
   // skill refresh, in the adopted phase. Returns once the composer shows.
-  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined> } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
     for (let i = 1; i <= 4; i++) {
       const name = `locked-${i}`;
@@ -1938,7 +1966,7 @@ describe("mods change a running fx", () => {
     let session: TmuxSession | null = null;
     try {
       for (const mod of mods) rmSync(mod.link);
-      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, ...options.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
       await session.waitForComposer(TIMEOUT_MS);
       writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
       for (const mod of mods) symlinkSync(mod.target, mod.link);
@@ -1956,8 +1984,16 @@ describe("mods change a running fx", () => {
     return { session, locks: { release } };
   }
 
+  /**
+   * Sends `prompt` and its Enter in one write, so fx reads them together and no skill refresh starts while the
+   * prompt is written (`src/core/skills/skill_runtime.zig` draft_refresh_generation): the prompt waits on its own.
+   */
+  async function sendInOneRead(session: TmuxSession, prompt: string) {
+    await session.sendLiteral(`${prompt}\r`);
+  }
+
   async function sendAndWaitForAdoption(session: TmuxSession, tracePath: string, prompt: string) {
-    await session.sendText(prompt);
+    await sendInOneRead(session, prompt);
     expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_adopted turn_id="), TIMEOUT_MS)).toBe(true);
   }
 
@@ -1982,6 +2018,8 @@ describe("mods change a running fx", () => {
       expect(pane).not.toMatch(/^┃ \/trace/m);
       expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_local_command_routed turn_id=\d+ phase=adopted/);
 
+      // With the pins free the skill refresh ends, and the waiting prompt goes out.
+      held.locks.release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
     } finally {
       held?.locks.release();
@@ -2019,7 +2057,7 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Starting until its turn sends a request, and Thinking only once the model runs", async () => {
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Working with its seconds until its turn sends a request, and still Working, never Thinking, while a model that does not reason runs", async () => {
     // The activity row names the wait after its grace (`src/core/wait/wait.zig`
     // wait_grace_ms); no model runs yet, so it never says Thinking.
     let release: () => void = () => {};
@@ -2044,17 +2082,17 @@ describe("mods change a running fx", () => {
       expect(f.requests.length).toBe(first);
 
       // Past the refresh limit the prompt goes and its turn starts. The turn lists the profiles, which the same
-      // locks hold, so no request goes out yet: the row says Starting, never Thinking.
-      const starting = await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
-      expect(starting).toMatch(/Starting \(\d+s\)/);
-      expect(starting).not.toContain("Thinking");
+      // locks hold, so no request goes out yet: the row says Working with its seconds, never Thinking.
+      const starting = await waitForPane(held.session, p => /Working \(\d+s\)/.test(p));
+      expect(starting).toMatch(/Working \(\d+s\)/);
+      expect(starting).not.toMatch(/Loading skills|Starting|Thinking/);
       expect(chatMessagesSince(f, first).length).toBe(0);
 
-      // Once the request goes out, the model runs and the row says Thinking.
+      // Once the request goes out, the model runs, and with no reasoning from it the row still says Working.
       expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
-      const running = await waitForPane(held.session, p => p.includes("Thinking"));
-      expect(running).toContain("Thinking");
-      expect(running).not.toMatch(/Loading skills|Starting/);
+      const running = await waitForPane(held.session, p => p.includes("Working") && !p.includes("Loading skills"));
+      expect(running).toContain("Working");
+      expect(running).not.toMatch(/Loading skills|Starting|Thinking/);
       release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
     } finally {
@@ -2065,7 +2103,89 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
+  test.skipIf(!tmuxAvailable())("a prompt waits on the skill refresh that ran while it was written, so Enter starts no scan and the row never says Loading skills", async () => {
+    // The refresh starts while the composer holds the prompt (`src/core/skills/skill_runtime.zig`
+    // draft_refresh_generation), and the prompt takes it when it is sent.
+    const f = fixture(body => completion(body.model, "draft reply 1"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const scans = () => [...readFileSync(tracePath, "utf8").matchAll(/refresh scan ended generation=(\d+) outcome=ok/g)].map(m => Number(m[1]));
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(await waitForCondition(() => scans().length >= 1, TIMEOUT_MS)).toBe(true);
+      const before = scans().length;
+      const first = f.requests.length;
+
+      await session.sendLiteral("written before Enter");
+      await waitForPane(session, p => p.includes("written before Enter"));
+      expect(await waitForCondition(() => scans().length === before + 1, TIMEOUT_MS)).toBe(true);
+      const draft = scans()[before];
+
+      await session.sendKeys("Enter");
+      // Every frame until the request goes out.
+      const panes: string[] = [];
+      const deadline = Date.now() + TIMEOUT_MS;
+      while (chatMessagesSince(f, first).length === 0 && Date.now() < deadline) panes.push(await session.capturePane());
+      expect(chatMessagesSince(f, first).length).toBe(1);
+      await session.waitForReplyAndTurnEnd("draft reply 1", TIMEOUT_MS);
+
+      expect(readFileSync(tracePath, "utf8")).toMatch(new RegExp(`event=pending_prompt_installed turn_id=\\d+ .*draft_skill_refresh=${draft}\\b`));
+      expect(scans().length).toBe(before + 1);
+      expect(panes.filter(p => p.includes("Loading skills"))).toEqual([]);
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt written while /mods enable runs waits for the refresh that the enable asks for, and its request lists the mod's skill", async () => {
+    // The enable's refresh forgets the draft refresh (`src/core/skills/skill_runtime.zig` requestRefresh), which
+    // read the skills before the mod was on. The test holds the mod's store lock, which the enable waits up to 2 s
+    // for (`src/core/mods/store.zig` default_lock_deadline_ms), so the draft refresh ends before the enable does.
+    const f = fixture(body => completion(body.model, "enabled reply 1"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const name = "draft-mod";
+    const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Enabled while a prompt is written" }, { [`skills/${name}-skill/SKILL.md`]: skillMd(`${name}-skill`, "A skill the enable brings") });
+    expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+    expect((await fxMod(f, ["off", name])).code).toBe(0);
+    const generations = () => [...readFileSync(tracePath, "utf8").matchAll(/refresh scan ended generation=(\d+) outcome=ok/g)].map(m => Number(m[1]));
+    const scans = () => generations().length;
+    let session: TmuxSession | null = null;
+    let lock: { release: () => void } | null = null;
+    try {
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(await waitForCondition(() => scans() >= 1, TIMEOUT_MS)).toBe(true);
+      const first = f.requests.length;
+
+      lock = await holdExclusiveLocks([join(modsDir(f), ".locks", name)]);
+      await sendInOneRead(session, `/mods on ${name}`);
+      const before = scans();
+      await session.sendLiteral("written while the mod turns on");
+      await waitForPane(session, p => p.includes("written while the mod turns on"));
+      expect(await waitForCondition(() => scans() === before + 1, TIMEOUT_MS)).toBe(true);
+      const draft = generations()[before];
+      lock.release();
+      lock = null;
+      await waitForPane(session, p => p.includes(`Enabled ${name}.`));
+
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("enabled reply 1", TIMEOUT_MS);
+      // The prompt never waited on the draft refresh, which read the skills before the mod was on.
+      const installed = readFileSync(tracePath, "utf8").match(/event=pending_prompt_installed turn_id=\d+ .*draft_skill_refresh=(\d+)/);
+      expect(installed).not.toBeNull();
+      expect(Number(installed![1])).not.toBe(draft);
+      expect(sentSince(f, first)).toContain(`${name}-skill`);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("pending_prompt_skill_refresh_skipped");
+    } finally {
+      lock?.release();
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("Esc while a turn says Working clears the row at once, and nothing says Working or Thinking until the turn ends", async () => {
     // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
     const f = fixture(body => completion(body.model, "never sent"));
@@ -2075,11 +2195,11 @@ describe("mods change a running fx", () => {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const first = f.requests.length;
       await sendAndWaitForAdoption(held.session, tracePath, "cancel me while starting");
-      await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      await waitForPane(held.session, p => /Working \(\d+s\)/.test(p));
       await held.session.sendInterruptEscapePair();
       expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("cancel requested processing=true"), TIMEOUT_MS)).toBe(true);
       // The bullet blinks, so a row without it counts too.
-      const busyRow = /^[• ] ?(Starting|Thinking|Loading skills|Loading models)\b/m;
+      const busyRow = /^[• ] ?(Working|Starting|Thinking|Loading skills|Loading models)\b/m;
       expect(await waitForPane(held.session, p => !busyRow.test(p), 1_000)).not.toMatch(busyRow);
       // Until the turn ends, no frame says the turn starts or thinks.
       const ended = () => readFileSync(tracePath, "utf8").includes("event=processing_finished");
@@ -2122,6 +2242,45 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    test.skipIf(!tmuxAvailable())(`a ${signal} that cuts the exit before it is done still says the prompt that had not started was not sent`, async () => {
+      // The exit holds while it gives the terminal back, before its waits, and the signal cuts it there. A SIGINT
+      // is what a third Ctrl+C sends once the terminal is back. The cut's last words count the waiting prompt (R3.8).
+      const f = fixture(body => completion(body.model, "locked reply"));
+      const tracePath = join(f.home, "fx-trace.log");
+      const heldPath = join(f.home, "shutdown.held");
+      const releasePath = join(f.home, "shutdown.release");
+      let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+      try {
+        held = await launchWithHeldSkillRefresh(f, tracePath, {
+          remainOnExit: true,
+          env: { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath },
+        });
+        const session = held.session;
+        const fxPid = session.processPid();
+        const first = f.requests.length;
+        await sendAndWaitForAdoption(session, tracePath, "first under locked pins");
+        await session.sendText("second under locked pins");
+        await waitForPane(session, p => p.includes("┋ second under locked pins"));
+        await session.sendKeys("C-c");
+        expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=held_prompt_promoted"), TIMEOUT_MS)).toBe(true);
+        await session.sendKeys("C-c");
+        expect(await waitForCondition(() => existsSync(heldPath), TIMEOUT_MS)).toBe(true);
+        process.kill(fxPid, signal);
+        expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT_MS)).toBe(true);
+        expect(session.paneStatus().status).toBe(signal === "SIGTERM" ? 143 : 130);
+        const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(printed.split("1 prompt had not started, so it was not sent.").length - 1).toBe(1);
+        expect(f.requests.length).toBe(first);
+      } finally {
+        writeFileSync(releasePath, "go");
+        held?.locks.release();
+        if (held) await held.session.kill();
+        f.close();
+      }
+    }, 90000);
+  }
+
   // The messages of each chat request sent since `from`, each as one string, so the order of two prompts in it can be read.
   function chatMessagesSince(f: Fixture, from: number): string[] {
     return f.requests.slice(from).filter(request => request.path === "/v1/chat/completions").map(request => JSON.stringify(request.body.messages));
@@ -2147,6 +2306,8 @@ describe("mods change a running fx", () => {
       expect(f.requests.length).toBe(first);
       expect(readFileSync(tracePath, "utf8")).toMatch(/event=prompt_held_for_pending turn_id=\d+ phase=adopted held=1/);
 
+      // With the pins free the skill refresh ends, and the first prompt goes out with the second behind it.
+      held.locks.release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
       // A plain held prompt joins the first prompt's turn: one request carries
       // both, the second after the first as the person's steering.
@@ -2159,6 +2320,348 @@ describe("mods change a running fx", () => {
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh reaches the model while another instance is on screen", async () => {
+    // The hidden instance's prompt goes on without its screen once its refresh finishes
+    // (`src/core/app/input_submit_runtime.zig` collectHiddenPendingSubmissionFacts). It runs on AI Gateway: a
+    // configured connection's credential does not say which connection it is for, so that prompt waits for its
+    // screen (`src/core/app/app_auth_runtime.zig` credentialCheckHolds).
+    const f = fixture();
+    const gateway = startFakeGateway([fakeGatewayFinalText("gateway reply")]);
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: {
+          FX_PROVIDER: "gateway",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          AI_GATEWAY_API_KEY: "mods-gateway-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+        },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "first on the first instance");
+      await session.sendText("/launch");
+      await waitForPane(session, p => p.includes("fx 2/2"));
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(gateway.requestCount()).toBe(0);
+
+      held.locks.release();
+      expect(await waitForCondition(() => gateway.requests.some(request => request.body.includes("first on the first instance")), TIMEOUT_MS)).toBe(true);
+      expect(await session.capturePane()).toContain("fx 2/2");
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_queued turn_id=\d+/);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a configured connection's prompt that waits for a skill refresh keeps its credential: a source choice waits, and the prompt reaches its own connection", async () => {
+    // The prompt passed its credential check for the configured connection `local` and waits on screen for its
+    // skill refresh. A source choice for AI Gateway now would replace that credential under it, so it waits, as a
+    // provider switch does (`src/core/app/app_auth_runtime.zig` rejectCredentialChangeForWaitingPrompt). The prompt
+    // then goes to its own connection and never fails for want of that credential (R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      await session.sendText("/provider vercel api-key env");
+      const refused = "Credential switching is unavailable until active and queued work finishes.";
+      expect(await waitForPane(session, p => p.includes(refused) || p.includes("Switched credential to"))).toContain(refused);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      held.locks.release();
+      const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
+      expect(await waitForCondition(sent, TIMEOUT_MS)).toBe(true);
+      await session.waitForComposer(TIMEOUT_MS);
+      const pane = await session.capturePane();
+      expect(pane).not.toContain("configured provider credential required");
+      expect(pane).not.toContain("Switched credential to");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  /** Saves a Google plan login whose access token is good for an hour, so fx lists the plan as a source. */
+  function saveGooglePlanLogin(f: Fixture): void {
+    // fx's DPoP key is the 32-byte P-256 scalar in base64url, which is the JWK `d` member.
+    const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const nowS = Math.floor(Date.now() / 1000);
+    const subject = "10769150350006150715113082367";
+    const record = {
+      schema_version: 1,
+      active_account_sub: subject,
+      accounts: {
+        [subject]: {
+          subject,
+          email: "user@example.com",
+          client_id: "test-client-id",
+          refresh_token: "1//refresh-token",
+          refresh_token_expires_at_s: nowS + 7 * 86_400,
+          access_token: "ya29.current",
+          access_token_expires_at_s: nowS + 3_600,
+          dpop_private_key: privateKey.export({ format: "jwk" }).d,
+          granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
+        },
+      },
+    };
+    writeFileSync(join(f.home, ".fx", "google-auth.json"), JSON.stringify(record) + "\n", { mode: 0o600 });
+  }
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its credential from /provider google plan: the sign-in and the plan choice each wait, and no sign-in opens", async () => {
+    // The prompt passed its credential check for the configured connection `local`. With no Google plan saved,
+    // /provider google plan signs in to Google, and with one saved it chooses that plan. Either would change the
+    // credential under the prompt, so each waits (`src/core/app/app_auth_runtime.zig` beginGoogleSignInForProviderPicker,
+    // `src/core/app/provider_picker_runtime.zig` commitGooglePlanSource), and the prompt then reaches its own connection (R4.8).
+    const f = fixture();
+    Object.assign(f.settings, { experimental: { mods: true, google: true } });
+    f.save();
+    const tracePath = join(f.home, "fx-trace.log");
+    // Nothing listens here, so a sign-in that opened could reach nothing.
+    const google = "http://127.0.0.1:9";
+    const signInOpened = (pane: string) => pane.includes("Sign in with Google");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: {
+          FX_NO_OPEN_BROWSER: "1",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_GOOGLE_AUTH_URL: `${google}/o/oauth2/v2/auth`,
+          FX_TEST_GOOGLE_TOKEN_URL: `${google}/token`,
+          FX_TEST_GOOGLE_REVOKE_URL: `${google}/revoke`,
+          FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+          FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+        },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      // No plan is saved, so the method signs in, and the sign-in waits.
+      const signInWaits = "Google sign-in is unavailable until active and queued work finishes.";
+      await session.sendText("/provider google plan");
+      expect(await waitForPane(session, p => p.includes(signInWaits) || signInOpened(p))).toContain(signInWaits);
+
+      // With a plan saved, the method chooses it, and the choice waits without signing in after.
+      saveGooglePlanLogin(f);
+      const choiceWaits = "Credential switching is unavailable until active and queued work finishes.";
+      await session.sendText("/provider google plan");
+      const refused = await waitForPane(session, p => p.includes(choiceWaits) || signInOpened(p));
+      expect(refused).toContain(choiceWaits);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      held.locks.release();
+      const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
+      expect(await waitForCondition(sent, TIMEOUT_MS)).toBe(true);
+      await session.waitForComposer(TIMEOUT_MS);
+      const pane = await session.capturePane();
+      expect(signInOpened(pane)).toBe(false);
+      expect(pane.split(signInWaits).length - 1).toBe(1);
+      expect(pane).not.toContain("Switched credential to");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its credential from /provider vercel oauth: the Vercel sign-in waits, and opens once Ctrl+C withdrew the prompt", async () => {
+    // The prompt passed its credential check for the configured connection `local`. With no Vercel login saved,
+    // /provider vercel oauth signs in to Vercel, which would change the credential under the prompt, so it waits
+    // (`src/core/app/app_auth_runtime.zig` refuseCredentialChange). Once Ctrl+C withdrew the prompt, nothing holds
+    // the credential, and the same command opens the sign-in (R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    // A device-flow issuer whose code is never approved, so an opened sign-in waits for authorization.
+    const deviceRequests: string[] = [];
+    const issuer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        const base = `http://127.0.0.1:${issuer.port}`;
+        switch (url.pathname) {
+          case "/.well-known/openid-configuration":
+            return Response.json({ issuer: base, device_authorization_endpoint: `${base}/oauth/device`, token_endpoint: `${base}/oauth/token`, revocation_endpoint: `${base}/oauth/revoke` });
+          case "/oauth/device":
+            deviceRequests.push(url.pathname);
+            return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${base}/verify`, verification_uri_complete: `${base}/verify?code=TEST-CODE`, expires_in: 60, interval: 1 });
+          case "/oauth/token":
+            return Response.json({ error: "authorization_pending" }, { status: 400 });
+          default:
+            return new Response("not found", { status: 404 });
+        }
+      },
+    });
+    const signInOpened = (pane: string) => pane.includes("Sign in with Vercel");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: { FX_NO_OPEN_BROWSER: "1", FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}` },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      const signInWaits = "Vercel sign-in is unavailable until active and queued work finishes.";
+      await session.sendText("/provider vercel oauth");
+      expect(await waitForPane(session, p => p.includes(signInWaits) || signInOpened(p))).toContain(signInWaits);
+      expect(signInOpened(await session.capturePane())).toBe(false);
+      expect(deviceRequests).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      // Ctrl+C withdraws the waiting prompt, so nothing holds the credential now: the sign-in opens.
+      await session.sendKeys("C-c");
+      expect(await waitForPane(session, p => !p.includes("Loading skills"))).not.toContain("Loading skills");
+      await session.sendText("/provider vercel oauth");
+      expect(signInOpened(await waitForPane(session, p => signInOpened(p) || p.split(signInWaits).length > 2))).toBe(true);
+      expect(await waitForCondition(() => deviceRequests.length > 0, TIMEOUT_MS)).toBe(true);
+      await session.sendKeys("Escape");
+      expect(await waitForPane(session, p => !signInOpened(p))).not.toContain("Sign in with Vercel");
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      issuer.stop(true);
+      f.close();
+    }
+  }, 90000);
+
+  /** The Vercel provider for `f`, with the saved fx login as its credential (no `AI_GATEWAY_API_KEY`). */
+  function useVercelLogin(f: Fixture, issuerUrl: string, gateway: ReturnType<typeof startFakeGateway>): Record<string, string | undefined> {
+    delete (f.settings as Record<string, unknown>).provider;
+    f.save();
+    writeFxLogin(f.home, issuerUrl, "launch-token");
+    return {
+      AI_GATEWAY_API_KEY: undefined, FX_DISABLE_KEYCHAIN: "1", FX_MODEL: FAKE_GATEWAY_MODEL, FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl, FX_OAUTH_CLIENT_ID: "test-client",
+    };
+  }
+
+  const signOutWaits = "Sign out is unavailable until active and queued work finishes.";
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its fx login from /logout: the sign-out waits, the login file stays, and the prompt goes out with the same bearer", async () => {
+    // The prompt passed its credential check on the saved fx login. /logout would delete that login under it, so it
+    // waits (`src/core/app/app_auth_runtime.zig` refuseCredentialChange, `.sign_out`, R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply after the refused sign-out")]);
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
+      expect(existsSync(fxLoginPath(f.home))).toBe(true);
+      expect(storedFxLoginToken(f.home)).toBe("launch-token");
+
+      // With the pins free the skill refresh ends, and the prompt goes out with the login its check chose.
+      held.locks.release();
+      await session.waitForReplyAndTurnEnd("vercel reply after the refused sign-out", TIMEOUT_MS);
+      const sent = gateway.requests.filter(request => request.body.includes("vercel prompt waits"));
+      expect(sent.length).toBeGreaterThan(0);
+      expect(sent.map(request => bearer(request.headers))).toEqual(sent.map(() => "launch-token"));
+      expect(issuer.refreshes).toHaveLength(0);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
+      issuer.stop();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("while a prompt waits for a skill refresh, /logout codex still runs and the Vercel /logout waits, and once the prompt went out /logout signs out of fx", async () => {
+    // Only a sign-out of the selected provider changes the credential the prompt would use; a Codex sign-out leaves
+    // it as it is, and once the prompt went out nothing holds the fx login.
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply before the sign-out")]);
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      await session.sendText("/logout codex");
+      expect(await waitForPane(session, p => p.includes("No Codex login session found.") || p.includes(signOutWaits))).toContain("No Codex login session found.");
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
+      expect(existsSync(fxLoginPath(f.home))).toBe(true);
+
+      held.locks.release();
+      await session.waitForReplyAndTurnEnd("vercel reply before the sign-out", TIMEOUT_MS);
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes("Signed out of fx"))).toContain("Signed out of fx");
+      expect(existsSync(fxLoginPath(f.home))).toBe(false);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
+      issuer.stop();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a Vercel sign-in refused while a prompt waits for a skill refresh says in /trace why it waited, with no token", async () => {
+    // The refusal writes one sign-in trace line with its reason (`src/core/app/app_auth_runtime.zig`
+    // noteSignInRefused), which /trace keeps after the prompt went out.
+    const f = fixture(body => completion(body.model, "configured reply after the refused sign-in"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const reports = join(f.home, "tmp");
+    mkdirSync(reports, { recursive: true });
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: { FX_NO_OPEN_BROWSER: "1", FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, TMPDIR: reports },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      const signInWaits = "Vercel sign-in is unavailable until active and queued work finishes.";
+      await session.sendText("/provider vercel oauth");
+      expect(await waitForPane(session, p => p.includes(signInWaits) || p.includes("Sign in with Vercel"))).toContain(signInWaits);
+      held.locks.release();
+      await session.waitForReplyAndTurnEnd("configured reply after the refused sign-in", TIMEOUT_MS);
+
+      const report = await runTrace(session, reports);
+      const refused = report.all("sign_in_event").filter(event => event.event === "sign_in_start");
+      expect(refused.map(event => ({ detail: event.detail, failed: event.failed }))).toEqual([
+        { detail: "outcome=refused provider=gateway reason=prompt_waits", failed: false },
+      ]);
+      for (const token of [f.env.AI_GATEWAY_API_KEY, f.env.FX_TEST_PROVIDER_TOKEN]) expect(report.text).not.toContain(token);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      issuer.stop();
       f.close();
     }
   }, 90000);
@@ -2184,6 +2687,12 @@ describe("mods change a running fx", () => {
       const sent = sentSince(f, first);
       expect(sent).toContain("second while the first waits");
       expect(sent).not.toContain("first under locked pins");
+      // FXC-4084: each prompt was recorded when it left the composer. The cancelled one's record is withdrawn, so
+      // no resume gives it back, and the one that took its place keeps its own until its turn delivers it.
+      expect(acceptedLineCounts(f.home, onlySessionId(f.home))).toMatchObject({
+        "first under locked pins": { accepted: 1, delivered: 0, withdrawn: 1 },
+        "second while the first waits": { accepted: 1, delivered: 1, withdrawn: 0 },
+      });
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
@@ -2255,6 +2764,175 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  // The same hold reaches the MCP config: reading it pins every mod, and waits
+  // up to 2 s on each pin another process holds, so a reload of a changed
+  // config takes about 8 s. It runs off the terminal's thread
+  // (`src/core/app/app_mcp_reload_job.zig`), so keys show at once meanwhile.
+  // A prompt waits for it, and for its skill refresh, which the same pins
+  // hold, at most `submission_state.mcp_reload_wait_ms` in all.
+  const MCP_STDIO_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+  const mcpServersJson = (...names: string[]) =>
+    JSON.stringify({ mcpServers: Object.fromEntries(names.map(name => [name, { command: process.execPath, args: [MCP_STDIO_FIXTURE] }])) });
+  const MCP_RELOADING = "loading the changed config…";
+  const MCP_RELOAD_SKIPPED = "The MCP config is still loading, so this prompt uses the servers fx had.";
+  const reloadsApplied = (tracePath: string) => (readFileSync(tracePath, "utf8").match(/MCP config reload applied outcome=\w+/g) ?? []);
+
+  /** Types `text` and presses Enter, then types `zq`; returns how long the keys after Enter took to show in the composer. */
+  async function msUntilTypingShows(session: TmuxSession, text: string): Promise<number> {
+    await session.sendLiteral(text);
+    await waitForPane(session, p => p.includes(`┃ ${text}`));
+    const pressed = Date.now();
+    await session.sendKeys("Enter");
+    await session.sendLiteral("zq");
+    expect(await waitForPane(session, p => /^┃ zq\s*$/m.test(p), 15_000)).toMatch(/^┃ zq\s*$/m);
+    return Date.now() - pressed;
+  }
+
+  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, waits at most the limit, says it uses the servers fx had, and the change lands after its turn", async () => {
+    const prompt = "prompt under locked pins";
+    let releaseFirst: (() => void) | null = null;
+    let replies = 0;
+    const f = fixture(body => {
+      const text = `mcp reload reply ${++replies}`;
+      // The prompt's reply waits until the test lets it go, so its turn runs while the reload reads the config.
+      if (releaseFirst === null && JSON.stringify(body.messages).includes(prompt)) {
+        return new Promise<Response>(resolve => { releaseFirst = () => resolve(completion(body.model, text)); });
+      }
+      return completion(body.model, text);
+    });
+    const tracePath = join(f.home, "fx-trace.log");
+    const mcpPath = join(f.home, ".fx", "mcp.json");
+    writeFileSync(mcpPath, mcpServersJson("first-srv"));
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      const first = f.requests.length;
+
+      // Before, the submit read the config on the terminal's thread, and the keys showed about 8 s later.
+      expect(await msUntilTypingShows(session, prompt)).toBeLessThan(3000);
+      await session.sendKeys("BSpace");
+      await session.sendKeys("BSpace");
+
+      // The prompt waits, typing live; at the limit it goes with the servers fx had, and says so.
+      expect(await waitForPane(session, p => p.includes(MCP_RELOAD_SKIPPED), TIMEOUT_MS)).toContain(MCP_RELOAD_SKIPPED);
+      expect(await waitForCondition(() => releaseFirst !== null, TIMEOUT_MS)).toBe(true);
+      const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(readFileSync(tracePath, "utf8"));
+      expect(skipped).not.toBeNull();
+      expect(Number(skipped![1])).toBeGreaterThanOrEqual(5000);
+      expect(Number(skipped![1])).toBeLessThan(7500);
+      expect(sentSince(f, first)).toContain("first-srv");
+      expect(sentSince(f, first)).not.toContain("second-srv");
+
+      // The turn runs. Once the pins are free, the reload reads the config, and waits for the turn to end.
+      held.locks.release();
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("MCP config reload read; it changes the host once no turn runs"), TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath)).toEqual([]);
+      releaseFirst!();
+      await session.waitForReplyAndTurnEnd("mcp reload reply 1", TIMEOUT_MS);
+
+      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded"]);
+      // The next prompt has the change, with no wait and no notice.
+      const second = f.requests.length;
+      await session.sendText("prompt after the reload");
+      await session.waitForReplyAndTurnEnd("mcp reload reply 2", TIMEOUT_MS);
+      expect(sentSince(f, second)).toContain("second-srv");
+      expect(readFileSync(tracePath, "utf8").match(/event=pending_prompt_mcp_reload_skipped/g)).toHaveLength(1);
+      await session.sendText("/mcp");
+      const menu = await waitForPane(session, p => p.includes("second-srv"));
+      expect(menu).toContain("first-srv");
+      expect(menu).toContain("second-srv");
+      expect(menu).not.toContain(MCP_RELOADING);
+      await closeMenu(session);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/mcp opens at once while a changed config waits on mod pin locks, says it loads, then shows the change, and exit stops a waiting reload at once", async () => {
+    const f = fixture(body => completion(body.model, "unused"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const mcpPath = join(f.home, ".fx", "mcp.json");
+    writeFileSync(mcpPath, mcpServersJson("first-srv"));
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+
+      // Before, the menu opened only after the reload, about 8 s later.
+      await session.sendLiteral("/mcp");
+      await waitForPane(session, p => p.includes("┃ /mcp"));
+      const pressed = Date.now();
+      await session.sendKeys("Enter");
+      const opened = await waitForPane(session, p => /^MCP servers/m.test(p), 15_000);
+      expect(Date.now() - pressed).toBeLessThan(3000);
+      expect(opened).toContain(MCP_RELOADING);
+      expect(opened).toContain("first-srv");
+      expect(opened).not.toContain("second-srv");
+      const landed = await waitForPane(session, p => p.includes("second-srv") && !p.includes(MCP_RELOADING));
+      expect(landed).toContain("second-srv");
+      expect(landed).not.toContain(MCP_RELOADING);
+      await closeMenu(session);
+
+      // A reload that still waits on the pins at exit is cancelled, and its pin wait ends at once.
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv", "third-srv"));
+      await session.sendText("/mcp");
+      expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
+      await closeMenu(session);
+      const quit = Date.now();
+      await session.sendText("/quit");
+      expect(await waitForCondition(() => !session.isAlive(), 15_000)).toBe(true);
+      expect(Date.now() - quit).toBeLessThan(3000);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=mcp_reload_cancel");
+      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=cancelled"]);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  // The reload reads the profile first, then waits on the mod pins. A server that another session removes during
+  // that wait is still in what the reload loads, so the stamp fx keeps must be of the profile it read: then the next
+  // check sees the removal and loads it, and the removed server is not left callable.
+  test.skipIf(!tmuxAvailable())("a profile server another session removes while a changed config waits on mod pin locks goes at the next check", async () => {
+    const f = fixture(body => completion(body.model, "unused"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const mcpPath = join(f.home, ".fx", "mcp.json");
+    writeFileSync(mcpPath, mcpServersJson("first-srv"));
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      await session.sendText("/mcp");
+      expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
+      // Closed, so no check runs while the reload waits.
+      await closeMenu(session);
+      // `fx mcp remove first-srv` in another session, while the reload waits on the pins.
+      writeFileSync(mcpPath, mcpServersJson("second-srv"));
+      held.locks.release();
+      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
+
+      await session.sendText("/mcp");
+      const menu = await waitForPane(session, p => p.includes("second-srv") && !p.includes("first-srv") && !p.includes(MCP_RELOADING), TIMEOUT_MS);
+      expect(menu).toContain("second-srv");
+      expect(menu).not.toContain("first-srv");
+      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=loaded"]);
+      await closeMenu(session);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {
@@ -2264,8 +2942,8 @@ describe("mod threats in the installed store", () => {
   // store would, and check the loader's own defense.
 
   test.skipIf(!tmuxAvailable())("a skill folder that links outside the mod does not load", async () => {
-    // Defense: the mod root is strict like the managed root, so `collectSkillEntries`
-    // skips a linked entry (`allow_linked` is false) in `skill_runtime.zig`.
+    // Defense: the mod root is strict like the managed root, so `appendSkillCandidate`
+    // in `skill_runtime.zig` follows no linked entry and reports `link_not_followed`.
     const f = fixture(() => completion("glm-model", "reply"));
     let session: TmuxSession | null = null;
     try {
@@ -2704,8 +3382,8 @@ describe("mod MCP servers", () => {
       expect(servers.find(s => s.name === "prof_wins")).toMatchObject({ source: "profile" });
       expect(servers.find(s => s.name === "clash_srv")).toBeUndefined();
 
-      // `fx doctor` warns on the cross-mod clash under `mcp`.
-      const doc = await doctorJson(f);
+      // `fx doctor mcp` warns on the cross-mod clash under `mcp`.
+      const doc = await doctorJson(f, ["mcp"]);
       const docParsed = JSON.parse(doc.stdout);
       expect(docParsed.checks.some((c: any) => c.name === "mcp" && c.status === "warn" && String(c.detail).includes("clash_srv"))).toBe(true);
 
@@ -2981,10 +3659,10 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
 }
 
 describe("mod connections in fx models and fx provider", () => {
-  /** These tests walk the /provider rows, which list Google when it is on, as it was when they were written. */
+  /** These tests walk the /provider rows with mods on. */
   function connectionsFixture(...args: Parameters<typeof createConfiguredProviderFixture>) {
     const f = fixture(...args);
-    Object.assign(f.settings, { experimental: { mods: true, google: true } });
+    Object.assign(f.settings, { experimental: { mods: true } });
     f.save();
     return f;
   }
@@ -3443,7 +4121,7 @@ describe("mod connections in fx models and fx provider", () => {
       await session.sendLiteral("/provider ");
       const list = await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
       // Count the rows above the connection, so a hidden or added built-in
-      // provider, such as Google behind experimental.google, moves no key.
+      // provider moves no key.
       const rows = list.split("\n").map((line) => line.trim()).filter((line) => /^[a-z][\w-]*(\s+·.*)?$/.test(line));
       const localRow = rows.findIndex((line) => /^local\s+·\s+settings/.test(line));
       expect(localRow).toBeGreaterThan(0);
@@ -3517,15 +4195,9 @@ describe("mod connections in fx models and fx provider", () => {
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
-  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  // pgrep exits 1 for no child; any other failure throws.
+  const out = answeredToolRun(spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 }), `pgrep -P ${pid}`).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
-}
-
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
-function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
-  const stat = (ps.stdout ?? "").trim();
-  return stat.length > 0 && !stat.startsWith("Z");
 }
 
 async function waitForCondition(check: () => boolean, timeoutMs: number): Promise<boolean> {
@@ -3627,7 +4299,7 @@ describe("with experimental.mods off", () => {
       expect((await run(["mcp", "list"])).stdout).toContain("modsrv");
       const modConnections = async () => (JSON.parse((await run(["models", "ls", "--json"])).stdout).connections ?? []).filter((c: any) => c.source === "mod");
       expect((await modConnections()).map((c: any) => c.mod)).toEqual(["glm"]);
-      expect((await doctorJson(f)).stdout).toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).toContain("is defined by multiple mods");
       const themed = await run(["config", "set", "theme", "pack-accent"]);
       expect(themed.code, themed.stderr).toBe(0);
       expect((await run(["config", "unset", "theme"])).code).toBe(0);
@@ -3649,7 +4321,8 @@ describe("with experimental.mods off", () => {
       const servers = await run(["mcp", "list"]);
       expect(servers.stdout + servers.stderr).not.toContain("modsrv");
       expect(await modConnections()).toEqual([]);
-      const doctor = await doctorJson(f);
+      // Every area, so no part of the report names a mod's content.
+      const doctor = await doctorJson(f, ["--all"]);
       expect(doctor.stdout).not.toContain("multiple mods");
       for (const name of ["glm", "twin", "helper", "modsrv", "pack-accent", "pack-review"]) expect(doctor.stdout).not.toContain(name);
       const theme = await run(["config", "set", "theme", "pack-accent"]);
@@ -3672,7 +4345,7 @@ describe("with experimental.mods off", () => {
       const folder = makeModFolder(f, "glm", glmManifest(f.settings.providers.local.base_url, null));
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
       setModsExperiment(f, false);
-      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true, google: true } }));
+      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true } }));
       const before = f.requests.length;
       const listed = await fxMod(f, ["list"]);
       expect(listed.code).not.toBe(0);
