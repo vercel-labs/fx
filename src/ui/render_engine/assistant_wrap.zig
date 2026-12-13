@@ -184,10 +184,12 @@ const RowStarts = struct {
 /// How many steps the wrap's loop has taken in tests, so a test can pin how
 /// much work a wrap does without reading a clock (`RULES.md` R7.3).
 threadlocal var test_wrap_steps: usize = 0;
+/// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
+threadlocal var test_line_start_steps: usize = 0;
 
 /// Tests turn this off to wrap a run of tabs past a row's end one tab at a
-/// time, as the wrap did before it stepped over the run (FXC-4034), so a test
-/// can compare the two.
+/// time, as the wrap and the scan of a line's leading blanks did before they
+/// stepped over the run (FXC-4034, FXC-4178), so a test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
 
 /// With a `row_limit`, the wrap stops once it has started the row after the
@@ -368,8 +370,9 @@ fn wrapAssistantTextWithBaseGutter(
             // nothing, changes nothing, and starts no row, so the wrap steps
             // over the run at once (FXC-4034). Its bytes still count as work
             // (R2.1). A source map would record each of them, so a wrap with
-            // one, which only prose has, steps one by one.
-            if (literal_command and source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
+            // one, which only prose has, steps one by one. Prose with none
+            // steps over the run too (FXC-4178).
+            if (source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
                 const run_end = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
                 try build_checkpoint.consume(checkpoint, run_end - i);
                 i = run_end;
@@ -1299,6 +1302,7 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
     var leading_marks_end: ?usize = null;
     var i = start;
     while (i < text.len) {
+        if (builtin.is_test) test_line_start_steps += 1;
         if (text[i] == ' ') {
             // A space that wraps before any zero-width character drops them
             // with the run (`skipWrappedSpaceRun`).
@@ -1312,10 +1316,12 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
             space_seen = true;
         } else if (text[i] == '\t') {
             // A tab moves to its stop and never wraps, so it draws no cell of
-            // the line's own and goes with the marks, as a space does.
+            // the line's own and goes with the marks, as a space does. At the
+            // row's last column the tabs after it change nothing (FXC-4178).
             if (next_col < cols) next_col = display_width.nextTabStopColumn(@intCast(next_col), cols);
             i += 1;
             blank_seen = true;
+            if (next_col >= cols and (!builtin.is_test or test_skip_tab_runs)) i = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
         } else {
             const step = noCellStep(text, i) orelse break;
             i = step.end;
@@ -3090,6 +3096,134 @@ test "seeded texts with tab runs wrap the same with the tab-run skip as one tab 
         text.clearRetainingCapacity();
         for (0..random.intRangeAtMost(usize, 1, 24)) |_| try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
         try expectTabRunSkipKeepsWraps(alloc, text.items, random.intRangeAtMost(u16, 1, 48));
+    }
+}
+
+// From #5818's deep review (FXC-4178): the skip starts at the text's end when
+// the text ends in one tab past the row's end.
+test "a literal wrap that ends in one tab past the row's end gives the same rows with the skip" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (1..41) |cols| for ([_]usize{ cols - 1, cols, cols + 1, 2 * cols }) |lead| {
+        text.clearRetainingCapacity();
+        try text.appendNTimes(alloc, 'a', lead);
+        try text.append(alloc, '\t');
+        try expectTabRunSkipKeepsWraps(alloc, text.items, @intCast(cols));
+    };
+}
+
+// From #5818's deep review (FXC-4178): a prose wrap with no source map, and
+// the scan of the blanks that start a line, stepped one tab at a time past
+// the row's end.
+test "a prose wrap and a line's leading blanks step over a run of tabs past the row's end at once" {
+    const alloc = std.testing.allocator;
+    const Wrap = enum { plain, transcript, line_start };
+    const tails = [_][]const u8{ "", "xyz", "\u{301}x", "\nabc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (std.enums.values(Wrap)) |wrap| for (tails) |tail| for ([_]u16{ 1, 2, 3, 4, 10, 20, 80 }) |cols| {
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 100, 100_000 }, 0..) |tab_count, index| {
+            text.clearRetainingCapacity();
+            if (wrap != .line_start) try text.appendSlice(alloc, "abc");
+            try text.appendNTimes(alloc, '\t', tab_count);
+            try text.appendSlice(alloc, tail);
+            const before = if (wrap == .line_start) test_line_start_steps else test_wrap_steps;
+            switch (wrap) {
+                .plain => alloc.free(try wrapAssistantText(alloc, text.items, cols)),
+                .transcript => alloc.free(try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null)),
+                .line_start => _ = zeroWidthLineStartEnd(text.items, 0, 1, cols, cols, .kept),
+            }
+            steps[index] = (if (wrap == .line_start) test_line_start_steps else test_wrap_steps) - before;
+        }
+        errdefer std.debug.print("{t} at {d} columns, tail {f}: {d} steps for 100 tabs, {d} for 100000\n", .{ wrap, cols, std.zig.fmtString(tail), steps[0], steps[1] });
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+/// Fails unless each prose wrap of `text` at `cols` columns that has no
+/// source map gives the same bytes, and the same finished prefix, with the
+/// tab-run skip as one tab at a time, and so does the scan of the blanks that
+/// start the text's first line.
+fn expectTabRunSkipKeepsProseWraps(alloc: Allocator, text: []const u8, cols: u16) !void {
+    const Wrap = enum { plain, transcript, open_line };
+    for (std.enums.values(Wrap)) |wrap| {
+        var outputs: [2][]u8 = undefined;
+        var finalized: [2]usize = .{ 0, 0 };
+        var made: usize = 0;
+        defer for (outputs[0..made]) |out| alloc.free(out);
+        for ([_]bool{ true, false }, 0..) |skip, index| {
+            test_skip_tab_runs = skip;
+            defer test_skip_tab_runs = true;
+            outputs[index] = switch (wrap) {
+                .plain => try wrapAssistantText(alloc, text, cols),
+                .transcript => try wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null),
+                .open_line => open_line: {
+                    const wrapped = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .open);
+                    finalized[index] = wrapped.finalized_prefix_bytes;
+                    break :open_line wrapped.bytes;
+                },
+            };
+            made += 1;
+        }
+        errdefer std.debug.print("{t} prose wrap at {d} columns of {f}\nwith the skip {f}\ntab by tab    {f}\n", .{
+            wrap, cols, std.zig.fmtString(text), std.zig.fmtString(outputs[0]), std.zig.fmtString(outputs[1]),
+        });
+        try std.testing.expectEqualStrings(outputs[1], outputs[0]);
+        try std.testing.expectEqual(finalized[1], finalized[0]);
+    }
+    var ends: [2]?usize = undefined;
+    for ([_]bool{ true, false }, 0..) |skip, index| {
+        test_skip_tab_runs = skip;
+        defer test_skip_tab_runs = true;
+        ends[index] = zeroWidthLineStartEnd(text, 0, 1, cols, cols, .question_mark);
+    }
+    errdefer std.debug.print("line start blanks at {d} columns of {f}: {?d} with the skip, {?d} tab by tab\n", .{ cols, std.zig.fmtString(text), ends[0], ends[1] });
+    try std.testing.expectEqual(ends[1], ends[0]);
+}
+
+// From #5818's deep review (FXC-4178): the runs here start at each column near
+// the row's end and reach and pass it, after text, after list, quote, and
+// footnote markers, and among the blanks that start a line.
+test "a prose wrap gives the same rows with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const starts = [_][]const u8{ "", "- ", "> ", "[^1]: ", "\u{301}", " \u{301}" };
+    const tails = [_][]const u8{ "", "xyz abc", "\u{301}x", " \u{301}x", "\n- \t\tq" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var widths: [16]u16 = undefined;
+    for (widths[0..12], 1..) |*width, value| width.* = @intCast(value);
+    widths[12..].* = .{ 18, 26, 34, 82 };
+    for (widths) |cols| for (starts) |start| {
+        var lead: usize = 0;
+        while (lead <= @as(usize, cols) + 2) : (lead += 1) {
+            if (lead > 2 and lead + 4 < cols) continue;
+            const reach = (@as(usize, cols) -| lead) / 8 + 1;
+            for (1..reach + 3) |tab_count| for (tails) |tail| {
+                text.clearRetainingCapacity();
+                try text.appendSlice(alloc, start);
+                try text.appendNTimes(alloc, 'a', lead);
+                try text.appendNTimes(alloc, '\t', tab_count);
+                try text.appendSlice(alloc, tail);
+                try expectTabRunSkipKeepsProseWraps(alloc, text.items, cols);
+            };
+        }
+    };
+}
+
+test "seeded prose with tab runs wraps the same with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const long_run = @import("../../core/shared/text_utils.zig").repeat("\t", 12);
+    const pieces = [_][]const u8{ "a", "xyz", "abcdefghijk", " ", "\t", "\t\t\t", long_run, "\n", "\n- ", "\n> ", "\n1. ", "\n[^1]: ", "-", "\u{65e5}", "\u{301}", "\x1b[31m", "\x1b[0m", "\x1b]8;;https://e.com\x1b\\", "\x1b]8;;\x1b\\" };
+    var prng = std.Random.DefaultPrng.init(0x4178);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..2000) |_| {
+        text.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 24)) |_| try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        try expectTabRunSkipKeepsProseWraps(alloc, text.items, random.intRangeAtMost(u16, 1, 48));
     }
 }
 
