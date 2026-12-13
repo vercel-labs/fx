@@ -10301,6 +10301,68 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S7c: a model picked while a later instance's refused request waits is its next turn's, and the request is not sent again",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let taskCalls = 0;
+      await withFx(
+        async (body) => {
+          if (body.includes("WAIT_S7C_NEXT")) return text("s7c_next", "WAIT_S7C_NEXT_DONE");
+          if (body.includes("WAIT_S7C_TASK")) {
+            taskCalls += 1;
+            if (taskCalls === 1) return refused();
+            return text("s7c_again", "WAIT_S7C_TASK_AGAIN");
+          }
+          return text("s7c_other", "WAIT_S7C_OTHER");
+        },
+        async (session, context) => {
+          await session.sendKeys("C-x");
+          await session.waitForText(LIST_HINT, 10_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.sendText("SWITCH_USER WAIT_S7C_TASK");
+          await session.waitForText("The provider rejected this request", 30_000);
+          // An instance's wait is its own, as the first instance's is: the
+          // pick is its next turn's model, and the refused request waits on.
+          await session.sendText(`/model ${secondModel}`);
+          await session.waitForText(`Next turn will use ${secondModel} (`, 15_000);
+          await session.sendKeys("Escape");
+          // Esc ends the wait. A resend of the refused request would answer
+          // it instead, so the wait ends on whichever shows first.
+          const ended = await session.waitForPane(
+            (pane) => pane.includes("WAIT_S7C_TASK_AGAIN") || (!pane.includes("rejected this request · press Esc") && pane.includes("Cancelled")),
+            15_000,
+          );
+          const taskModels = () => context.requests
+            .filter((request) => request.body.includes("WAIT_S7C_TASK") && !request.body.includes("WAIT_S7C_NEXT"))
+            .map((request) => request.headers.get("ai-language-model-id"));
+          expect(taskModels()).toEqual([FAKE_GATEWAY_MODEL]);
+          expect(ended).not.toContain("WAIT_S7C_TASK_AGAIN");
+          await session.sendText("SWITCH_USER WAIT_S7C_NEXT");
+          const done = await session.waitForText("WAIT_S7C_NEXT_DONE", 30_000);
+          // The refused request went out once, and the next request fx 2
+          // sent is the new turn's, on the model the person picked.
+          expect(taskModels()).toEqual([FAKE_GATEWAY_MODEL]);
+          const nextRequests = context.requests.filter((request) => request.body.includes("WAIT_S7C_NEXT"));
+          expect(nextRequests.map((request) => request.headers.get("ai-language-model-id"))).toEqual([secondModel]);
+          expect(done).not.toContain("WAIT_S7C_TASK_AGAIN");
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+        "--instances 2",
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S8: the subagent's own screen shows its status and no card, and Enter sends its request again",
     async () => {
       let childCalls = 0;
