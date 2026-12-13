@@ -6,6 +6,8 @@
 const std = @import("std");
 const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
+const assistant_pacer = @import("../assistant/pacer.zig");
 const assistant_wrap = @import("assistant_wrap.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 
@@ -167,6 +169,83 @@ fn expectRowsFit(rows: []const u8, cols: u16) !usize {
     return count;
 }
 
+/// `rows` as they draw: each cell after the styles and the link it draws in,
+/// which are written again only where they change. Rows whose escapes differ
+/// but draw the same cells the same way, such as with a style that opens and
+/// closes before any cell, give the same text. The caller owns it.
+fn drawnRows(alloc: Allocator, rows: []const u8) ![]u8 {
+    const max_opens_bytes = assistant_pacer.SgrState.max_opens_bytes;
+    var drawn: std.ArrayList(u8) = .empty;
+    errdefer drawn.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, rows, '\n');
+    var first_row = true;
+    while (lines.next()) |row| {
+        if (!first_row) try drawn.append(alloc, '\n');
+        first_row = false;
+        var style: assistant_pacer.SgrState = .{};
+        var link: ?[]const u8 = null;
+        var drawn_opens: [max_opens_bytes]u8 = undefined;
+        var drawn_opens_len: usize = 0;
+        var drawn_link: ?[]const u8 = null;
+        var index: usize = 0;
+        while (index < row.len) {
+            if (row[index] == 0x1b) {
+                const end = @max(display_width.ansiSequenceEnd(row, index), index + 1);
+                const sequence = row[index..end];
+                if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') style.apply(sequence);
+                if (link_rows.linkSequence(sequence)) |update| link = switch (update) {
+                    .open => |open| open,
+                    .close => null,
+                };
+                index = end;
+                continue;
+            }
+            var opens: [max_opens_bytes]u8 = undefined;
+            const opens_len = style.writeOpens(&opens);
+            const link_changed = if (link) |open| drawn_link == null or !std.mem.eql(u8, open, drawn_link.?) else drawn_link != null;
+            if (link_changed or !std.mem.eql(u8, opens[0..opens_len], drawn_opens[0..drawn_opens_len])) {
+                try drawn.appendSlice(alloc, "\x1b[0m");
+                try drawn.appendSlice(alloc, opens[0..opens_len]);
+                if (link) |open| try drawn.appendSlice(alloc, open) else try drawn.appendSlice(alloc, link_rows.link_close);
+                @memcpy(drawn_opens[0..opens_len], opens[0..opens_len]);
+                drawn_opens_len = opens_len;
+                drawn_link = link;
+            }
+            const unit_len = @max(display_width.displayUnitAt(row, index).byte_len, 1);
+            try drawn.appendSlice(alloc, row[index .. index + unit_len]);
+            index += unit_len;
+        }
+    }
+    return drawn.toOwnedSlice(alloc);
+}
+
+/// Fails unless `rows` draw what `want` draws (`drawnRows`).
+fn expectSameDrawnRows(alloc: Allocator, want: []const u8, rows: []const u8) !void {
+    const want_drawn = try drawnRows(alloc, want);
+    defer alloc.free(want_drawn);
+    const rows_drawn = try drawnRows(alloc, rows);
+    defer alloc.free(rows_drawn);
+    try std.testing.expectEqualStrings(want_drawn, rows_drawn);
+}
+
+test "drawn rows drop the escapes that change no cell and keep each cell's style and link" {
+    const alloc = std.testing.allocator;
+    const plain = try drawnRows(alloc, "abc\nx");
+    defer alloc.free(plain);
+    const empty = try drawnRows(alloc, "\x1b[2m\x1b[22mabc\n\x1b]8;;https://a.example\x1b\\\x1b]8;;\x1b\\x\x1b[0m");
+    defer alloc.free(empty);
+    try std.testing.expectEqualStrings(plain, empty);
+    for ([_][]const u8{
+        "\x1b[2mabc\x1b[22m\nx",
+        "abc\n\x1b]8;;https://a.example\x1b\\x\x1b]8;;\x1b\\",
+        "ab\x1b[1mc\x1b[22m\nx",
+    }) |rows| {
+        const drawn = try drawnRows(alloc, rows);
+        defer alloc.free(drawn);
+        try std.testing.expect(!std.mem.eql(u8, plain, drawn));
+    }
+}
+
 test "markdown document renders blocks as the transcript does and fits every width" {
     const alloc = std.testing.allocator;
     const source =
@@ -313,7 +392,7 @@ test "markdown rows after a quote rail or a list marker that wraps hold no row o
         defer alloc.free(rows);
         const want = try renderRows(alloc, case.without, cols, .{});
         defer alloc.free(want);
-        try std.testing.expectEqualStrings(want, rows);
+        try expectSameDrawnRows(alloc, want, rows);
     };
     // A line of only a mark: at 3 and 5 columns the rail's last space ends
     // its row, and the mark goes with that break, so no row draws it.
@@ -410,7 +489,7 @@ test "markdown quote and list rows drop a tab and the mark after it that start t
         defer alloc.free(rows);
         const want = try renderRows(alloc, case.without, cols, .{});
         defer alloc.free(want);
-        try std.testing.expectEqualStrings(want, rows);
+        try expectSameDrawnRows(alloc, want, rows);
     };
     // A space before the mark is the text's own, so the mark stays on it.
     const kept = try renderRows(alloc, "> > \t \u{301}abc", 20, .{});
@@ -446,7 +525,6 @@ test "markdown document rows each close the styles and links they open" {
 /// parameters as a close, a close with parameters as an opener, and an OSC 8
 /// with no second `;`, which is no link, as an opener (FXC-4214).
 fn rowLeavesOpen(line: []const u8) struct { bold: bool, link: bool } {
-    const link_rows = @import("../../core/shared/link_rows.zig");
     var bold = false;
     var link: ?[]const u8 = null;
     var index: usize = 0;
