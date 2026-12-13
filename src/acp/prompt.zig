@@ -1822,7 +1822,9 @@ const AcpElicitationResponderContext = struct {
 
 /// Removes ANSI escape sequences so ACP clients receive Markdown-compatible
 /// text. OSC-8 hyperlinks become Markdown links so their targets survive the
-/// conversion. Returns the original slice when no escape byte is present;
+/// conversion; a link whose address fx's own Markdown would not link
+/// (`text_utils.isLinkAddressText`), such as one with a control byte, keeps
+/// only its text. Returns the original slice when no escape byte is present;
 /// callers free the result only when it differs from the input.
 fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
     if (std.mem.findScalar(u8, text, 0x1b) == null) return text;
@@ -1837,7 +1839,7 @@ fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
             // that never ends or has no second `;` links nothing.
             if (link_rows.linkAddress(text[index..end])) |address| {
                 if (address.len > 0) {
-                    if (open_link_uri == null) {
+                    if (open_link_uri == null and text_utils.isLinkAddressText(address)) {
                         try out.append(alloc, '[');
                         open_link_uri = address;
                     }
@@ -8549,28 +8551,51 @@ test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
     try std.testing.expectEqualStrings("docs", no_separator);
 }
 
+test "stripAnsiAlloc keeps only the text of a link whose address could hide part of it" {
+    // A client shows the Markdown as text, so an address with a control
+    // byte or a character that turns text around makes no link, as fx's own
+    // Markdown makes none (`text_utils.isLinkAddressText`).
+    const alloc = std.testing.allocator;
+    const escape = try stripAnsiAlloc(alloc, "\x1b]8;;a\x1bb\x07c");
+    defer alloc.free(escape);
+    try std.testing.expectEqualStrings("c", escape);
+
+    const control = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example/\x01x\x07docs\x1b]8;;\x07 ready");
+    defer alloc.free(control);
+    try std.testing.expectEqualStrings("docs ready", control);
+
+    const turned = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example/\u{202e}gpj.exe\x1b\\docs\x1b]8;;\x1b\\");
+    defer alloc.free(turned);
+    try std.testing.expectEqualStrings("docs", turned);
+
+    // An opener that makes no link leaves the link already open as it was.
+    const inside = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example\x07a\x1b]8;;b\x01\x07b\x1b]8;;\x07");
+    defer alloc.free(inside);
+    try std.testing.expectEqualStrings("[ab](https://a.example)", inside);
+}
+
 /// The most bytes of an input that `fuzzStripAnsi` reads. A saved input past
 /// it reads as empty.
 const acp_strip_ansi_buffer_bytes = 1024;
 
 /// Checks `stripAnsiAlloc` on fuzzed text, and `link_rows.linkAddress` on
-/// each escape sequence in it (FXC-4316). The text keeps every byte that is
-/// no escape, in order, and gains only each link's Markdown: a `[` where the
-/// link opens and `](address)` where it closes or the text ends.
+/// each escape sequence in it (FXC-4316). The text must be every byte that
+/// is no escape, in order, and each link's Markdown: a `[` where a link
+/// whose address fx's Markdown would link opens, and `](address)` where it
+/// closes or the text ends. No escape byte reaches the client.
 fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     var buffer: [acp_strip_ansi_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
 
-    var plain: std.ArrayList(u8) = .empty;
-    defer plain.deinit(alloc);
-    var markdown_bytes: usize = 0;
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
     var open_address: ?[]const u8 = null;
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] != 0x1b) {
-            try plain.append(alloc, text[index]);
+            try expected.append(alloc, text[index]);
             index += 1;
             continue;
         }
@@ -8604,16 +8629,22 @@ fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
         defer alloc.free(rebuilt);
         try std.testing.expectEqualStrings(sequence, rebuilt);
         if (address.len > 0) {
-            if (open_address == null) {
-                markdown_bytes += 1;
+            if (open_address == null and text_utils.isLinkAddressText(address)) {
+                try expected.append(alloc, '[');
                 open_address = address;
             }
         } else if (open_address) |open| {
-            markdown_bytes += "]()".len + open.len;
+            try expected.appendSlice(alloc, "](");
+            try expected.appendSlice(alloc, open);
+            try expected.append(alloc, ')');
             open_address = null;
         }
     }
-    if (open_address) |open| markdown_bytes += "]()".len + open.len;
+    if (open_address) |open| {
+        try expected.appendSlice(alloc, "](");
+        try expected.appendSlice(alloc, open);
+        try expected.append(alloc, ')');
+    }
 
     const stripped = try stripAnsiAlloc(alloc, text);
     defer if (stripped.ptr != text.ptr) alloc.free(stripped);
@@ -8621,14 +8652,8 @@ fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(stripped.ptr == text.ptr and stripped.len == text.len);
         return;
     }
-    try std.testing.expectEqual(plain.items.len + markdown_bytes, stripped.len);
-    // Every byte that is no escape, in order.
-    var at: usize = 0;
-    for (plain.items) |byte| {
-        while (at < stripped.len and stripped[at] != byte) at += 1;
-        try std.testing.expect(at < stripped.len);
-        at += 1;
-    }
+    try std.testing.expectEqualStrings(expected.items, stripped);
+    try std.testing.expect(std.mem.findScalar(u8, stripped, 0x1b) == null);
 }
 
 test "stripAnsiAlloc keeps the text and links of fuzzed escapes as the terminal reads them" {
@@ -8647,6 +8672,8 @@ test "stripAnsiAlloc keeps the text and links of fuzzed escapes as the terminal 
             "\x1b",
             "\x1b[",
             "\x1b]8;;a\x1bb\x07c",
+            "\x1b]8;;https://a.example\x07a\x1b]8;;b\x01\x07b\x1b]8;;\x07",
+            "\x1b]8;;https://a.example/\u{202e}gpj.exe\x1b\\docs\x1b]8;;\x1b\\",
         }) ++ @import("fuzz_corpus").acp_strip_ansi.*),
     });
 }
