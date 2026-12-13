@@ -1005,7 +1005,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       await waitForWaitJson(second, sessionId, dir, asking(secondQuestion));
       const pid = active!.processPid();
       process.kill(pid, "SIGKILL");
-      for (const deadline = Date.now() + 10_000; processAlive(pid) && Date.now() < deadline;) await Bun.sleep(25);
+      await waitFor("the killed fx to exit", () => (processAlive(pid) ? null : true));
       await active!.kill();
       active = null;
 
