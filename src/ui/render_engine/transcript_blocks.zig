@@ -2735,12 +2735,9 @@ fn urlHost(url: []const u8) []const u8 {
     };
 }
 
-/// URL an fx OSC 8 opener carries: the payload after its first ';'.
+/// URL an OSC 8 opener carries, as the one OSC 8 parser reads it (R1.8).
 fn noticeOpenerUrl(opener: []const u8) []const u8 {
-    const terminator_len: usize = if (opener[opener.len - 1] == 0x07) 1 else 2;
-    const payload = opener[notice_osc8_prefix.len .. opener.len - terminator_len];
-    const separator = std.mem.findScalar(u8, payload, ';') orelse return "";
-    return payload[separator + 1 ..];
+    return link_rows.linkAddress(opener) orelse "";
 }
 
 /// One OSC 8 link on a bare URL. The compact view shows the URL when it fits

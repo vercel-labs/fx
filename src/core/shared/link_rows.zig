@@ -200,6 +200,40 @@ fn nextLeftOut(bytes: []const u8, from: usize, cells_end: usize, held: *?[]const
     return null;
 }
 
+// From #6048's review (FXC-4316): each edge of an OSC 8, read as the
+// terminal reads it.
+test "linkAddress reads an OSC 8's address, and null for one the terminal reads as no link" {
+    const cases = [_]struct { sequence: []const u8, address: ?[]const u8 }{
+        .{ .sequence = "", .address = null },
+        .{ .sequence = "\x1b]8;", .address = null },
+        .{ .sequence = "\x1b]8;\x07", .address = null },
+        .{ .sequence = "\x1b]8;\x1b\\", .address = null },
+        // No second `;`.
+        .{ .sequence = "\x1b]8;id=1\x07", .address = null },
+        // A bare ESC, a backslash with no ESC, or nothing at the end.
+        .{ .sequence = "\x1b]8;;https://a.example\x1b", .address = null },
+        .{ .sequence = "\x1b]8;;https://a.example\\", .address = null },
+        .{ .sequence = "\x1b]8;;https://a.example", .address = null },
+        .{ .sequence = "\x1b]9;;https://a.example\x07", .address = null },
+        // A close, with either terminator.
+        .{ .sequence = "\x1b]8;;\x1b\\", .address = "" },
+        .{ .sequence = "\x1b]8;;\x07", .address = "" },
+        .{ .sequence = "\x1b]8;;https://a.example\x07", .address = "https://a.example" },
+        // Only the first `;` ends the parameters; the address keeps the rest.
+        .{ .sequence = "\x1b]8;id=1;https://a.example/b;c\x1b\\", .address = "https://a.example/b;c" },
+        .{ .sequence = "\x1b]8;id=1:x=2;;\x07", .address = ";" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.sequence)});
+        const address = linkAddress(case.sequence);
+        try std.testing.expectEqual(case.address == null, address == null);
+        if (case.address) |want| try std.testing.expectEqualStrings(want, address.?);
+        const effect = linkSequence(case.sequence);
+        try std.testing.expectEqual(case.address == null, effect == null);
+        if (case.address) |want| try std.testing.expectEqual(want.len == 0, effect.? == .close);
+    }
+}
+
 test "appendRowText leaves out each opener after the row's last cell and each close that closes nothing" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { row: []const u8, want: []const u8 }{
