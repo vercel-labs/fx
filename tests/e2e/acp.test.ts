@@ -18228,7 +18228,7 @@ describe("acp: model-independent", () => {
             type: "content",
             content: {
               type: "text",
-              text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+              text: "Safety review unavailable: unauthorized (HTTP 401). Allow or reject this action yourself.",
             },
           }]);
           expect(readFileSync(target, "utf-8")).toBe("FX_ACP_PERSON_ALLOWED");
@@ -22846,7 +22846,7 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         const asked = result.messages.filter((entry: any) => entry.method === "session/request_permission");
         expect(asked).toHaveLength(1);
-        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain("Safety review unavailable: the reviewer refused the request (HTTP 403).");
+        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain(`Safety review unavailable: ${message} (HTTP 403 · no_providers_available).`);
         expect(existsSync(marker)).toBe(false);
         expect(gateway.classifierRequests.map((request) => JSON.parse(request.body).providerOptions?.gateway?.only)).toEqual([["azure"]]);
         expect(client.stderr).toBe("");
@@ -23350,7 +23350,7 @@ describe("acp: model-independent", () => {
           type: "content",
           content: {
             type: "text",
-            text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+            text: "Safety review unavailable: unauthorized (HTTP 401). Allow or reject this action yourself.",
           },
         }]);
         // The child's review and main's check each asked the reviewer once.
