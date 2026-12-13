@@ -13260,6 +13260,7 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
     var frames: usize = 0;
     var frame_due = true;
     var live: usize = 0;
+    var cancel_line: u32 = 0;
     while (frames < 200) : (frames += 1) {
         if (frames > last_step and try fillWritten(&h)) break;
         // What lands before this frame asks for it as it does in fx.
@@ -13285,8 +13286,8 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
             if (step.published) try publishLastEntryForTest(&h);
             switch (step.cancel) {
                 .none => {},
-                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics, .ask),
-                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, .ask),
+                .cancelling => cancel_line = try h.shell.writeTurnCancelling(alloc, &h.metrics, .ask),
+                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, cancel_line, .ask),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
             if (step.tail_append) |text| _ = try h.shell.appendReplaceableTranscriptLine(alloc, &h.metrics, text);
@@ -13535,17 +13536,40 @@ test "the /trace report shows that a rewrite kept the rows owed behind the view"
     // the report, and the keep left none.
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
+    // A replaceable tail line is the forced rewrite that keeps the owed rows.
+    try expectFillSteps(&.{
+        .{ .frame = 1, .tail_append = "status 1\n" },
+        .{ .frame = 2, .tail = "status done\n" },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    var kept: usize = 0;
+    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept);
+    // Esc's "Cancelled" settles its own pinned line in the live view, and
+    // that rewrite keeps the anchor too.
+    diagnostics.resetForTest();
     try expectFillSteps(&.{
         .{ .frame = 1, .cancel = .cancelling },
         .{ .frame = 2, .cancel = .cancelled },
     });
+    try std.testing.expectEqual(@as(usize, 1), anchorKeepingRewrites());
+}
+
+/// The rewrites in the `/trace` report that kept the anchor: Esc's
+/// "Cancelled" settles its own pinned line in place, a live-view change
+/// that keeps the anchor (`action=preserve`), and a forced rewrite keeps it
+/// with the rows it owes (`action=keep_owed`).
+fn anchorKeepingRewrites() usize {
     var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
-    const count = diagnostics.snapshotRenderEvents(&events);
     var kept: usize = 0;
-    for (events[0..count]) |*event| {
-        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
+        if (event.kind != .source_rewrite) continue;
+        if (std.mem.startsWith(u8, event.detail(), "action=keep_owed ") or
+            std.mem.startsWith(u8, event.detail(), "action=preserve ")) kept += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), kept);
+    return kept;
 }
 
 test "Esc's Cancelled while the full transcript is open keeps every owed row and the live view" {
@@ -13568,12 +13592,7 @@ test "Esc's Cancelled while the full transcript is open keeps every owed row and
         .{ .frame = 3, .full_transcript = false, .live_rows = 1 },
         .{ .frame = 4, .live_rows = 2 },
     });
-    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
-    var kept: usize = 0;
-    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
-        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), kept);
+    try std.testing.expectEqual(@as(usize, 2), anchorKeepingRewrites());
     // An invalidation the full transcript defers keeps them owed the same way.
     try expectFillSteps(&.{
         .{ .frame = 2, .full_transcript = true, .invalidate = true },

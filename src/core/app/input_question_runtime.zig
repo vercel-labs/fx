@@ -162,8 +162,15 @@ pub fn QuestionRuntime(comptime App: type) type {
                 if (end == .cancelled) if (end.cancelled) |turn| if (interrupt.cancelMarkDue(agent)) {
                     const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
                     defer app.alloc.free(text);
-                    _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
-                    app_worker_runtime.takeCancelNotice(agent, .{ .turn = turn, .shown_on = .question });
+                    // A pinned line of its own, which the settle changes in
+                    // place wherever later lines put it.
+                    const line: u32 = if (comptime @hasDecl(@TypeOf(app.shell), "appendPinnedLine"))
+                        try app.shell.appendPinnedLine(app.alloc, text, .question_resolution)
+                    else blk: {
+                        _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                        break :blk 0;
+                    };
+                    try app_worker_runtime.takeCancelNoticeOnScreen(app, agent, .{ .turn = turn, .shown_on = .question, .line = line });
                     app.shell.render_requests.request(.modal);
                     return;
                 };
