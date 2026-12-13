@@ -19,7 +19,7 @@ STEP_END = re.compile(
 )
 TOP_LEVEL_KEY = re.compile(r"^[A-Za-z0-9_-]+:(?: |$)", re.MULTILINE)
 JOB_END = re.compile(r"^(?:  [A-Za-z0-9_-]+:(?: |$)|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE)
-JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\n", re.MULTILINE)
+JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):(?:[ \t]+(?:#.*)?)?\n", re.MULTILINE)
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
@@ -119,11 +119,13 @@ def first_code_line(text: str, needle: str, start: int = 0, end: int | None = No
     other line does, in any form or at any indent, so a second real use of a
     step or command is found where a whole-line read would miss it. `start`
     and `end` must each be a line start, such as a step's start from
-    `step_index`, or the text's end; any other offset raises ValueError,
-    since a line cut there could not be read as code or comment."""
+    `step_index`, or the text's end; any other offset, a negative one or one
+    past the end too, raises ValueError, since a line cut there could not be
+    read as code or comment, and a missing step's -1 must not read as the
+    text's end."""
     stop = len(text) if end is None else end
     for offset in (start, stop):
-        if offset not in (0, len(text)) and text[offset - 1] != "\n":
+        if offset < 0 or offset > len(text) or (offset not in (0, len(text)) and text[offset - 1] != "\n"):
             raise ValueError(f"offset {offset} is not a line start")
     for found in re.finditer(r"(?m)^.*$", text[:stop]):
         if found.start() < start:

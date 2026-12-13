@@ -22,7 +22,9 @@ BUILD_ZIG = WORKFLOWS.parents[1] / "build.zig"
 
 
 def job_key(job: str, key: str) -> str | None:
-    found = re.search(rf"(?m)^    {re.escape(key)}:[ \t]+(.+?)[ \t]*(?:#.*)?$", job)
+    """The value of the job's own `key:` line, without a comment after
+    whitespace. A `#` glued to the value is part of it, as YAML reads it."""
+    found = re.search(rf"(?m)^    {re.escape(key)}:[ \t]+(.+?)(?:[ \t]+(?:#.*)?)?$", job)
     return None if found is None else found.group(1)
 
 
@@ -142,10 +144,18 @@ class CiJobLimitTests(unittest.TestCase):
                 self.assertEqual([], unlimited_jobs(path.read_text(encoding="utf-8")))
 
     def test_a_limit_that_is_not_a_positive_whole_number_is_found(self) -> None:
-        for limit in ("0", "-5", "1.5", "ten", "²", "١٠"):
+        # The deep review of #6161: `30#note`, which YAML reads as the string
+        # "30#note", read as 30.
+        for limit in ("0", "-5", "1.5", "ten", "²", "١٠", "30#note"):
             with self.subTest(limit=limit):
                 workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    timeout-minutes: {limit}\n    steps: []\n"
                 self.assertEqual(["a"], unlimited_jobs(workflow))
+
+    def test_a_limit_with_a_comment_after_whitespace_is_read(self) -> None:
+        for line in ("timeout-minutes: 30 # note", "timeout-minutes: 30\t#note", "timeout-minutes: 30  "):
+            with self.subTest(line=line):
+                workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    {line}\n    steps: []\n"
+                self.assertEqual([], unlimited_jobs(workflow))
 
     def test_a_top_level_key_after_jobs_ends_the_last_job(self) -> None:
         workflow = "on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps: []\nother:\n    timeout-minutes: 5\n"

@@ -155,6 +155,13 @@ class WorkflowJobsTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     workflow_jobs(workflow)
 
+    def test_a_hash_glued_to_the_colon_is_no_job_header(self) -> None:
+        # The deep review of #6161: `  b:#note` read as job b. YAML reads a
+        # `#` with no whitespace before it as part of the key, as has_line does.
+        workflow = "on: push\njobs:\n  a:\n    runs-on: x\n  b:#note\n  c: # note\n    runs-on: y\n"
+        self.assertEqual(["a", "c"], list(workflow_jobs(workflow)))
+        self.assertIn("  b:#note\n", workflow_jobs(workflow)["a"])
+
 
 class WorkflowStepTests(unittest.TestCase):
     STEP = "      - name: Build\n"
@@ -251,6 +258,16 @@ class FirstCodeLineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a line start"):
             first_code_line("foo bar\nbaz\n", "baz", 0, 3)
         self.assertEqual(0, first_code_line("foo bar\n", "bar", 0, 8))
+
+    def test_an_offset_outside_the_text_is_refused(self) -> None:
+        # The deep review of #6161: -1, which step_start returns for a missing
+        # step, wrapped around to the text's end, and an offset past the end
+        # raised IndexError.
+        for start, end in ((-1, None), (0, -1), (99, None), (0, 99), (-9, None)):
+            with self.subTest(start=start, end=end):
+                with self.assertRaisesRegex(ValueError, "not a line start"):
+                    first_code_line("foo\n\n", "foo", start, end)
+        self.assertEqual(-1, first_code_line("foo\n\n", "foo", 5))
 
     def test_it_reads_only_between_start_and_end(self) -> None:
         sign = self.TEXT.index("      - name: Sign")

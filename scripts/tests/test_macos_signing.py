@@ -18,6 +18,7 @@ from scripts.tests.workflow_text import (
     read_workflow,
     run_script,
     step_index,
+    step_start,
     top_level_block,
     workflow_job,
     workflow_job_span,
@@ -662,8 +663,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
     def test_validation_keeps_both_arm64_signatures(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         step = workflow_step(release, "      - name: Sign and notarize stable release candidate\n")
-        run = step.split("        run: ", 1)[1]
-        script = textwrap.dedent(run[2:]) if run.startswith("|\n") else run.strip()
+        script = step_script(step)
         for validate in ("true", "false"):
             with self.subTest(validate=validate):
                 with tempfile.TemporaryDirectory(prefix="fx-signing-route-") as tmp:
@@ -1400,16 +1400,17 @@ PACKAGE_LINUX_ORDER = (
 
 def in_code_order(job: str, marks: tuple[str, ...]) -> bool:
     """Whether each mark is in `job` and they come in this order. A step's
-    whole name line (`      - name: ...\n`) is read with step_index, and
+    whole name line (`      - name: ...\n`) is read with step_start, and
     any other mark at the first line that names it and is not a comment, in
     any form, so a comment left where a command was cannot stand in for it,
-    and a second real use of it still counts (R7.4)."""
+    and a second real use of it still counts (R7.4). A missing mark of
+    either kind is False."""
     positions = []
     for mark in marks:
         if mark.startswith("      - name: ") and mark.endswith("\n"):
-            positions.append(step_index(job, mark))
-            continue
-        found = first_code_line(job, mark)
+            found = step_start(job, mark)
+        else:
+            found = first_code_line(job, mark)
         if found == -1:
             return False
         positions.append(found)
@@ -1442,6 +1443,7 @@ class RawReadDecoyTests(unittest.TestCase):
             (release, "check-version", "      - name: Check if release needed\n"),
             (release, "package-linux", "      - name: Confirm the candidate is the qualified binary\n"),
             (release, "sign-macos", "      - name: Confirm the Intel binary is the one the build made\n"),
+            (release, "sign-macos", "      - name: Sign and notarize stable release candidate\n"),
             (publish, "publish", LIBFX_PUBLISH_STEP_NAME),
             (sign_from_run, "sign-macos-arm64", SIGN_FROM_RUN_GUARD_STEP),
             (sign_from_run, "sign-macos-arm64", SIGN_FROM_RUN_HASH_STEP),
@@ -1455,6 +1457,18 @@ class RawReadDecoyTests(unittest.TestCase):
                 self.assertNotEqual(step, broken)
                 with self.assertRaisesRegex(ValueError, "no step line"):
                     step_script(broken)
+
+    def test_a_missing_mark_of_either_kind_is_out_of_order(self) -> None:
+        # The deep review of #6161: a missing step name line raised
+        # ValueError, while a missing command was False.
+        job = "    steps:\n      - run: echo hi\n"
+        for order in (SIGN_RELEASE_ORDERS[1], PACKAGE_LINUX_ORDER, ("echo hi", "missing command")):
+            with self.subTest(order=order[1]):
+                self.assertFalse(in_code_order(job, order))
+        package = workflow_job(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"), "package-linux")
+        renamed = package.replace(PACKAGE_LINUX_ORDER[1], "      - name: Confirm the binary\n", 1)
+        self.assertNotEqual(package, renamed)
+        self.assertFalse(in_code_order(renamed, PACKAGE_LINUX_ORDER))
 
     def test_a_comment_left_where_a_command_was_is_not_the_command(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
