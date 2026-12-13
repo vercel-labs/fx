@@ -13875,6 +13875,28 @@ test "a late commit that lands before the next turn's compaction, as every host 
     defer testing.allocator.free(id);
     s.close();
 
+    // Turn 1's end is in the log before the compaction line, and turn 2's after it.
+    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1000);
+    defer page.deinit();
+    var committed_before: usize = 0;
+    var committed_after: usize = 0;
+    var compacted = false;
+    for (page.entries) |entry| {
+        const body = entry.body orelse continue;
+        switch (body) {
+            .compacted => compacted = true,
+            .turn_committed => if (compacted) {
+                committed_after += 1;
+            } else {
+                committed_before += 1;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(compacted);
+    try testing.expectEqual(@as(usize, 1), committed_before);
+    try testing.expectEqual(@as(usize, 1), committed_after);
+
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
     var restored = try r.restore(testing.allocator);

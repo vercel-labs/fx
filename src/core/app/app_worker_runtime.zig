@@ -6569,6 +6569,53 @@ test "worker finish delivery separates unaccepted work from committed presentati
     }
 }
 
+test "one drain that takes a finished turn and the next turn's compaction commits the turn before it saves the compaction" {
+    // `tests/tla/subagent/MainMail.tla` CommitBeforeCompaction: saved first,
+    // the compaction's line would come before the finished turn's late end
+    // (`tests/tla/session/HistoryReadBack.tla` readback-late-compact-first).
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.agent().worker.processing = true;
+    const Capture = struct {
+        order: [4]u8 = undefined,
+        len: usize = 0,
+
+        fn note(self: *@This(), kind: u8) void {
+            self.order[self.len] = kind;
+            self.len += 1;
+        }
+
+        fn history(raw: *anyopaque, _: types.FinishedPrompt) !HistoryDelivery {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.note('f');
+            return .{ .settled = .committed };
+        }
+
+        fn compaction(raw: *anyopaque, _: worker_runtime.ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.note('c');
+        }
+    };
+    var capture: Capture = .{};
+    var handlers = NoopBridge.handlers(&app);
+    handlers.ctx = &capture;
+    handlers.append_history_turn = Capture.history;
+    handlers.context_compaction = Capture.compaction;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = .{ .assistant = .{
+        .user = .{ .text = @constCast("first") },
+        .assistant = @constCast("answer"),
+    } } } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .context_compaction = &.{
+        .turn_id = 2,
+        .summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 },
+        .active_prefix = null,
+        .retained_from = null,
+        .max_history_turns = 8,
+    } });
+    try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
+    try std.testing.expectEqualStrings("fc", capture.order[0..capture.len]);
+}
+
 test "unaccepted worker finish records save failure, keeps deferred presentation intact, and stops the detached suffix" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
