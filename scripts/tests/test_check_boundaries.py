@@ -3353,6 +3353,20 @@ class TargetPickBypassTests(unittest.TestCase):
         )
         self.assertEqual({"src/acp/as.zig": {4, 7}}, self.found({"src/acp/as.zig": text}))
 
+    def test_an_alias_through_try_or_an_unwrapped_optional_is_an_alias(self) -> None:
+        text = (
+            "const by_try = try detect(host_target.is_wasm);\n"
+            "const maybe_wasm: ?bool = host_target.is_wasm;\n"
+            "const by_unwrap = maybe_wasm.?;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (by_try) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (by_unwrap) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/unwrap.zig": {4, 7}}, self.found({"src/acp/unwrap.zig": text}))
+
 
 if __name__ == "__main__":
     unittest.main()
