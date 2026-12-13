@@ -64,6 +64,7 @@ import { expectPermissionModeContext } from "./permission-mode-context";
 import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
+import { writtenBytesHolding } from "./tape-writes";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
@@ -1969,10 +1970,10 @@ function heldReadResponse(
 
 /// The cursor's visibility after the last paint that drew `draft`: the last
 /// `ESC[?25h` or `ESC[?25l` from that draw to the next paint's start, or null
-/// when no paint drew it. It reads fx's stdout writes joined, so a draft or a
-/// marker that two writes split reads whole (FXC-4165).
-function cursorAfterLastDraw(frames: TapeFrame[], draft: string): "h" | "l" | null {
-  const text = joinStdout(frames).text;
+/// when no paint drew it. It reads `text`, fx's stdout writes joined, one
+/// character for each byte, so a draft or a marker that two writes split reads
+/// whole (FXC-4165).
+function cursorAfterLastDraw(text: string, draft: string): "h" | "l" | null {
   const drawn = text.lastIndexOf(Buffer.from(draft, "utf8").toString("binary"));
   if (drawn < 0) return null;
   const nextPaint = text.indexOf("\x1b[?2026h", drawn);
@@ -1993,7 +1994,7 @@ test("the cursor check after a typed draft reads a paint that two writes split",
       for (let cut = 1; cut < paint.length; cut += 1) {
         const tapePath = join(dir, `${cursor}-${cut}.fxtape`);
         writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]));
-        expect({ cut, cursor: cursorAfterLastDraw(readTapeFrames(tapePath), "my draft") }).toEqual({ cut, cursor });
+        expect({ cut, cursor: cursorAfterLastDraw(joinStdout(readTapeFrames(tapePath)).text, "my draft") }).toEqual({ cut, cursor });
       }
     }
   } finally {
@@ -6163,7 +6164,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendLiteral(draft);
       const pane = await waitForAllText(session, [draft, "Working"]);
 
-      const cursor = cursorAfterLastDraw(await readWholeStdoutFrames(tapePath, TIMEOUT), draft);
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the draw the screen shows.
+      const written = await writtenBytesHolding(tapePath, "the draft's draw and its cursor", (bytes) =>
+        cursorAfterLastDraw(bytes.toString("binary"), draft) !== null, TIMEOUT);
+      const cursor = cursorAfterLastDraw(written.toString("binary"), draft);
 
       expect(pane).toContain("Working");
       expect(cursor).toBe("h");

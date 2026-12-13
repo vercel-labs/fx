@@ -31,7 +31,7 @@ import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 import { showsStatusPanel } from "./info-panel";
-import { writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -2445,8 +2445,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(await session.paneTitle()).not.toBe("pwned");
         await showAgent(session, "main");
         await session.waitForComposer(15_000);
-        // fx never wrote the sequences themselves to the terminal.
-        const written = (await writtenBytes(tape, TIMEOUT)).toString("latin1");
+        // fx never wrote the sequences themselves to the terminal. fx records a
+        // write after the terminal takes it, so the check waits for the task's
+        // row on the subagent's screen.
+        const written = (await writtenBytesHolding(tape, "the task's row", (bytes) => {
+          const text = bytes.toString("latin1");
+          const task = text.lastIndexOf("SWITCH_TASK");
+          return task >= 0 && text.indexOf("2J tail", task) > task;
+        }, TIMEOUT)).toString("latin1");
         expect(written).not.toContain("\u001b]2;pwned");
         expect(written).not.toContain("\u001b[31mred");
         expect(written).not.toContain("\u00c2\u009b2J");
