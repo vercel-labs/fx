@@ -4600,7 +4600,7 @@ describe("fx ask's prompts read only answers given after they show", () => {
     expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
     // fx runs as the test shell's child; the test terminal is not its
     // controlling terminal, so the Ctrl+C comes as the signal.
-    const fxPid = Number(execFileSync("pgrep", ["-P", String(ask.pty.pid)], { encoding: "utf8" }).trim().split("\n")[0]);
+    const fxPid = Number(execFileSync("pgrep", ["-P", String(ask.pty.pid)], { encoding: "utf8", timeout: 10_000 }).trim().split("\n")[0]);
     expect(fxPid).toBeGreaterThan(0);
     process.kill(fxPid, "SIGINT");
     expect(await ask.pty.waitForOutput((output) => /__MODE_(SAME|CHANGED)_\d+/.test(output), TIMEOUT)).toBe(true);
