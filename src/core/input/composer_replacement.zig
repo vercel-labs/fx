@@ -260,6 +260,7 @@ pub const State = struct {
         replacement: []const u8,
         cursor_after: usize,
     ) void {
+        self.insertion.vertical_navigation.reset();
         self.removeRegisteredEntitiesOverlapping(alloc, range);
         self.deleteInputRange(alloc, range);
         _ = self.insertion.edit.setCursor(range.start);
@@ -337,6 +338,26 @@ test "replacement plan validates ranges and clamps the final cursor" {
         },
         plan(6, .{ .start = 2, .end = 5 }, 4, 99).?,
     );
+}
+
+test "replacing a selection or a range forgets the column that Up and Down keep" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |through_selection| {
+        var fixture: Fixture = .{};
+        defer fixture.deinit(alloc);
+        try fixture.edit.setText(alloc, "alpha beta");
+        fixture.vertical.preferred_column = 7;
+
+        const result = if (through_selection) blk: {
+            _ = fixture.edit.beginSelection(0);
+            _ = fixture.edit.extendSelection("alpha".len);
+            break :blk try fixture.replacement(null).replaceSelectionBounded(alloc, "x", 64);
+        } else try fixture.replacement(null).replaceRangeBounded(alloc, .{ .start = 0, .end = "alpha".len }, "x", 1, 64);
+
+        try std.testing.expectEqual(InsertResult.inserted, result);
+        try std.testing.expectEqualStrings("x beta", fixture.edit.input.items);
+        try std.testing.expectEqual(@as(?usize, null), fixture.vertical.preferredColumn());
+    }
 }
 
 test "bounded selection replacement preserves state on rejection" {
