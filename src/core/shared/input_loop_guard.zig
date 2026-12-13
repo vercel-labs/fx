@@ -84,7 +84,7 @@ pub const KnownWait = enum {
     catalog_fetch_cancel_join,
     /// N908: closing an agent awaits its Ctrl+O archive read that still runs
     /// (`Persistence.deinit`), because the read reads through the agent's
-    /// store, which the close frees next.
+    /// store, which the close frees next. N1058 moves it off the loop.
     archive_read_agent_close,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
