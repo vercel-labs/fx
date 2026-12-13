@@ -4680,8 +4680,8 @@ pub fn Runtime(comptime App: type) type {
         fn forgetAgent(app: *App, agent: *AppAgent, screen_id: u64) void {
             if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
             if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
-            // Its transcript closed with it, so no frame can show the notices it still owed; they stay in its
-            // session and hold no room a later notice on screen needs (`app_lifecycle.OwedNotices.closed`).
+            // Its transcript closed with it, so no frame can show the notices it still owed, and its session keeps no
+            // such notice: they stay owed for the exit alone (`app_lifecycle.OwedNotices.closed`).
             if (comptime @hasField(App, "owed_notices")) app.owed_notices.closed(screen_id);
         }
 

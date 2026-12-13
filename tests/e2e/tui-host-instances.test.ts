@@ -1657,6 +1657,37 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     );
   }
 
+  test(
+    "a notice written on an instance that closes before a frame shows it is written once when /quit ends fx",
+    async () => {
+      // On the launched instance, /theme writes its notice into that instance's transcript, which the person is
+      // looking at, and /close in the same burst closes the instance before a frame shows it. A session keeps no such
+      // notice, so the exit writes it, once, before the resume line (R3.8).
+      await withHost(answerByLetter, { remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B one turn");
+        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B"), 15_000);
+        await session.waitForComposer(15_000);
+
+        session.sendLiteralImmediate("/theme ZZCLOSED");
+        session.sendKeysImmediate(["Enter"]);
+        session.sendLiteralImmediate("/close");
+        session.sendKeysImmediate(["Enter"]);
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        expect(await session.captureFullScrollback()).not.toContain("no theme named ZZCLOSED");
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(0);
+        const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(printed.split("no theme named ZZCLOSED").length - 1).toBe(1);
+      });
+    },
+    TIMEOUT,
+  );
+
   for (const stopped of [false, true] as const) {
     test(
       stopped

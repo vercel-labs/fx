@@ -8934,7 +8934,7 @@ test "a hidden subagent's notice is not owed at the exit, so it never forces out
     try std.testing.expectEqualStrings("ON_SCREEN_NOTICE\n", app.owed_notices.take());
 }
 
-test "closing an instance that owes a notice from its own screen lets a later notice on screen keep its text" {
+test "closing an instance keeps the notice it owed from its own screen for the exit, and main's paint still clears main's" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -8942,18 +8942,19 @@ test "closing an instance that owes a notice from its own screen lets a later no
     defer deinitClosingApp(&app);
     const second = try addTestInstanceAgent(&app, "second");
     second.agent.screen_id = 5;
-    // On the second instance's screen, a notice too long to fit; a switch back to the first before a frame leaves
-    // it owed.
+    // On the second instance's screen, a notice; a switch back to the first before a frame leaves it owed.
     app.agent_on_screen = second;
     app.screen_owner = &second.agent;
-    const too_long: [app_lifecycle.owed_notices_max_bytes]u8 = @splat('x');
-    try app.writeDomainNotice(.{ .topic = "error", .tone = .warning, .body = &too_long }, true);
+    try app.writeDomainNotice(.{ .topic = "error", .tone = .warning, .body = "ON_SECOND" }, true);
     app.agent_on_screen = null;
     app.screen_owner = null;
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_MAIN" }, true);
 
+    // The close, in the same input pass, keeps the second's notice for the exit by the screen it had before its
+    // teardown reset it; a frame of main then shows main's.
     try App.AgentsAppRuntime.closeInstance(&app, second);
-    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "AFTER_CLOSE_NOTICE" }, true);
-    try std.testing.expectEqualStrings("AFTER_CLOSE_NOTICE\n", app.owed_notices.take());
+    app.owed_notices.painted(agents.screenAgentOf(&app).screen_id);
+    try std.testing.expectEqualStrings("ON_SECOND\n", app.owed_notices.take());
 }
 
 test "closing an instance says on the agent left on screen how many of its prompts were not sent" {
