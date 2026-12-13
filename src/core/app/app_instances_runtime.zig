@@ -21,6 +21,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const session_codec = @import("../session/session_codec.zig");
+const status_note = @import("../output/status_note.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -607,7 +608,7 @@ pub fn Runtime(comptime App: type) type {
         /// instance ends the host, as `/exit` does.
         pub fn closeOnScreen(app: *App) !void {
             if (app.agent_on_screen) |child| if (child.agent.role == .subagent) {
-                try app.writeDomainNotice(.{ .topic = "instances", .tone = .neutral, .body = "/close closes an fx instance. This screen is a subagent's." }, true);
+                try status_note.showOn(app, .{ .topic = "instances", .tone = .neutral, .body = "/close closes an fx instance. This screen is a subagent's." });
                 return;
             };
             if (AgentsRuntime.openInstanceCount(app) <= 1) {
