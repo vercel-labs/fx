@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 // Whether the process `pid` still runs, for tests that check one.
 //
@@ -38,11 +38,14 @@ function testProcessGroup(): number {
   return testGroup;
 }
 
+// The highest pid kill(2) takes: a pid_t is a signed 32-bit integer.
+const MAX_PID = 2_147_483_647;
+
 // Whether a test may signal `pid`: one real process, so kill(2) never takes it
-// for a process group, and neither this test process nor the leader of its
-// group.
+// for a process group or for every process it may signal (-1), and neither
+// the first process (1), this test process, nor the leader of its group.
 export function signalableProcessId(pid: number): boolean {
-  return Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && pid !== testProcessGroup();
+  return Number.isSafeInteger(pid) && pid > 1 && pid <= MAX_PID && pid !== process.pid && pid !== testProcessGroup();
 }
 
 // Sends `signal` to the one process `pid`. A pid that `signalableProcessId`
@@ -62,10 +65,22 @@ export function signalProcess(pid: number, signal: NodeJS.Signals): void {
 export async function pidWrittenTo(path: string, options: { stale?: number; timeoutMs?: number } = {}): Promise<number> {
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   for (;;) {
-    const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+    const text = pidFileText(path);
     const pid = /^\d+\n$/.test(text) ? Number(text) : NaN;
     if (signalableProcessId(pid) && pid !== options.stale) return pid;
     if (Date.now() > deadline) throw new Error(`timed out waiting for a pid in ${path}; it holds ${JSON.stringify(text)}`);
     await Bun.sleep(25);
+  }
+}
+
+// What the pid file holds so far: nothing while the shell has not created it.
+// A read, not a check for the file before it, so a file that goes away in
+// between reads as nothing too, and any other error throws.
+function pidFileText(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
   }
 }

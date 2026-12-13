@@ -108,5 +108,6 @@
   { "file": "agent-profile-escalation.test.ts", "weight": 1 },
   { "file": "file-wait-helpers.test.ts", "weight": 1 },
   { "file": "trace-report.test.ts", "weight": 1 },
-  { "file": "pty-hangup.test.ts", "weight": 2 }
+  { "file": "pty-hangup.test.ts", "weight": 2 },
+  { "file": "process-alive.test.ts", "weight": 2 }
 ]

@@ -34,6 +34,7 @@
   { "file": "permission-errors.test.ts", "weight": 7 },
   { "file": "poisoned-repository.test.ts", "weight": 4 },
   { "file": "preloaded-libraries.test.ts", "weight": 1 },
+  { "file": "process-alive.test.ts", "weight": 2 },
   { "file": "prompt-history.test.ts", "weight": 13 },
   { "file": "provider-compaction.test.ts", "weight": 57 },
   { "file": "pty-hangup.test.ts", "weight": 2 },

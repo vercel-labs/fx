@@ -135,6 +135,7 @@ EXCLUDED_E2E_TESTS = (
     "file-wait-helpers.test.ts",
     "notifications.test.ts",
     "preloaded-libraries.test.ts",
+    "process-alive.test.ts",
     "pty-hangup.test.ts",
     "tmux-helpers.test.ts",
     "trace-report.test.ts",
