@@ -7289,8 +7289,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .context_compaction => |value| freeBox(alloc, value, freeContextCompaction),
         .finish_prompt => |finished| freeBox(alloc, finished, types.freeFinishedPrompt),
         .session_grant => |grant| {
-            alloc.free(grant.tool_name);
-            alloc.free(grant.target_path);
+            types.freePermissionGrant(alloc, grant);
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .restore_failed_prompt => |text| alloc.free(text),
@@ -7937,6 +7936,7 @@ fn makePromptWithGrant(alloc: std.mem.Allocator, text: []const u8, model: []cons
     var prompt = try makePrompt(alloc, text, model);
     errdefer freeQueuedPrompt(alloc, prompt);
     const grants = try alloc.alloc(types.PermissionGrant, 1);
+    errdefer alloc.free(grants);
     grants[0] = try makeGrant(alloc, tool_name, target_path, 0);
     alloc.free(prompt.grants);
     prompt.grants = grants;
@@ -11494,8 +11494,7 @@ test "pushEvent copies session grants into queue allocator" {
     const target_ptr = grant.target_path.ptr;
 
     try runtime.pushEvent(queue_alloc, .{ .session_grant = grant });
-    source_alloc.free(grant.tool_name);
-    source_alloc.free(grant.target_path);
+    types.freePermissionGrant(source_alloc, grant);
 
     var events = runtime.takeEvents();
     defer freeEventList(queue_alloc, &events);

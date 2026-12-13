@@ -1807,8 +1807,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .approval_intent = .mutation,
         };
         for (self.last_frozen_file_grants.items) |grant| {
-            self.alloc.free(grant.tool_name);
-            self.alloc.free(grant.target_path);
+            types.freePermissionGrant(self.alloc, grant);
         }
         self.last_frozen_file_grants.clearRetainingCapacity();
         for (authorization.grant_offer.?.grants) |grant| {
@@ -1926,8 +1925,7 @@ pub const FakeAgentRuntimeDeps = struct {
             try self.record("execute:{s}", .{call.name});
             self.last_execute_grant_count = request.session_grants.len;
             for (self.last_execute_grants.items) |grant| {
-                self.alloc.free(grant.tool_name);
-                self.alloc.free(grant.target_path);
+                types.freePermissionGrant(self.alloc, grant);
             }
             self.last_execute_grants.clearRetainingCapacity();
             for (request.session_grants) |grant| {
@@ -2617,8 +2615,7 @@ fn appendGrant(alloc: Allocator, list: *std.ArrayList(PermissionGrant), grant: P
 
 fn freeGrantList(alloc: Allocator, list: *std.ArrayList(PermissionGrant)) void {
     for (list.items) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        types.freePermissionGrant(alloc, grant);
     }
     list.deinit(alloc);
 }
