@@ -122,6 +122,8 @@ fn renderInline(
     try emitTokens(alloc, text, tokens.items, matched, out, options, .{ 0, 0, 0 }, link_id);
 }
 
+const label_scratch_bytes = 4096;
+
 /// Renders a complete link's label as its own inline run, so emphasis pairs
 /// only inside it, as CommonMark's does. `outer_depth` is the styles open
 /// around the link, which a style that closes inside the label keeps on. It
@@ -134,14 +136,18 @@ fn renderLinkLabel(
     outer_depth: [3]usize,
     link_id: *u32,
 ) anyerror!void {
+    // A label is short, so its lists usually fit here and take no heap allocation.
+    var scratch_buffer: [label_scratch_bytes]u8 = undefined;
+    var scratch_state = std.heap.BufferFirstAllocator.init(&scratch_buffer, alloc);
+    const scratch = scratch_state.allocator();
     var tokens: std.ArrayList(Token) = .empty;
-    defer tokens.deinit(alloc);
-    const scan = try tokenize(alloc, label, &tokens, null, .committed, null);
+    defer tokens.deinit(scratch);
+    const scan = try tokenize(scratch, label, &tokens, null, .committed, null);
     var matches: std.ArrayList(Match) = .empty;
-    defer matches.deinit(alloc);
+    defer matches.deinit(scratch);
     var end_closes: std.ArrayList(u32) = .empty;
-    defer end_closes.deinit(alloc);
-    try matchDelimiters(alloc, tokens.items, &matches, &end_closes, .committed);
+    defer end_closes.deinit(scratch);
+    try matchDelimiters(scratch, tokens.items, &matches, &end_closes, .committed);
     const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
     try emitTokens(alloc, label, tokens.items, matched, out, options, outer_depth, link_id);
 }
