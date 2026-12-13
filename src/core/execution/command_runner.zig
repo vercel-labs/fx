@@ -6415,14 +6415,35 @@ test "timeout terminates foreground process group descendants" {
     );
     defer alloc.free(command);
 
-    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
-    }, alloc, command, workspace));
-
-    const pid_text = try readAbsoluteFile(alloc, ready_path, 64);
-    defer alloc.free(pid_text);
-    const pid = try testing_pid.parse(pid_text);
+    const Reported = struct {
+        /// The child's pid, or null when the shell wrote none before the
+        /// timeout stopped it.
+        fn pid(path: []const u8) !?std.posix.pid_t {
+            const text = readAbsoluteFile(std.testing.allocator, path, 64) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer std.testing.allocator.free(text);
+            if (text.len == 0) return null;
+            return try testing_pid.parse(text);
+        }
+    };
+    // The timeout counts from the call, so on a loaded runner it can stop
+    // the shell before the shell starts the child. That run checks nothing,
+    // so the test runs again with twice the timeout, while the timeout stays
+    // within `marker_wait_ms`.
+    var timeout_ms: usize = 2000;
+    const pid = while (true) : (timeout_ms *= 2) {
+        try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = timeout_ms,
+        }, alloc, command, workspace));
+        if (try Reported.pid(ready_path)) |reported| break reported;
+        if (2 * timeout_ms > marker_wait_ms) {
+            std.debug.print("the shell started no child within a {d} ms timeout\n", .{timeout_ms});
+            return error.TestUnexpectedResult;
+        }
+    };
 
     const started_ms = io_mod.milliTimestamp();
     while (true) {
