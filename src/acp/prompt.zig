@@ -492,7 +492,7 @@ const ModelRoute = struct {
     resolver: gateway_provider.CapabilityResolver,
 
     /// Copies the active session's route. Call with `subagent_authority_mutex` held.
-    fn take(alloc: Allocator, state: *const server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
+    fn take(alloc: Allocator, state: *server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
         const model = try alloc.dupe(u8, active.model);
         errdefer alloc.free(model);
         const api_key = try alloc.dupe(u8, active.api_key);

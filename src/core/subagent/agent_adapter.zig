@@ -981,7 +981,9 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, me
         .workspace_root = tool_ctx.workspace_root,
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
-        .permission_mode = context.admission.permission_mode,
+        // The mode the child's tool calls resolve now, as its hooks report
+        // it, so a change during the turn reaches the model at its next step.
+        .permission_mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena) orelse context.admission.permission_mode,
         .model = model,
     }, arena, messages);
 }
