@@ -872,25 +872,23 @@ fn integer(arena: Allocator, value: usize) Allocator.Error!Effective {
     return .{ .value = .{ .number_string = try arena.print("{d}", .{value}) } };
 }
 
-/// The layers a run took values from: a settings file fx ignored whole gives
-/// none, and a profile's workspace entry gives only the keys it sets
-/// (`config_runtime.workspaceEntrySets`). Only such a layer can be a value's
+/// The layers a run took each value from, as the loader merged them
+/// (`config_runtime.LayerUses`): a layer merged whole gives each key it reads,
+/// a refused layer gives only the provider routing the loader salvaged, and a
+/// file fx could not read gives none. Only such a layer can be a value's
 /// origin.
 pub const Applied = struct {
-    /// The profile's `settings.json`, top level and workspace entry.
-    profile: bool = true,
-    /// The project's `.fx.json`.
-    project: bool = true,
+    layers: config_runtime.LayerUses = .all_merged,
 
     pub fn of(detailed: *const config_runtime.DetailedSettings) Applied {
-        return .{ .profile = !detailed.ignoresLayer(.user), .project = !detailed.ignoresLayer(.project) };
+        return .{ .layers = detailed.layer_uses };
     }
 
     fn sets(self: Applied, origin: settings_entries.Origin, key: []const u8) bool {
         return switch (origin) {
-            .global => self.profile,
-            .workspace => self.profile and config_runtime.workspaceEntrySets(key),
-            .project => self.project,
+            .global => self.layers.sets(.user_global, key),
+            .workspace => self.layers.sets(.user_workspace, key),
+            .project => self.layers.sets(.project, key),
             .env, .default => true,
         };
     }
@@ -1636,7 +1634,12 @@ test "a value from a settings file fx ignored, or a key a workspace entry does n
     var state = startup_state.StartupState{ .agent_step_limit = 25 };
     state.effort = .auto;
     const Case = struct { set: []const settings_entries.Entry, applied: Applied, key: []const u8, origin: settings_entries.Origin };
-    const ignored_profile: Applied = .{ .profile = false };
+    // A profile fx could not read at all: neither its top level nor its workspace entry was merged.
+    const ignored_profile: Applied = .{ .layers = .{ .user_global = .none, .user_workspace = .none, .project = .merged } };
+    // A refused top level whose provider routing the loader salvaged, beside a merged workspace entry.
+    const salvaged_top: Applied = .{ .layers = .{ .user_global = .routing_only, .user_workspace = .merged, .project = .merged } };
+    // A refused workspace entry, nothing salvaged, beside a merged top level.
+    const refused_entry: Applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .none, .project = .merged } };
     for ([_]Case{
         // A file fx ignored whole: loose and exact spellings, top level and workspace entry.
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = ignored_profile, .key = "provider", .origin = .default },
@@ -1645,7 +1648,16 @@ test "a value from a settings file fx ignored, or a key a workspace entry does n
         .{ .set = &.{.{ .key = "first_call_tool_choice", .value = .{ .string = " Auto " }, .origin = .global }}, .applied = ignored_profile, .key = "first_call_tool_choice", .origin = .default },
         .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .global }}, .applied = ignored_profile, .key = "update_channel", .origin = .default },
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .workspace }}, .applied = ignored_profile, .key = "provider", .origin = .default },
-        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{ .project = false }, .key = "max_agent_steps", .origin = .default },
+        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .merged, .project = .none } }, .key = "max_agent_steps", .origin = .default },
+        // A refused top level gives only its salvaged provider routing, and its merged workspace entry stays applied.
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = salvaged_top, .key = "provider", .origin = .global },
+        .{ .set = &.{.{ .key = "effort", .value = .null, .origin = .global }}, .applied = salvaged_top, .key = "effort", .origin = .default },
+        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .workspace }}, .applied = salvaged_top, .key = "max_agent_steps", .origin = .workspace },
+        // A refused workspace entry gives nothing, and the merged top level stays applied.
+        .{ .set = &.{
+            .{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .global },
+            .{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .workspace },
+        }, .applied = refused_entry, .key = "max_agent_steps", .origin = .global },
         // A key a workspace entry does not set, in any spelling.
         .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .workspace }}, .applied = .{}, .key = "update_channel", .origin = .default },
         .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "stable" }, .origin = .workspace }}, .applied = .{}, .key = "update_channel", .origin = .default },

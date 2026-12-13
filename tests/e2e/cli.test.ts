@@ -5804,7 +5804,7 @@ describe("cli: status", () => {
   );
 
   test(
-    "config get names no ignored settings file, and no workspace entry for a key it does not set, as an origin",
+    "config get names as an origin only a layer the loader merged for the key: the top level and the workspace entry apart",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-origin-applied-")));
       try {
@@ -5814,32 +5814,39 @@ describe("cli: status", () => {
         mkdirSync(cwd);
         const settingsPath = join(home, ".fx", "settings.json");
         const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
-        const rows: Array<{ settings: object; key: string; value: string }> = [
-          // fx ignores the whole file for the refused permission_mode, in every spelling.
-          { settings: { provider: "GATEWAY", permission_mode: "bogus" }, key: "provider", value: "gateway" },
-          { settings: { provider: "gateway", permission_mode: "bogus" }, key: "provider", value: "gateway" },
-          { settings: { effort: null, permission_mode: "bogus" }, key: "effort", value: "auto" },
-          { settings: { first_call_tool_choice: " Auto ", permission_mode: "bogus" }, key: "first_call_tool_choice", value: "auto" },
-          { settings: { update_channel: "STABLE", permission_mode: "bogus" }, key: "update_channel", value: "stable" },
-          { settings: { workspaces: { [cwd]: { provider: "GATEWAY", permission_mode: "bogus" } } }, key: "provider", value: "gateway" },
+        const file = "~/.fx/settings.json";
+        type Origin = "default" | "global" | "workspace";
+        const rows: Array<{ settings: object; key: string; value: string | number; origin: Origin }> = [
+          // A top level refused for its permission_mode gives nothing, in every spelling...
+          { settings: { effort: null, permission_mode: "bogus" }, key: "effort", value: "auto", origin: "default" },
+          { settings: { first_call_tool_choice: " Auto ", permission_mode: "bogus" }, key: "first_call_tool_choice", value: "auto", origin: "default" },
+          { settings: { update_channel: "STABLE", permission_mode: "bogus" }, key: "update_channel", value: "stable", origin: "default" },
+          // ...but its provider, which the loader salvages, and its own workspace entry, which the loader merges.
+          { settings: { provider: "GATEWAY", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
+          { settings: { provider: "gateway", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
+          { settings: { permission_mode: "bogus", workspaces: { [cwd]: { effort: "high" } } }, key: "effort", value: "high", origin: "workspace" },
+          { settings: { permission_mode: "bogus", workspaces: { [cwd]: { max_agent_steps: 7 } } }, key: "max_agent_steps", value: 7, origin: "workspace" },
+          // A refused workspace entry gives only its salvaged provider; the merged top level keeps its values.
+          { settings: { workspaces: { [cwd]: { provider: "GATEWAY", permission_mode: "bogus" } } }, key: "provider", value: "gateway", origin: "workspace" },
+          { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "max_agent_steps", value: 7, origin: "global" },
           // A workspace entry never sets update_channel.
-          { settings: { workspaces: { [cwd]: { update_channel: "STABLE" } } }, key: "update_channel", value: "stable" },
-          { settings: { workspaces: { [cwd]: { update_channel: "stable" } } }, key: "update_channel", value: "stable" },
+          { settings: { workspaces: { [cwd]: { update_channel: "STABLE" } } }, key: "update_channel", value: "stable", origin: "default" },
+          { settings: { workspaces: { [cwd]: { update_channel: "stable" } } }, key: "update_channel", value: "stable", origin: "default" },
+          { settings: { workspaces: { [cwd]: { provider: "GATEWAY" } } }, key: "provider", value: "gateway", origin: "workspace" },
         ];
         for (const row of rows) {
           writeFileSync(settingsPath, JSON.stringify(row.settings), { mode: 0o600 });
           const get = await runFx(["config", "get", row.key, "--json"], { cwd, env });
           expect([JSON.stringify(row.settings), get.code]).toEqual([JSON.stringify(row.settings), 0]);
-          expect(JSON.parse(get.stdout).entries).toEqual([{ key: row.key, value: row.value, origin: "default" }]);
+          const where = row.origin === "default" ? {} : row.origin === "global" ? { file } : { file, workspace: cwd };
+          expect([JSON.stringify(row.settings), JSON.parse(get.stdout).entries]).toEqual([
+            JSON.stringify(row.settings),
+            [{ key: row.key, value: row.value, origin: row.origin, ...where }],
+          ]);
           const text = await runFx(["config", "get", "--show-origin", row.key], { cwd, env });
-          expect(text.stdout).toBe(`default\t${row.value}\n`);
+          const label = row.origin === "default" ? "default" : row.origin === "global" ? `file:${file}` : `workspace:${cwd}`;
+          expect([JSON.stringify(row.settings), text.stdout]).toEqual([JSON.stringify(row.settings), `${label}\t${row.value}\n`]);
         }
-        // The same workspace entry still sets what it does read.
-        writeFileSync(settingsPath, JSON.stringify({ workspaces: { [cwd]: { provider: "GATEWAY" } } }), { mode: 0o600 });
-        const read = await runFx(["config", "get", "provider", "--json"], { cwd, env });
-        expect(JSON.parse(read.stdout).entries).toEqual([
-          { key: "provider", value: "gateway", origin: "workspace", file: "~/.fx/settings.json", workspace: cwd },
-        ]);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

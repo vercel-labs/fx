@@ -215,6 +215,56 @@ pub const ConfigSources = struct {
     theme: ConfigSource = .compiled_default,
 };
 
+/// How the loader used one settings layer in a run, as it decided while
+/// merging (`mergeDetailedSettingsLayer`).
+pub const LayerUse = enum {
+    /// Not merged: absent, unreadable, or refused with nothing salvaged.
+    none,
+    /// Merged whole.
+    merged,
+    /// Refused, but its provider routing was salvaged (`salvageProviderRouting`):
+    /// only the keys in `salvaged_routing_keys` came from it.
+    routing_only,
+};
+
+/// The loader's decision for each settings layer of a run.
+pub const LayerUses = struct {
+    user_global: LayerUse = .none,
+    user_workspace: LayerUse = .none,
+    project: LayerUse = .none,
+
+    pub const all_merged: LayerUses = .{ .user_global = .merged, .user_workspace = .merged, .project = .merged };
+
+    fn record(self: *LayerUses, source: ConfigSource, use: LayerUse) void {
+        switch (source) {
+            .user_global => self.user_global = use,
+            .user_workspace => self.user_workspace = use,
+            .project => self.project = use,
+            .compiled_default, .process_override => {},
+        }
+    }
+
+    /// Whether the run took `key` from layer `source`'s file text, as the
+    /// loader merged it: a layer merged whole gives each key it reads, and a
+    /// salvaged one only its provider routing.
+    pub fn sets(self: LayerUses, source: ConfigSource, key: []const u8) bool {
+        const use = switch (source) {
+            .user_global => self.user_global,
+            .user_workspace => self.user_workspace,
+            .project => self.project,
+            .compiled_default, .process_override => return true,
+        };
+        if (source == .user_workspace and !workspaceEntrySets(key)) return false;
+        return switch (use) {
+            .none => false,
+            .merged => true,
+            .routing_only => for (salvaged_routing_keys) |salvaged| {
+                if (std.mem.eql(u8, key, salvaged)) break true;
+            } else false,
+        };
+    }
+};
+
 pub const ProviderModelSources = struct {
     const Entry = struct { provider: model_provider.NameKey, source: ConfigSource };
     entries: [model_preferences.max_preferences]?Entry = @splat(null),
@@ -454,6 +504,8 @@ pub const DetailedSettings = struct {
     diagnostics: []ConfigDiagnostic = &.{},
     model_source: ?ModelSource = null,
     sources: ConfigSources = .{},
+    /// How the loader used each settings layer.
+    layer_uses: LayerUses = .{},
     /// The provider the settings files name, bound to its connection, before
     /// `FX_PROVIDER`; null when they name none or one that does not bind.
     profile_provider: ?model_provider.ProviderId = null,
@@ -463,15 +515,6 @@ pub const DetailedSettings = struct {
     prompt_history_store_allowed: bool = true,
     additional_directories: ?[][]u8 = null,
     additional_directory_sources: ?[][]u8 = null,
-
-    /// Whether fx ignored the whole settings file of `layer` in this run,
-    /// as a diagnostic says, so none of its values apply.
-    pub fn ignoresLayer(self: *const DetailedSettings, layer: ConfigLayer) bool {
-        for (self.diagnostics) |diagnostic| {
-            if (diagnostic.layer == layer and diagnostic.ignoresFile()) return true;
-        }
-        return false;
-    }
 
     pub fn deinit(self: *DetailedSettings, alloc: Allocator) void {
         self.settings.deinit(alloc);
@@ -1153,9 +1196,11 @@ pub fn loadMergedSettingsDetailedFor(
     errdefer if (additional_directories) |paths| freeStringSlice(alloc, paths);
     var additional_directory_sources: ?[][]u8 = null;
     errdefer if (additional_directory_sources) |paths| freeStringSlice(alloc, paths);
+    var layer_uses: LayerUses = .{};
     const detailed_merge_state: DetailedSettingsMergeState = .{
         .settings = &settings,
         .sources = &sources,
+        .layer_uses = &layer_uses,
         .permission_sources = &permission_sources,
         .diagnostics = &diagnostics,
         .prompt_history_store_allowed = &prompt_history_store_allowed,
@@ -1395,6 +1440,7 @@ pub fn loadMergedSettingsDetailedFor(
         .diagnostics = try diagnostics.toOwnedSlice(alloc),
         .model_source = sources.models.get(model_provider.NameKey.fromProvider(settings.provider orelse .gateway)),
         .sources = sources,
+        .layer_uses = layer_uses,
         .profile_provider = profile_provider,
         .ultrafast_mode_env_override = ultrafast_mode_env_override,
         .permission_sources = permission_sources,
@@ -1598,10 +1644,13 @@ fn appendIgnoredProjectProfileSettingDiagnostics(
 /// workspace override provider definitions stay ignored here too. Returns
 /// true when the layer declared routing that is now installed; errors when
 /// the routing fields themselves are broken.
+/// The keys `salvageProviderRouting` takes from a layer the loader refused.
+const salvaged_routing_keys = [_][]const u8{ "provider", "providers", "models" };
+
 fn salvageProviderRouting(alloc: Allocator, settings: *Settings, sources: *ConfigSources, value: std.json.Value, layer: SettingsLayer, source: ConfigSource) error{ OutOfMemory, InvalidProviderRouting }!bool {
     var routing_only: std.json.ObjectMap = .empty;
     defer routing_only.deinit(alloc);
-    for ([_][]const u8{ "provider", "providers", "models" }) |key| {
+    for (salvaged_routing_keys) |key| {
         const field = value.object.get(key) orelse continue;
         routing_only.put(alloc, key, field) catch return error.OutOfMemory;
     }
@@ -1665,6 +1714,7 @@ const DetailedPermissionSource = enum {
 const DetailedSettingsMergeState = struct {
     settings: *Settings,
     sources: *ConfigSources,
+    layer_uses: *LayerUses,
     permission_sources: *PermissionSourceViews,
     diagnostics: *std.ArrayList(ConfigDiagnostic),
     prompt_history_store_allowed: *bool,
@@ -1720,6 +1770,7 @@ fn mergeDetailedSettingsLayer(
             });
         }
         try mergeSettings(state.settings, &incoming, alloc);
+        state.layer_uses.record(source, .merged);
     } else |err| {
         if (err == error.OutOfMemory) return err;
         if (diagnostic_layer == .user and value == .object) {
@@ -1727,6 +1778,7 @@ fn mergeDetailedSettingsLayer(
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidProviderRouting => return err,
             };
+            if (salvaged) state.layer_uses.record(source, .routing_only);
             if (salvaged) if (state.settings.providers) |providers| {
                 try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
             };
@@ -5411,7 +5463,7 @@ test "a workspace entry never sets the keys workspaceEntrySets refuses, in ordin
     try std.testing.expect(std.meta.activeTag(detailed.settings.provider.?) == .codex);
 }
 
-test "ignoresLayer names a settings file fx ignores whole, and not one it reads" {
+test "layer_uses records the loader's decision for the top level and the workspace entry apart" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
@@ -5422,16 +5474,35 @@ test "ignoresLayer names a settings file fx ignores whole, and not one it reads"
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
 
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"GATEWAY\",\"permission_mode\":\"bogus\"}\n");
-    var ignored = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
-    defer ignored.deinit(alloc);
-    try std.testing.expect(ignored.ignoresLayer(.user));
-    try std.testing.expect(!ignored.ignoresLayer(.project));
+    const Case = struct { top: []const u8, entry: []const u8, uses: LayerUses };
+    for ([_]Case{
+        // A refused top level, nothing to salvage: its workspace entry is still merged.
+        .{ .top = "\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .none, .user_workspace = .merged } },
+        // A refused top level with a provider: the loader salvages its routing.
+        .{ .top = "\"provider\":\"codex\",\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .routing_only, .user_workspace = .merged } },
+        // A refused workspace entry beside a merged top level.
+        .{ .top = "\"effort\":\"high\"", .entry = "\"permission_mode\":\"bogus\"", .uses = .{ .user_global = .merged, .user_workspace = .none } },
+        .{ .top = "\"effort\":\"high\"", .entry = "\"effort\":\"low\"", .uses = .{ .user_global = .merged, .user_workspace = .merged } },
+    }) |case| {
+        const text = try alloc.print("{{{s},\"workspaces\":{{\"{s}\":{{{s}}}}}}}\n", .{ case.top, workspace_root, case.entry });
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(case.uses, detailed.layer_uses);
+    }
 
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"GATEWAY\"}\n");
-    var read_file = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
-    defer read_file.deinit(alloc);
-    try std.testing.expect(!read_file.ignoresLayer(.user));
+    // A file fx cannot parse gives no layer at all.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{ not json\n");
+    var unreadable = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer unreadable.deinit(alloc);
+    try std.testing.expectEqual(LayerUses{}, unreadable.layer_uses);
+
+    const salvaged: LayerUses = .{ .user_global = .routing_only };
+    try std.testing.expect(salvaged.sets(.user_global, "provider"));
+    try std.testing.expect(!salvaged.sets(.user_global, "effort"));
+    try std.testing.expect(!LayerUses.all_merged.sets(.user_workspace, "update_channel"));
+    try std.testing.expect(LayerUses.all_merged.sets(.user_workspace, "effort"));
 }
 
 test "ordinary and detailed loads agree on workspace overrides with legacy statusline containers" {
