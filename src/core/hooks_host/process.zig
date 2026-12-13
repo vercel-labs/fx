@@ -2,7 +2,6 @@
 //! read loop, a deadline, and a kill that reaches everything it started.
 
 const std = @import("std");
-const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
