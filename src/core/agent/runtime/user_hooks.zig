@@ -150,24 +150,30 @@ pub const TurnHooks = struct {
     /// for an MCP tool, for its permission name or a name an older fx gave it.
     /// It asks about the event a dispatch would run (`matchingEvent`), so it
     /// never skips a hook that the dispatch would run.
-    fn wantsTool(self: *const TurnHooks, name: hooks_engine.EventName, tool_name: []const u8, mcp: ?types.McpPermission) bool {
+    fn wantsTool(self: *const TurnHooks, name: hooks_engine.EventName, tool: HookTool, mcp: ?types.McpPermission) bool {
         if (comptime host_target.is_wasm) return false;
         if (!self.active()) return false;
-        return self.runtime.?.wantsEvent(self.matchingEvent(name, tool_name, mcp), self.trust_required);
+        return self.runtime.?.wantsEvent(self.matchingEvent(name, tool.name, mcp, tool.also), self.trust_required);
     }
 
     /// The event hooks match for `name` and `match_value`, with no fields
     /// yet. For an MCP tool, `mcp` holds its names: a matcher on its
-    /// permission name fires too, and so does a list of names that spells a
-    /// name an older fx cut short or numbered, to deny or ask. An allow from
-    /// a hook stands only as `permissions.mcpAllowStands` says. The scope
-    /// holds the turn's captured mode; a dispatch puts in the live one, which
-    /// no matcher reads.
-    fn matchingEvent(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8, mcp: ?types.McpPermission) hooks_engine.Event {
+    /// permission name fires too, and so does one that spells whole a name an
+    /// older fx cut short or numbered (`mcp_tool_names.olderFxAliasOf`). A
+    /// hook matched only by an older name runs every action but an allow: it
+    /// can deny or ask, change the input or the output, add context, or stop
+    /// the turn, and its allow counts as no decision. It runs whatever tools
+    /// the MCP servers list now, so a server that lists a tool with that name
+    /// never stops a hook the person trusted from running for this tool. Any
+    /// other allow stands only as `permissions.mcpAllowStands` says. `also` is
+    /// a second name for any other tool (`HookTool.also`). The scope holds the
+    /// turn's captured mode; a dispatch puts in the live one, which no matcher
+    /// reads.
+    fn matchingEvent(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8, mcp: ?types.McpPermission, also: ?[]const u8) hooks_engine.Event {
         const alt: ?[]const u8 = if (mcp) |permission|
             if (match_value != null and std.mem.eql(u8, permission.name, match_value.?)) null else permission.name
         else
-            null;
+            also;
         return .{
             .name = name,
             .scope = self.scope(self.captured_mode),
@@ -188,7 +194,7 @@ pub const TurnHooks = struct {
         match_value: ?[]const u8,
         fields: []const hooks_engine.Field,
     ) std.mem.Allocator.Error!?hooks_engine.Outcome {
-        return self.dispatchWithInputDepth(arena, name, match_value, fields, json_depth.stringify_max_depth, null);
+        return self.dispatchWithInputDepth(arena, name, .{ .name = match_value }, fields, json_depth.stringify_max_depth, null);
     }
 
     /// `dispatch` for an event whose hooks may answer `updatedInput`, nested at most `updated_input_max_depth` levels.
@@ -197,7 +203,7 @@ pub const TurnHooks = struct {
         self: *const TurnHooks,
         arena: std.mem.Allocator,
         name: hooks_engine.EventName,
-        match_value: ?[]const u8,
+        match: Match,
         fields: []const hooks_engine.Field,
         updated_input_max_depth: usize,
         mcp: ?types.McpPermission,
@@ -205,7 +211,7 @@ pub const TurnHooks = struct {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
         const runtime = self.runtime.?;
-        var event = self.matchingEvent(name, match_value, mcp);
+        var event = self.matchingEvent(name, match.name, mcp, match.also);
         if (!runtime.wantsEvent(event, self.trust_required)) return null;
         event.scope = self.scope(self.reportedMode(arena));
         event.fields = fields;
@@ -250,15 +256,16 @@ pub const TurnHooks = struct {
     ) ?permission_auto_classifier.PermissionRequestVerdict {
         const self: *TurnHooks = @ptrCast(@alignCast(context));
         const mcp = mcpNamesOf(call, call.mcp_permission);
+        const tool = hookToolOf(call);
         var buffer = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+            .{ .key = "tool_name", .value = .{ .string = tool.name } },
             .{ .key = "tool_input", .value = .{ .json = if (call.arguments_json.len > 0) call.arguments_json else "{}" } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "permission_label", .value = .{ .string = label } },
             undefined,
         };
         const fields = withPermissionName(&buffer, 4, mcp);
-        const outcome = (self.dispatchWithInputDepth(arena, .permission_request, call.name, fields, json_depth.stringify_max_depth, mcp) catch |err| {
+        const outcome = (self.dispatchWithInputDepth(arena, .permission_request, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
             debug_trace.logf("hooks", "dropped PermissionRequest hooks: {s}; fx asks the person", .{@errorName(err)});
             return null;
         }) orelse return null;
@@ -289,17 +296,18 @@ pub const TurnHooks = struct {
         // Checked before any hook starts, so a capped turn never runs the hooks again.
         if (self.denied_retries >= max_denied_retries) return false;
         const mcp = mcpNamesOf(call, permission);
-        if (!self.wantsTool(.permission_denied, call.name, mcp)) return false;
+        const tool = hookToolOf(call);
+        if (!self.wantsTool(.permission_denied, tool, mcp)) return false;
 
         var buffer = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+            .{ .key = "tool_name", .value = .{ .string = tool.name } },
             .{ .key = "tool_input", .value = .{ .json = if (call.arguments_json.len > 0) call.arguments_json else "{}" } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "reason", .value = .{ .string = reason } },
             undefined,
         };
         const fields = withPermissionName(&buffer, 4, mcp);
-        const outcome = (self.dispatchWithInputDepth(arena, .permission_denied, call.name, fields, json_depth.stringify_max_depth, mcp) catch |err| {
+        const outcome = (self.dispatchWithInputDepth(arena, .permission_denied, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
             debug_trace.logf("hooks", "dropped PermissionDenied hooks: {s}", .{@errorName(err)});
             return false;
         }) orelse return false;
@@ -321,17 +329,18 @@ pub const TurnHooks = struct {
         if (comptime host_target.is_wasm) return .{ .output = output };
         if (!self.active()) return .{ .output = output };
         const event_name: hooks_engine.EventName = if (succeeded) .post_tool_use else .post_tool_use_failure;
-        if (!self.wantsTool(event_name, call.name, mcpNamesOf(call, call.mcp_permission))) return .{ .output = output };
+        const tool = hookToolOf(call);
+        if (!self.wantsTool(event_name, tool, mcpNamesOf(call, call.mcp_permission))) return .{ .output = output };
         const outcome = self.postToolDispatch(arena, succeeded, call, output) orelse return .{ .output = output };
 
         var applied = PostToolApplied{ .output = output };
         if (succeeded) {
             if (outcome.updated_output) |updated| {
-                applied = self.capReplacement(arena, call.name, updated, output);
+                applied = self.capReplacement(arena, tool.name, updated, output);
             }
         }
         const framed_event: []const u8 = if (succeeded) "PostToolUse" else "PostToolUseFailure";
-        if (outcome.additional_context) |text| appendPostToolNote(arena, batch, framed_event, call.name, text);
+        if (outcome.additional_context) |text| appendPostToolNote(arena, batch, framed_event, tool.name, text);
         if (outcome.stop_reason) |reason| {
             if (batch.stop_reason == null) {
                 batch.stop_reason = reason;
@@ -377,32 +386,33 @@ pub const TurnHooks = struct {
     ) ?hooks_engine.Outcome {
         const input_json = if (call.arguments_json.len > 0) call.arguments_json else "{}";
         const mcp = mcpNamesOf(call, call.mcp_permission);
+        const tool = hookToolOf(call);
         if (succeeded) {
             const response_value = toolResponseValue(arena, output) catch |err| {
                 debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
                 return null;
             };
             var buffer = [_]hooks_engine.Field{
-                .{ .key = "tool_name", .value = .{ .string = call.name } },
+                .{ .key = "tool_name", .value = .{ .string = tool.name } },
                 .{ .key = "tool_input", .value = .{ .json = input_json } },
                 .{ .key = "tool_use_id", .value = .{ .string = call.id } },
                 .{ .key = "tool_response", .value = response_value },
                 undefined,
             };
-            return self.dispatchWithInputDepth(arena, .post_tool_use, call.name, withPermissionName(&buffer, 4, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
+            return self.dispatchWithInputDepth(arena, .post_tool_use, tool.match(), withPermissionName(&buffer, 4, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
                 debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
                 return null;
             };
         }
         var buffer = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+            .{ .key = "tool_name", .value = .{ .string = tool.name } },
             .{ .key = "tool_input", .value = .{ .json = input_json } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "error", .value = .{ .string = output } },
             .{ .key = "is_interrupt", .value = .{ .boolean = false } },
             undefined,
         };
-        return self.dispatchWithInputDepth(arena, .post_tool_use_failure, call.name, withPermissionName(&buffer, 5, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
+        return self.dispatchWithInputDepth(arena, .post_tool_use_failure, tool.match(), withPermissionName(&buffer, 5, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
             debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
             return null;
         };
@@ -772,7 +782,9 @@ pub const TurnHooks = struct {
 
     /// Runs PreToolUse for one ready call and applies the answer to `prepared` and `subject`.
     /// An MCP call's `mcp_permission` holds its names, which the hooks match
-    /// beside its alias.
+    /// beside its alias. A deny or a stop blocks `prepared` and keeps
+    /// `subject`, so the rest of the step names the call as its hooks did:
+    /// PostToolBatch, the row, and the record.
     pub fn preToolUse(
         self: *TurnHooks,
         arena: std.mem.Allocator,
@@ -784,9 +796,10 @@ pub const TurnHooks = struct {
         if (prepared.* != .ready) return .{};
 
         const call = subject.* orelse prepared.call();
-        const name = call.name;
+        const tool = hookToolOf(call);
+        const name = tool.name;
         const mcp = mcpNamesOf(call, call.mcp_permission);
-        if (!self.wantsTool(.pre_tool_use, name, mcp)) return .{};
+        if (!self.wantsTool(.pre_tool_use, tool, mcp)) return .{};
 
         var buffer = [_]hooks_engine.Field{
             .{ .key = "tool_name", .value = .{ .string = name } },
@@ -799,7 +812,7 @@ pub const TurnHooks = struct {
         // A toolbox run wraps its input one level deeper, so the input it can take is one level shallower.
         const carried = subject.* != null and subject.*.?.carried_by != null;
         const updated_input_depth: usize = if (carried) json_depth.stringify_max_depth - 1 else json_depth.stringify_max_depth;
-        const outcome = (try self.dispatchWithInputDepth(arena, .pre_tool_use, name, fields, updated_input_depth, mcp)) orelse return .{};
+        const outcome = (try self.dispatchWithInputDepth(arena, .pre_tool_use, tool.match(), fields, updated_input_depth, mcp)) orelse return .{};
         // The cancel already shows where it happened, and the orchestrator ends the still-ready call as cancelled before it can run.
         if (self.cancel) |flag| {
             if (flag.load(.acquire)) return .{};
@@ -808,7 +821,6 @@ pub const TurnHooks = struct {
         if (outcome.stop_reason) |stop_reason| {
             const reason = try fmt_rt.allocPrint(arena, "A hook ended the turn: {s}", .{stop_reason});
             prepared.* = try runtime_lifecycle.makePreparedBlocked(arena, prepared.call(), .lifecycle_block, reason);
-            subject.* = null;
             return .{ .stop_reason = stop_reason };
         }
 
@@ -823,7 +835,6 @@ pub const TurnHooks = struct {
                 .lifecycle_block,
                 outcome.reason orelse "A hook blocked this call.",
             );
-            subject.* = null;
             return .{};
         }
 
@@ -850,6 +861,34 @@ pub const TurnHooks = struct {
         } };
     }
 };
+
+/// What an event's matchers test: its name, and a second name a matcher may
+/// name instead (`hooks_engine.Event.alt_match_value`).
+const Match = struct {
+    name: ?[]const u8,
+    also: ?[]const u8 = null,
+};
+
+/// The tool a call's tool hooks see. `name` is `tool_name` and what
+/// matchers test: the name its permission rule uses, `skill` for a toolbox
+/// open of a skill, else the call's own name. `also` is a second name a
+/// matcher may name: `toolbox` for that open, which hooks were given before,
+/// so a hook written for it still runs.
+const HookTool = struct {
+    name: []const u8,
+    also: ?[]const u8 = null,
+
+    fn match(self: HookTool) Match {
+        return .{ .name = self.name, .also = self.also };
+    }
+};
+
+fn hookToolOf(call: types.ToolCall) HookTool {
+    if (call.toolbox_lookup) |lookup| {
+        if (std.mem.eql(u8, lookup.permission, "skill")) return .{ .name = "skill", .also = call.name };
+    }
+    return .{ .name = call.name };
+}
 
 /// The names of the MCP tool `call` runs, for its tool hooks: `permission`
 /// when `call` is the MCP call itself, not a toolbox call that opens one.
@@ -1038,7 +1077,7 @@ fn writeToolCallsJson(
     for (calls, 0..) |call, index| {
         if (index > 0) try writer.writeAll(",");
         try writer.writeAll("{\"tool_name\":");
-        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.name, .{}));
+        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, hookToolOf(call).name, .{}));
         try writer.writeAll(",\"tool_use_id\":");
         try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.id, .{}));
         try writer.writeAll(",\"tool_input\":");
@@ -1591,9 +1630,10 @@ pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.Lifecy
     return true;
 }
 
-/// The note the model reads when a PermissionDenied hook allowed one retry of `tool`.
-pub fn deniedRetryNote(arena: std.mem.Allocator, tool: []const u8) ![]u8 {
-    return frameContext(arena, "PermissionDenied", tool, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
+/// The note the model reads when a PermissionDenied hook allowed one retry of
+/// `call`, which it names as the call's hooks name it (`hookToolOf`).
+pub fn deniedRetryNote(arena: std.mem.Allocator, call: types.ToolCall) ![]u8 {
+    return frameContext(arena, "PermissionDenied", hookToolOf(call).name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
 }
 
 /// Rewrites a toolbox run's outer arguments so its `arguments` key holds `updated`.
@@ -2481,7 +2521,9 @@ test "a block on failure denies a carried tool use whose hook input is too deep"
         .blocked => {},
         else => return error.ExpectedBlocked,
     }
-    try std.testing.expect(subject == null);
+    // The blocked run keeps its carried tool, which the step's later hooks name.
+    try std.testing.expectEqualStrings("read_file", subject.?.name);
+    try std.testing.expectEqualStrings("toolbox", subject.?.carried_by.?);
 }
 
 /// Writes one `event` hook that writes its pid to `pid_signal`, then sleeps, and fails into a block.
@@ -2862,7 +2904,7 @@ test "the PermissionDenied retry note is framed for the model" {
 
     try std.testing.expectEqualStrings(
         "<hook-context event=\"PermissionDenied\" tool=\"shell\">\nA user hook allows one retry of this denied call. Try it again only if a change makes it safe.\n</hook-context>",
-        try deniedRetryNote(arena, "shell"),
+        try deniedRetryNote(arena, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }),
     );
 }
 
@@ -3114,6 +3156,167 @@ test "a PostToolBatch hook sees every call of the step in order and adds one not
     const shell_at = std.mem.find(u8, input, "\"tool_name\":\"shell\"") orelse return error.MissingShellCall;
     const read_at = std.mem.find(u8, input, "\"tool_name\":\"read_file\"") orelse return error.MissingReadCall;
     try std.testing.expect(shell_at < read_at);
+}
+
+/// A toolbox open of skill `demo`, which hooks see as `skill`.
+const skill_open_call = types.ToolCall{
+    .id = "call-skill",
+    .name = "toolbox",
+    .arguments_json = "{\"open\":\"demo\"}",
+    .toolbox_lookup = .{ .permission = "skill", .target = "demo" },
+};
+
+const post_tool_context_on_toolbox_file =
+    \\{"hooks":{"PostToolUse":[{"matcher":"toolbox","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"check the skill\"}}'"}]}]}}
+;
+
+test "a skill open's PostToolUse context names the tool skill, and a toolbox matcher still runs for it" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    try writeHookFile(alloc, &fixture, post_tool_context_on_toolbox_file);
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    _ = turn.postToolResult(arena, &batch, skill_open_call, "skill body", true);
+    try std.testing.expectEqual(@as(usize, 1), batch.pending_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PostToolUse\" tool=\"skill\">\ncheck the skill\n</hook-context>",
+        batch.pending_notices.items[0].content.?,
+    );
+}
+
+test "a PermissionDenied retry note names a skill open as its hooks do" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PermissionDenied\" tool=\"skill\">\nA user hook allows one retry of this denied call. Try it again only if a change makes it safe.\n</hook-context>",
+        try deniedRetryNote(arena_state.allocator(), skill_open_call),
+    );
+}
+
+test "a skill open reaches PostToolBatch as skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const copied_path = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "batch.json" });
+    try writeHookFile(alloc, &fixture, try postToolBatchCopyFile(arena, copied_path));
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const calls = [_]types.ToolCall{
+        skill_open_call,
+        .{ .id = "call-search", .name = "toolbox", .arguments_json = "{\"search\":\"demo\"}", .toolbox_lookup = .{ .permission = "capability_search", .target = "*" } },
+    };
+    turn.postToolBatch(arena, &batch, &calls);
+
+    var copied = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/batch.json", .{});
+    defer copied.close(io_mod.getIo());
+    const input = try io_mod.readFileToEnd(alloc, &copied, 65536);
+    defer alloc.free(input);
+    try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"skill\",\"tool_use_id\":\"call-skill\"") != null);
+    // A search is still toolbox, as its other hooks name it.
+    try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"toolbox\",\"tool_use_id\":\"call-search\"") != null);
+}
+
+test "a skill open that PreToolUse denies or stops keeps its subject, which later hooks name skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    for ([_][]const u8{ deny_file, stop_file }) |file| {
+        try writeHookFile(alloc, &fixture, file);
+        runtime.refresh();
+        var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = skill_open_call.id, .name = skill_open_call.name, .arguments_json = skill_open_call.arguments_json } };
+        var subject: ?types.ToolCall = skill_open_call;
+        _ = try turn.preToolUse(arena, &prepared, &subject);
+        switch (prepared) {
+            .blocked => {},
+            else => return error.ExpectedBlocked,
+        }
+        try std.testing.expectEqualStrings("skill", hookToolOf(subject orelse return error.SubjectDropped).name);
+    }
+}
+
+test "a cut PostToolUse replacement of a skill open names the tool skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long = try arena.alloc(u8, 300);
+    @memset(long, 'x');
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, try postToolReplaceFile(arena, &fixture, long));
+    runtime.refresh();
+
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    turn.max_tool_result_bytes = 200;
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const applied = turn.postToolResult(arena, &batch, skill_open_call, "skill body", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expect(std.mem.find(u8, applied.output, "tool result truncated for skill:") != null);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expectEqualStrings("Hook output for skill was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
+}
+
+test "a failed skill open's PostToolUseFailure context names the tool skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const marker = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "failure-ran" });
+    try writeHookFile(alloc, &fixture, try postToolFailureMarkerFile(arena, marker));
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    _ = turn.postToolResult(arena, &batch, skill_open_call, "no such skill", false);
+    try std.testing.expectEqual(@as(usize, 1), batch.pending_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PostToolUseFailure\" tool=\"skill\">\nran\n</hook-context>",
+        batch.pending_notices.items[0].content.?,
+    );
 }
 
 test "a SubagentStart hook gets the subagent id once, as agent_id" {

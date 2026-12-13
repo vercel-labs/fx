@@ -173,8 +173,8 @@ fn renderSchemaNotice(
         .instructions_cut => .mcp_server_instructions_bytes,
     };
     switch (cut) {
-        .schema_rejected => try fmt_rt.print(&out.writer, " was left out: its schema is {d} bytes, over ", .{observed_bytes}),
-        .instructions_cut => try fmt_rt.print(&out.writer, " were cut: they are {d} bytes, over ", .{observed_bytes}),
+        .schema_rejected => try out.writer.print(" was left out: its schema is {f}, over ", .{context_limits.byteAmount(observed_bytes)}),
+        .instructions_cut => try out.writer.print(" were cut: they are {f}, over ", .{context_limits.byteAmount(observed_bytes)}),
     }
     try context_limits.writeLimit(&out.writer, limit_name, limit.effectiveBytes(), "bytes", limit.source);
     try context_limits.writeChangeHint(&out.writer, limit_name);
@@ -265,4 +265,11 @@ test "schema limit notices say what was left out in words, with no tag or key=va
         "1 MCP tool that loads at start didn't fit the mcp_selected_schema_bytes limit; the model can still find and use it",
         tools.notice.?,
     );
+}
+
+test "server instructions of one byte over their limit read in the singular" {
+    const limit: context_limits.Resolved = .{ .value = .{ .bytes = 0 }, .source = .command_line };
+    const notice = try renderSchemaNotice(testing.allocator, "mcp__srv__read", .instructions_cut, 1, limit);
+    defer testing.allocator.free(notice);
+    try testing.expect(std.mem.endsWith(u8, notice, " were cut: they are 1 byte, over 0 bytes, the mcp_server_instructions_bytes limit set on the command line; change it with --context-limit mcp_server_instructions_bytes=BYTES|off"));
 }

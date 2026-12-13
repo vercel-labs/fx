@@ -85,8 +85,25 @@ pub const Source = enum {
 /// Writes "300 bytes, the skill_catalog_bytes limit set on the command line",
 /// the words a notice uses for a limit that cut or left something out.
 pub fn writeLimit(writer: *std.Io.Writer, name: Name, amount: usize, unit: []const u8, source: Source) std.Io.Writer.Error!void {
-    try writer.print("{d} {s}, the {s} limit {s}", .{ amount, unit, @tagName(name), source.phrase() });
+    try writer.print("{f}, the {s} limit {s}", .{ Amount{ .amount = amount, .unit = unit }, @tagName(name), source.phrase() });
 }
+
+/// "1 byte" or "300 bytes" as a `{f}` argument: the size a notice measured,
+/// written before the limit it is over.
+pub fn byteAmount(amount: usize) Amount {
+    return .{ .amount = amount, .unit = "bytes" };
+}
+
+const Amount = struct {
+    amount: usize,
+    unit: []const u8,
+
+    pub fn format(self: Amount, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        // "1 byte", not "1 bytes": a person can set a limit of 1, and a file can be 1 byte.
+        const shown = if (self.amount == 1 and std.mem.endsWith(u8, self.unit, "s")) self.unit[0 .. self.unit.len - 1] else self.unit;
+        try writer.print("{d} {s}", .{ self.amount, shown });
+    }
+};
 
 /// Writes "; change it with --context-limit <name>=BYTES|off".
 pub fn writeChangeHint(writer: *std.Io.Writer, name: Name) std.Io.Writer.Error!void {
@@ -102,6 +119,20 @@ test "a limit reads in words, with where its value came from" {
         "300 bytes, the skill_catalog_bytes limit set on the command line; change it with --context-limit skill_catalog_bytes=BYTES|off",
         writer.buffered(),
     );
+}
+
+test "a size of one byte reads in the singular, and any other size in the plural" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writer.print("{f}; {f}; {f}", .{ byteAmount(1), byteAmount(0), byteAmount(2) });
+    try std.testing.expectEqualStrings("1 byte; 0 bytes; 2 bytes", writer.buffered());
+}
+
+test "a limit of one byte reads in the singular" {
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeLimit(&writer, .skill_catalog_bytes, 1, "bytes", .command_line);
+    try std.testing.expectEqualStrings("1 byte, the skill_catalog_bytes limit set on the command line", writer.buffered());
 }
 
 pub const Value = union(enum) {

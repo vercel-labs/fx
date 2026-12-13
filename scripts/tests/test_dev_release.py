@@ -10,7 +10,7 @@ import textwrap
 import unittest
 
 from scripts.tests.test_ci_modules import ci_runs_module
-from scripts.tests.workflow_text import comment_out, has_line, top_level_block
+from scripts.tests.workflow_text import comment_out, has_line, step_start, top_level_block
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -20,6 +20,8 @@ PLAN_STEP = "Decide whether this commit needs a dev build"
 CHANNEL_STEP = "Find the commit the dev channel names"
 SELECT_CHANNEL_STEP = "Read the commit dev.json names"
 PICK_STEP = "Pick the commit to build"
+DECIDE_STEP = "Decide whether the dev channel moves"
+DOC_STEP = "      - name: Doc\n        run: |\n"
 SELECTED_SHA = "${{ needs.select.outputs.sha }}"
 HEAD_OR_GREEN = "needs.gate.result == 'success' && github.sha || needs.select.outputs.sha"
 DEV_BUILD_PATH = REPO_ROOT / ".github" / "workflows" / "dev-build.yml"
@@ -383,11 +385,36 @@ class DevReleaseScheduleTests(unittest.TestCase):
         permissions = job_key(publish, "permissions")
         self.assertTrue(has_line(permissions, "actions: read"))
         self.assertTrue(has_line(permissions, "contents: read"))
-        decide = step_script(publish, "Decide whether the dev channel moves")
+        decide = step_script(publish, DECIDE_STEP)
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
         self.assertTrue(has_line(publish, "CHANNEL_SHA: ${{ steps.channel.outputs.sha }}"))
-        self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
+        self.assert_reads_the_channel_before_deciding(publish)
+
+    def assert_reads_the_channel_before_deciding(self, publish: str) -> None:
+        channel = step_start(publish, f"      - name: {CHANNEL_STEP}\n")
+        decide = step_start(publish, f"      - name: {DECIDE_STEP}\n")
+        self.assertNotEqual(-1, channel, publish)
+        self.assertNotEqual(-1, decide, publish)
+        self.assertLess(channel, decide)
+
+    def test_a_deeper_copy_of_the_decide_step_name_does_not_move_the_decision(self) -> None:
+        # A gate after the deep review of #6054 found the same raw-name lookup
+        # here: a deeper copy of a step's name, as in a block scalar, stood for
+        # the step.
+        publish = self.jobs["publish"]
+        channel_line = f"      - name: {CHANNEL_STEP}\n"
+        decoy = publish.replace(channel_line, f"{DOC_STEP}          - name: {DECIDE_STEP}\n{channel_line}", 1)
+        self.assertNotEqual(publish, decoy)
+        self.assert_reads_the_channel_before_deciding(decoy)
+
+    def test_a_deeper_copy_of_the_channel_step_name_is_not_the_step(self) -> None:
+        publish = self.jobs["publish"]
+        channel_line = f"      - name: {CHANNEL_STEP}\n"
+        decoy = publish.replace(channel_line, f"{DOC_STEP}          - name: {CHANNEL_STEP}\n      - name: Renamed\n", 1)
+        self.assertNotEqual(publish, decoy)
+        with self.assertRaises(AssertionError):
+            self.assert_reads_the_channel_before_deciding(decoy)
 
     def test_a_commented_out_permission_is_not_granted(self) -> None:
         publish = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))["publish"]

@@ -1795,7 +1795,7 @@ fn takeProjectionFromMemo(
         .kept_focus = if (covered > 0) memo.focus else null,
     }) orelse return .{ .kept = memo };
     // A tool group projects as one, so the build starts at the group's first row.
-    const start = tool_group_projection.incrementalRebuildStart(entries, self.notebook.tool_details.items, from) orelse from;
+    const start = try tool_group_projection.incrementalRebuildStart(alloc, entries, self.notebook.tool_details.items, from, checkpoint) orelse from;
 
     if (builtin.is_test) {
         projection_builds_for_test += 1;

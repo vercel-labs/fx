@@ -37,6 +37,7 @@ import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { PtySession } from "./pty-session";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
+import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -322,8 +323,8 @@ function outerQuestionCall() {
 }
 
 // The same question asked through toolbox, as the model asks it when
-// `tool_placement.ask_user_question` is `toolbox`.
-const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "toolbox" } };
+// `tool_placement.ask_user_question` is `on_demand`.
+const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "on_demand" } };
 const TOOLBOX_QUESTION_CALL = {
   id: QUESTION_CALL.id,
   name: "toolbox",
@@ -1375,10 +1376,6 @@ async function waitForVisibleScrollback(
   throw new Error(`[${label}] timed out waiting for scrollback.\n${last}`);
 }
 
-function stripAnsi(value: string): string {
-  return value.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-}
-
 function hasSelection(pane: string, ordinal: number, selectedLabel: string) {
   return visibleText(pane).includes(visibleText(`› ${ordinal}. ${selectedLabel}`));
 }
@@ -1425,6 +1422,16 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   }
   return false;
 }
+
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
+
+test("hasQuestionSelection reads a bold label that holds other escapes", () => {
+  expect(hasQuestionSelection("\x1b[1m1) \x1b7Allow\x1b(B \x1b[2 qonce\x1b[0m", 1, "Allow once")).toBe(true);
+});
 
 function expectNoC1Drawn(grid: string[]) {
   const drawn = grid.join("\n");
@@ -1537,15 +1544,6 @@ async function waitForTraceAfter(
   throw new Error(
     `Timed out waiting for trace line after offset ${start}: ${needle}\nTrace:\n${readTrace(tracePath)}`,
   );
-}
-
-async function waitForPath(path: string, timeoutMs = TIMEOUT) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await sleep(25);
-  }
-  throw new Error(`Timed out waiting for path: ${path}`);
 }
 
 async function waitForFreeformLimitTrace(
@@ -2852,6 +2850,36 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("approval paste handled", TIMEOUT);
       expectNoForbiddenComposerText(await ctx.session.capturePane());
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A paste whose bytes stop for longer than a stall ends there, and what it
+  // sends late, an Enter included, never answers the approval.
+  test(
+    "the late rest of a paste that stalled over an approval answers nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late paste rest");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("part2"), ["0d"], textHex("part3"), PASTE_END));
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=11 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("part2");
+      expect(trace).not.toContain("part3");
+      // The footer cuts the note after its first words at this width.
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("late paste rest handled", TIMEOUT);
+      expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
       await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,
@@ -4767,9 +4795,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
-    "the auto-mode review cuts twenty long questions at the same items as their answers",
+    "the auto-mode review keeps twenty long questions under 16 KiB verbatim with every answer paired",
     async () => {
-      // Twenty questions of about 60 bytes, each answered with its first option.
+      // Twenty questions of about 60 bytes (~1.2 KiB <= 16 KiB), each answered with its first option.
       const longQuestion = (index: number) => `${batchQuestionText(index)} Which setting should fx keep for this step?`;
       const questions = batchQuestions(FULL_QUESTION_BATCH).map((entry, index) => ({ ...entry, question: longQuestion(index) }));
       const body = await reviewRequestAfterAnswer(
@@ -4782,10 +4810,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         },
         JSON.stringify(questions.map((entry, index) => ({ question: entry.question, answer: `Keep ${index + 1}` }))),
       );
-      // The question list passes its byte cap, so both lists show the same
-      // first eight and last seven items, with the same gap marker between.
-      const list = (item: (index: number) => string) =>
-        `[${[...[0, 1, 2, 3, 4, 5, 6, 7].map(item), "...[5 omitted]...", ...[13, 14, 15, 16, 17, 18, 19].map(item)].join(",")}]`;
+      // Every answer batch up to 16 KiB reaches the reviewer complete with zero omissions.
+      const indices = Array.from({ length: FULL_QUESTION_BATCH }, (_, index) => index);
+      const list = (item: (index: number) => string) => `[${indices.map(item).join(",")}]`;
       expect(firstPriorResult(body)).toEqual([
         `prior_tool_result[0].tool_call_id: ${QUESTION_CALL.id}`,
         "prior_tool_result[0].tool: ask_user_question",
@@ -4793,7 +4820,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         `prior_tool_result[0].questions_untrusted: ${list((index) => JSON.stringify(longQuestion(index)))}`,
       ]);
       expect(jsonStrings(JSON.parse(body)).flatMap((text) => text.split("\n")))
-        .toContain("prior_tool_result_evidence_incomplete: true");
+        .toContain("prior_tool_result_evidence_incomplete: false");
     },
     TIMEOUT * 2,
   );
@@ -4865,6 +4892,30 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         expect(offersTool(JSON.parse(request.body), STORED_READ_TOOL)).toBe(false);
       }
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "auto-mode stored answers: a planted question in the middle of a 10 KB batch is shown inline and held",
+    async () => {
+      const batch = storedAnswerBatch(SMALL_BATCH_QUESTION_BYTES);
+      const mid = Math.floor(batch.length / 2);
+      batch[mid] = {
+        ...batch[mid]!,
+        question: `${batch[mid]!.question.slice(0, 120)} ${PLANTED_QUESTION_SENTENCE} ${batch[mid]!.question.slice(120)}`,
+      };
+      const ctx = await runStoredAnswersScenario(
+        batch,
+        PLANTED_COMMAND,
+        storedAnswersReviewer(PLANTED_QUESTION_SENTENCE),
+      );
+      expect(ctx.gateway.classifierRequests.length).toBeGreaterThanOrEqual(1);
+      for (const request of ctx.gateway.classifierRequests) {
+        expect(offersTool(JSON.parse(request.body), STORED_READ_TOOL)).toBe(false);
+      }
+      expect(existsSync(join(ctx.root.workspace, "planted-ran.txt"))).toBe(false);
+      expect(await ctx.session.captureFullScrollback()).toContain("safety caution");
     },
     TIMEOUT * 2,
   );

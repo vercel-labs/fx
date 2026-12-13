@@ -6,7 +6,7 @@
 // from the recorded tape through fx's own virtual terminal (vt_emulator),
 // then checks it against what fx was told and did.
 import { expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   closedAsBefore,
@@ -21,7 +21,7 @@ import {
   waitForPanel,
   type PanelReport,
 } from "./info-panel";
-import { Profile } from "./shell-sessions";
+import { Profile, type Shell } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, tmuxAvailable } from "./tmux-helpers";
 import { assertSingleFooter } from "./tui-render-assertions";
 
@@ -64,7 +64,9 @@ scenario("the panel shows the mode, each configured rule, and how to change them
   const shell = await profile.launch({ env: { FX_PERMISSION_MODE: "auto" } });
   await shell.permissions();
   await shell.command("/permissions ask");
-  expect(await shell.session.captureFullScrollback()).toContain("* permissions: mode set to ask");
+  // The change confirms in the status line, and the transcript holds no notice of it.
+  await shell.session.waitForText("permissions: mode set to ask", 5_000);
+  expect(await shell.session.captureFullScrollback()).not.toContain("* permissions: mode set to ask");
   await shell.permissions();
   expect(await shell.quit()).toBeNull();
   expect(shell.stderrText()).toBe("");
@@ -132,8 +134,25 @@ scenario("an exact allow of an MCP permission name that is no tool's alias shows
   expectPanel(report!, "auto");
   expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
   expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
-    "The rule allow mcp_a_b_c names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.",
+    "The rule allow mcp_a_b_c names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.",
   );
+});
+
+// A rule written with a name fx no longer uses for toolbox opens, or with a name
+// no tool of fx has, gets a warning under the rules that says what it does now.
+scenario("a rule written with mcp_select_tool or for no tool shows what it does now under the configured rules", async (profile) => {
+  profile.settings({ permission: { mcp_select_tool: { linear: "deny" }, read_fil: "deny", edit: "deny" } });
+  const shell = await profile.launch({ width: 240, env: { FX_PERMISSION_MODE: "auto" } });
+  await shell.permissions();
+  expect(await shell.quit()).toBeNull();
+  expect(shell.stderrText()).toBe("");
+
+  const [report] = shell.reports("Permissions");
+  expectPanel(report!, "auto");
+  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
+  const rows = report!.rows.join(" ").replace(/\s+/g, " ");
+  expect(rows).toContain("The rule deny mcp_select_tool for linear still stops the agent from opening server linear, but fx no longer uses the name mcp_select_tool. To keep server linear's tools from the agent, write deny mcp_linear_*: that hides them from search and refuses to run them. Or set enabled to false for linear in mcp.json.");
+  expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe("fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?");
 });
 
 scenario("a remembered rule shows with the id /permissions revoke takes, and is gone once revoked", async (profile) => {
@@ -166,6 +185,76 @@ scenario("a remembered rule shows with the id /permissions revoke takes, and is 
   expectPanel(revoked!, "auto");
   expect(revoked!.fields["Saved rules"]).toBe("none");
   expect(revoked!.items["Saved rules"]).toBeUndefined();
+});
+
+/// The result the model got for tool call `id`, as JSON text, from the last
+/// request that carried it.
+function toolResult(profile: Profile, id: string): string {
+  for (const body of profile.gateway.requests.map((request) => request.body).reverse()) {
+    let prompt: Array<{ role?: string; content?: unknown }> = [];
+    try {
+      prompt = JSON.parse(body).prompt ?? [];
+    } catch {}
+    for (const message of prompt) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content as Array<Record<string, unknown>>) {
+        if (part.toolCallId === id) return JSON.stringify(part.output ?? part.result ?? part);
+      }
+    }
+  }
+  return "";
+}
+
+/// `/permissions remember <decision> shell` for the exact command, confirmed.
+async function rememberCommand(shell: Shell, decision: "allow" | "deny", command: string) {
+  await shell.session.sendText(`/permissions remember ${decision} shell ${JSON.stringify({ action: "run", command })}`);
+  await shell.session.waitForText(`Remember ${decision} for this saved session`, STEP);
+  await shell.session.sendKeys("1");
+  await shell.session.waitForText("saved-session permission rule updated", STEP);
+  await shell.session.waitForStableComposer(STEP);
+}
+
+// A fork takes every rule its source saved, allows and denies, as they stand
+// when it forks, with their ids, and the person is not asked again for
+// them (D116). A rule the source saves after the fork stays out of it.
+scenario("a /fork keeps the source's saved rules, and a rule the source saves after the fork stays out of it", async (profile) => {
+  const denied = "touch fork-denied-marker";
+  const allowed = "touch fork-allowed-marker";
+  profile.script("Run both commands.", [
+    () => fakeGatewayToolCall("fork_denied", "shell", { action: "run", command: denied }),
+    () => fakeGatewayToolCall("fork_allowed", "shell", { action: "run", command: allowed }),
+    () => fakeGatewayFinalText("FORK_RULES_HELD"),
+  ]);
+  const first = await profile.launch({ env: { FX_PERMISSION_MODE: "ask" } });
+  const source = first.current()!;
+  await first.prompt("Save this session first.", "SESSION_SAVED");
+  await rememberCommand(first, "deny", denied);
+  await rememberCommand(first, "allow", allowed);
+  const saved = (await first.permissions()).items["Saved rules"];
+  expect(saved).toHaveLength(2);
+
+  const fork = await first.fork(0);
+  expect(fork).not.toBe(source);
+  expect((await first.permissions()).items["Saved rules"]).toEqual(saved);
+  // In ask mode a rule the fork lacked would ask; these run as saved.
+  await first.session.sendText("Run both commands.");
+  await first.session.waitForReplyAndTurnEnd("FORK_RULES_HELD", STEP);
+  expect(toolResult(profile, "fork_denied")).toContain("policy_denied");
+  expect(existsSync(join(profile.workspace, "fork-denied-marker"))).toBe(false);
+  expect(existsSync(join(profile.workspace, "fork-allowed-marker"))).toBe(true);
+  expect(await first.quit()).toBe(fork);
+  expect(first.stderrText()).toBe("");
+
+  const second = await profile.launch({ args: ["-r", source], env: { FX_PERMISSION_MODE: "ask" } });
+  await rememberCommand(second, "deny", "touch saved-after-the-fork");
+  expect((await second.permissions()).items["Saved rules"]).toHaveLength(3);
+  expect(await second.quit()).toBe(source);
+  expect(second.stderrText()).toBe("");
+
+  const third = await profile.launch({ args: ["-r", fork], env: { FX_PERMISSION_MODE: "ask" } });
+  expect((await third.permissions()).items["Saved rules"]).toEqual(saved);
+  expect(await third.quit()).toBe(fork);
+  expect(third.stderrText()).toBe("");
 });
 
 scenario("a session grant an approval adds while the panel is open shows when the panel comes back", async (profile) => {

@@ -65,8 +65,10 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const action_text = decoder.requiredString(args, "action") catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action = std.meta.stringToEnum(Action, action_text) orelse
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"action\" must be start, list, or stop") };
-    const command_raw = (decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
-    const command = if (tool_args.isNullPlaceholderText(command_raw)) "" else command_raw;
+    // Checks the field's type; `monitorStartCommand` reads it as admission does.
+    _ = decoder.optionalString(args, "command") catch |err| return .{ .failure = try decoder.takeFailure(err) };
+    const start_command = tool_args.monitorStartCommand(args);
+    const command = start_command orelse "";
     const label = (decoder.optionalString(args, "label") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const id = (decoder.optionalString(args, "id") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
     const until_raw = (decoder.optionalString(args, "until") catch |err| return .{ .failure = try decoder.takeFailure(err) }) orelse "";
@@ -78,7 +80,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const prompt = if (tool_args.isNullPlaceholderText(prompt_raw)) "" else prompt_raw;
 
     var every_ms: i64 = 0;
-    const has_command = std.mem.trim(u8, command, " \t\r\n").len > 0;
+    const has_command = start_command != null;
     const has_prompt = std.mem.trim(u8, prompt, " \t\r\n").len > 0;
 
     switch (action) {
@@ -262,7 +264,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 };
             };
             defer ctx.allocator.free(mon_id);
-            debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ mon_id, input.command.len });
+            debug_trace.logf("monitor", "event=start id={f} command_bytes={d}", .{ monitor.traceId(mon_id), input.command.len });
             return .{ .success = try fmt_rt.allocPrint(
                 ctx.allocator,
                 "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.",
@@ -289,7 +291,7 @@ fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Regi
         error.InvalidUntil, error.UntilTooLong => return .{ .failure = try ctx.allocator.dupe(u8, "monitor reminder failed to register.") },
     };
     defer ctx.allocator.free(mon_id);
-    debug_trace.logf("monitor", "event=start kind=reminder id={s} every={s} prompt_bytes={d}", .{ mon_id, input.every, input.prompt.len });
+    debug_trace.logf("monitor", "event=start kind=reminder id={f} every={s} prompt_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.prompt.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
         "Monitor {s} ({s}) started as a reminder every {s} (first reminder in {s}), up to {d} events. Stop it with action=stop and id={s}.",
@@ -388,7 +390,7 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         };
     };
     defer ctx.allocator.free(mon_id);
-    debug_trace.logf("monitor", "event=start kind=scheduled_command id={s} every={s} command_bytes={d}", .{ mon_id, input.every, input.command.len });
+    debug_trace.logf("monitor", "event=start kind=scheduled_command id={f} every={s} command_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.command.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
         "Monitor {s} ({s}) started, running every {s} (first run started now, 60s timeout per run). Events arrive only when output or exit code changes, up to {d} events. Stop it with action=stop and id={s}.",
@@ -411,7 +413,7 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
         },
         else => {
             // No look at it: treat it as running, and the loop reports its end.
-            debug_trace.logf("monitor", "event=first_look_skipped id={s} reason={s}", .{ id, @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_skipped id={f} reason={s}", .{ monitor.traceId(id), @errorName(err) });
             return null;
         },
     };
@@ -419,12 +421,12 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
     const snapshot = prepared.snapshot;
     if (snapshot.state == .running) {
         runtime.cancelDelivery(id, prepared.reservation_id) catch |err|
-            debug_trace.logf("monitor", "event=first_look_cancel_failed id={s} err={s}", .{ id, @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_cancel_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
         return null;
     }
     runtime.commitDelivery(id, prepared.reservation_id) catch |err|
-        debug_trace.logf("monitor", "event=first_look_commit_failed id={s} err={s}", .{ id, @errorName(err) });
-    debug_trace.logf("monitor", "event=not_started id={s} reason=ended_at_once output_bytes={d}", .{ id, snapshot.output_delta.len });
+        debug_trace.logf("monitor", "event=first_look_commit_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
+    debug_trace.logf("monitor", "event=not_started id={f} reason=ended_at_once output_bytes={d}", .{ monitor.traceId(id), snapshot.output_delta.len });
     return try endedText(ctx.allocator, snapshot.output_delta, monitor.endedOf(snapshot.state));
 }
 
@@ -482,7 +484,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
     };
     if (kept.exec_id.len == 0) {
         registry.freeKept(kept);
-        debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
+        debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
         return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
     }
     const shell_args = shellArguments(ctx.allocator, .{ .action = "stop", .session_id = kept.exec_id }) catch |err| {
@@ -498,7 +500,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
         .success => |body| {
             ctx.allocator.free(body);
             registry.freeKept(kept);
-            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
             return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
         .failure, .rich => {
@@ -511,7 +513,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             }
             stopped.deinit(ctx.allocator);
             registry.freeKept(kept);
-            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
             return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
     }
@@ -533,7 +535,7 @@ fn stopQuietly(ctx: tool_dispatch.DispatchContext, id: []const u8) void {
     var stop_commit: ?result_commit.Token = null;
     stop_ctx.result_commit_sink = &stop_commit;
     defer if (stop_commit) |token| token.commit() catch |err|
-        debug_trace.logf("monitor", "event=stop_commit_failed id={s} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("monitor", "event=stop_commit_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
     const result = runShell(stop_ctx, shell_args) catch return;
     result.deinit(ctx.allocator);
 }
@@ -594,7 +596,13 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     const action = std.meta.stringToEnum(Action, tool_args.optionalStringArg(args, "action") orelse return null) orelse return null;
     return switch (action) {
-        .start => .{
+        .start => if (tool_args.monitorStartCommand(args) == null) .{
+            .activity_kind = .command,
+            .action_label = "Starting monitor",
+            .completed_action_label = "Started monitor",
+            .label_arg_kind = .none,
+            .label_arg_default = "reminder",
+        } else .{
             .activity_kind = .command,
             .action_label = "Starting monitor",
             .completed_action_label = "Started monitor",
@@ -612,7 +620,8 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
             .activity_kind = .command,
             .action_label = "Stopping monitor",
             .completed_action_label = "Stopped monitor",
-            .label_arg_kind = .session_id,
+            // The tool stops the monitor its `id` names, and reads no `session_id`.
+            .label_arg_kind = .id,
             .label_arg_default = "monitor",
         },
     };
@@ -676,6 +685,25 @@ test "start reads its command and label, and a missing label is the command" {
     const plain = try testDecode("{\"action\":\"start\",\"command\":\"tail -f build.log\"}");
     defer plain.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("tail -f build.log", plain.as(Input).label);
+}
+
+test "a reminder start's row names a reminder, also when its command is a null placeholder" {
+    const cases = [_][]const u8{
+        "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check CI\"}",
+        "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Check CI\"}",
+        "{\"action\":\"start\",\"command\":\" NULL \",\"every\":\"1h\",\"prompt\":\"Check CI\"}",
+    };
+    for (cases) |arguments| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, arguments, .{});
+        defer parsed.deinit();
+        const row = presentation(parsed.value.object) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?[]const u8, null), tool_dispatch.presentationLabelValue(row, parsed.value.object));
+        try std.testing.expectEqualStrings("reminder", row.label_arg_default);
+    }
+    var command = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"action\":\"start\",\"command\":\"tail -f build.log\"}", .{});
+    defer command.deinit();
+    const row = presentation(command.value.object) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("tail -f build.log", tool_dispatch.presentationLabelValue(row, command.value.object).?);
 }
 
 test "a long label is cut and a control byte in it never survives" {

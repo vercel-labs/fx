@@ -4,6 +4,7 @@ import {
   findFooterBlocks,
   isInputRow as isRenderedInputRow,
 } from "../tui-render-assertions";
+import { firstFrameCommitEnd, frameIndexAt, joinStdout, sequenceOffsets } from "./joined-stdout";
 import { stdoutFrames } from "./tape";
 import type {
   RenderLabFailure,
@@ -1256,13 +1257,20 @@ function assertStartupOverflowTape(
     "\x18\x1b]8;;\x1b\\\x1b[0m\x1b[?25h",
     "\x18\x1b]8;;\x1b\\\x1b[0m\x1b[?2026l\x1b[?25h",
   ]);
-  let seenFrameCommit = false;
+  // The checks below start with the write after the one that ends the first
+  // frame commit, read over the joined writes so a commit that two writes
+  // split still counts (FXC-4005).
+  const joined = joinStdout(frames);
+  const commitEnd = firstFrameCommitEnd(joined);
+  // Also over the joined writes, so a CSI 3 J that two writes split is found
+  // (FXC-4009). It names the write that holds its first byte.
+  for (const clear of sequenceOffsets(joined, "\x1b[3J")) {
+    push(failures, "tape-no-clear-scrollback", frame, `stdout tape frame ${frames[frameIndexAt(joined, clear)]!.index} contains CSI 3 J`);
+  }
   for (let index = 0; index < frames.length; index += 1) {
+    const seenFrameCommit = joined.starts[index]! >= commitEnd;
     const payload = frames[index]!.payload.toString("binary");
     const previous = index > 0 ? frames[index - 1]!.payload.toString("binary") : "";
-    if (payload.includes("\x1b[3J")) {
-      push(failures, "tape-no-clear-scrollback", frame, `stdout tape frame ${frames[index]!.index} contains CSI 3 J`);
-    }
     if (seenFrameCommit && /^\x1b\[\d+;1H$/.test(previous) && /^\n+$/.test(payload)) {
       push(failures, "tape-no-split-scroll", frame, `stdout tape frames ${frames[index - 1]!.index}-${frames[index]!.index} split terminal scrolling`);
     }
@@ -1271,9 +1279,6 @@ function assertStartupOverflowTape(
     }
     if (payload.startsWith("\x18") && !cleanupBytes.has(payload)) {
       push(failures, "tape-cleanup-bytes", frame, `stdout tape frame ${frames[index]!.index} contains unexpected cleanup bytes`);
-    }
-    if (payload.includes("\x1b[?2026h\x1b[?25l")) {
-      seenFrameCommit = true;
     }
   }
 }

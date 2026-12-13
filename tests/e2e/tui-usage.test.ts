@@ -977,6 +977,36 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
+    "Ctrl+N with no newer prompt to show keeps the /usage detail screen and its model",
+    async () => {
+      const { env } = start("fx-tui-usage-ctrl-n-", {
+        report: () => [
+          { model: "anthropic/claude-opus-4-6", request_count: 4, input_tokens: 40, output_tokens: 8, total_cost: 2 },
+          { model: "openai/gpt-5", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 },
+        ],
+      });
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("model 2 of 2", 5_000);
+
+      // Ctrl+N changes no text, so the menu keeps its view. Up then shows
+      // the first model's details, which a reset table would not.
+      await session.sendHexBytes(["0e"]);
+      await session.sendKeys("Up");
+      const previous = await session.waitForText("model 1 of 2", 5_000);
+      expect(previous).toContain("Usage: anthropic/claude-opus-4-6");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "B1828 E2: failed turn while /usage is open closes /usage and restores prompt",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-restore-"));

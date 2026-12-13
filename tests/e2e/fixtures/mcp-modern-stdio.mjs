@@ -169,6 +169,20 @@ function structuredOnlyLine(id) {
   return reply("s".repeat(Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes));
 }
 
+function structuredSummaryLine(id) {
+  const reply = (blob) => ({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      content: [{ type: "text", text: "Summary: structured payload attached." }],
+      structuredContent: { head: "STRUCT_HEAD", blob, tail: "STRUCT_TAIL" },
+    },
+  });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("s".repeat(Math.max(0, Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes)));
+}
+
 function send(message) {
   let line = writeEscapedKeys(JSON.stringify(message));
   // A form schema given as raw JSON text goes out as written, with its escapes.
@@ -831,6 +845,10 @@ function handle(message) {
     }
     if (mode === "structured_only_line") {
       send(structuredOnlyLine(message.id));
+      return;
+    }
+    if (mode === "structured_summary_line") {
+      send(structuredSummaryLine(message.id));
       return;
     }
     if (mode === "wrapped_text") {

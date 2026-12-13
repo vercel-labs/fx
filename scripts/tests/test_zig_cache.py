@@ -180,7 +180,9 @@ def macos_fill_problems(workflow: str) -> list[str]:
     if sorted(triggers) != ["schedule", "workflow_dispatch"]:
         found.append(f"{MACOS_FILL} starts on {triggers}, not only on schedule and workflow_dispatch")
     for job_name, job_text in workflow_jobs(workflow).items():
-        if not job_text.startswith(MAIN_GUARD) and f"\n{MAIN_GUARD}" not in job_text.split("    steps:\n", 1)[0]:
+        steps = header_line("    ", "steps").search(job_text)
+        before_steps = job_text if steps is None else job_text[: steps.start()]
+        if not job_text.startswith(MAIN_GUARD) and f"\n{MAIN_GUARD}" not in before_steps:
             found.append(f"{MACOS_FILL}: {job_name} runs without the refs/heads/main guard")
     return found
 
@@ -432,6 +434,18 @@ class ZigCacheTests(unittest.TestCase):
                 self.assertEqual(
                     [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(changed)
                 )
+
+    def test_a_deeper_steps_line_does_not_hide_the_main_guard(self) -> None:
+        # The deep review of #6030: a `steps:` line in an env block scalar
+        # cut the job before its guard.
+        on = "on:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n"
+        job = f"    runs-on: macos-15\n    env:\n      DOC: |\n        steps:\n{MAIN_GUARD}    steps:\n      - run: real\n"
+        self.assertEqual([], macos_fill_problems(f"{on}jobs:\n  unit:\n{job}"))
+        # A guard after the job's own steps: line is not the job's guard.
+        late = job.replace(MAIN_GUARD, "") + MAIN_GUARD
+        self.assertEqual(
+            [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(f"{on}jobs:\n  unit:\n{late}")
+        )
 
     def test_a_macos_cache_no_job_saves_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
