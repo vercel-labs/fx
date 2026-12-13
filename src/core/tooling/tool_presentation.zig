@@ -2263,9 +2263,17 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
             .{ call.name, spec.label_arg_default },
         );
     }
-    const value = tool_dispatch.toolLabelValue(spec.*, args) orelse return try alloc.dupe(u8, call.name);
+    // A monitor call that runs no command, such as a reminder, a list, or a
+    // stop, names what its row names (`monitor.presentation`), never a
+    // `command` it carries that the tool does not run.
+    const presentation = if (std.mem.eql(u8, call.name, "monitor"))
+        tool_dispatch.presentationForArgs(spec.*, args)
+    else
+        tool_dispatch.staticPresentation(spec.*);
+    const label_kind = presentation.label_arg_kind;
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return try alloc.dupe(u8, call.name);
 
-    if (spec.label_arg_kind == .command) {
+    if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
         if (tool_args.optionalStringArg(args, "cwd")) |cwd| {
             return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
@@ -2827,6 +2835,22 @@ test "tool presentation bounds a large multiline run command activity" {
     try std.testing.expect(std.mem.find(u8, label, "\\x0d") == null);
     try std.testing.expect(std.unicode.utf8ValidateSlice(label));
     try std.testing.expect(std.mem.endsWith(u8, label, "..."));
+}
+
+test "a monitor call that runs no command never names a command in its permission label" {
+    const alloc = std.testing.allocator;
+    const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{test_builtin_tools.monitor} };
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
+        .{ .arguments_json = "{\"action\":\"list\",\"command\":\"rm -rf /tmp/x\"}", .label = "monitor list" },
+        .{ .arguments_json = "{\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
+    };
+    for (cases) |case| {
+        const label = try formatPermissionLabel(alloc, registry, .{ .id = "m", .name = "monitor", .arguments_json = case.arguments_json });
+        defer alloc.free(label);
+        errdefer std.debug.print("{s} => {s}\n", .{ case.arguments_json, label });
+        try std.testing.expectEqualStrings(case.label, label);
+    }
 }
 
 test "tool presentation formats permission labels" {

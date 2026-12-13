@@ -3470,11 +3470,8 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
             .label_arg_kind = .command,
             .label_arg_default = "command",
         },
-        .interact => if (tool_args.optionalStringArg(args, "chars")) |chars|
-            if (chars.len == 0)
-                sessionPresentation("Waiting for", "Observed")
-            else
-                sessionPresentation("Sending input to", "Sent input to")
+        .interact => if (tool_args.shellInteractChars(args) != null)
+            sessionPresentation("Sending input to", "Sent input to")
         else
             sessionPresentation("Waiting for", "Observed"),
         .stop => sessionPresentation("Stopping", "Stopped"),
@@ -4405,6 +4402,14 @@ test "shell request correction bounds feedback and preserves input bytes" {
     const tty = try request_correction(alloc, "{\"command\":\"true\",\"tty\":true}", true);
     defer alloc.free(tty);
     try std.testing.expect(std.mem.find(u8, tty, "retry_with") != null);
+}
+
+test "a shell interact whose chars is a null placeholder reads as a check" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const args = try tool_args.parseToolArgsObject(arena_state.allocator(), "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"null\"}");
+    const shown = presentation(args).?;
+    try std.testing.expectEqualStrings("Waiting for", shown.action_label);
 }
 
 test "shell interact classification follows optional input" {
