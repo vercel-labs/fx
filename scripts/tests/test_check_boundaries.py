@@ -2905,7 +2905,9 @@ def peak_kilobytes(command: list[str]) -> int:
     process's own peak from before its exec, which hides the child's."""
     result = subprocess.run([sys.executable, "-c", PEAK_SCRIPT, *command], capture_output=True, text=True, check=True)
     code, peak = map(int, result.stdout.split())
-    assert code == 0, command
+    # A raise, not an assert, so `python3 -O` keeps the check.
+    if code != 0:
+        raise AssertionError(f"{command} exited with status {code}")
     # Linux counts KB, macOS bytes.
     return peak // 1024 if sys.platform == "darwin" else peak
 
@@ -2923,9 +2925,12 @@ def facts_peak_kilobytes(folder: str, name: str, text: str, *flags: str) -> int:
     out = pathlib.Path(folder) / f"{name}.out"
     peak = peak_kilobytes([str(zig_facts.tool()), folder, str(listing), str(out), *flags])
     records = [json.loads(line) for line in out.read_text().splitlines()]
-    assert records, f"zig_facts wrote no fact for {name}.zig"
+    # Raises, not asserts, so `python3 -O` keeps the checks.
+    if not records:
+        raise AssertionError(f"zig_facts wrote no fact for {name}.zig")
     for record in records:
-        assert record["error"] is None, f"zig_facts gave {name}.zig an error: {zig_facts.text(record['error'])}"
+        if record["error"] is not None:
+            raise AssertionError(f"zig_facts gave {name}.zig an error: {zig_facts.text(record['error'])}")
     return peak
 
 
@@ -3979,6 +3984,47 @@ class RulePathAsWrittenTests(unittest.TestCase):
                     tree.need(written, folder=folder)
         tree.need("src/core/agents", folder=True)
 
+
+class PeakHelperTests(unittest.TestCase):
+    """The memory helpers fail when the run they measure fails, also under
+    `python3 -O`, which drops an `assert` statement (#6167's review)."""
+
+    def test_an_error_record_fails_the_measure(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(AssertionError, "^zig_facts gave bad.zig an error: "):
+                facts_peak_kilobytes(folder, "bad", "const a = ;\n")
+
+    def test_a_run_that_writes_no_record_fails_the_measure(self) -> None:
+        def writes_nothing(command: list[str]) -> int:
+            pathlib.Path(command[3]).write_text("")
+            return 0
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch(f"{__name__}.peak_kilobytes", writes_nothing):
+            with self.assertRaisesRegex(AssertionError, "^zig_facts wrote no fact for empty.zig$"):
+                facts_peak_kilobytes(folder, "empty", "const a = 1;\n")
+
+    def test_a_command_that_fails_fails_the_measure(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "exited with status 3"):
+            peak_kilobytes([sys.executable, "-c", "raise SystemExit(3)"])
+
+    def test_each_failure_holds_under_python_dash_o(self) -> None:
+        # Under -O an assert statement is not run, so each check must raise
+        # on its own. Each script exits 0 only when the helper raises.
+        calls = (
+            "with tempfile.TemporaryDirectory() as folder:\n    t.facts_peak_kilobytes(folder, 'bad', 'const a = ;\\n')",
+            "t.peak_kilobytes([sys.executable, '-c', 'raise SystemExit(3)'])",
+        )
+        for call in calls:
+            script = (
+                "import sys, tempfile\n"
+                "from scripts.tests import test_check_boundaries as t\n"
+                "try:\n" + "".join(f"    {line}\n" for line in call.splitlines()) + "except AssertionError:\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n"
+            )
+            with self.subTest(call=call):
+                result = subprocess.run([sys.executable, "-O", "-B", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=600)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
 if __name__ == "__main__":
     unittest.main()
