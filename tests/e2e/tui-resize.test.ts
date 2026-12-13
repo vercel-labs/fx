@@ -6233,6 +6233,58 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a quoted list item's link keeps no space before its close where the orphan rule drops a tab before a wide letter",
+    async () => {
+      // From #6103's deep review (FXC-4364): the orphan rule read the next
+      // row's first cell at the tab its wrap drops, as one column, so under
+      // a prefix that leaves one column it found the wide letter after the
+      // tab too wide, gave up, and the plain wrap left the link's last space
+      // inside the link, before its close.
+      const root = mkdtempSync(join(tmpdir(), "fx-orphan-wide-after-tab-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("> > > > - [\u4e16 bbbbbbb  \t](https://b.example)\u4e16\n\nOWDONE\n"),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-orphan-wide-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+        },
+        stderrPath,
+        width: 13,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show a deep quoted link.");
+      await session.waitForReplyAndTurnEnd("OWDONE", TIMEOUT);
+      const escapes = await session.capturePaneEscapes();
+      expect(escapes).toContain("https://b.example");
+      const row = escapes.split("\n").find((line) => line.includes("bbbbbbb"));
+      expect(row).toBeDefined();
+      // The link closes right after its last letter on the row.
+      expect(row!.slice(row!.indexOf("bbbbbbb") + "bbbbbbb".length)).toMatch(/^\x1b\]8;;\x1b\\/);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
     "grow keeps the current composer at the wider terminal width",
     async () => {
       session = await launchAt(80, 30);
