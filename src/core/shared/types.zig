@@ -5312,8 +5312,7 @@ test "a grant's copy frees what it copied when an allocation fails" {
             const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
             const copy = try dupePermissionGrant(alloc, grant);
             defer {
-                alloc.free(copy.tool_name);
-                alloc.free(copy.target_path);
+                freePermissionGrant(alloc, copy);
             }
             try std.testing.expectEqualStrings("read_file", copy.tool_name);
             try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
@@ -5364,8 +5363,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     errdefer {
         var i: usize = 0;
         while (i < copied) : (i += 1) {
-            alloc.free(copy[i].tool_name);
-            alloc.free(copy[i].target_path);
+            freePermissionGrant(alloc, copy[i]);
         }
     }
 
@@ -5379,8 +5377,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
 
 pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGrant) void {
     for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        freePermissionGrant(alloc, grant);
     }
     alloc.free(grants);
 }

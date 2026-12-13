@@ -1711,10 +1711,25 @@ rewriting a cached prompt prefix):
     and p6-note-openai.cfg).
   - **Delivered rules:** a turn counts each file a saved note delivered as
     delivered while its stamp still matches, so a tool call that reaches it
-    again does not deliver it again. The next delivery of a changed file
-    says it replaces the earlier copy. A deleted file's rules stay in the
-    conversation until compaction. fx no longer rebuilds rules from earlier
+    again does not deliver it again. fx no longer rebuilds rules from earlier
     tool calls into the instructions.
+  - **Changed rules** (revised 2026-12-13): the instructions keep the
+    project rules the conversation first sent in its process, so an edited
+    rule file never rewrites the cached prefix. Each turn starts by checking
+    every rule file the model holds a copy of: the session-start files, a
+    session-start file that appeared since, and each file a saved note
+    delivered (`src/core/agent/runtime/orchestrator.zig` queueRuleUpdates).
+    A changed file goes in a note on the turn's own message: its changed
+    lines when they are shorter than half the file, or else the whole file,
+    which says it replaces the earlier copy
+    (`src/core/rule_updates/rule_updates.zig`). A deleted file gets a note
+    that its rules no longer apply. The note saves each file with its
+    stamp, so the gate does not deliver the file again. The copies live in
+    memory only: a resume, `/resume`, and a compaction gather the
+    instructions again, and a file that a saved note covers and that
+    changed since goes whole, so no older note contradicts the
+    instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
+    p6-mutant-edit-in-instructions.cfg).
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
@@ -3001,14 +3016,22 @@ not drop the cached prompt):
     stop while the question shows again leaves the call open, and the next
     resume asks again.
   - **Count:** before the question shows again, the continuation writes the
-    turn with the call saved as running, as a live call is saved before it
-    runs (D28), so its count of abrupt deaths reaches the log first. A
-    question that kills fx each time it shows still meets the crash-loop
-    guard (`tests/tla/recovery/Resume.tla` `Rerun`), and a turn at the
-    guard asks nothing. The continuation writes the whole turn (the copy
-    format), since its answer replaces the one the stopped turn holds.
+    turn as it stands, so its count of abrupt deaths reaches the log first,
+    and with it every answer the step already holds, such as a control dir
+    answer to another question of the step, which is acked and deleted once
+    the turn is queued. A question that kills fx each time it shows still
+    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
+    and a turn at the guard asks nothing. The continuation writes the whole
+    turn (the copy format), since its answer replaces the one the stopped
+    turn holds; the save after the answer writes a fresh copy of it, which
+    keeps its count.
+  - **Same call:** a question that `toolbox` ran is asked as the question
+    itself, as the live loop runs it, and its answer comes back under the
+    `toolbox` call. The answer gets a live answer's size limit and stored
+    body (`max_tool_result_bytes`).
   - **Cancel:** Esc on the question cancels the turn, as it does live: the
-    turn ends cancelled, and the next launch does not resume it.
+    turn ends cancelled, and the next launch does not resume it. A turn
+    cancelled before its question shows asks nothing and writes nothing.
   - **Subagents:** a subagent's question goes to its parent as a message,
     which is not safe to send twice, so a subagent's open call keeps the
     may-have-partly-run result. When the parent asks the person for it,

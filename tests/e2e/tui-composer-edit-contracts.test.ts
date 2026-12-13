@@ -1721,6 +1721,25 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a second image path pasted with a leading space after an image keeps both images",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, ` ${fixtureImagePath!}`);
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] [Image 2]"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] [Image #2] ");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "Alt+D keeps the space and the registered image after the word",
   async () => {
     const active = await startFx(true);
@@ -1796,8 +1815,14 @@ let onPtyOutput: (() => void) | null = null;
 function visibleText(output: string): string {
   return output
     .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "");
+    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "")
+    // Every other ECMA-35 escape, such as ESC 7 or ESC ( B (FXC-4133).
+    .replace(/\x1b[ -\/]*[0-~]/g, "");
 }
+
+test("visibleText leaves no byte of ESC 7 or ESC ( B", () => {
+  expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b]0;title\x07pa04")).toBe("pa01pa02pa03pa04");
+});
 
 // Waits on fx's output, not on a clock: each check runs when fx writes more.
 // The test's own timeout bounds the wait.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import tempfile
 import textwrap
@@ -69,6 +70,14 @@ print("200", end="")
 '''
 
 
+def default_sigterm() -> None:
+    """Gives the step's shell SIGTERM's default action, which the runner's
+    shell has. A test run started with SIGTERM ignored, as `trap '' TERM`
+    starts one, starts each child with it ignored, and a shell cannot undo
+    that, so the cancelled step ran on to its summary (FXC-4211)."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
 def step_script() -> str:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     match = re.search(
@@ -109,6 +118,7 @@ class BackfillLoopTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            preexec_fn=default_sigterm,
         )
         return result, log.read_text().split() if log.exists() else []
 

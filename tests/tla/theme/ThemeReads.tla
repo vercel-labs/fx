@@ -28,10 +28,11 @@
 (*   GiveBack    theme_monitor.zig noteOwnBackground: fx gives its         *)
 (*               background back, and the read must be done again. A      *)
 (*               frame writes it, so it waits for a hold to end too.       *)
-(*   Deadline    theme_monitor.zig poll: a read with no reply settles the  *)
-(*               report that waits, else the guess (COLORFGBG), which      *)
-(*               waits while a switch's scheme request is held; then the   *)
-(*               read the switch left to the loop is still owed.           *)
+(*   Deadline    theme_monitor.zig poll and failQuery: a read with no      *)
+(*               reply settles the report that waits, else the guess       *)
+(*               (COLORFGBG), which waits while a switch's scheme request  *)
+(*               is held or its read is left to the loop, and that read    *)
+(*               is then owed (settleNotificationFallback).                *)
 (*   FxRead      theme_monitor.zig feed: queueRefresh for a report,        *)
 (*               finishResponseFence for a fence.                          *)
 (*   TermRead    The terminal answers in order. A reply may describe the   *)
@@ -447,7 +448,8 @@ GuessLast == ~early
 
 \* With nothing left to do, the loop has done the read that a switch during
 \* a hold left to it (theme_monitor.zig settleNotificationFallback keeps the
-\* mark while the request the switch held waits).
+\* mark while the guess waits for the request the switch held or for the
+\* read it left).
 ReadDone == Quiet => ~hold_read
 
 \* With nothing left to do and the reports on, fx shows the terminal's mode.

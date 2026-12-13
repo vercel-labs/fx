@@ -12,6 +12,7 @@ const text_utils = @import("../../shared/text_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const io_mod = @import("../../shared/io.zig");
+const sent_rules = @import("sent_rules.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -126,9 +127,14 @@ pub const Agent = struct {
     /// with its allocator in `clearHistory`, `restoreHistory`, and `deinit`,
     /// and kept across `dropHistory`.
     toolbox_menu: ToolboxMenu = .{},
+    /// The project rules this conversation sent in this process, which later
+    /// requests keep and each turn checks for changes. Owned by the agent and
+    /// freed with its allocator in `dropHistory` and `deinit`.
+    sent_rules: sent_rules.SentRules = .{},
 
     pub fn deinit(self: *Agent, alloc: Allocator) void {
         self.clearHistory(alloc);
+        self.sent_rules.clear(alloc);
         self.history.deinit(alloc);
         self.* = undefined;
     }
@@ -244,6 +250,9 @@ pub const Agent = struct {
         // Cleared history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
+        // The notes that carried rule changes may have gone with the turns,
+        // so the next turn takes the rules as they are now.
+        self.sent_rules.clear(alloc);
         // The notes that told the conversation of toolbox changes may have
         // gone with the turns, so the next request notes any difference
         // from the menu again (`Toolbox.tla` Informed).
@@ -494,6 +503,8 @@ pub const Agent = struct {
         self.request_token_calibration = null;
         self.request_byte_limit = null;
         self.image_refusals = .{};
+        // Its first turn takes the rules as they are now.
+        self.sent_rules.clear(alloc);
         // The replaced conversation's last request measured this; the next
         // request of `history` measures its own.
         self.request_fixed_tokens = null;

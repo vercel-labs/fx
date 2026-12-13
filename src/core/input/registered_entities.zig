@@ -570,24 +570,32 @@ pub const State = struct {
         };
     }
 
-    /// Whether the first byte of `inserted` at `cursor` is the space fx
-    /// already added there, so the composer keeps that one instead of adding
-    /// a second. Claiming gives the space to the person: the next space adds
-    /// one. A completion's separator takes only a typed space; an image's
-    /// also takes the first space of a paste.
+    /// Whether a typed `byte` at `cursor` is the space fx already added
+    /// there, so the composer keeps that one instead of adding a second.
+    /// Claiming gives the space to the person: the next typed space adds one.
     pub fn claimAutoSeparator(
         self: *State,
         input: []const u8,
         cursor: usize,
-        inserted: []const u8,
+        byte: u8,
     ) bool {
-        if (inserted.len == 1 and self.claimPendingAutoSeparator(input, cursor, inserted[0])) return true;
-        return inserted.len > 0 and inserted[0] == ' ' and self.claimImageSeparator(input, cursor);
+        if (self.claimPendingAutoSeparator(input, cursor, byte)) return true;
+        return byte == ' ' and self.claimImageSeparator(input, cursor);
     }
 
-    /// An image's separator stays the image's until a space is typed or
-    /// pasted right after it, also after an undo or an edit elsewhere,
-    /// unlike the one-shot separator of a completion.
+    /// The part of `pasted` that a paste at `cursor` inserts: all of it, but
+    /// its first space when an image's own separator ends at `cursor`, since
+    /// that separator stands in for it. The image keeps its separator, so an
+    /// undo of the paste leaves the draft as it was. Changes nothing.
+    pub fn textToPasteAt(self: *const State, input: []const u8, cursor: usize, pasted: []const u8) []const u8 {
+        if (pasted.len == 0 or pasted[0] != ' ') return pasted;
+        if (self.imageWithSeparatorEndingAt(input, cursor) == null) return pasted;
+        return pasted[1..];
+    }
+
+    /// An image's separator stays the image's until a space is typed right
+    /// after it, also after an undo or an edit elsewhere, unlike the
+    /// one-shot separator of a completion.
     fn claimImageSeparator(self: *State, input: []const u8, cursor: usize) bool {
         const image = self.imageWithSeparatorEndingAt(input, cursor) orelse return false;
         self.image_tokens.items[image.index].owns_trailing_separator = false;
@@ -683,7 +691,8 @@ pub const State = struct {
     /// Where deleting `entity` whole, with the cursor at `cursor`, ends: past
     /// the separator fx added after it when that separator would be left
     /// over. A skill's goes in a forward delete. An image's goes either way
-    /// unless text before the image would then touch the text after it.
+    /// unless it is all that would keep text before the image apart from
+    /// text after it.
     pub fn atomicDeleteEnd(
         self: *const State,
         input: []const u8,
@@ -695,7 +704,7 @@ pub const State = struct {
             .skill => cursor == entity.span.raw_start and
                 self.skill_tokens.items[entity.index].owns_trailing_separator,
             .image => self.image_tokens.items[entity.index].owns_trailing_separator and
-                (entity.span.raw_start == 0 or std.ascii.isWhitespace(input[entity.span.raw_start - 1])),
+                !(textTouchesBefore(input, entity.span.raw_start) and textTouchesAfter(input, entity.span.raw_end + 1)),
         };
         const raw_end = entity.span.raw_end;
         if (!owns_separator or raw_end >= input.len or input[raw_end] != ' ') return raw_end;
@@ -781,6 +790,16 @@ fn validSkillToken(input: []const u8, token: SkillTokenSpan) bool {
 /// types at the end, would touch it.
 pub fn imageSeparatorNeeded(input: []const u8, raw_offset: usize) bool {
     return raw_offset >= input.len or !std.ascii.isWhitespace(input[raw_offset]);
+}
+
+/// Whether a character that is not whitespace ends right at `offset`.
+fn textTouchesBefore(input: []const u8, offset: usize) bool {
+    return offset > 0 and !std.ascii.isWhitespace(input[offset - 1]);
+}
+
+/// Whether a character that is not whitespace starts right at `offset`.
+fn textTouchesAfter(input: []const u8, offset: usize) bool {
+    return offset < input.len and !std.ascii.isWhitespace(input[offset]);
 }
 
 /// An insertion at an entity's end goes between the entity and its separator.
@@ -899,12 +918,12 @@ test "a space typed right after an image's separator is that separator, once" {
     const input = "[Image #1] ";
     try testImageWithSeparator(alloc, &state, 0);
 
-    try std.testing.expect(!state.claimAutoSeparator(input, input.len, "a"));
+    try std.testing.expect(!state.claimAutoSeparator(input, input.len, 'a'));
     try std.testing.expect(state.image_tokens.items[0].owns_trailing_separator);
-    try std.testing.expect(!state.claimAutoSeparator(input, input.len - 1, " "));
-    try std.testing.expect(state.claimAutoSeparator(input, input.len, " "));
+    try std.testing.expect(!state.claimAutoSeparator(input, input.len - 1, ' '));
+    try std.testing.expect(state.claimAutoSeparator(input, input.len, ' '));
     try std.testing.expect(!state.image_tokens.items[0].owns_trailing_separator);
-    try std.testing.expect(!state.claimAutoSeparator(input, input.len, " "));
+    try std.testing.expect(!state.claimAutoSeparator(input, input.len, ' '));
 }
 
 test "an image keeps its separator through edits after it and loses it to edits on it" {
@@ -947,5 +966,17 @@ test "deleting an image takes its separator only where nothing would then touch"
 
         state.image_tokens.items[0].owns_trailing_separator = false;
         try std.testing.expectEqual(entity.span.raw_end, state.atomicDeleteEnd(case.input, entity.span.raw_start, entity));
+    }
+}
+
+test "deleting an image after text takes its separator when only whitespace or nothing follows it" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "look:[Image #1] ", "look:[Image #1]  tail", "look:[Image #1] \ntail" }) |input| {
+        var state: State = .{};
+        defer state.deinit(alloc);
+        try testImageWithSeparator(alloc, &state, "look:".len);
+        const entity = state.entityStartingAt(input, "look:".len).?;
+        try std.testing.expectEqual(entity.span.raw_end + 1, state.atomicDeleteEnd(input, entity.span.raw_start, entity));
+        try std.testing.expectEqual(entity.span.raw_end + 1, state.atomicDeleteEnd(input, entity.span.raw_end, entity));
     }
 }

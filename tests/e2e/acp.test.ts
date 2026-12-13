@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -8457,8 +8457,8 @@ describe("acp: model-independent", () => {
     TIMEOUT * 3,
   );
 
-  test.skipIf(!tmuxAvailable())(
-    "ACP continueRecovery of a turn stopped at a terminal question asks it again, as ACP asks it live, before the model reads it",
+  for (const form of ["direct", "toolbox"] as const) test.skipIf(!tmuxAvailable())(
+    `ACP continueRecovery of a turn stopped at a terminal question asks it again, as ACP asks it live, before the model reads it${form === "toolbox" ? " (a question toolbox ran)" : ""}`,
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-question-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
@@ -8475,9 +8475,10 @@ describe("acp: model-independent", () => {
         if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Stopped question");
         if (resultsFor(body).length > 0) return finalText("ACP_ASKED_FREEFORM_4410");
         if (body.includes(prompt)) {
-          return fakeGatewayToolCall("acp_stopped_question", "ask_user_question", {
-            questions: [{ question, options: [{ label: "Left" }, { label: "Right" }] }],
-          });
+          const questions = [{ question, options: [{ label: "Left" }, { label: "Right" }] }];
+          return form === "direct"
+            ? fakeGatewayToolCall("acp_stopped_question", "ask_user_question", { questions })
+            : fakeGatewayToolCall("acp_stopped_question", "toolbox", { run: "ask_user_question", arguments: { questions } });
         }
         return finalText("UNRELATED");
       });
@@ -18818,7 +18819,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "missing API key returns JSON-RPC error on initialize",
+    "missing API key offers the terminal login on initialize and refuses session/new with it",
     async () => {
       const root = createIsolatedRoot("fx-acp-missing-auth-");
       try {
@@ -18831,15 +18832,243 @@ describe("acp: model-independent", () => {
             FX_DISABLE_KEYCHAIN: "1",
           },
         });
-        const resp = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
-        expect(resp.error).toBeDefined();
+        const initialized = await client.request("initialize", {
+          protocolVersion: 1,
+          clientCapabilities: { auth: { terminal: true } },
+        }, 1) as any;
+        expect(initialized.error).toBeUndefined();
+        expect(initialized.result.authMethods).toEqual([{
+          id: "terminal-login",
+          name: "Log in from the terminal",
+          description: "Run fx login in a terminal to choose a provider and sign in.",
+          type: "terminal",
+          args: ["login"],
+        }]);
+        const resp = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(resp.error.code).toBe(-32000);
         expect(resp.error.message).toContain("fx login");
         expect(resp.error.message).toContain("fx login vercel --api-key");
         expect(resp.error.message).not.toContain("fx setup");
         expect(resp.error.message).toContain("AI_GATEWAY_API_KEY");
+        const authenticated = await client.request("authenticate", { methodId: "terminal-login" }, 3) as any;
+        expect(authenticated.error.code).toBe(-32000);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "with ultrafast on from the flag or the profile, a signed-out initialize still offers the terminal login",
+    async () => {
+      for (const ultrafastFrom of ["flag", "profile"] as const) {
+        const root = createIsolatedRoot("fx-acp-missing-auth-ultrafast-");
+        const gateway = startFakeGateway([]);
+        try {
+          if (ultrafastFrom === "profile") {
+            writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ ultrafast_mode: true }));
+          }
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            args: ultrafastFrom === "flag" ? ["acp", "--ultrafast"] : ["acp"],
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              AI_GATEWAY_API_KEY: "",
+              FX_DISABLE_KEYCHAIN: "1",
+            },
+          });
+          const initialized = await client.request("initialize", {
+            protocolVersion: 1,
+            clientCapabilities: { auth: { terminal: true } },
+          }, 1) as any;
+          expect([ultrafastFrom, initialized.error]).toEqual([ultrafastFrom, undefined]);
+          expect([ultrafastFrom, initialized.result.authMethods.map((method: any) => method.id)]).toEqual([ultrafastFrom, ["terminal-login"]]);
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+          expect([ultrafastFrom, created.error?.code]).toEqual([ultrafastFrom, -32000]);
+          expect([ultrafastFrom, client.stderr]).toEqual([ultrafastFrom, ""]);
+        } finally {
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a Google login that must be made again still gets the terminal login on initialize, and session/new names it with auth_required",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-google-sign-in-again-");
+      try {
+        // fx's DPoP key is the 32-byte P-256 scalar in base64url, the JWK `d` member.
+        const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+        const nowS = Math.floor(Date.now() / 1000);
+        const subject = "10769150350006150715113082367";
+        writeFileSync(join(root.home, ".fx", "google-auth.json"), JSON.stringify({
+          schema_version: 1,
+          active_account_sub: subject,
+          accounts: {
+            [subject]: {
+              subject,
+              email: "user@example.com",
+              client_id: "test-client-id",
+              refresh_token: "1//expired-refresh",
+              refresh_token_expires_at_s: nowS - 10,
+              access_token: "ya29.expired",
+              access_token_expires_at_s: nowS - 10,
+              dpop_private_key: privateKey.export({ format: "jwk" }).d,
+              granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
+            },
+          },
+        }) + "\n", { mode: 0o600 });
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            AI_GATEWAY_API_KEY: "",
+            GEMINI_API_KEY: "",
+            FX_PROVIDER: "google",
+            FX_MODEL: "gemini-4-hydrogen",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            // Anything that leaves loopback goes to a closed port.
+            FX_TEST_GOOGLE_TOKEN_URL: "http://127.0.0.1:9/token",
+            HTTPS_PROXY: "http://127.0.0.1:9",
+            HTTP_PROXY: "http://127.0.0.1:9",
+          },
+        });
+        const initialized = await client.request("initialize", {
+          protocolVersion: 1,
+          clientCapabilities: { auth: { terminal: true } },
+        }, 1) as any;
+        expect(initialized.error).toBeUndefined();
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toEqual({ code: -32000, message: "Sign in with Google again: run fx login google." });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const firstUse of ["authenticate", "session/new", "session/load"] as const) {
+    test(
+      `a login saved after initialize, first used by ${firstUse}, loads the team's catalog and checks its Token Pass, and the options follow it`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-late-login-catalog-");
+        let creditsRequests = 0;
+        const gateway = startFakeGateway([finalText("ACP_LATE_LOGIN_SAVED")], {
+          models(request) {
+            const url = new URL(request.url);
+            const signedIn = request.headers.get("authorization") === `Bearer ${SEEDED_GATEWAY_TOKEN}`;
+            return [
+              { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+              ...(signedIn && url.searchParams.get("teamId") === "team_123"
+                ? [{ id: "private/blue-hornbill", type: "language", tags: ["tool-use"] }]
+                : []),
+            ];
+          },
+          usage: (url) => {
+            if (url.pathname !== "/coding-agent/v1/credits") return null;
+            creditsRequests += 1;
+            return Response.json({ balance: "5.00", token_pass: null });
+          },
+        });
+        try {
+          let savedSessionId: string | undefined;
+          if (firstUse === "session/load") {
+            // A chat saved earlier on an API key, which this launch no longer has.
+            client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_DISABLE_KEYCHAIN: "1" } });
+            await client.request("initialize", { protocolVersion: 1 }, 1);
+            savedSessionId = ((await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any).result.sessionId;
+            const saved = await client.request("session/prompt", { sessionId: savedSessionId, prompt: [{ type: "text", text: "save me" }] }, 3) as any;
+            expect(saved.error).toBeUndefined();
+            await client.close();
+            // Only the signed-out launch's checks count below.
+            creditsRequests = 0;
+          }
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              AI_GATEWAY_API_KEY: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+            },
+          });
+          const initialized = await client.request("initialize", {
+            protocolVersion: 1,
+            clientCapabilities: { auth: { terminal: true }, _meta: { fx: { configOptionUpdates: true } } },
+          }, 1) as any;
+          expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+          // `fx acp login` ran in the client's terminal and saved the login.
+          writeSeededFxAuth(root.home, "team_123");
+          if (firstUse === "authenticate") {
+            const authenticated = await client.request("authenticate", { methodId: "terminal-login" }, 2) as any;
+            expect(authenticated.result).toEqual({});
+          }
+          const created = firstUse === "session/load"
+            ? await client.request("session/load", { sessionId: savedSessionId, cwd: root.workspace, mcpServers: [] }, 3) as any
+            : await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 3) as any;
+          expect(created.error).toBeUndefined();
+          const options = await settledConfigOptions(
+            client,
+            created.result.sessionId ?? savedSessionId,
+            created.result.configOptions,
+            (latest) => optionValues(latest, "model")?.includes("private/blue-hornbill") ?? false,
+          );
+          expect(optionValues(options, "model")).toContain("private/blue-hornbill");
+          await waitForCondition("the Token Pass check to ask for the team's credits", () => creditsRequests > 0);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "session/load, session/resume, and a provider switch with no sign-in for it answer auth_required with the login hint",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-missing-auth-load-");
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_FOR_LOAD"));
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_DISABLE_KEYCHAIN: "1" } });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        const sessionId = created.result.sessionId;
+        const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "save me" }] }, 3) as any;
+        expect(prompted.error).toBeUndefined();
+        // The session's provider is signed in; ChatGPT is not.
+        const switched = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "codex" }, 4) as any;
+        expect(switched.error?.code).toBe(-32000);
+        expect(switched.error?.message).toContain("fx login codex");
+        await client.close();
+
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), AI_GATEWAY_API_KEY: "", FX_DISABLE_KEYCHAIN: "1" },
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1);
+        for (const [id, method] of [[2, "session/load"], [3, "session/resume"]] as const) {
+          const reopened = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, id) as any;
+          expect([method, reopened.error?.code]).toEqual([method, -32000]);
+          expect([method, reopened.error?.message.includes("fx login")]).toEqual([method, true]);
+        }
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },
@@ -18856,7 +19085,7 @@ describe("acp: model-independent", () => {
       (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
       const refused = await readResponse(client, 101) as any;
       expect(refused.error.code).toBe(-32600);
-      // Without a gateway key, initialize answers with an error; the answer still carries its id.
+      // The refused frame never started the connection, so this initialize answers, with its id.
       const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
       expect(next.id).toBe(9999);
       expect(client.closed).toBe(false);
@@ -20370,7 +20599,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "session/prompt refreshes project context before each turn",
+    "session/prompt keeps the instructions and carries an edited rule file to the next turn",
     async () => {
       const root = createIsolatedRoot("fx-acp-context-refresh-");
       const firstMarker = "ACP_CONTEXT_FIRST_SENTINEL";
@@ -20402,14 +20631,22 @@ describe("acp: model-independent", () => {
         const secondBody = gateway.requests[1]!.body;
         expect(firstBody).toContain(firstMarker);
         expect(firstBody).not.toContain(secondMarker);
-        expect(secondBody).toContain(secondMarker);
-        expect(secondBody).not.toContain(firstMarker);
         expect(firstBody.indexOf(firstMarker)).toBeLessThan(
           firstBody.indexOf(transientMarker),
         );
-        expect(secondBody.indexOf(secondMarker)).toBeLessThan(
-          secondBody.indexOf(transientMarker),
-        );
+        // The instructions keep the bytes the provider cached; the edit rides
+        // on the second turn's message.
+        type Prompt = { prompt: Array<{ role: string; content: unknown }> };
+        const firstPrompt = (JSON.parse(firstBody) as Prompt).prompt;
+        const secondPrompt = (JSON.parse(secondBody) as Prompt).prompt;
+        const instructions = (prompt: Prompt["prompt"]) =>
+          JSON.stringify(prompt.filter((message) => message.role === "system"));
+        expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+        expect(secondBody.split(firstMarker)).toHaveLength(2);
+        expect(secondBody.split(secondMarker)).toHaveLength(2);
+        const secondTurn = JSON.stringify(secondPrompt.at(-1));
+        expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+        expect(secondTurn).toContain(secondMarker);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -25911,7 +26148,7 @@ describe("acp: model catalog authentication", () => {
       expectedAuthorization: `Bearer ${SEEDED_GATEWAY_TOKEN}`,
       expectedTeamId: "team_123",
       expectPrivate: true,
-      expectInitializeFailure: false,
+      expectSignInRefusal: false,
     },
     {
       name: "rejects seeded login without a selected team",
@@ -25919,7 +26156,7 @@ describe("acp: model catalog authentication", () => {
       expectedAuthorization: null,
       expectedTeamId: null,
       expectPrivate: false,
-      expectInitializeFailure: true,
+      expectSignInRefusal: true,
     },
   ]) {
     test(
@@ -25952,14 +26189,16 @@ describe("acp: model catalog authentication", () => {
             },
           });
           const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
-          if (scenario.expectInitializeFailure) {
-            expect(initialized.error).toBeDefined();
-            expect(initialized.error.message).toContain("fx login");
+          expect(initialized.error).toBeUndefined();
+          const resp = await client.request("session/new", {}, 2) as any;
+          if (scenario.expectSignInRefusal) {
+            // A saved login with no team still cannot send a request, and the
+            // reply names the sign-in the client can run.
+            expect(resp.error.code).toBe(-32000);
+            expect(resp.error.message).toContain("fx login");
             expect(gateway.modelRequests).toHaveLength(0);
             return;
           }
-          expect(initialized.error).toBeUndefined();
-          const resp = await client.request("session/new", {}, 2) as any;
           expect(gateway.modelRequests).toHaveLength(1);
           const modelRequest = gateway.modelRequests[0]!;
           expect(modelRequest.headers.get("authorization")).toBe(
