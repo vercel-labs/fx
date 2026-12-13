@@ -910,9 +910,18 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
   // constant such as `strict_env` that such a call takes.
   const call = /\b\w*env\w*\([^)\n]*?"(FX_[A-Z0-9_]+)"/gi;
   const constant = /\b(?:const|var)\s+\w*env\w*\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"/gi;
+  // A read can also take its name from any other constant, such as
+  // child_env's `session_id_name` in `getenv(child_env.session_id_name)`
+  // (FXC-4099). Such a constant counts where a call such as `getenv` takes
+  // it: by its own name in its file, or after a `.` anywhere when it is pub.
+  const named = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"\s*;/g;
+  const callArguments = /\b\w*env\w*\(([^)\n]*)/gi;
+  const constants: { file: string; name: string; isPub: boolean; bare: RegExp; qualified: RegExp; fxName: string }[] = [];
+  const texts = new Map<string, string>();
   for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
     if (!file.endsWith(".zig")) continue;
     const text = readFileSync(join(src, file), "utf8");
+    if (text.includes("env")) texts.set(file, text);
     if (!text.includes('"FX_')) continue;
     // Each read is on one line, so only the lines that name an FX_ variable
     // are matched, which keeps the scan fast on a loaded runner.
@@ -920,13 +929,38 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
       if (!line.includes('"FX_')) continue;
       for (const match of line.matchAll(call)) reads.add(match[1]!);
       for (const match of line.matchAll(constant)) reads.add(match[1]!);
+      for (const match of line.matchAll(named)) {
+        const name = match[2]!;
+        constants.push({
+          file,
+          name,
+          isPub: match[1] !== undefined,
+          bare: new RegExp(`(?<![\\w.])${name}\\b`),
+          qualified: new RegExp(`\\.${name}\\b`),
+          fxName: match[3]!,
+        });
+      }
+    }
+  }
+  for (const [file, text] of texts) {
+    const here = constants.filter((c) => c.file === file || (c.isPub && text.includes(`.${c.name}`)));
+    if (here.length === 0) continue;
+    for (const line of text.split("\n")) {
+      if (!here.some((c) => line.includes(c.name))) continue;
+      for (const match of line.matchAll(callArguments)) {
+        for (const c of here) {
+          if ((c.file === file && c.bare.test(match[1]!)) || (c.isPub && c.qualified.test(match[1]!))) reads.add(c.fxName);
+        }
+      }
     }
   }
   // A read by `getenv`, by another reader with the name after its first
-  // argument, and through a constant.
+  // argument, through a constant whose name says env, and through child_env's
+  // name constants.
   expect(reads).toContain("FX_SYNC_UPDATES");
-  expect(reads).toContain("FX_TRACE_SCOPES");
+  expect(reads).toContain("FX_HOME");
   expect(reads).toContain("FX_GATEWAY_BASE_URL");
+  for (const name of ["FX_SESSION_ID", "FX_AGENT", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN"]) expect(reads).toContain(name);
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   const passed = (name: string) => PASSED_FX_ENV_KEYS.has(name) || UNIT_ONLY_FX_ENV_KEYS.has(name);
   // The FX_TEST_ switches have their own test below.
