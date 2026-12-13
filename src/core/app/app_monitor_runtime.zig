@@ -53,9 +53,7 @@ pub fn Runtime(comptime App: type) type {
         const Agents = app_agents_runtime.Runtime(App);
         const Session = app_session_runtime.Runtime(App);
 
-        /// Loads the session's saved monitors once it opens again, reserves
-        /// every ID from existing `<id>.log` files and saved records so newly
-        /// minted IDs never collide with earlier monitors or logs, and queues
+        /// Loads the session's saved monitors once it opens again and queues
         /// the restart note. The on-disk record stays intact until
         /// `postRestartNote` delivers it so an early quit or deferred post
         /// never loses the monitors.
@@ -63,24 +61,8 @@ pub fn Runtime(comptime App: type) type {
             const home = io_mod.homeDir() orelse return;
             const id = Session.activeSessionId(agent) orelse return;
             const registry = &agent.monitors;
-            if (output_log.existingIds(app.alloc, home, id) catch null) |log_ids| {
-                defer {
-                    for (log_ids) |item| app.alloc.free(item);
-                    app.alloc.free(log_ids);
-                }
-                registry.reserveIds(log_ids) catch {};
-            }
             var loaded = saved.load(app.alloc, home, id) orelse return;
             defer loaded.deinit();
-            var saved_ids: [monitor.max_monitors][]const u8 = undefined;
-            var saved_count: usize = 0;
-            for (loaded.entries) |entry| {
-                if (entry.id.len > 0 and saved_count < saved_ids.len) {
-                    saved_ids[saved_count] = entry.id;
-                    saved_count += 1;
-                }
-            }
-            if (saved_count > 0) registry.reserveIds(saved_ids[0..saved_count]) catch {};
             const text = saved.note(registry.alloc, loaded.entries) catch return;
             registry.setRestartNote(text);
             debug_trace.logf("monitor", "event=restart_noted count={d}", .{loaded.entries.len});
@@ -116,9 +98,11 @@ pub fn Runtime(comptime App: type) type {
             const registry = &agent.monitors;
             const kept = registry.removeKeeping(id) orelse return false;
             if (kept.exec_id.len > 0) {
-                stopOneBackground(&agent.managed_executions, registry.alloc, kept.exec_id, "slash_stop");
+                stopOneBackground(&agent.managed_executions, registry, kept.id, kept.exec_id, "slash_stop");
+                registry.freeKeptKeepingReserved(kept);
+            } else {
+                registry.freeKept(kept);
             }
-            registry.freeKept(kept);
             debug_trace.logf("monitor", "event=stop id={s} reason=slash_stop", .{id});
             if (registry.takeCountChange() and agent == agents.screenAgentOf(app)) {
                 if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
@@ -186,10 +170,24 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn refreshMenuRows(app: *App, agent: *AppAgent) !void {
+            flushLogResets(app, agent);
             const home = io_mod.homeDir();
             const session_id = Session.activeSessionId(agent);
             const rows = try agent.monitors.snapshotMenuRows(app.alloc, home, session_id);
             app.monitor_menu.replaceRows(app.alloc, rows);
+        }
+
+        /// Removes any prior `<id>.log` / `<id>.log.1` files for newly started
+        /// command monitors so a reused ID starts with a clean log.
+        fn flushLogResets(app: *App, agent: *AppAgent) void {
+            const home = io_mod.homeDir() orelse return;
+            const session_id = Session.activeSessionId(agent) orelse return;
+            const ids = agent.monitors.takePendingLogResets(app.alloc) catch return;
+            defer {
+                for (ids) |id| app.alloc.free(id);
+                app.alloc.free(ids);
+            }
+            for (ids) |id| output_log.reset(app.alloc, home, session_id, id);
         }
 
         pub fn syncMenuFilter(app: *App) void {
@@ -282,6 +280,7 @@ pub fn Runtime(comptime App: type) type {
         fn tickMonitors(app: *App, agent: *AppAgent, now_ms: i64) void {
             const registry = &agent.monitors;
             followOpenSession(app, agent, registry);
+            flushLogResets(app, agent);
             saveChange(app, agent, registry, now_ms);
             postRestartNote(app, agent, registry, now_ms);
             if (!registry.takePoll(now_ms)) return;
@@ -329,25 +328,64 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn stopOneBackground(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, exec_id: []const u8, reason: []const u8) void {
-            const ids = alloc.alloc([]u8, 1) catch {
-                stopOneInline(runtime, alloc, exec_id, reason);
+        fn stopOneBackground(
+            runtime: *managed_execution.Runtime,
+            registry: *monitor.Registry,
+            release_mon_id: ?[]const u8,
+            exec_id: []const u8,
+            reason: []const u8,
+        ) void {
+            const alloc = registry.alloc;
+            const owned_exec = alloc.dupe(u8, exec_id) catch {
+                stopOneInline(runtime, registry, release_mon_id, exec_id, reason);
                 return;
             };
-            ids[0] = alloc.dupe(u8, exec_id) catch {
-                alloc.free(ids);
-                stopOneInline(runtime, alloc, exec_id, reason);
+            const owned_mon: ?[]u8 = if (release_mon_id) |mid| alloc.dupe(u8, mid) catch {
+                alloc.free(owned_exec);
+                stopOneInline(runtime, registry, release_mon_id, exec_id, reason);
                 return;
+            } else null;
+            runtime.startBackground(stopOneTask, .{ runtime, registry, owned_mon, owned_exec, reason }) catch |err| {
+                debug_trace.logf("monitor", "event=stop_inline reason={s}", .{@errorName(err)});
+                stopOneTask(runtime, registry, owned_mon, owned_exec, reason);
             };
-            startBackgroundStops(runtime, alloc, ids, reason);
         }
 
-        fn stopOneInline(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, exec_id: []const u8, reason: []const u8) void {
-            var stopped = runtime.stop(alloc, exec_id, false) catch |err| {
+        fn stopOneTask(
+            runtime: *managed_execution.Runtime,
+            registry: *monitor.Registry,
+            owned_mon_id: ?[]u8,
+            owned_exec_id: []u8,
+            reason: []const u8,
+        ) void {
+            defer {
+                if (owned_mon_id) |mid| {
+                    registry.releaseStoppingId(mid);
+                    registry.alloc.free(mid);
+                }
+                registry.alloc.free(owned_exec_id);
+            }
+            var stopped = runtime.stop(registry.alloc, owned_exec_id, false) catch |err| {
+                debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={s}", .{ owned_exec_id, reason, @errorName(err) });
+                return;
+            };
+            defer stopped.deinit(registry.alloc);
+            commitRead(runtime, owned_exec_id, stopped.reservation_id);
+        }
+
+        fn stopOneInline(
+            runtime: *managed_execution.Runtime,
+            registry: *monitor.Registry,
+            release_mon_id: ?[]const u8,
+            exec_id: []const u8,
+            reason: []const u8,
+        ) void {
+            defer if (release_mon_id) |mid| registry.releaseStoppingId(mid);
+            var stopped = runtime.stop(registry.alloc, exec_id, false) catch |err| {
                 debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={s}", .{ exec_id, reason, @errorName(err) });
                 return;
             };
-            defer stopped.deinit(alloc);
+            defer stopped.deinit(registry.alloc);
             commitRead(runtime, exec_id, stopped.reservation_id);
         }
 
@@ -484,6 +522,10 @@ pub fn Runtime(comptime App: type) type {
                     else
                         false;
                     const exit_code = exitCodeOf(prepared.snapshot.state);
+                    if (!registry.ownsExecution(item.id, item.exec_id)) {
+                        cancelRead(runtime, item.exec_id, prepared.reservation_id);
+                        return;
+                    }
                     finishRead(app, agent, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
                     completeScheduledEntry(app, agent, registry, item.id, prepared.snapshot.output_delta, exit_code, timed_out, now_ms);
                     // Re-check if monitor ended during completion before launching another run.
@@ -526,7 +568,7 @@ pub fn Runtime(comptime App: type) type {
             cancelRead(runtime, exec_id, prepared.reservation_id);
             const attached = registry.attachScheduledExec(item.id, exec_id) catch false;
             if (!attached) {
-                stopOneBackground(runtime, registry.alloc, exec_id, "removed_during_launch");
+                stopOneBackground(runtime, registry, null, exec_id, "removed_during_launch");
             }
         }
 
@@ -614,7 +656,7 @@ pub fn Runtime(comptime App: type) type {
                     defer if (file) |path| app.alloc.free(path);
                     const framed = event.frame(app.alloc, ev.label, mon_id, ev.body, file) catch |err| {
                         debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ mon_id, @errorName(err) });
-                        if (ev.stop_exec_id) |exec_id| stopOneBackground(runtime, registry.alloc, exec_id, @tagName(ev.reason));
+                        if (ev.stop_exec_id) |exec_id| stopOneBackground(runtime, registry, mon_id, exec_id, @tagName(ev.reason));
                         return;
                     };
                     defer app.alloc.free(framed);
@@ -624,7 +666,7 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("monitor", "event=event id={s} bytes={d} more_lines={d} ended=true", .{ mon_id, ev.body.len, ev.more_lines });
                     debug_trace.logf("monitor", "event=stop id={s} reason={s}", .{ mon_id, @tagName(ev.reason) });
                     if (ev.stop_exec_id) |exec_id| {
-                        stopOneBackground(runtime, registry.alloc, exec_id, @tagName(ev.reason));
+                        stopOneBackground(runtime, registry, mon_id, exec_id, @tagName(ev.reason));
                     }
                 },
             }
@@ -785,9 +827,10 @@ pub fn Runtime(comptime App: type) type {
             var reserved = if (running and due) agent.worker.reserveAgentMessage() else false;
             defer if (reserved) agent.worker.releaseAgentMessage();
 
-            var outcome = registry.ingest(
+            var outcome = registry.ingestForExec(
                 app.alloc,
                 item.id,
+                item.exec_id,
                 prepared.snapshot.output_delta,
                 prepared.snapshot.state,
                 now_ms,
@@ -832,7 +875,7 @@ pub fn Runtime(comptime App: type) type {
                     defer if (file) |path| app.alloc.free(path);
                     const framed = event.frame(app.alloc, ev.label, item.id, ev.body, file) catch |err| {
                         debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ item.id, @errorName(err) });
-                        if (ev.stop_exec_id) |exec_id| stopOneBackground(runtime, registry.alloc, exec_id, @tagName(ev.reason));
+                        if (ev.stop_exec_id) |exec_id| stopOneBackground(runtime, registry, item.id, exec_id, @tagName(ev.reason));
                         return;
                     };
                     defer app.alloc.free(framed);
@@ -844,7 +887,7 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("monitor", "event=event id={s} bytes={d} more_lines={d} ended=true", .{ item.id, ev.body.len, ev.more_lines });
                     debug_trace.logf("monitor", "event=stop id={s} reason={s}", .{ item.id, @tagName(ev.reason) });
                     if (ev.stop_exec_id) |exec_id| {
-                        stopOneBackground(runtime, registry.alloc, exec_id, @tagName(ev.reason));
+                        stopOneBackground(runtime, registry, item.id, exec_id, @tagName(ev.reason));
                     }
                 },
             }

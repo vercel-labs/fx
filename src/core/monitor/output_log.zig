@@ -4,7 +4,7 @@
 //! file that reaches `max_file_bytes` becomes `<monitor-id>.log.1`, replacing
 //! the one before it, so a monitor keeps its newest output in at most twice
 //! that size. Each session folder keeps at most `max_session_logs` distinct
-//! `mon-N` log sets (pruning the lowest-numbered ones) and is removed when its
+//! monitor log sets (pruning the oldest ones first) and is removed when its
 //! saved record is cleared with no live monitors running or when the session
 //! closes with no active monitors or pending restart note (R3.7).
 
@@ -159,41 +159,17 @@ fn createForAppend(path: []const u8) !std.Io.File {
     return io_mod.openRegularFileForAppendAbsolute(path, .follow);
 }
 
-/// Distinct monitor ID stems present as `<id>.log` or `<id>.log.1` in the
-/// session's log folder, so newly minted IDs never overwrite an earlier
-/// monitor's log file in the same session. Caller owns the slice and strings.
-pub fn existingIds(alloc: Allocator, home: []const u8, session_id: []const u8) Allocator.Error![][]u8 {
-    const folder = folderPath(alloc, home, session_id) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return alloc.alloc([]u8, 0),
-    };
-    defer alloc.free(folder);
+/// Removes any prior `<monitor-id>.log` and `<monitor-id>.log.1` so a new
+/// monitor reusing `monitor_id` starts with a clean log and never mixes its
+/// output with an earlier run. Missing files are ignored.
+pub fn reset(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8) void {
+    const path = filePath(alloc, home, session_id, monitor_id) catch return;
+    defer alloc.free(path);
     const io = io_mod.getIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return alloc.alloc([]u8, 0);
-    defer dir.close(io);
-
-    var ids: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (ids.items) |item| alloc.free(item);
-        ids.deinit(alloc);
-    }
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        const stem = logStem(entry.name) orelse continue;
-        var seen = false;
-        for (ids.items) |existing| {
-            if (std.mem.eql(u8, existing, stem)) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            const copy = try alloc.dupe(u8, stem);
-            errdefer alloc.free(copy);
-            try ids.append(alloc, copy);
-        }
-    }
-    return ids.toOwnedSlice(alloc);
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const older = fmt_rt.allocPrint(alloc, "{s}.1", .{path}) catch return;
+    defer alloc.free(older);
+    std.Io.Dir.deleteFileAbsolute(io, older) catch {};
 }
 
 fn logStem(file_name: []const u8) ?[]const u8 {
@@ -321,24 +297,39 @@ test "FXC-2664: a FIFO monitor log fails the append at once and the open never w
     try std.testing.expectError(error.DurablePathUnsafe, appended);
 }
 
-test "existingIds reads label-named, mon-N, and rolled log stems and ignores non-log files" {
+test "reset removes an earlier monitor's log and rolled log without touching other logs" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    const empty = try existingIds(alloc, home, "sess1");
-    defer alloc.free(empty);
-    try std.testing.expectEqual(@as(usize, 0), empty.len);
 
-    try append(alloc, home, "sess1", "fx-main-ci", "a\n");
-    try append(alloc, home, "sess1", "mon-2", "b\n");
-    const ids = try existingIds(alloc, home, "sess1");
-    defer {
-        for (ids) |id| alloc.free(id);
-        alloc.free(ids);
+    try append(alloc, home, "sess1", "fx-main-ci", "old output\n");
+    try append(alloc, home, "sess1", "other", "keep me\n");
+    const path = try filePath(alloc, home, "sess1", "fx-main-ci");
+    defer alloc.free(path);
+    const rolled = try fmt_rt.allocPrint(alloc, "{s}.1", .{path});
+    defer alloc.free(rolled);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), rolled, .{});
+        defer f.close(io_mod.getIo());
+        try f.writeStreamingAll(io_mod.getIo(), "older rolled\n");
     }
-    try std.testing.expectEqual(@as(usize, 2), ids.len);
+
+    reset(alloc, home, "sess1", "fx-main-ci");
+    try std.testing.expectError(error.FileNotFound, readAll(alloc, path, 64));
+    try std.testing.expectError(error.FileNotFound, readAll(alloc, rolled, 64));
+
+    try append(alloc, home, "sess1", "fx-main-ci", "new output\n");
+    const fresh = try readAll(alloc, path, 64);
+    defer alloc.free(fresh);
+    try std.testing.expectEqualStrings("new output\n", fresh);
+
+    const other_path = try filePath(alloc, home, "sess1", "other");
+    defer alloc.free(other_path);
+    const other = try readAll(alloc, other_path, 64);
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("keep me\n", other);
 }
 
 test "session log folder bounds distinct monitor logs to max_session_logs by pruning oldest logs first" {
@@ -352,13 +343,18 @@ test "session log folder bounds distinct monitor logs to max_session_logs by pru
         const mon_id = try std.mem.print(&buf, "job-{d:0>2}", .{n});
         try append(alloc, home, "sess1", mon_id, "line\n");
     }
-    const ids = try existingIds(alloc, home, "sess1");
-    defer {
-        for (ids) |id| alloc.free(id);
-        alloc.free(ids);
+    const folder = try folderPath(alloc, home, "sess1");
+    defer alloc.free(folder);
+    const io = io_mod.getIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (logStem(entry.name) != null) count += 1;
     }
-    try std.testing.expectEqual(max_session_logs, ids.len);
+    try std.testing.expectEqual(max_session_logs, count);
     const newest = try filePath(alloc, home, "sess1", "job-19");
     defer alloc.free(newest);
-    _ = try std.Io.Dir.cwd().statFile(io_mod.getIo(), newest, .{});
+    _ = try std.Io.Dir.cwd().statFile(io, newest, .{});
 }

@@ -345,8 +345,8 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("were running in this session before it closed"))!;
   expect(restarted).toContain("sleep 600");
   expect(monitorTrace(profile, "event=restart_noted count=1")).toHaveLength(1);
-  // The restarted monitor gets a fresh quiet-2 id rather than reusing quiet.
-  expect(monitorTrace(profile, "event=start id=quiet-2")).toHaveLength(1);
+  // The restarted monitor keeps its stable `quiet` id rather than drifting to `quiet-2`.
+  expect(monitorTrace(profile, "event=start id=quiet")).toHaveLength(2);
   const newPid = pidOf(profile);
   expect(newPid).not.toBe(oldPid);
   expect(processAlive(newPid)).toBe(true);
@@ -356,7 +356,7 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   expect(processAlive(newPid)).toBe(false);
   expect(existsSync(recordPath(profile, id))).toBe(true);
   const kept = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
-  expect(kept.monitors).toEqual([{ id: "quiet-2", label: "quiet", command: QUIET }]);
+  expect(kept.monitors).toEqual([{ id: "quiet", label: "quiet", command: QUIET }]);
 });
 
 scenario("a crashed session opened from the /resume picker tells the agent which monitors ended", async (profile) => {
@@ -1662,4 +1662,49 @@ scenario("an old saved record with mon-N id and next_id resumes into the restart
   expect(restarted).toContain("fx main CI");
   expect(monitorTrace(profile, "event=start id=fx-main-ci")).toHaveLength(1);
   await second.quit();
+});
+
+scenario("stopping a monitor frees its id for reuse and starts a clean log without old output", async (profile) => {
+  const go1 = join(profile.workspace, "reuse-go1");
+  const go2 = join(profile.workspace, "reuse-go2");
+  const cmd1 = `while [ ! -e '${go1}' ]; do sleep 0.05; done; printf 'OLD_MONITOR_%s\\n' OUTPUT; sleep 600`;
+  const cmd2 = `while [ ! -e '${go2}' ]; do sleep 0.05; done; printf 'NEW_MONITOR_%s\\n' OUTPUT; sleep 600`;
+  profile.script("Start first fx main CI.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: cmd1, label: "fx main CI" }),
+    () => fakeGatewayFinalText("FIRST_CI_STARTED"),
+  ]);
+  profile.answer("OLD_MONITOR_OUTPUT", "SAW_OLD_OUTPUT");
+  profile.script("Stop and restart fx main CI.", [
+    () => fakeGatewayToolCall("r2", "monitor", { action: "stop", id: "fx-main-ci" }),
+    () => fakeGatewayToolCall("r3", "monitor", { action: "start", command: cmd2, label: "fx main CI" }),
+    () => fakeGatewayToolCall("r4", "monitor", { action: "start", command: "sleep 600", label: "fx main CI" }),
+    () => fakeGatewayFinalText("RESTARTED_CI"),
+  ]);
+  profile.answer("NEW_MONITOR_OUTPUT", "SAW_NEW_OUTPUT");
+
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Start first fx main CI.");
+  await shell.session.waitForReplyAndTurnEnd("FIRST_CI_STARTED", 30_000);
+  expect(toolResult(profile, "r1")).toContain("Monitor fx-main-ci (fx main CI) started");
+
+  writeFileSync(go1, "1");
+  await shell.session.waitForReplyAndTurnEnd("SAW_OLD_OUTPUT", 30_000);
+  const oldReq = monitorRequests(profile).find((b) => b.includes("OLD_MONITOR_OUTPUT"))!;
+  const logFile = /output_file\\":\\"([^"\\]+fx-main-ci\.log)/.exec(oldReq)![1]!;
+  expect(readFileSync(logFile, "utf8")).toContain("OLD_MONITOR_OUTPUT");
+
+  // Stop fx-main-ci, then start two monitors with the same label: the first reuses
+  // fx-main-ci with a fresh log, and the concurrent second gets fx-main-ci-2.
+  await shell.session.sendText("Stop and restart fx main CI.");
+  await shell.session.waitForReplyAndTurnEnd("RESTARTED_CI", 30_000);
+  expect(toolResult(profile, "r2")).toContain("Monitor fx-main-ci stopped.");
+  expect(toolResult(profile, "r3")).toContain("Monitor fx-main-ci (fx main CI) started");
+  expect(toolResult(profile, "r4")).toContain("Monitor fx-main-ci-2 (fx main CI) started");
+
+  writeFileSync(go2, "1");
+  await shell.session.waitForReplyAndTurnEnd("SAW_NEW_OUTPUT", 30_000);
+  const newLog = readFileSync(logFile, "utf8");
+  expect(newLog).toContain("NEW_MONITOR_OUTPUT");
+  expect(newLog).not.toContain("OLD_MONITOR_OUTPUT");
+  await shell.quit();
 });

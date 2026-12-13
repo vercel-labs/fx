@@ -226,6 +226,9 @@ pub const Item = struct {
     last_hash: ?u64 = null,
     /// Events emitted by this monitor (each posted immediately to the worker).
     events_emitted: u32 = 0,
+    /// Set on start for command-backed monitors so the runtime removes any
+    /// previous `<id>.log` / `<id>.log.1` before writing new output.
+    needs_log_reset: bool = false,
     /// Output read since the last event, up to `max_pending_bytes`, for the
     /// next event to carry (streaming monitors only).
     pending: std.ArrayList(u8) = .empty,
@@ -331,11 +334,12 @@ pub const Registry = struct {
     alloc: Allocator = std.heap.c_allocator,
     mutex: std.Io.Mutex = .init,
     items: std.ArrayList(Item) = .empty,
-    /// Session-wide set of monitor IDs already minted or present in saved
-    /// records / log files for this session, so a new monitor never collides
-    /// with a running monitor, an earlier monitor's log file, or a resumed
-    /// monitor from before a restart.
-    used_ids: std.ArrayList([]u8) = .empty,
+    /// IDs of monitors whose stop is still in flight (either inside `callStop`
+    /// between `removeKeeping` and `freeKept`/`restore`, or during an async
+    /// background stop). Kept reserved until the stop settles so a newly
+    /// started monitor with the same label cannot steal the ID or reset its
+    /// log while the old stop is still running.
+    stopping_ids: std.ArrayList([]u8) = .empty,
     last_poll_ms: i64 = 0,
     /// Counts each add and remove, so the loop saves the record only when it
     /// changed (`takeChange`).
@@ -364,35 +368,79 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         for (self.items.items) |item| freeItem(self.alloc, item);
         self.items.deinit(self.alloc);
-        self.clearUsedIdsLocked();
-        self.used_ids.deinit(self.alloc);
+        for (self.stopping_ids.items) |id| self.alloc.free(id);
+        self.stopping_ids.deinit(self.alloc);
         if (self.restart_note) |text| self.alloc.free(text);
         if (self.session) |id| self.alloc.free(id);
     }
 
-    fn clearUsedIdsLocked(self: *Registry) void {
-        for (self.used_ids.items) |id| self.alloc.free(id);
-        self.used_ids.clearRetainingCapacity();
+    fn mintUniqueLocked(self: *Registry, label: []const u8, kind: SourceKind) Allocator.Error![]u8 {
+        var taken: std.ArrayList([]const u8) = .empty;
+        defer taken.deinit(self.alloc);
+        try taken.ensureTotalCapacity(self.alloc, self.items.items.len + self.stopping_ids.items.len);
+        for (self.items.items) |item| taken.appendAssumeCapacity(item.id);
+        for (self.stopping_ids.items) |id| taken.appendAssumeCapacity(id);
+        return id_mod.mintUnique(self.alloc, label, kind, taken.items);
     }
 
-    fn recordUsedIdLocked(self: *Registry, id: []const u8) Allocator.Error!void {
+    fn holdStoppingIdLocked(self: *Registry, id: []const u8) void {
         if (id.len == 0) return;
-        for (self.used_ids.items) |existing| {
-            if (std.mem.eql(u8, existing, id)) return;
-        }
-        const copy = try self.alloc.dupe(u8, id);
-        errdefer self.alloc.free(copy);
-        try self.used_ids.append(self.alloc, copy);
+        const copy = self.alloc.dupe(u8, id) catch return;
+        self.stopping_ids.append(self.alloc, copy) catch self.alloc.free(copy);
     }
 
-    /// Reserves IDs already used in this session (such as from a saved record
-    /// or existing `<id>.log` files on resume) so newly minted IDs append `-2`,
-    /// `-3`, etc. instead of colliding with earlier records or logs.
-    pub fn reserveIds(self: *Registry, ids: []const []const u8) Allocator.Error!void {
+    fn releaseStoppingIdLocked(self: *Registry, id: []const u8) void {
+        for (self.stopping_ids.items, 0..) |existing, idx| {
+            if (std.mem.eql(u8, existing, id)) {
+                self.alloc.free(self.stopping_ids.swapRemove(idx));
+                return;
+            }
+        }
+    }
+
+    /// Releases a stopping-ID reservation once an async background stop of the
+    /// backing execution finishes.
+    pub fn releaseStoppingId(self: *Registry, id: []const u8) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        for (ids) |id| try self.recordUsedIdLocked(id);
+        self.releaseStoppingIdLocked(id);
+    }
+
+    /// Returns the IDs of newly started command monitors whose prior log files
+    /// must be reset before writing new output, clearing each pending flag.
+    /// Caller owns the slice and each string (allocated with `alloc`).
+    pub fn takePendingLogResets(self: *Registry, alloc: Allocator) Allocator.Error![][]u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var count_pending: usize = 0;
+        for (self.items.items) |item| {
+            if (item.needs_log_reset) count_pending += 1;
+        }
+        if (count_pending == 0) return alloc.alloc([]u8, 0);
+        var out = try std.ArrayList([]u8).initCapacity(alloc, count_pending);
+        errdefer {
+            for (out.items) |id| alloc.free(id);
+            out.deinit(alloc);
+        }
+        for (self.items.items) |item| {
+            if (!item.needs_log_reset) continue;
+            out.appendAssumeCapacity(try alloc.dupe(u8, item.id));
+        }
+        for (self.items.items) |*item| {
+            if (item.needs_log_reset) item.needs_log_reset = false;
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    /// Whether live monitor `id` still owns backing execution `exec_id`.
+    pub fn ownsExecution(self: *Registry, id: []const u8, exec_id: []const u8) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return false;
+        return std.mem.eql(u8, self.items.items[index].exec_id, exec_id);
     }
 
     /// Registers a running command under a label-derived ID (such as `fx-main-ci`,
@@ -428,7 +476,7 @@ pub const Registry = struct {
             owned_until = try self.alloc.dupe(u8, pattern);
         }
 
-        const owned_id = try id_mod.mintUnique(self.alloc, label, .stream, self.used_ids.items);
+        const owned_id = try self.mintUniqueLocked(label, .stream);
         errdefer self.alloc.free(owned_id);
         const owned_exec_id = try self.alloc.dupe(u8, exec_id);
         errdefer self.alloc.free(owned_exec_id);
@@ -438,7 +486,6 @@ pub const Registry = struct {
         errdefer self.alloc.free(owned_command);
         const caller_id = try alloc.dupe(u8, owned_id);
         errdefer alloc.free(caller_id);
-        try self.recordUsedIdLocked(owned_id);
 
         try self.items.append(self.alloc, .{
             .id = owned_id,
@@ -447,6 +494,7 @@ pub const Registry = struct {
             .command = owned_command,
             .until_pattern = owned_until,
             .until_regex = compiled_until,
+            .needs_log_reset = true,
         });
         self.version += 1;
         return caller_id;
@@ -490,7 +538,7 @@ pub const Registry = struct {
             owned_until = try self.alloc.dupe(u8, pattern);
         }
 
-        const owned_id = try id_mod.mintUnique(self.alloc, label, .scheduled_command, self.used_ids.items);
+        const owned_id = try self.mintUniqueLocked(label, .scheduled_command);
         errdefer self.alloc.free(owned_id);
         const owned_exec_id = try self.alloc.dupe(u8, initial_exec_id);
         errdefer self.alloc.free(owned_exec_id);
@@ -504,7 +552,6 @@ pub const Registry = struct {
         errdefer stored.deinit();
         const caller_id = try alloc.dupe(u8, owned_id);
         errdefer alloc.free(caller_id);
-        try self.recordUsedIdLocked(owned_id);
 
         try self.items.append(self.alloc, .{
             .kind = .scheduled_command,
@@ -518,6 +565,7 @@ pub const Registry = struct {
             .every_ms = every_ms,
             .next_run_ms = next_run_ms,
             .run_config = stored,
+            .needs_log_reset = true,
         });
         self.version += 1;
         return caller_id;
@@ -541,7 +589,7 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
 
-        const owned_id = try id_mod.mintUnique(self.alloc, label, .reminder, self.used_ids.items);
+        const owned_id = try self.mintUniqueLocked(label, .reminder);
         errdefer self.alloc.free(owned_id);
         const owned_exec_id = try self.alloc.dupe(u8, "");
         errdefer self.alloc.free(owned_exec_id);
@@ -557,7 +605,6 @@ pub const Registry = struct {
         errdefer if (owned_args) |raw| self.alloc.free(raw);
         const caller_id = try alloc.dupe(u8, owned_id);
         errdefer alloc.free(caller_id);
-        try self.recordUsedIdLocked(owned_id);
 
         try self.items.append(self.alloc, .{
             .kind = .reminder,
@@ -591,13 +638,16 @@ pub const Registry = struct {
 
     /// Moves `id` out whole, preserving its execution ID, `until` regex,
     /// pending output, partial line, and event count, so a failed stop can put
-    /// it back with `restore`. Free a successful stop with `freeKept`.
+    /// it back with `restore`. Keeps `id` reserved in `stopping_ids` until
+    /// `restore`, `freeKept`, or `releaseStoppingId` (after `freeKeptKeepingReserved`)
+    /// settles the stop.
     pub fn removeKeeping(self: *Registry, id: []const u8) ?Item {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.items.items, 0..) |item, index| {
             if (!std.mem.eql(u8, item.id, id)) continue;
+            self.holdStoppingIdLocked(item.id);
             const kept = self.items.orderedRemove(index);
             self.version += 1;
             return kept;
@@ -605,11 +655,13 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Puts a monitor `removeKeeping` moved out back into the registry.
+    /// Puts a monitor `removeKeeping` moved out back into the registry and
+    /// releases its stopping-ID reservation.
     pub fn restore(self: *Registry, kept: Item) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        self.releaseStoppingIdLocked(kept.id);
         self.items.append(self.alloc, kept) catch |err| {
             debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ kept.id, @errorName(err) });
             freeItem(self.alloc, kept);
@@ -618,7 +670,19 @@ pub const Registry = struct {
         self.version += 1;
     }
 
+    /// Frees a monitor removed with `removeKeeping` and releases its ID for reuse.
     pub fn freeKept(self: *Registry, kept: Item) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        self.releaseStoppingIdLocked(kept.id);
+        self.mutex.unlock(io);
+        freeItem(self.alloc, kept);
+    }
+
+    /// Frees a monitor removed with `removeKeeping` while keeping its ID
+    /// reserved in `stopping_ids` until the caller's async stop completes and
+    /// calls `releaseStoppingId`.
+    pub fn freeKeptKeepingReserved(self: *Registry, kept: Item) void {
         freeItem(self.alloc, kept);
     }
 
@@ -738,12 +802,46 @@ pub const Registry = struct {
         due: bool,
         queue_slot_available: bool,
     ) Allocator.Error!IngestResult {
+        return self.ingestChecked(alloc, id, null, output_delta, state, now_ms, due, queue_slot_available);
+    }
+
+    /// Same as `ingest`, verifying that live monitor `id` still owns
+    /// `expected_exec_id` so a late read from an earlier stopped monitor whose
+    /// ID was reused returns `.gone` and never feeds the new monitor or log.
+    pub fn ingestForExec(
+        self: *Registry,
+        alloc: Allocator,
+        id: []const u8,
+        expected_exec_id: []const u8,
+        output_delta: []const u8,
+        state: managed_execution.SnapshotState,
+        now_ms: i64,
+        due: bool,
+        queue_slot_available: bool,
+    ) Allocator.Error!IngestResult {
+        return self.ingestChecked(alloc, id, expected_exec_id, output_delta, state, now_ms, due, queue_slot_available);
+    }
+
+    fn ingestChecked(
+        self: *Registry,
+        alloc: Allocator,
+        id: []const u8,
+        expected_exec_id: ?[]const u8,
+        output_delta: []const u8,
+        state: managed_execution.SnapshotState,
+        now_ms: i64,
+        due: bool,
+        queue_slot_available: bool,
+    ) Allocator.Error!IngestResult {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
+        if (expected_exec_id) |exec_id| {
+            if (!std.mem.eql(u8, item.exec_id, exec_id)) return .gone;
+        }
         const running = state == .running;
 
         // Step 1: `until` runs before the 10-second gap, repeat check, and 100-event tie.
@@ -757,6 +855,7 @@ pub const Registry = struct {
                 const label = try alloc.dupe(u8, item.label);
                 errdefer alloc.free(label);
                 const stop_exec_id: ?[]u8 = if (running) try alloc.dupe(u8, item.exec_id) else null;
+                if (stop_exec_id != null) self.holdStoppingIdLocked(item.id);
                 freeItem(self.alloc, self.items.orderedRemove(index));
                 self.version += 1;
                 return .{ .post_final = .{
@@ -824,6 +923,7 @@ pub const Registry = struct {
             const label = try alloc.dupe(u8, item.label);
             errdefer alloc.free(label);
             const stop_exec_id = try alloc.dupe(u8, item.exec_id);
+            self.holdStoppingIdLocked(item.id);
             freeItem(self.alloc, self.items.orderedRemove(index));
             self.version += 1;
             return .{ .post_final = .{
@@ -1170,6 +1270,7 @@ pub const Registry = struct {
         const label = try alloc.dupe(u8, item.label);
         errdefer alloc.free(label);
         const stop_exec_id: ?[]u8 = if (item.exec_id.len > 0) try alloc.dupe(u8, item.exec_id) else null;
+        if (stop_exec_id != null) self.holdStoppingIdLocked(item.id);
         freeItem(self.alloc, self.items.orderedRemove(index));
         self.version += 1;
         return .{ .post_final = .{
@@ -1408,7 +1509,6 @@ pub const Registry = struct {
         errdefer if (replacement) |value| self.alloc.free(value);
         const departed = try self.takeDeparted();
         self.conversation = conversation;
-        self.clearUsedIdsLocked();
         // The departing session's record was already flushed before its writer
         // lock closed; start the newly opened session with no pending save so
         // `saveChange` never overwrites its saved record before resume loads it.
@@ -1677,16 +1777,65 @@ test "a registry mints label-derived ids, handles clashes, maps exec_ids, and re
     defer alloc.free(m2);
     try std.testing.expectEqualStrings("bad", m2);
 
-    // Second monitor with the same label gets -2.
+    // Two live monitors with the same label get -2.
     const m3 = try registry.add(alloc, "shell-10", "fx main CI", "true", null);
     defer alloc.free(m3);
     try std.testing.expectEqualStrings("fx-main-ci-2", m3);
 
-    // Resume reserves IDs from saved records and log files.
-    try registry.reserveIds(&.{ "deploy", "deploy-2" });
-    const m4 = try registry.add(alloc, "shell-11", "deploy", "true", null);
+    // Stopping a monitor frees its ID immediately so starting the same label reuses it.
+    try std.testing.expect(registry.remove("fx-main-ci"));
+    const m4 = try registry.add(alloc, "shell-11", "fx main CI", "true", null);
     defer alloc.free(m4);
-    try std.testing.expectEqualStrings("deploy-3", m4);
+    try std.testing.expectEqualStrings("fx-main-ci", m4);
+}
+
+test "a monitor whose stop is in flight keeps its id reserved until stop finishes or restores" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    const first = try registry.add(alloc, "shell-1", "fx main CI", "sleep 60", null);
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("fx-main-ci", first);
+
+    // While `removeKeeping` holds the monitor during an in-flight stop, a new
+    // monitor with the same label must NOT steal `fx-main-ci`.
+    const kept = registry.removeKeeping("fx-main-ci").?;
+    try std.testing.expect(!registry.contains("fx-main-ci"));
+
+    const during_stop = try registry.add(alloc, "shell-2", "fx main CI", "sleep 60", null);
+    defer alloc.free(during_stop);
+    try std.testing.expectEqualStrings("fx-main-ci-2", during_stop);
+
+    // If the stop fails and restores `kept`, both IDs stay distinct (`fx-main-ci` and `fx-main-ci-2`).
+    registry.restore(kept);
+    try std.testing.expect(registry.contains("fx-main-ci"));
+    try std.testing.expect(registry.contains("fx-main-ci-2"));
+
+    // Once a stop succeeds and `freeKept` finishes, `fx-main-ci` is free again.
+    const kept2 = registry.removeKeeping("fx-main-ci").?;
+    registry.freeKept(kept2);
+    const reused = try registry.add(alloc, "shell-3", "fx main CI", "sleep 60", null);
+    defer alloc.free(reused);
+    try std.testing.expectEqualStrings("fx-main-ci", reused);
+
+    // A stale read belonging to the earlier `shell-1` execution returns `.gone`
+    // and never mixes into the new `shell-3` monitor.
+    const stale = try registry.ingestForExec(alloc, "fx-main-ci", "shell-1", "stale line\n", .running, 1000, true, true);
+    defer stale.deinit(alloc);
+    try std.testing.expect(stale == .gone);
+
+    // An async stop (e.g. `freeKeptKeepingReserved` or `until` with a running
+    // backing process) keeps the ID reserved until `releaseStoppingId` runs.
+    const kept3 = registry.removeKeeping("fx-main-ci").?;
+    registry.freeKeptKeepingReserved(kept3);
+    const while_async = try registry.add(alloc, "shell-4", "fx main CI", "sleep 60", null);
+    defer alloc.free(while_async);
+    try std.testing.expectEqualStrings("fx-main-ci-3", while_async);
+    registry.releaseStoppingId("fx-main-ci");
+    const after_async = try registry.add(alloc, "shell-5", "fx main CI", "sleep 60", null);
+    defer alloc.free(after_async);
+    try std.testing.expectEqualStrings("fx-main-ci", after_async);
 }
 
 test "the record is taken only when the monitors changed and carries id and until" {
