@@ -64,6 +64,11 @@ pub const CancelNotice = struct {
     asks: bool = true,
 };
 
+test "a notice never names no turn" {
+    try std.testing.expect(NoticeTurn.of(0) == null);
+    try std.testing.expectEqual(@as(u64, 41), NoticeTurn.of(41).?.id());
+}
+
 /// Earlier turns' cancels that still say "Cancelling…" once a later turn
 /// began, oldest first. Each says "Cancelled" below the later turns' lines
 /// once its turn is final (`tests/tla/turn_cancel/TurnCancel.tla`
