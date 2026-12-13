@@ -3307,5 +3307,35 @@ class ResolveReuseTests(unittest.TestCase):
         self.assertNotIn(b"src/core/session/speed.zig:3: ", result.stderr)
 
 
+class TargetPickBypassTests(unittest.TestCase):
+    """Forms that passed TargetPickScan and the check before it (#5889's
+    review, item 3): a store opened through a branch, a wrapping inside
+    @as, and an alias through `try` or `.?`."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        return TargetPickScanTests.found(self, files)  # type: ignore[arg-type]
+
+    def test_a_store_opened_through_a_branch_is_a_store_call(self) -> None:
+        text = (
+            "fn byIf(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) session_adapter.Store else session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byOrelse(maybe: ?type) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (maybe orelse session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byCatch() !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (pick() catch session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn notAStore(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) other.Shelf else other.Box).open(undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {1, 5, 9}}, self.found({"src/acp/branches.zig": text}))
+
+
 if __name__ == "__main__":
     unittest.main()
