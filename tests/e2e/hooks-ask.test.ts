@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
-import { waitForRootTurnCommitted } from "./saved-sessions";
+import { holdChildAnswerInOrder } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -1219,17 +1219,21 @@ describe("fx ask with hooks in a subagent", () => {
       const startStdin = join(root.workspace, "start-stdin.json");
       writeProjectHooks(root, subagentStartHooks(startStdin));
 
+      // The child answers only once the parent has saved the turn that sent
+      // its message, so its report starts the next turn instead of joining that one.
+      const hold = holdChildAnswerInOrder(root.home);
       const { result, bodies } = await askWith(root, "Delegate the marker report.", async (body) => {
-        if (isChildRequest(body)) {
-          // The child answers once the parent's first turn is saved; see the note on sessions.test.ts.
-          await waitForRootTurnCommitted(root.home);
-          return fakeGatewayFinalText("CHILD_REPORT_1");
-        }
+        if (isChildRequest(body)) return (await hold.answer()) ?? fakeGatewayFinalText("CHILD_REPORT_1");
         if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE_1");
-        if (body.includes("delegate-start")) return fakeGatewayFinalText("PARENT_SENT_1");
+        if (body.includes("delegate-start")) {
+          await hold.childAsked();
+          return fakeGatewayFinalText("PARENT_SENT_1");
+        }
+        hold.message();
         return delegateTo("delegate-start");
       });
 
+      hold.check(1);
       expect(result.code).toBe(0);
       const childBodies = bodies.filter(isChildRequest);
       expect(childBodies.length).toBeGreaterThanOrEqual(1);
@@ -1258,20 +1262,25 @@ describe("fx ask with hooks in a subagent", () => {
       writeProjectHooks(root, childDenyShellHooks(root.hookRan));
       const childMarker = join(root.workspace, "child-marker");
 
+      // The child answers only once the parent has saved the turn that sent
+      // its message, so its report starts the next turn instead of joining that one.
+      const hold = holdChildAnswerInOrder(root.home);
       const { result, bodies } = await askWith(root, "Delegate the marker report.", async (body) => {
         if (isChildRequest(body)) {
           // The shell call's id comes back in the child's next request, which is its last.
-          if (body.includes("child-shell-2")) {
-            await waitForRootTurnCommitted(root.home);
-            return fakeGatewayFinalText("CHILD_SAW_DENY");
-          }
+          if (body.includes("child-shell-2")) return (await hold.answer()) ?? fakeGatewayFinalText("CHILD_SAW_DENY");
           return fakeShellRun("child-shell-2", `touch '${childMarker}'`);
         }
         if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE_2");
-        if (body.includes("delegate-deny")) return fakeGatewayFinalText("PARENT_SENT_2");
+        if (body.includes("delegate-deny")) {
+          await hold.childAsked();
+          return fakeGatewayFinalText("PARENT_SENT_2");
+        }
+        hold.message();
         return delegateTo("delegate-deny");
       });
 
+      hold.check(1);
       expect(result.code).toBe(0);
       expect(existsSync(root.hookRan)).toBe(true);
       expect(existsSync(childMarker)).toBe(false);
@@ -1307,20 +1316,26 @@ describe("fx ask with hooks in a subagent", () => {
         },
       });
 
+      // The child answers only once the parent has saved the turn that sent
+      // its message, so its report starts the next turn instead of joining that one.
+      const hold = holdChildAnswerInOrder(root.home);
       const { result } = await runAsk(
         root,
         "Run a command, then delegate the marker report.",
         startDynamicFakeGateway(async (body) => {
           if (isChildRequest(body)) {
-            if (body.includes("child-ids-shell")) {
-              await waitForRootTurnCommitted(root.home);
-              return fakeGatewayFinalText("CHILD_IDS_DONE");
-            }
+            if (body.includes("child-ids-shell")) return (await hold.answer()) ?? fakeGatewayFinalText("CHILD_IDS_DONE");
             return fakeShellRun("child-ids-shell", "true");
           }
           if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_IDS_DONE");
-          if (body.includes("delegate-ids")) return fakeGatewayFinalText("PARENT_IDS_SENT");
-          if (body.includes("main-ids-shell")) return delegateTo("delegate-ids");
+          if (body.includes("delegate-ids")) {
+            await hold.childAsked();
+            return fakeGatewayFinalText("PARENT_IDS_SENT");
+          }
+          if (body.includes("main-ids-shell")) {
+            hold.message();
+            return delegateTo("delegate-ids");
+          }
           return fakeShellRun("main-ids-shell", "true");
         }),
         ["--yolo"],
@@ -1330,6 +1345,7 @@ describe("fx ask with hooks in a subagent", () => {
         { FX_SESSION_ID: "outer-chat-02", FX_AGENT: "outer-agent" },
       );
 
+      hold.check(1);
       expect(result.code).toBe(0);
       const chat = askJson(result.stdout).session_id;
       expect(chat.length).toBeGreaterThan(0);
@@ -1346,16 +1362,25 @@ describe("fx ask with hooks in a subagent", () => {
       const countFile = join(root.workspace, "child-stop-count");
       writeProjectHooks(root, subagentStopOnceHooks(countFile));
 
+      // The child answers only once the parent has saved the turn that sent
+      // its message, so its report starts the next turn instead of joining that one.
+      // Its first answer is held; the one the SubagentStop hook asks for comes after it.
+      const hold = holdChildAnswerInOrder(root.home);
       const { result, bodies } = await askWith(root, "Delegate the marker report.", async (body) => {
         if (isChildRequest(body)) {
-          await waitForRootTurnCommitted(root.home);
-          return fakeGatewayFinalText(body.includes(CHILD_GO_ON) ? "CHILD_DONE_3" : "CHILD_FIRST_3");
+          if (body.includes(CHILD_GO_ON)) return fakeGatewayFinalText("CHILD_DONE_3");
+          return (await hold.answer()) ?? fakeGatewayFinalText("CHILD_FIRST_3");
         }
         if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE_3");
-        if (body.includes("delegate-stop")) return fakeGatewayFinalText("PARENT_SENT_3");
+        if (body.includes("delegate-stop")) {
+          await hold.childAsked();
+          return fakeGatewayFinalText("PARENT_SENT_3");
+        }
+        hold.message();
         return delegateTo("delegate-stop");
       });
 
+      hold.check(1);
       expect(result.code).toBe(0);
       const childBodies = bodies.filter(isChildRequest);
       expect(childBodies).toHaveLength(2);
@@ -1931,18 +1956,23 @@ describe("fx ask hooks report the mode the turn runs under", () => {
     mkdirSync(profileDir, { recursive: true });
     writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "A careful child", tools: ["glob_files"], permission_mode: "auto" }));
 
+    // The child answers only once the parent has saved the turn that sent
+    // its message, so its report starts the next turn instead of joining that one.
+    const hold = holdChildAnswerInOrder(root.home);
     const { result } = await askWith(root, "Delegate the mode report.", async (body) => {
-      if (isChildRequest(body)) {
-        await waitForRootTurnCommitted(root.home);
-        return fakeGatewayFinalText("CHILD_MODE_REPORT");
-      }
+      if (isChildRequest(body)) return (await hold.answer()) ?? fakeGatewayFinalText("CHILD_MODE_REPORT");
       if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_MODE_DONE");
-      if (body.includes("delegate-mode")) return fakeGatewayFinalText("PARENT_MODE_SENT");
+      if (body.includes("delegate-mode")) {
+        await hold.childAsked();
+        return fakeGatewayFinalText("PARENT_MODE_SENT");
+      }
+      hold.message();
       return fakeGatewayToolCall("delegate-mode", "subagent", {
         request: { action: "message", agent: "careful-child", profile: "careful", message: "Report the mode." },
       });
     }, ["--full-access"]);
 
+    hold.check(1);
     expect(result.code).toBe(0);
     const all = payloads(dir);
     const child = all.filter((payload) => payload.agent_id !== undefined);
