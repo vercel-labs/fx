@@ -781,7 +781,7 @@ class StaleWorkflowRulesTests(unittest.TestCase):
         self.assertEqual(
             {
                 "schedule": [],
-                "pull_request": ["scripts/pgso/**", "build.zig", ".github/workflows/pgso-stale-linux-arm64.yml"],
+                "pull_request": ["scripts/pgso/**", "scripts/zig_verbose.py", "build.zig", ".github/workflows/pgso-stale-linux-arm64.yml"],
                 "workflow_dispatch": [],
             },
             triggers(text),

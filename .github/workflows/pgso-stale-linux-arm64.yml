@@ -12,6 +12,7 @@ on:
   pull_request:
     paths:
       - "scripts/pgso/**"
+      - scripts/zig_verbose.py
       - build.zig
       - .github/workflows/pgso-stale-linux-arm64.yml
   workflow_dispatch:
