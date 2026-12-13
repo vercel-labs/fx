@@ -1253,8 +1253,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.session.sendText("Start both monitors.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
   await shell.session.waitForText("2 monitors", 30_000);
-  await waitFor(() => existsSync(pidFile), "mon-1 pid file", 30_000);
-  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  const pid = await pidWrittenTo(pidFile);
   expect(processAlive(pid)).toBe(true);
 
   // 1. /monitor opens the inline menu at 100 columns without writing a transcript notice.
