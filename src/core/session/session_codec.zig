@@ -79,10 +79,66 @@ pub const DurableSessionPreferences = struct {
         }
         return speeds;
     }
+
+    /// The preferences a session keeps once the client chose `choice`: its own
+    /// saved pair, made exclusive as a load runs it (`restoredSpeeds` with no
+    /// value of the process's), then the choice, where turning one speed on
+    /// turns the other off. Both speeds change together, so the store never
+    /// keeps a pair that runs differently from the one the client saw, and
+    /// never keeps the effect of a flag or of FX_ULTRAFAST on the run.
+    pub fn withSpeedChoice(self: DurableSessionPreferences, choice: SpeedChoice) DurableSessionPreferences {
+        var next = self;
+        const own = self.restoredSpeeds(null, null);
+        next.fast_mode = own.fast_mode;
+        next.ultrafast_mode = own.ultrafast_mode;
+        return next.withRunChoices(switch (choice) {
+            .fast_mode => |fast| .{ .fast_mode = fast },
+            .ultrafast_mode => |ultrafast| .{ .ultrafast_mode = ultrafast },
+        });
+    }
 };
 
 /// A session's two speeds, which never both run.
 pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
+
+/// A speed the client chose for a session.
+pub const SpeedChoice = union(enum) { fast_mode: bool, ultrafast_mode: bool };
+
+test "a speed choice saves both speeds, from the session's own pair made exclusive" {
+    const Case = struct { name: []const u8, saved: Speeds, choice: SpeedChoice, want: Speeds };
+    const both: Speeds = .{ .fast_mode = true, .ultrafast_mode = true };
+    const fast: Speeds = .{ .fast_mode = true, .ultrafast_mode = false };
+    const ultrafast: Speeds = .{ .fast_mode = false, .ultrafast_mode = true };
+    const standard: Speeds = .{ .fast_mode = false, .ultrafast_mode = false };
+    const cases = [_]Case{
+        // A pair saved with both on runs as ultrafast, so turning it off runs standard.
+        .{ .name = "both on, ultrafast off", .saved = both, .choice = .{ .ultrafast_mode = false }, .want = standard },
+        .{ .name = "both on, fast on", .saved = both, .choice = .{ .fast_mode = true }, .want = fast },
+        .{ .name = "both on, fast off", .saved = both, .choice = .{ .fast_mode = false }, .want = ultrafast },
+        .{ .name = "both on, ultrafast on", .saved = both, .choice = .{ .ultrafast_mode = true }, .want = ultrafast },
+        // Saved fast stays when ultrafast goes off: FX_ULTRAFAST's effect at the load is not saved.
+        .{ .name = "fast, ultrafast off", .saved = fast, .choice = .{ .ultrafast_mode = false }, .want = fast },
+        .{ .name = "fast, ultrafast on", .saved = fast, .choice = .{ .ultrafast_mode = true }, .want = ultrafast },
+        .{ .name = "fast, fast on", .saved = fast, .choice = .{ .fast_mode = true }, .want = fast },
+        .{ .name = "fast, fast off", .saved = fast, .choice = .{ .fast_mode = false }, .want = standard },
+        .{ .name = "ultrafast, fast on", .saved = ultrafast, .choice = .{ .fast_mode = true }, .want = fast },
+        .{ .name = "ultrafast, fast off", .saved = ultrafast, .choice = .{ .fast_mode = false }, .want = ultrafast },
+        .{ .name = "ultrafast, ultrafast on", .saved = ultrafast, .choice = .{ .ultrafast_mode = true }, .want = ultrafast },
+        .{ .name = "ultrafast, ultrafast off", .saved = ultrafast, .choice = .{ .ultrafast_mode = false }, .want = standard },
+        .{ .name = "standard, fast on", .saved = standard, .choice = .{ .fast_mode = true }, .want = fast },
+        .{ .name = "standard, fast off", .saved = standard, .choice = .{ .fast_mode = false }, .want = standard },
+        .{ .name = "standard, ultrafast on", .saved = standard, .choice = .{ .ultrafast_mode = true }, .want = ultrafast },
+        .{ .name = "standard, ultrafast off", .saved = standard, .choice = .{ .ultrafast_mode = false }, .want = standard },
+    };
+    var model = "saved/model".*;
+    for (cases) |case| {
+        const saved: DurableSessionPreferences = .{ .model = &model, .effort = .auto, .fast_mode = case.saved.fast_mode, .ultrafast_mode = case.saved.ultrafast_mode };
+        const next = saved.withSpeedChoice(case.choice);
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqual(case.want, Speeds{ .fast_mode = next.fast_mode, .ultrafast_mode = next.ultrafast_mode });
+        try std.testing.expectEqualStrings("saved/model", next.model);
+    }
+}
 
 test "a loaded session's speeds take the process's own value and never run Fast and Ultrafast together" {
     const Case = struct { name: []const u8, saved_fast: bool, saved_ultrafast: bool, fast: ?bool = null, ultrafast: ?bool = null, want: Speeds };

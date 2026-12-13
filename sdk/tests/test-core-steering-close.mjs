@@ -461,6 +461,68 @@ console.log("core steering withdraw after close passed: a steer withdrawn after 
   }
 }
 
+// The host hands the session off as the core takes a steer queued while the
+// tool ran: the core's message with `input_accepted` reaches the engine after
+// the handoff, so no journal stores it, and the core names the steer it took
+// right after. The steer fails with the handoff's error instead of waiting
+// forever for an acceptance no journal will store.
+{
+  const label = "handoff between the acceptance and the take";
+  modelRequests.length = 0;
+  const journal = memoryJournal();
+  const id = "taken-then-handoff";
+  let turn;
+  let steer;
+  let handedOffAtAccept = false;
+  let takeSeen = false;
+  const agent = await createFxEngine({
+    apiKey: "steering-close-key",
+    model: "steering/model",
+    fetch,
+    persistence: journal,
+    runtimeFactory: async (options) => {
+      const handingOff = await wasmRuntimeFactory(wasm)(options);
+      const setLineHandler = handingOff.setLineHandler.bind(handingOff);
+      handingOff.setLineHandler = (handler) => setLineHandler((message, size) => {
+        const events = message.method === "libfx/journal_append" ? message.params?.events ?? [] : [];
+        if (!handedOffAtAccept && events.some((event) => event.type === "input_accepted" && event.data?.id === id)) {
+          handedOffAtAccept = true;
+          turn.cancel({ reason: "handoff" });
+        }
+        if (message.params?.update?._meta?.fx?.steering?.inputId === id) takeSeen = true;
+        return handler(message, size);
+      });
+      return handingOff;
+    },
+    tools: [{
+      name: "work",
+      description: "Work while a steer waits for the next boundary",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        steer = turn.steer(queuedSteerText, id);
+        steer.catch(() => {});
+        return "WORK_DONE";
+      },
+    }],
+  });
+  try {
+    turn = agent.prompt("do the work");
+    const drain = (async () => { try { for await (const _event of turn) {} } catch {} })();
+    const ended = await withTimeout(turn.result.then((value) => value.stopReason, (error) => error), `the turn (${label})`);
+    await drain;
+    assert.ok(handedOffAtAccept && takeSeen, `the core sent the steer's acceptance after the handoff, then took the steer (${label})`);
+    assert.equal(ended, "cancelled", `the handed-off turn ends as a cancel (${label})`);
+    await withTimeout(
+      assert.rejects(steer, /this agent handed its session off; open it again to continue/, `the steer fails with the handoff's error (${label})`),
+      `the steer after the handoff (${label})`,
+    );
+    assert.ok(!journal.events.some((event) => event.type === "input_accepted" && event.data?.id === id), `the journal never says the turn accepted the steer (${label})`);
+    console.log("core steering handoff at a take passed: a steer the core took after the handoff dropped its acceptance failed with the handoff's error");
+  } finally {
+    await withTimeout(agent.close().catch(() => {}), `close (${label})`);
+  }
+}
+
 // abort() while no prompt runs, then a prompt and a steer at once, before the
 // engine sees the exit: the aborted runtime opens no steering for that
 // prompt, so the steer is refused instead of taken in and lost, and a handoff

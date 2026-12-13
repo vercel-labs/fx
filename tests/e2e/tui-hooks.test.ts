@@ -1270,7 +1270,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText(`/image ${imagePath}`);
     await session.waitForText("attached image: held-image.png", TIMEOUT);
     await session.sendText("image held prompt");
-    await session.waitForText("┋ [Image #1]image held prompt", 3_000);
+    await session.waitForText("┋ [Image #1] image held prompt", 3_000);
 
     const copy = makeFixture();
     cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
@@ -2249,11 +2249,11 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("Checking hooks for the setting change", 5_000);
     await session.sendLiteralText("typed while the statusline check runs");
     await session.waitForText("typed while the statusline check runs", 3_000);
-    expect(await session.capturePane()).not.toContain("* statusline: session:");
+    expect(await session.capturePane()).not.toContain("statusline: session:");
 
-    // The hook allows the change once its gate file exists, and the item then reports its new value.
+    // The hook allows the change once its gate file exists, and the status line then says the item's new value.
     writeFileSync(gate, "");
-    await session.waitForText("* statusline: session:", 10_000);
+    await session.waitForText("statusline: session:", 10_000);
   },
   TEST_TIMEOUT,
 );
@@ -3311,9 +3311,9 @@ for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
 // `docs` alone gives its `prod_delete_2` the plain alias `mcp_docs_prod_delete_2`,
 // the name an older fx gave `docs_prod`'s `delete`. Once `docs_prod` joins in the
 // same session, docs' tools get hashed aliases, and the plain one is kept only as a
-// reservation. It is no tool's current alias, so a PostToolUse hook written with
-// that legacy name still runs for `docs_prod.delete` and replaces its output: one
-// server never narrows another server's hooks (F1 of the #5825 gate).
+// reservation. A PostToolUse hook written with that legacy name still runs for
+// `docs_prod.delete` and replaces its output: no server's list ever stops a hook
+// the person trusted (F1 of the #5825 gate, #130).
 test.skipIf(!tmuxAvailable())(
   "a legacy PostToolUse hook still runs for docs_prod.delete after docs_prod joins a session where docs held that name",
   async () => {

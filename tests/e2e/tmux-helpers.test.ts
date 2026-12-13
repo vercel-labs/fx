@@ -43,6 +43,7 @@ import {
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  killLiveTmuxSessions,
   lastComposerLine,
   localCreditsEnv,
   MIRRORED_ENV_KEYS,
@@ -147,6 +148,131 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
     try {
       tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
+  }
+});
+
+// The preload's end-of-run hook kills a session that still runs, and only
+// forgets one that ended by itself, as a session a test quits does.
+tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the launch scripts of both", async () => {
+  const socketName = `fx-run-end-${process.pid}-${Date.now().toString(36)}`;
+  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+  const launchScripts = [running["launchScriptPath"], ended["launchScriptPath"]];
+  try {
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    expect(running.isAlive()).toBe(true);
+    expect(launchScripts.every((path) => existsSync(path))).toBe(true);
+
+    // The ended session runs no tmux command of its own: `running`, created
+    // first, lists the server once for both.
+    const calls: string[] = [];
+    const run = ended["run"].bind(ended);
+    ended["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return run(args, options);
+    }) as typeof run;
+    await killLiveTmuxSessions();
+    expect(calls).toEqual([]);
+    expect(running.isAlive()).toBe(false);
+    expect(launchScripts.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    await running.kill();
+    await ended.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A tmux error from list-sessions other than "no server" says nothing about the
+// server's sessions, so the end-of-run hook closes each one as kill() does.
+// Bun's execFileSync keeps the PATH it started with, so the fake tmux is the
+// session's own call: it fails list-sessions as execFileSync does and runs
+// every other command for real.
+tmuxTest("killLiveTmuxSessions still kills a running session when only list-sessions fails", async () => {
+  const socketName = `fx-run-end-list-${process.pid}-${Date.now().toString(36)}`;
+  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const calls: string[] = [];
+  const run = running["run"].bind(running);
+  running["run"] = ((args: string[], options: object) => {
+    calls.push(args[0]);
+    if (args[0] === "list-sessions") {
+      throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: "protocol version mismatch\n" });
+    }
+    return run(args, options);
+  }) as typeof run;
+  try {
+    expect(running.isAlive()).toBe(true);
+    calls.length = 0;
+    await killLiveTmuxSessions();
+    expect(calls[0]).toBe("list-sessions");
+    expect(calls).toContain("kill-session");
+    expect(running.isAlive()).toBe(false);
+  } finally {
+    running["run"] = run;
+    await running.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A server that is gone runs none of its sessions, so the end-of-run hook makes
+// no kill-session call for them and only removes their files.
+tmuxTest("killLiveTmuxSessions only removes the files of sessions whose server is gone", async () => {
+  const socketName = `fx-run-end-gone-${process.pid}-${Date.now().toString(36)}`;
+  const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const files = [session["launchScriptPath"], session["exitStatusPath"]];
+  const gone = `no server running on /tmp/tmux-1000/${socketName}\n`;
+  expect(tmuxReportsServerGone(gone)).toBe(true);
+  const calls: string[] = [];
+  const run = session["run"].bind(session);
+  session["run"] = ((args: string[], options: object) => {
+    calls.push(args[0]);
+    if (args[0] === "list-sessions") {
+      throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: gone });
+    }
+    return run(args, options);
+  }) as typeof run;
+  try {
+    expect(existsSync(files[0])).toBe(true);
+    await killLiveTmuxSessions();
+    expect(calls).toEqual(["list-sessions"]);
+    expect(files.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    session["run"] = run;
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A server that answers list-sessions with nothing, though it runs, says
+// nothing about its sessions either, so each one is closed as kill() does.
+tmuxTest("killLiveTmuxSessions still kills a running session when list-sessions lists nothing", async () => {
+  for (const answer of ["", " \n\t\n"]) {
+    const socketName = `fx-run-end-empty-${process.pid}-${Date.now().toString(36)}`;
+    const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const calls: string[] = [];
+    const run = running["run"].bind(running);
+    running["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return args[0] === "list-sessions" ? answer : run(args, options);
+    }) as typeof run;
+    try {
+      expect(running.isAlive()).toBe(true);
+      calls.length = 0;
+      await killLiveTmuxSessions();
+      expect(calls[0]).toBe("list-sessions");
+      expect(calls).toContain("kill-session");
+      expect(running.isAlive()).toBe(false);
+    } finally {
+      running["run"] = run;
+      await running.kill();
+      try {
+        tmux(["kill-server"], { stdio: "pipe", server: socketName });
+      } catch {}
+    }
   }
 });
 

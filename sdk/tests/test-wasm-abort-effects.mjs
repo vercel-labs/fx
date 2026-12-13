@@ -153,8 +153,8 @@ function effectsModule() {
 }
 
 // Runs the module with hosts that count each effect. `release` ends the
-// module's wait on stdin.
-async function runEffects(release) {
+// module's wait on stdin; `respond` answers each request.
+async function runEffects(release, respond = () => new Response("ok", { status: 200 })) {
   const calls = {
     fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0,
     oauthCommit: 0, oauthRemove: 0, configSet: 0, historyAppend: 0, historyClear: 0,
@@ -165,9 +165,9 @@ async function runEffects(release) {
   const runtime = await instantiate({
     wasm: effectsModule(),
     env: {},
-    fetch: async () => {
+    fetch: async (_url, init) => {
       calls.fetch += 1;
-      return new Response("ok", { status: 200 });
+      return respond(init, runtime);
     },
     workspace: {
       info: { version: 1, root: "/workspace", cwd: "/workspace", home: "/home/visitor", gitAvailable: false, ephemeral: true },
@@ -330,6 +330,42 @@ assert.deepEqual(aborted.statuses, {
   steering_state: -1,
   steering_yield: 0,
 }, "each refused effect gets the status an abort gives it, and steering reads closed");
+
+// abort() closes steering and stdin before it stops the requests in flight,
+// so an abort listener of a request finds no running turn: its steer is
+// refused, its handoff and yield find no turn, it reads steering as closed,
+// and a prompt it opens opens nothing.
+let duringAbort = null;
+let abortSent = false;
+const listened = await runEffects((runtime) => {
+  runtime.openSteering();
+  runtime.write("x");
+}, (init, runtime) => {
+  init.signal.addEventListener("abort", () => {
+    if (duringAbort) return;
+    let steer = "queued";
+    try { runtime.steer("during the abort", "in_during"); } catch (error) { steer = error.message; }
+    const handoff = runtime.handOffSteering();
+    const yieldRequested = runtime.requestYield();
+    const steeringState = runtime.imports.fx.fx_steering_state();
+    runtime.openSteering();
+    duringAbort = { steer, handoff, yield: yieldRequested, steeringState, reopenedState: runtime.imports.fx.fx_steering_state() };
+  });
+  if (!abortSent) {
+    abortSent = true;
+    queueMicrotask(() => runtime.abort(new Error("abort with a request in flight")));
+  }
+  return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+});
+assert.deepEqual(duringAbort, {
+  steer: "no prompt is running",
+  handoff: false,
+  yield: false,
+  steeringState: -1,
+  reopenedState: -1,
+}, "an abort listener finds steering closed, and reopening it opens nothing");
+assert.equal(listened.code, 130, "the abort with a request in flight settles exited with 130");
+assert.equal(listened.statuses.steering_state, -1, "the module reads steering closed after that abort");
 
 // Every exit closes steering, as abort() does: here the runtime marks itself
 // exited as a normal end or `proc_exit` does, while a prompt holds steering
