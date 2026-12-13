@@ -111,6 +111,7 @@ class Run {
   // there, and TLC rejects the trace.
   broken = false;
   beforePaste = "";
+  notesBeforePaste = "";
   session: any = null;
   gateway: any;
 
@@ -166,7 +167,7 @@ class Run {
         FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
         FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
         FX_TRACE_LOG: join(this.dir, "trace.log"),
-        FX_TRACE_SCOPES: "images,input",
+        FX_TRACE_SCOPES: "images,input,ui",
       },
     });
     await this.session.waitForComposer(15_000);
@@ -176,11 +177,21 @@ class Run {
     return await this.session.captureFullScrollback();
   }
 
+  // Every status note fx has shown, from its trace log. A note shows in the
+  // status line and goes after a few seconds, and a newer one takes its place,
+  // so the screen cannot count them (`src/core/output/status_note.zig`).
+  notes(): string {
+    const path = join(this.dir, "trace.log");
+    if (!existsSync(path)) return "";
+    return readFileSync(path, "utf8").split("\n").filter((line) => line.includes("status note ")).join("\n");
+  }
+
   // Ctrl+V by default; "paste" types /paste.
   async paste(key: "ctrlv" | "paste" = "ctrlv") {
     if (this.broken) return;
-    const before = await this.screen();
-    this.beforePaste = before;
+    this.beforePaste = await this.screen();
+    this.notesBeforePaste = this.notes();
+    const before = this.notesBeforePaste;
     const busyBefore = count(before, "already reading clipboard");
     const readingBefore = count(before, "reading clipboard") - busyBefore;
     const startsBefore = this.starts().length;
@@ -188,7 +199,7 @@ class Run {
     else await this.session.sendText("/paste");
     this.steps.push({ name: "Press", key });
     const seen = await until(async () => {
-      const now = await this.screen();
+      const now = this.notes();
       const busy = count(now, "already reading clipboard");
       if (busy > busyBefore) return "busy";
       if (key === "paste" && count(now, "reading clipboard") - busy > readingBefore) return "reading";
@@ -245,12 +256,12 @@ class Run {
     if (this.broken) return;
     // Compared with the screen before the paste that started this read: the
     // notice or the text can land before this call takes a look.
-    const before = this.beforePaste;
     const needle = { text: CLIPBOARD_TEXT, no_image: "no image found on clipboard", timed_out: "clipboard read timed out" } as const;
     const seen = await until(async () => {
       if (expect === "inserted") return (await this.session.capturePane()).includes(`[Image ${imageNumber}]`);
       const key = needle[expect];
-      return count(await this.screen(), key) > count(before, key);
+      if (expect === "text") return count(await this.screen(), key) > count(this.beforePaste, key);
+      return count(this.notes(), key) > count(this.notesBeforePaste, key);
     }, WAIT_MS);
     this.steps.push({ name: "Collect", seen: seen ? expect : "none" });
     if (!seen) this.broken = true;

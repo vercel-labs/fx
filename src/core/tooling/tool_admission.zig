@@ -203,8 +203,7 @@ pub fn callUsesCommandAuthority(
     if (!std.mem.eql(u8, action, expected_action)) return false;
     if (std.mem.eql(u8, call.name, "monitor")) {
         // Reminder starts (`every` + `prompt`) run no shell command.
-        const cmd = tool_args.optionalStringArg(args, "command") orelse return false;
-        return std.mem.trim(u8, cmd, " \t\r\n").len > 0;
+        return tool_args.monitorStartCommand(args) != null;
     }
     return true;
 }
@@ -228,8 +227,7 @@ fn isMonitorReminderStart(arena: Allocator, call: ToolCall) !bool {
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, "start")) return false;
-    const cmd = tool_args.optionalStringArg(args, "command") orelse return true;
-    return std.mem.trim(u8, cmd, " \t\r\n").len == 0;
+    return tool_args.monitorStartCommand(args) == null;
 }
 
 fn permissionNameForCallWithRegistry(
@@ -260,8 +258,9 @@ pub fn permissionTargetKindForCallWithRegistry(
 
 /// The tool-name domain for session "always" grants (`permissions.sessionGrantMatch`
 /// and `suggestedSessionGrants`). Plain shell runs use `"run_command"` (which
-/// normalizes to `"bash"`), stream monitors use `"monitor:stream"`, and scheduled
-/// monitors use `"monitor:scheduled:<every>"`, keeping grant domains strictly
+/// normalizes to `"bash"`), stream monitors use `"monitor:stream"`, scheduled
+/// monitors use `"monitor:scheduled:<every>"`, and reminders name their cadence
+/// and prompt (`reminderGrantToolName`), keeping grant domains strictly
 /// disjoint without encoding prefixes into command text (`vercel-labs/fx/96`).
 pub fn sessionGrantToolNameForCall(
     tool_registry: tool_dispatch.Registry,
@@ -270,7 +269,9 @@ pub fn sessionGrantToolNameForCall(
 ) ![]const u8 {
     const base = try permissionNameForCallWithRegistry(tool_registry, arena, call);
     if (!builtin_tools_built or !std.mem.eql(u8, call.name, "monitor")) return base;
-    if (!try callUsesCommandAuthority(tool_registry, arena, call)) return base;
+    if (!try callUsesCommandAuthority(tool_registry, arena, call)) {
+        return if (try isMonitorReminderStart(arena, call)) reminderGrantToolName(arena, call) else base;
+    }
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
     const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
@@ -278,6 +279,25 @@ pub fn sessionGrantToolNameForCall(
         return arena.print("monitor:scheduled:{s}", .{trimmed_every});
     }
     return "monitor:stream";
+}
+
+/// A reminder's grant domain: its cadence and prompt as the approval shows
+/// them, so "don't ask again for this reminder" covers that reminder alone,
+/// never another prompt or cadence, a command monitor, or a monitor action
+/// (`vercel-labs/fx/116`). The label is not part of it. Caller owns the
+/// returned slice through `arena`.
+fn reminderGrantToolName(arena: Allocator, call: ToolCall) ![]const u8 {
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const every_raw = tool_args.nullablePlaceholderStringArg(args, "every") orelse "";
+    const prompt = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
+    var canonical: std.Io.Writer.Allocating = .init(arena);
+    defer canonical.deinit();
+    try writeIdentityField(&canonical.writer, "fx-reminder-grant-v1");
+    try writeIdentityField(&canonical.writer, std.mem.trim(u8, every_raw, " \t\r\n"));
+    try writeIdentityField(&canonical.writer, prompt);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canonical.written(), &digest, .{});
+    return arena.print("{s}{s}", .{ permissions.reminder_grant_prefix, &std.fmt.bytesToHex(digest, .lower) });
 }
 
 pub fn suggestedSessionGrantsForCall(
@@ -1001,8 +1021,7 @@ fn isShellInputCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     if (!std.mem.eql(u8, call.name, "shell") or tool.executor_kind != .terminal) return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     if (!std.mem.eql(u8, tool_args.optionalStringArg(args, "action") orelse "", "interact")) return false;
-    const chars = tool_args.optionalStringArg(args, "chars") orelse return false;
-    return chars.len > 0;
+    return tool_args.shellInteractChars(args) != null;
 }
 
 fn shellInputReceiver(
@@ -3606,7 +3625,11 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
     const command = try tool_args.requiredStringArg(args, "command");
     const fields: RunFields = .{
         .tty = tool_args.optionalBoolArg(args, "tty") orelse false,
-        .shell = if (args.get("shell")) |value| std.meta.activeTag(value) != .null else false,
+        // The shell drops a null placeholder shell before it runs, as `explicitTtyShell` reads it.
+        .shell = if (args.get("shell")) |value|
+            value != .null and !(value == .string and tool_args.isNullPlaceholderText(value.string))
+        else
+            false,
         .reload = tool_args.optionalBoolArg(args, "reload") orelse false,
         .profile_user = std.mem.eql(u8, tool_args.optionalStringArg(args, "profile") orelse "", "user"),
         .runner = runnerRequest(args),
@@ -4218,6 +4241,16 @@ fn isInvalidToolArgumentsError(err: anyerror) bool {
 
 const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
 
+test "a target failure text never names a null placeholder cwd as the path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    // The shell drops a null placeholder cwd and runs in the workspace.
+    const call = ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"null\"}" };
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.FileNotFound)) orelse
+        return error.TestExpectedFailureText;
+    try std.testing.expectEqualStrings("Path not found", failure.model);
+}
+
 test "the shared permission-target failure text refuses a duplicate Vision path for every caller" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4282,6 +4315,13 @@ fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     };
 }
 
+/// A `cwd` that is a null placeholder means the workspace, as the shell
+/// drops it before it runs, so it names no path.
+fn failurePathArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "cwd")) return tool_args.nullablePlaceholderStringArg(args, key);
+    return tool_args.optionalStringArg(args, key);
+}
+
 /// Best-effort extraction of the path the caller asked for, so the failure
 /// names the exact argument the model can correct. Falls back to no path when
 /// the arguments do not carry one; the base message still applies. File tools
@@ -4296,10 +4336,10 @@ fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     const is_file_tool = permissions.allowsExternalPath(call.name);
     const primary_key: []const u8 = if (is_file_tool) "path" else "cwd";
     const secondary_key: []const u8 = if (is_file_tool) "cwd" else "path";
-    if (tool_args.optionalStringArg(args, primary_key)) |primary| {
+    if (failurePathArg(args, primary_key)) |primary| {
         if (primary.len > 0) return primary;
     }
-    if (tool_args.optionalStringArg(args, secondary_key)) |secondary| {
+    if (failurePathArg(args, secondary_key)) |secondary| {
         if (secondary.len > 0) return secondary;
     }
     return null;
@@ -4725,6 +4765,29 @@ test "interactive terminal exec approval permits command amendments" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf foreground\"}",
     }, null);
     try std.testing.expect(foreground.amendment_allowed);
+}
+
+test "a shell interact sends input only with chars the shell keeps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input: Input = .{
+        .workspace_root = "/tmp/workspace",
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .tool_registry = test_admission_registry,
+        .worker = &worker,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const Case = struct { chars: []const u8, sends: bool };
+    // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+    for ([_]Case{ .{ .chars = "\"null\"", .sends = false }, .{ .chars = "\"\"", .sends = false }, .{ .chars = "\"y\\n\"", .sends = true } }) |case| {
+        const arguments = try std.mem.concat(arena_state.allocator(), u8, &.{ "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":", case.chars, "}" });
+        errdefer std.debug.print("{s}\n", .{arguments});
+        try std.testing.expectEqual(case.sends, try isShellInputCall(input, arena_state.allocator(), .{ .id = "i", .name = "shell", .arguments_json = arguments }));
+    }
 }
 
 test "interactive command approval keeps activity projection out of permission request" {
@@ -11930,13 +11993,13 @@ test "every placement error gives a refusal text that names its reason" {
         .{ .err = error.RemoteRunnerUnavailable, .must_contain = "remote runners are not available in this host." },
         .{
             .err = error.SandboxWorkspaceUnresolved,
-            .refusal = .{ .path = "/Users/example/work", .detail = "FileNotFound" },
-            .must_contain = "the workspace folder /Users/example/work could not be resolved: FileNotFound",
+            .refusal = .{ .path = "/Users/example/work", .detail = "the file was not found" },
+            .must_contain = "the workspace folder /Users/example/work could not be resolved: the file was not found",
         },
         .{
             .err = error.SandboxStateUnavailable,
-            .refusal = .{ .path = "/Users/example/.fx/sandbox/state/0123456789abcdef", .detail = "NotDir" },
-            .must_contain = "the sandbox state folder /Users/example/.fx/sandbox/state/0123456789abcdef could not be created: NotDir",
+            .refusal = .{ .path = "/Users/example/.fx/sandbox/state/0123456789abcdef", .detail = "a part of the path is not a folder" },
+            .must_contain = "the sandbox state folder /Users/example/.fx/sandbox/state/0123456789abcdef could not be created: a part of the path is not a folder",
         },
     };
     inline for (cases) |case| {
@@ -11944,8 +12007,8 @@ test "every placement error gives a refusal text that names its reason" {
         try std.testing.expect(text.len > 0);
         try std.testing.expect(std.mem.find(u8, text, case.must_contain) != null);
     }
-    const e16 = (try placeErrorText(arena, unavailable, error.SandboxWorkspaceUnresolved, .{ .path = "/Users/example/work", .detail = "FileNotFound" }, false)).model;
-    try std.testing.expectEqualStrings("fx did not run this command: the workspace folder /Users/example/work could not be resolved: FileNotFound", e16);
+    const e16 = (try placeErrorText(arena, unavailable, error.SandboxWorkspaceUnresolved, .{ .path = "/Users/example/work", .detail = "the file was not found" }, false)).model;
+    try std.testing.expectEqualStrings("fx did not run this command: the workspace folder /Users/example/work could not be resolved: the file was not found", e16);
     const e18 = (try placeErrorText(arena, unavailable, error.SandboxRunnerNotPrepared, .{}, false)).model;
     try std.testing.expectEqualStrings(
         "fx did not run this command: remote setup did not prepare the built-in runner for this run. Run it again.",
@@ -12031,7 +12094,7 @@ test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
         arena,
         policy,
         error.SandboxWorkspaceUnresolved,
-        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"ws", .detail = "FileNotFound" },
+        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"ws", .detail = "the file was not found" },
         false,
     )).model;
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
@@ -12039,7 +12102,7 @@ test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
     try std.testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: the file was not found",
         text,
     );
 }
@@ -12058,7 +12121,7 @@ test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
         arena,
         policy,
         error.SandboxStateUnavailable,
-        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"state", .detail = "NotDir" },
+        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"state", .detail = "a part of the path is not a folder" },
         false,
     )).model;
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
@@ -12066,7 +12129,7 @@ test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
     try std.testing.expectEqualStrings(
-        "fx did not run this command: the sandbox state folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;state could not be created: NotDir",
+        "fx did not run this command: the sandbox state folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;state could not be created: a part of the path is not a folder",
         text,
     );
 }
@@ -12164,10 +12227,10 @@ test "FXC-2113: SandboxWorkspaceUnresolved refusal keeps the plain folder for di
 
     const texts = (try shellRunRefusalTexts(arena, policy, "/Users/example/bad\x1b[31m\x07\n\"ws", "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: the file was not found",
         texts.model,
     );
-    try expectPlainDisplay(texts, "the workspace folder /Users/example/bad\x1b[31m\x07\n\"ws could not be resolved: FileNotFound");
+    try expectPlainDisplay(texts, "the workspace folder /Users/example/bad\x1b[31m\x07\n\"ws could not be resolved: the file was not found");
 }
 
 test "FXC-2113: SandboxStateUnavailable refusal keeps the plain state folder for display" {
@@ -12355,6 +12418,8 @@ test "a runner request places the run, and a remote run refuses the fields that 
     try std.testing.expectEqual(command_environment.Placement.local, local.placement);
 
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/zsh\"},\"tty\":true,\"reload\":true", "shell applies only to local runs");
+    // The shell drops a null placeholder shell before it runs, so it asks for no shell.
+    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"shell\":\"null\"", null);
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"reload\":true", "reload applies only to local runs");
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"profile\":\"user\"", "profile applies only to local runs");
     try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true,\"reload\":true", "reload applies only to local runs");
@@ -13962,6 +14027,102 @@ test "monitor reminder start uses monitor permission with no command target, whi
     const admission_key = try permissionStateKeyForCall(input, arena, reminder);
     const helper_key = try monitorReminderStateKey(arena, "/tmp/ws", reminder.arguments_json);
     try std.testing.expect(session_permission_state.RuleKey.eql(admission_key, helper_key));
+}
+
+test "a monitor start whose command is a null placeholder is a reminder, asked and granted by its own prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    // The monitor tool runs each of these as a reminder (`tool_args.isNullPlaceholderText`).
+    const approved: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Check the CI run\"}" };
+    const placeholders = [_][]const u8{
+        "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+        "{\"action\":\"start\",\"command\":\"NULL\",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+        "{\"action\":\"start\",\"command\":\" null \",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+    };
+    const approved_target = try permissionTargetForCall(input, arena, approved);
+    const grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, approved, approved_target, 0);
+    for (placeholders) |arguments_json| {
+        const call: ToolCall = .{ .id = "r2", .name = "monitor", .arguments_json = arguments_json };
+        try std.testing.expect(try isMonitorReminderStart(arena, call));
+        try std.testing.expect(!try callUsesCommandAuthority(registry, arena, call));
+        // So a configured `monitor` rule decides it, not a `bash` rule.
+        try std.testing.expectEqualStrings("monitor", try permissionNameForCallWithRegistry(registry, arena, call));
+        const request = try interactivePermissionRequest(input, arena, call, null);
+        try std.testing.expect(std.mem.startsWith(u8, request.label, "monitor.reminder 1h Push the branch"));
+        // The approval of another prompt covers none of them.
+        const tool_name = try sessionGrantToolNameForCall(registry, arena, call);
+        const target = try permissionTargetForCall(input, arena, call);
+        try std.testing.expect(permissions.sessionGrantMatch(grants, tool_name, target) == null);
+    }
+
+    // A scheduled command at the same cadence and a reminder never share an approval.
+    const scheduled: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"echo hi\",\"every\":\"1h\"}" };
+    const scheduled_target = try permissionTargetForCall(input, arena, scheduled);
+    const scheduled_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, scheduled, scheduled_target, 0);
+    const approved_tool = try sessionGrantToolNameForCall(registry, arena, approved);
+    try std.testing.expect(permissions.sessionGrantMatch(scheduled_grants, approved_tool, approved_target) == null);
+    const scheduled_tool = try sessionGrantToolNameForCall(registry, arena, scheduled);
+    try std.testing.expect(permissions.sessionGrantMatch(grants, scheduled_tool, scheduled_target) == null);
+}
+
+test "an always approval for a reminder covers that reminder's prompt and cadence and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const approved: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check the CI run.\"}" };
+    const relabeled: ToolCall = .{ .id = "r2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\" 1h \",\"prompt\":\"Check the CI run.\",\"label\":\"ci\"}" };
+    const faster: ToolCall = .{ .id = "r3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"30s\",\"prompt\":\"Check the CI run.\"}" };
+    const other_prompt: ToolCall = .{ .id = "r4", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Push the branch.\"}" };
+    const list: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"list\"}" };
+    const stop: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"monitor-1\"}" };
+
+    const approved_target = try permissionTargetForCall(input, arena, approved);
+    const grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, approved, approved_target, 0);
+    const Case = struct { call: ToolCall, covered: bool };
+    for ([_]Case{
+        .{ .call = approved, .covered = true },
+        // The label and spaces around the cadence change no reminder.
+        .{ .call = relabeled, .covered = true },
+        .{ .call = faster, .covered = false },
+        .{ .call = other_prompt, .covered = false },
+        .{ .call = list, .covered = false },
+        .{ .call = stop, .covered = false },
+    }) |case| {
+        const tool_name = try sessionGrantToolNameForCall(registry, arena, case.call);
+        const target = try permissionTargetForCall(input, arena, case.call);
+        try std.testing.expectEqual(case.covered, permissions.sessionGrantMatch(grants, tool_name, target) != null);
+    }
+
+    // An always approval for a monitor action covers no reminder either.
+    const list_target = try permissionTargetForCall(input, arena, list);
+    const list_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, list, list_target, 0);
+    const approved_tool = try sessionGrantToolNameForCall(registry, arena, approved);
+    try std.testing.expect(permissions.sessionGrantMatch(list_grants, approved_tool, approved_target) == null);
 }
 
 test "scheduled monitor permission key, session grant, ask label, and deny rules isolate recurrence from single runs" {

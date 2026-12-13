@@ -191,8 +191,9 @@ pub fn noteSent(state: *server.ServerState, sent: []const u8) void {
 }
 
 /// Whether the reader waits for the load, or for the turn that holds the
-/// follow-up, as well as for input. While a turn runs only its thread reads
-/// the resolver, so the reader waits for the turn's end (`wakeReader`).
+/// follow-up, as well as for input. While a turn runs only its thread
+/// changes the resolver, so the reader waits for the turn's end
+/// (`wakeReader`); a reply it sends meanwhile reads it under `lockAdoption`.
 fn waitsForLoad(state: *const server.ServerState) bool {
     if (!state.catalog_wake.isOpen()) return false;
     // The launch credential read writes the pipe when it ends, so the reader

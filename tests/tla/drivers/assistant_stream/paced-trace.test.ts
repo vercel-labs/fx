@@ -14,10 +14,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifacts, binary, targetHelpers, targetModule } from "../lib/context";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
+import { observedScreen } from "./screen";
 
 const { readWholeStdoutFrames } = await targetModule("render-lab/tape.ts");
 
 const TIMEOUT_MS = 30_000;
+
+// FXC-4133: the driver's screen reader took ESC and one byte as an escape,
+// so the B of ESC ( B stayed on the row as a cell.
+test("the screen reader leaves no byte of ESC 7 or ESC ( B on a row", () => {
+  const row = observedScreen("w1 \x1b7w2\x1b(B w3\x1b$(B", { headingKey: "none" }, 1).rows[0]!;
+  expect({ text: row.text, cells: row.cells.map((cell) => cell.text) }).toEqual({ text: "w1 w2 w3", cells: ["w1", "w2", "w3"] });
+});
 // The pane is read only to see the reply end; the tape counts the frames.
 const PANE_POLL_MS = 20;
 const MAX_NEW_WORDS_PER_FRAME_A = 12;
@@ -29,11 +37,11 @@ const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 // The words fixture (a) sends.
 const FIXTURE_A_WORDS = /\b(?:pa\d{2}|ps\d{2})\b/g;
 // Fixture (d) counts only the line after the rule. Before #5614 its words
-// showed 9 or 10 at once; paced, they show a few a frame: about 2 in a
-// release build, and up to 4 in a Debug build on an idle machine, whose
-// frames are slower. On a busy machine a Debug build's late frame can show
-// the words that waited past the age cap at once and pass the limit, so run
-// this fixture on a release build, as CI does.
+// showed 9 or 10 at once; paced, they show a few a frame. A release build
+// shows about 2, and up to 4 on a busy machine. A Debug build, whose frames
+// are slower, shows up to 4 on an idle machine, and on a busy machine its late
+// frame can show the words that waited past the age cap at once and pass the
+// limit. So run this fixture on a release build, as CI does.
 const FIXTURE_D_WORDS = /\bpe\d{2}\b/g;
 const MAX_NEW_WORDS_PER_FRAME_D = 6;
 

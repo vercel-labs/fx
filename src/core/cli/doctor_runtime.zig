@@ -23,6 +23,8 @@ const project_config = @import("../mcp/project_config.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const types = @import("../shared/types.zig");
+const control_names = @import("../tooling/control_names.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const model_provider = @import("../config/model_provider.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
@@ -135,6 +137,13 @@ const CollectOptions = struct {
     summarize_hooks: HookSummaryFn = hook_verbs.loadSummary,
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
+    /// fx's tools, so a rule or a profile that names none of them gets a
+    /// warning; null leaves out only the warnings that need that list: a name
+    /// that is none of fx's tools.
+    tools: ?tool_dispatch.Registry = null,
+    /// The configured MCP servers' names, for the advice of a rule warning
+    /// (`control_names.Known`).
+    mcp_servers: []const []const u8 = &.{},
 };
 
 /// The checks of `options.areas` that read only this machine, except the
@@ -223,6 +232,8 @@ pub fn collect(
         try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
         try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);
         try appendUnknownSettingChecks(&checks, alloc, paths);
+        try appendPermissionRuleChecks(&checks, alloc, detailed.settings.permission_rules, .{ .tools = options.tools, .mcp_servers = options.mcp_servers });
+        try appendProfileToolChecks(&checks, alloc, snapshot.workspace_root, options.tools);
     }
     if (areas.contains(.mcp)) {
         try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
@@ -253,6 +264,45 @@ fn appendWorkspaceChecks(snapshot: *Snapshot, checks: *std.ArrayList(Check), all
     if (areas.contains(.git)) snapshot.in_git_repository = try appendGitCheck(checks, alloc, snapshot.workspace_root);
     if (areas.contains(.skills)) try appendSkillChecks(checks, alloc, snapshot.workspace_root, options.skill_root_policy);
     try appendModAssetChecks(checks, alloc, home_fx_dir, areas);
+}
+
+/// One warning for each configured permission rule written with a name fx
+/// no longer uses, or naming no tool of fx (`control_names.writeRuleWarning`).
+fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, rules: types.PermissionRuleSet, known: control_names.Known) !void {
+    for (rules.rules, 0..) |rule, index| {
+        var text: std.Io.Writer.Allocating = .init(alloc);
+        errdefer text.deinit();
+        const warned = control_names.writeRuleWarning(&text.writer, "The", rule, rules.rules[0..index], known) catch return error.OutOfMemory;
+        if (!warned) {
+            text.deinit();
+            continue;
+        }
+        try appendCheckOwnedStaticFix(checks, alloc, .config, .warn, try text.toOwnedSlice(), profile_paths.displayText("change the rule under \"permission\" in ~/.fx/settings.json"));
+    }
+}
+
+/// One warning for each entry of a profile's `tools` that names a tool fx no
+/// longer uses, or no tool of fx (`control_names.writeProfileWarning`), for
+/// every profile `fx --profile` and a subagent could start.
+fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, tools: ?tool_dispatch.Registry) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const roots = try profiles.Roots.init(arena, io_mod.homeDir(), workspace_root);
+    const entries = try profiles.list(arena, roots);
+    for (entries) |entry| {
+        const listed = entry.tools orelse continue;
+        for (listed) |name| {
+            var text: std.Io.Writer.Allocating = .init(alloc);
+            errdefer text.deinit();
+            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, tools) catch return error.OutOfMemory;
+            if (!warned) {
+                text.deinit();
+                continue;
+            }
+            try appendCheckOwnedStaticFix(checks, alloc, .profiles, .warn, try text.toOwnedSlice(), "change tools in that profile's profile.json");
+        }
+    }
 }
 
 fn appendConfigDiagnosticChecks(
@@ -314,6 +364,7 @@ fn configWarningFix(alloc: Allocator, diagnostic: config_runtime.ConfigDiagnosti
         } else fmt_rt.allocPrint(alloc, "fix or remove {s}, then " ++ Area.again(.config), .{file}),
         .private_state_permissions_tightened => fmt_rt.allocPrint(alloc, "check {s} if you did not write it yourself", .{file}),
         .reserved_provider_id => fmt_rt.allocPrint(alloc, "rename or remove the reserved connection in {s}", .{file}),
+        .older_tool_placement_words => fmt_rt.allocPrint(alloc, "change toolbox to on_demand and direct to always in {s}, or run fx config set tool_placement.<tool> <word>", .{file}),
         else => fmt_rt.allocPrint(alloc, "fix or remove {s}, then " ++ Area.again(.config), .{file}),
     };
 }
@@ -588,7 +639,12 @@ fn appendResolvedStartupCheck(
     const detail = if (snapshot.agent_step_limit == 0)
         try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and no step limit", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode) })
     else
-        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and a limit of {d} steps", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode), snapshot.agent_step_limit });
+        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and a limit of {d} step{s}", .{
+            snapshot.model,
+            permissionModeLabel(snapshot.permission_mode),
+            snapshot.agent_step_limit,
+            if (snapshot.agent_step_limit == 1) "" else "s",
+        });
     try appendCheckOwned(checks, alloc, .startup, .ok, detail);
 }
 
@@ -878,6 +934,7 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
         .candidate => switch (diagnostic.cause) {
             .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
             .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
+            .link_not_followed => .{ "was skipped: it is a link, and fx follows no links in this folder", "move the skill folder here, or link it from ~/.agents/skills instead" },
             .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
             .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
         },
@@ -1650,6 +1707,27 @@ test "an ignored proxy note names the variable in doctor, not a settings file" {
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
 }
 
+test "older tool_placement words warn in doctor with the new words, and the file stays in use" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var entries = "web_search is toolbox, now called on_demand".*;
+    const diagnostic: config_runtime.ConfigDiagnostic = .{ .layer = .user, .cause = .older_tool_placement_words, .setting_key = &entries };
+    try appendConfigDiagnosticChecks(&checks, alloc, &.{diagnostic});
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqual(CheckName.config, checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expectEqualStrings(
+        "~/.fx/settings.json: tool_placement uses older words: web_search is toolbox, now called on_demand. They work the same, and keep working",
+        checks.items[0].detail,
+    );
+    try std.testing.expectEqualStrings(
+        "change toolbox to on_demand and direct to always in ~/.fx/settings.json, or run fx config set tool_placement.<tool> <word>",
+        checks.items[0].fix.?,
+    );
+    try std.testing.expect(!configLayerRejected(&.{diagnostic}, .user));
+}
+
 test "an ignored gateway base URL names the variable in doctor, not a settings file" {
     const alloc = std.testing.allocator;
     var checks: std.ArrayList(Check) = .empty;
@@ -1816,7 +1894,7 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     defer releaseChecks(alloc, &checks);
     var count: usize = 0;
     for ([_]skill_runtime.SkillDiagnosticScope{ .root, .candidate }) |scope| {
-        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .unreadable, .oversized };
+        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .link_not_followed, .unreadable, .oversized };
         for (causes) |cause| {
             // A mod's skill names its mod, so the place is a second allocation before the detail.
             const places = [_]struct { []const u8, skill_runtime.SkillSource }{
@@ -1831,8 +1909,9 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     }
     try std.testing.expectEqual(count, checks.items.len);
     try std.testing.expectEqualStrings("fix access to that folder", checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[8].fix.?);
-    try std.testing.expectEqualStrings("shorten its name and description", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[10].fix.?);
+    try std.testing.expectEqualStrings("move the skill folder here, or link it from ~/.agents/skills instead", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("shorten its name and description", checks.items[18].fix.?);
     try std.testing.expectEqualStrings("mod glm: /h/.fx/mods/.store/glm-0123456789abcdef/skills/bad could not be read, so some skills may be missing", checks.items[1].detail);
 }
 

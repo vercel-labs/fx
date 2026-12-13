@@ -1200,7 +1200,7 @@ fn fetchCreditsWithFetch(
     if (result.status != .ok) {
         // The refusal can quote the key the request sent. Only the masked copy
         // is parsed and formatted; `result.deinit` wipes the raw body.
-        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, key) catch {
+        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{key}) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         } else null;
         defer if (masked) |detail| alloc.free(detail);
@@ -1210,7 +1210,10 @@ fn fetchCreditsWithFetch(
         return .{ .err_message = message };
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, result.body, .{}) catch {
+    // An answer can quote the key too, and the parse copies its strings, so
+    // its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), result.body, .{}) catch {
         return creditsErrorSnapshot(alloc, "invalid JSON response from gateway");
     };
     defer parsed.deinit();
@@ -2904,6 +2907,33 @@ test "a credits refusal that quotes the key leaves it out of the message and wip
     try scan.expectWiped();
 }
 
+/// Answers 200 with credits that quote the secret escaped, so only the copies
+/// the parse decodes hold it.
+fn stubFetchCreditsQuotingSecretEscaped(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    const body = "{\"balance\":\"12.50\",\"total_used\":\"3.00\",\"note\":\"refused SECRET\\u005fMARK\"}";
+    return .{ .status = .ok, .body = try alloc.dupe(u8, body) };
+}
+
+test "FXC-4107: a credits answer that quotes a secret gives back wiped every block of its parse" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var snapshot = fetchCreditsWithFetch(
+        scan.allocator(),
+        "test-key",
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsQuotingSecretEscaped,
+        stubRecordCreditsWait,
+    );
+    try std.testing.expectEqualStrings("12.50", snapshot.balance orelse return error.TestExpectedBalance);
+    snapshot.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
 test "built-in credits provider rejects malformed JSON" {
     var snapshot = fetchCreditsWithFetch(
         std.testing.allocator,
@@ -3152,7 +3182,8 @@ fn fetchCatalogForProvider(
             .failure = model_catalog.failureForHttpStatus(status),
         },
     };
-    defer alloc.free(json_text);
+    // The answer can quote the key the request sent.
+    defer secret.zeroAndFree(alloc, json_text);
 
     const catalog = parseModelCatalogForView(alloc, json_text, input.view) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -3186,7 +3217,8 @@ fn fetchModelCatalogForView(
         .success => |body| body,
         .http_status => |status| return model_catalog.failureForHttpStatus(status).asError(),
     };
-    defer alloc.free(json_text);
+    // The answer can quote the key the request sent.
+    defer secret.zeroAndFree(alloc, json_text);
 
     return parseModelCatalogForView(alloc, json_text, view);
 }
@@ -3427,6 +3459,37 @@ test "AI Gateway catalog loads a complete chunked answer whose Content-Length is
     }
 }
 
+test "the AI Gateway catalog gives back no block of an answer that quotes the key" {
+    // The answer quotes the key in a field the catalog does not keep, so only
+    // the body and its parse hold it. Both readers of the catalog free them.
+    const alloc = std.testing.allocator;
+    const padding: [20_000]u8 = @splat('x');
+    const body = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"data\":[{\"id\":\"fx/test-model\",\"type\":\"language\"}]}";
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", body);
+    defer alloc.free(answer);
+    for ([_]bool{ false, true }) |by_ids| {
+        errdefer std.debug.print("failed case: by ids {}\n", .{by_ids});
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const models_url = try server.url(alloc, models_path);
+        defer alloc.free(models_url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_gateway_models_url_env, models_url }});
+        defer env.deinit();
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        if (by_ids) {
+            var ids = try fetchModelIds(scan.allocator(), .{ .public_only = .no_credential }, models_path);
+            collections.freeStringList(scan.allocator(), &ids);
+        } else {
+            var result = try model_catalog_provider.fetch(scan.allocator(), .{
+                .access = .{ .public_only = .no_credential },
+                .endpoint = models_path,
+            });
+            if (result == .catalog) freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+        }
+        try server.finish();
+        try scan.expectWiped();
+    }
+}
+
 test "AI Gateway catalog keeps a refused connection transport and not retryable" {
     const alloc = std.testing.allocator;
     const port = try closedLoopbackPort();
@@ -3652,7 +3715,10 @@ fn parseSortedModelCatalog(alloc: std.mem.Allocator, json_text: []const u8) !std
     var candidates: std.ArrayList(ModelCatalogEntry) = .empty;
     errdefer freeModelCatalog(alloc, &candidates);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
+    // The parse copies the answer's strings, and the answer can quote the
+    // key the request sent, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), json_text, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.MalformedResponse;
@@ -4493,6 +4559,89 @@ test "OAuthHttpOperation sends DPoP header and reads DPoP-Nonce and Date headers
         try std.testing.expect(response.date_header == null);
         try std.testing.expect(std.mem.find(u8, probe.captured_headers.?, "DPoP:") == null);
     }
+}
+
+test "an OAuth request gives back no block that holds its body, its authorization, or its reply" {
+    const testing_listener = @import("../core/shared/testing_listener.zig");
+    const body_mark = "SECRET_MARK_body";
+    const payload = "token=" ++ body_mark ++ "&token_type_hint=refresh_token&client_id=cid";
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        saw_body: bool = false,
+        saw_authorization: bool = false,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            var head: [8192]u8 = undefined;
+            var len: usize = 0;
+            while (len < head.len) {
+                head[len] = try reader.interface.takeByte();
+                len += 1;
+                if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break;
+            }
+            self.saw_authorization = std.mem.find(u8, head[0..len], "Basic SECRET_MARK_auth") != null;
+            var body: [payload.len]u8 = undefined;
+            try reader.interface.readSliceAll(&body);
+            self.saw_body = std.mem.eql(u8, &body, payload);
+            var write_buf: [512]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
+            const reply = "{\"access_token\":\"SECRET_MARK_reply\"}";
+            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ reply.len, reply });
+            try writer.interface.flush();
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var joined = false;
+    defer if (!joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/token", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    // Both the OAuth request's own client and its caller give back only wiped
+    // blocks: the client's connection block held all three marks.
+    var own: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var caller: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        const previous = gateway_client.swapOwnClientChildForTest(own.allocator());
+        defer _ = gateway_client.swapOwnClientChildForTest(previous);
+        var response = try executeOAuthRequest(null, caller.allocator(), .{
+            .method = .post_form,
+            .url = url,
+            .payload = payload,
+            .authorization = "Basic SECRET_MARK_auth",
+        });
+        defer response.deinit(caller.allocator());
+        try std.testing.expectEqual(oauth_transport.Disposition.accepted, response.disposition);
+        try std.testing.expectEqualStrings("{\"access_token\":\"SECRET_MARK_reply\"}", response.body);
+        try gateway_client.waitForOwnClientOpenJobs();
+    }
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    joined = true;
+    if (server.failure) |err| return err;
+    try std.testing.expect(server.saw_body and server.saw_authorization);
+    try own.expectWiped();
+    try caller.expectWiped();
 }
 
 test "gateway catalog reads the Token Pass marks and nothing else as one" {

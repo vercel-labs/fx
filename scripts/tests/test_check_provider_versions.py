@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import has_line, workflow_job, workflow_jobs, workflow_step
+from scripts.tests.workflow_text import has_line, step_index, step_start, workflow_job, workflow_jobs, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-provider-versions.sh"
@@ -241,17 +241,26 @@ class ReleaseWorkflowTests(unittest.TestCase):
     fell behind while the run built and waited never fails it at the end."""
 
     STEP_NAME = "      - name: Check pinned provider client versions\n"
+    # The step whose `id: check` gives the outputs the pin check reads.
+    CHECK_STEP_NAME = "      - name: Check if release needed\n"
+    DOC_STEP = "      - name: Doc\n        run: |\n"
 
     def setUp(self) -> None:
         self.workflow = RELEASE_PATH.read_text()
 
-    def test_a_release_checks_the_pins_strictly_before_it_builds(self) -> None:
-        check_version = workflow_job(self.workflow, "check-version")
-        self.assertIn(self.STEP_NAME, check_version)
+    def assert_checks_the_pins_after_the_check_step(self, check_version: str) -> None:
+        self.assertNotEqual(-1, step_start(check_version, self.STEP_NAME), check_version)
         step = workflow_step(check_version, self.STEP_NAME)
         self.assertTrue(has_line(step, STRICT_CHECK, "        "), step)
         self.assertTrue(has_line(step, "if: steps.check.outputs.publish == 'true'", "        "), step)
-        self.assertLess(check_version.index("        id: check\n"), check_version.index(self.STEP_NAME))
+        self.assertNotEqual(-1, step_start(check_version, self.CHECK_STEP_NAME), check_version)
+        check_step = workflow_step(check_version, self.CHECK_STEP_NAME)
+        self.assertTrue(has_line(check_step, "id: check", "        "), check_step)
+        self.assertLess(step_index(check_version, self.CHECK_STEP_NAME), step_index(check_version, self.STEP_NAME))
+
+    def test_a_release_checks_the_pins_strictly_before_it_builds(self) -> None:
+        check_version = workflow_job(self.workflow, "check-version")
+        self.assert_checks_the_pins_after_the_check_step(check_version)
         for name, job in workflow_jobs(self.workflow).items():
             if name == "check-version":
                 continue
@@ -259,6 +268,27 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 needs = re.search(r"^    needs: (.*)$", job, re.MULTILINE)
                 self.assertIsNotNone(needs, f"{name} must wait for check-version")
                 self.assertIn("check-version", re.findall(r"[A-Za-z0-9_-]+", needs.group(1)))
+
+    def test_a_deeper_copy_of_the_pin_step_name_is_not_the_step(self) -> None:
+        # The deep review of #6054: a deeper copy of the name line before
+        # `id: check`, as in a block scalar, stood for the step's place.
+        check_version = workflow_job(self.workflow, "check-version")
+        decoy = check_version.replace(self.CHECK_STEP_NAME, self.DOC_STEP + "    " + self.STEP_NAME + self.CHECK_STEP_NAME, 1)
+        self.assertNotEqual(check_version, decoy)
+        self.assert_checks_the_pins_after_the_check_step(decoy)
+
+    def test_a_deeper_copy_of_the_check_id_is_not_the_check_step(self) -> None:
+        # With the check step's id changed, a deeper `id: check` line before
+        # the pin step stood for it.
+        check_version = workflow_job(self.workflow, "check-version")
+        decoy = check_version.replace(
+            self.CHECK_STEP_NAME + "        id: check\n",
+            self.DOC_STEP + "          id: check\n" + self.CHECK_STEP_NAME + "        id: decide\n",
+            1,
+        )
+        self.assertNotEqual(check_version, decoy)
+        with self.assertRaises(AssertionError):
+            self.assert_checks_the_pins_after_the_check_step(decoy)
 
     def test_the_publish_step_only_warns_on_a_gap(self) -> None:
         release = workflow_job(self.workflow, "release")

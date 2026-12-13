@@ -47,6 +47,8 @@ export interface PathsOptions {
   rules: Record<string, unknown>;
   /** A subagent's profile limits it to these servers. */
   childServers?: string[];
+  /** A subagent's profile limits its tools to these entries (the profile's `tools`). */
+  childTools?: string[];
   /** A subagent's profile sets its own permission mode (the mode it runs in, else the host's). */
   childMode?: Mode;
   /** Skip the steps that need an approval (`ask` mode): only search and open. */
@@ -188,6 +190,7 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
       JSON.stringify({
         description: "Uses the servers it is limited to",
         mcp_servers: options.childServers ?? ["fixture", "big"],
+        ...(options.childTools ? { tools: options.childTools } : {}),
         ...(options.childMode ? { permission_mode: options.childMode === "full" ? "full-access" : options.childMode } : {}),
       }),
     );
@@ -217,7 +220,7 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
           }
           for (const step of first) if (resultOf(body, step.id) === null) return fakeGatewayToolCall(step.id, step.name, step.args);
           return fakeGatewayToolCall("start_child", "subagent", {
-            request: { action: "message", agent: "worker", ...(options.childServers || options.childMode ? { profile: "limited" } : {}), message: "CHILD_TASK" },
+            request: { action: "message", agent: "worker", ...(options.childServers || options.childMode || options.childTools ? { profile: "limited" } : {}), message: "CHILD_TASK" },
           });
         }
         for (const step of all) {

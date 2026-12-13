@@ -49,6 +49,10 @@ pub const ResumeProjection = struct {
     ) !ResumeProjection {
         var projection = try init(alloc, source, created_at_ms, next_diff_id);
         projection.runtime.clearTranscript(alloc);
+        // A detached projection is on no terminal, so it owes no rows; its
+        // install sets the fact for the screen it lands on
+        // (`TranscriptRuntime.flow_unwritten`).
+        projection.runtime.flow_unwritten = false;
         projection.runtime.notebook.next_entry_id = 1;
         return projection;
     }
@@ -584,7 +588,7 @@ test "resume projection hands Ctrl+O an older cycle whole, without a screen sour
     try std.testing.expectEqual(@as(usize, 12), archived.notebook.entries.items.len);
     try std.testing.expect(projection.publication_source == null);
     try std.testing.expectEqual(@as(usize, 0), archived.notebook.transcript.items.len);
-    try std.testing.expect(!archived.installed_flow_unwritten);
+    try std.testing.expect(!archived.flow_unwritten);
 }
 
 test "empty resume projection keeps layout without source conversation" {
@@ -643,7 +647,7 @@ test "resume projection installs the source its entries prepare, and owes every 
     try projection.finalize();
     projection.install(&target);
 
-    try std.testing.expect(target.installed_flow_unwritten);
+    try std.testing.expect(target.flow_unwritten);
     var installed = try target.cachedTranscriptSource(alloc);
     defer installed.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, installed.bytes, "publication marker 0") != null);
@@ -676,7 +680,7 @@ test "resume projection transfers a complete standalone runtime" {
     var runtime = projection.intoRuntime();
     defer runtime.deinit(alloc);
     try std.testing.expectEqual(source.layout.cols, runtime.layout.cols);
-    try std.testing.expect(runtime.installed_flow_unwritten);
+    try std.testing.expect(runtime.flow_unwritten);
     var installed = try runtime.cachedTranscriptSource(alloc);
     defer installed.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, installed.bytes, "standalone child") != null);

@@ -1110,8 +1110,10 @@ LastWords == (phase = "ended" /\ exitOn /\ inExit) => said = "full"
 
 \* The stopping line is never written after the last words, and no end
 \* leaves it on the screen. The line needs no width here: fx writes only a
-\* form narrower than the terminal, or none, so it never wraps, and one
-\* erase of its row always clears it (`ui_render.stoppingLineForm`).
+\* form narrower than the terminal, or none (`ui_render.stoppingLineForm`),
+\* with the cursor back on its first column, and the erase clears from there
+\* to the end of the screen. That clears every row a pane narrowed later
+\* rewraps it onto, and never a row above it.
 LineClean == /\ line # "late"
              /\ (phase = "ended" => line # "shown")
 =============================================================================

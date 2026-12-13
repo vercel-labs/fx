@@ -17,6 +17,7 @@ const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+const tool_args = @import("../../core/tooling/tool_args.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const file_mutation = @import("../../core/tooling/file_mutation.zig");
@@ -583,7 +584,7 @@ fn clipSummary(
     // The row leaves out a close that closes nothing and an opener after its
     // last cell (`link_rows.appendRowText`, #5352's deep review).
     var held: ?[]const u8 = null;
-    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) {
+    if (display_width.fitsWidthIgnoringAnsi(text, cols)) {
         try link_rows.appendRowText(alloc, &out, text, &held);
         return out.toOwnedSlice(alloc);
     }
@@ -622,6 +623,52 @@ test "a clipped tool group summary closes only a link it holds, at every width" 
             errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ cols, case.text, row });
             try link_rows.expectRowsLinkTheirOwnText(row);
         }
+    }
+}
+
+// FXC-4044: the clip measured the whole summary only to see that it fits, so
+// a long one cost each clip its whole length (R2.1).
+test "a clipped tool group summary reads a long text only up to the columns it has" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    var rows: [2][]u8 = undefined;
+    for ([_]usize{ 60, 600 }, &reads, &rows) |words, *read, *row| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "\x1b[32mword\x1b[39m ");
+        const before = display_width.unitReadsForTest();
+        row.* = try clipSummary(alloc, text.items, 20);
+        read.* = display_width.unitReadsForTest() - before;
+    }
+    defer for (rows) |row| alloc.free(row);
+    try std.testing.expectEqualStrings(rows[0], rows[1]);
+    try std.testing.expect(std.mem.endsWith(u8, rows[0], "…\x1b[0m"));
+    try std.testing.expectEqual(reads[0], reads[1]);
+}
+
+test "the tool row clips that keep a tail read a long text only up to the columns they have" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const Clip = enum { diff_stats, tail, word_end };
+    for (std.enums.values(Clip)) |clip| {
+        errdefer std.debug.print("clip {t}\n", .{clip});
+        var reads: [2]usize = undefined;
+        var rows: [2][]const u8 = undefined;
+        for ([_]usize{ 60, 600 }, &reads, &rows) |words, *read, *row| {
+            var body: std.ArrayList(u8) = .empty;
+            for (0..words) |_| try body.appendSlice(scratch, "word ");
+            const before = display_width.unitReadsForTest();
+            row.* = switch (clip) {
+                .diff_stats => try clipKeepingDiffStats(scratch, try std.mem.concat(scratch, u8, &.{ body.items, "+12 -3" }), 40),
+                .tail => try clipKeepingTail(scratch, body.items, " ✓", 40, ""),
+                .word_end => try clipAtWordEnd(scratch, "Ran ", body.items, 0, " ✓", 40, ""),
+            };
+            read.* = display_width.unitReadsForTest() - before;
+        }
+        try std.testing.expectEqualStrings(rows[0], rows[1]);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(rows[0]) <= 40);
+        try std.testing.expectEqual(reads[0], reads[1]);
     }
 }
 
@@ -892,7 +939,7 @@ fn clipKeepingDiffStats(
     text: []const u8,
     cols: u16,
 ) ![]u8 {
-    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) return try alloc.dupe(u8, text);
+    if (display_width.fitsWidthIgnoringAnsi(text, cols)) return try alloc.dupe(u8, text);
     const suffix_start = diffStatsSuffixStart(text) orelse return clipSummary(alloc, text, cols);
     const suffix = text[suffix_start..];
     const suffix_width = display_width.visibleWidthIgnoringAnsi(suffix);
@@ -1748,7 +1795,7 @@ const StoryTally = struct {
                         .remote => self.commands_remote += 1,
                         .isolated => self.commands_isolated += 1,
                     }
-                } else if (storyArgString(scratch, record, "session_id")) |id| {
+                } else if (shellArgString(scratch, record, "session_id")) |id| {
                     try addDistinct(&self.followed_sessions, scratch, id);
                 } else {
                     self.unnamed_session_calls += 1;
@@ -2089,6 +2136,7 @@ fn waitRoster(phrase: []const u8) ?[]const u8 {
 /// call names no command, so the story counts it as another call.
 fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (record.activity_kind != .command) return false;
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record) != null;
     if (record.command_display != null) return true;
     if (std.mem.eql(u8, record.tool_name, "shell") or std.mem.eql(u8, record.tool_name, "run_command")) return true;
     return storyArgString(scratch, record, "command") != null or storyArgString(scratch, record, "session_id") != null;
@@ -2097,6 +2145,8 @@ fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecor
 /// A shell call that sends input to a running session or stops it, rather
 /// than running a command.
 fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    // A monitor's stop names its monitor, not a shell session.
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return false;
     const action = storyArgString(scratch, record, "action") orelse return false;
     return std.mem.eql(u8, action, "interact") or std.mem.eql(u8, action, "stop");
 }
@@ -2107,8 +2157,29 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 /// model's "null", is one the tool drops before it runs
 /// (src/tools/shell/shell.zig elideKnownNullFields).
 fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record);
     if (isSessionFollowUp(scratch, record)) return null;
-    return storyArgString(scratch, record, "command");
+    return shellArgString(scratch, record, "command");
+}
+
+/// A field of a shell call as the shell reads it: it drops a null
+/// placeholder such as "null" before it runs (src/tools/shell/shell.zig
+/// elideKnownNullFields).
+fn shellArgString(scratch: std.mem.Allocator, record: *const ToolDetailRecord, key: []const u8) ?[]const u8 {
+    const value = storyArgString(scratch, record, key) orelse return null;
+    if (std.mem.eql(u8, record.tool_name, "shell") and tool_args.isNullPlaceholderText(value)) return null;
+    return value;
+}
+
+/// The command a monitor call runs, read as the monitor tool reads it
+/// (`tool_args.monitorStartCommand`): only a start runs one, a call with no
+/// action runs none, and a start whose command is a null placeholder such as
+/// "null", or only spaces, sets a reminder.
+fn monitorCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    // The tool refuses a call with no action, so it runs nothing.
+    const action = storyArgString(scratch, record, "action") orelse return null;
+    if (!std.mem.eql(u8, action, "start")) return null;
+    return tool_args.monitorStartCommandText(storyArgString(scratch, record, "command") orelse return null);
 }
 
 /// Core's labels for a shell check, an `interact` call that sends no input:
@@ -2123,7 +2194,7 @@ const check_waited_label = "Waited for";
 /// input.
 fn isSessionCheck(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     const action = storyArgString(scratch, record, "action") orelse return false;
-    return std.mem.eql(u8, action, "interact") and storyArgString(scratch, record, "chars") == null;
+    return std.mem.eql(u8, action, "interact") and shellArgString(scratch, record, "chars") == null;
 }
 
 /// Whether the turn of the call at `status_index` has ended: its summary or
@@ -2872,7 +2943,7 @@ fn isCutEndWord(word: []const u8) bool {
 /// the row ends. The tail stays whole, as `clipKeepingTail` keeps it.
 fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8, words_start: usize, tail: []const u8, cols: u16, restyle: []const u8) ![]const u8 {
     const whole = try std.mem.concat(scratch, u8, &.{ lead, body, tail });
-    if (display_width.visibleWidthIgnoringAnsi(whole) <= cols) return whole;
+    if (display_width.fitsWidthIgnoringAnsi(whole, cols)) return whole;
     const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
     const lead_width = display_width.visibleWidthIgnoringAnsi(lead);
     const column_cut = clipKeepingTail(scratch, try std.mem.concat(scratch, u8, &.{ lead, body }), tail, cols, restyle);
@@ -3014,7 +3085,7 @@ fn clipStoryHeader(scratch: std.mem.Allocator, header: StoryHeader, cols: u16) !
             if (mark_shows) header.mark else "",
             if (mark_shows) header.states else header.states_without_mark,
         });
-        if (display_width.visibleWidthIgnoringAnsi(line) <= cols) return line;
+        if (display_width.fitsWidthIgnoringAnsi(line, cols)) return line;
         if (kept == 0) break;
         kept -= 1;
     }
@@ -3033,7 +3104,7 @@ fn clipStoryHeader(scratch: std.mem.Allocator, header: StoryHeader, cols: u16) !
 /// style, comes back before the tail. The text lives in `scratch`.
 fn clipKeepingTail(scratch: std.mem.Allocator, body: []const u8, tail: []const u8, cols: u16, restyle: []const u8) ![]const u8 {
     const whole = try std.mem.concat(scratch, u8, &.{ body, tail });
-    if (display_width.visibleWidthIgnoringAnsi(whole) <= cols) return whole;
+    if (display_width.fitsWidthIgnoringAnsi(whole, cols)) return whole;
     const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
     if (tail_width * 2 > cols) return try clipSummary(scratch, whole, cols);
     const clipped = try clipSummary(scratch, body, cols - @as(u16, @intCast(tail_width)));
@@ -6479,6 +6550,90 @@ test "MCP rows name the server and tool core named for the call, in every state"
     try std.testing.expect(std.mem.find(u8, text, "an MCP tool") == null);
 }
 
+test "a reminder sent with a null placeholder command groups as a reminder, not as a command" {
+    const alloc = std.testing.allocator;
+    const Monitor = struct {
+        fn text(a: std.mem.Allocator, command_field: []const u8, stop_field: []const u8) ![]u8 {
+            var first: [160]u8 = undefined;
+            var second: [160]u8 = undefined;
+            var stop: [96]u8 = undefined;
+            const entries = [_]TranscriptEntry{
+                .{ .raw_bytes = .{ .id = 1, .bytes = "● Started monitor reminder\n", .class = .tool_status } },
+                .{ .raw_bytes = .{ .id = 2, .bytes = "● Started monitor reminder\n", .class = .tool_status } },
+                .{ .raw_bytes = .{ .id = 3, .bytes = "● Stopped monitor m1\n", .class = .tool_status } },
+            };
+            const details = [_]ToolDetailRecord{
+                .{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&first, "{{\"action\":\"start\",{s}\"every\":\"1h\",\"prompt\":\"First reminder\"}}", .{command_field}) },
+                .{ .entry_id = 2, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&second, "{{\"action\":\"start\",{s}\"every\":\"2h\",\"prompt\":\"Second reminder\"}}", .{command_field}) },
+                .{ .entry_id = 3, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&stop, "{{\"action\":\"stop\",{s}\"id\":\"m1\"}}", .{stop_field}) },
+            };
+            return groupTextForTest(a, &entries, &details);
+        }
+    };
+    // A reminder with no command is the story every placeholder must match.
+    const plain = try Monitor.text(alloc, "", "");
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "×2") == null);
+    const placeholders = [_][]const u8{ "\"command\":\"null\",", "\"command\":\" NULL \",", "\"command\":\"\\tnull\\n\",", "\"command\":\"  \",", "\"command\":null," };
+    for (placeholders) |field| {
+        const text = try Monitor.text(alloc, field, "\"command\":\"ls\",");
+        defer alloc.free(text);
+        errdefer std.debug.print("{s}\n=> {s}\nexpected {s}\n", .{ field, text, plain });
+        try std.testing.expectEqualStrings(plain, text);
+    }
+    // A call with no action is refused before it runs, whatever command it names.
+    const no_action = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Failed monitor request\n", .class = .tool_status } }};
+    const refused = try groupTextForTest(alloc, &no_action, &.{.{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .failed, .arguments_json = @constCast("{\"command\":\"sleep 614\"}") }});
+    defer alloc.free(refused);
+    const named_none = try groupTextForTest(alloc, &no_action, &.{.{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .failed, .arguments_json = @constCast("{}") }});
+    defer alloc.free(named_none);
+    try std.testing.expectEqualStrings(named_none, refused);
+}
+
+test "a monitor or shell call names the command its tool runs, read as the tool reads it" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const Case = struct { tool: []const u8, args: []const u8, command: ?[]const u8 };
+    const cases = [_]Case{
+        // Only a start runs a command, read as `tool_args.monitorStartCommand` reads it.
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"echo null\"}", .command = "echo null" },
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"\\u000b\"}", .command = "\x0b" },
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"p\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"action\":\"list\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"command\":\"sleep 614\"}", .command = null },
+        // fx takes a terminal tool's call out of its "request" wrapper before it runs
+        // (src/core/agent/runtime/orchestrator.zig), so this start runs its command.
+        .{ .tool = "monitor", .args = "{\"request\":{\"action\":\"start\",\"command\":\"echo wrapped\"}}", .command = "echo wrapped" },
+        // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+        .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"null\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"echo null\"}", .command = "echo null" },
+    };
+    for (cases) |case| {
+        const record: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = .command, .arguments_json = @constCast(case.args) };
+        errdefer std.debug.print("{s} {s}\n", .{ case.tool, case.args });
+        const command = storyCommandArg(scratch, &record);
+        if (case.command) |want| try std.testing.expectEqualStrings(want, command orelse "(none)") else try std.testing.expectEqual(@as(?[]const u8, null), command);
+        if (std.mem.eql(u8, case.tool, "monitor")) try std.testing.expectEqual(case.command != null, isShellCommandCall(scratch, &record));
+    }
+
+    // A monitor stop names its monitor by "id" (src/tools/monitor/monitor.zig callStop);
+    // a stray "session_id" joins no shell session's row.
+    const stop: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}") };
+    try std.testing.expect(!isSessionFollowUp(scratch, &stop));
+    try std.testing.expect((try storyIdentity(scratch, &stop)).kind != .session);
+
+    // A shell follow-up whose session_id is a null placeholder names no session.
+    const null_session: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"session_id\":\"null\"}") };
+    const identity = try storyIdentity(scratch, &null_session);
+    try std.testing.expect(identity.kind != .session or !std.mem.eql(u8, identity.key, "null"));
+
+    // A shell interact whose chars is a null placeholder sends nothing, so it is a check.
+    const check: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"null\"}") };
+    try std.testing.expect(isSessionCheck(scratch, &check));
+}
+
 /// A running subagent call's identity by the agent its status names, such
 /// as "Managing reviewer", while its arguments, which name the agent, have
 /// not arrived or do not parse yet, so a second message to an agent joins
@@ -6514,7 +6669,7 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             // the one its result names: a `session_id` the run carries, such
             // as a strict-schema model's "null", is one the tool drops
             // before it runs (src/tools/shell/shell.zig elideKnownNullFields).
-            if (isSessionFollowUp(scratch, record)) if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
+            if (isSessionFollowUp(scratch, record)) if (shellArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
             if (record.command_session_id) |id| if (id.len > 0) return .{ .kind = .session, .key = id };
             if (record.result) |result| if (jsonField(scratch, result, "session_id")) |field| switch (field) {
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },
@@ -6842,13 +6997,8 @@ fn collectStoryRows(
     return rows;
 }
 
-/// A finished row that says the same as an earlier row of its group joins
-/// that row, which then counts the calls of both, so a repeat shows once and
-/// the other rows keep their order. A row still running or that failed keeps
-/// its own, and so does a row for a file, a saved output, a pattern, or a
-/// host, whose calls already share a row: two files with the same name stay
-/// two rows. A subagent's report keeps its own line, and so does a subagent
-/// wait or status, whose row tells what main did while its subagents worked.
+/// A repeat keeps the first row's place and counts every call. A command
+/// shows its running status there instead of adding a row until it finishes.
 fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
     // Where the first row with each key went among the kept rows.
     var firsts: std.StringHashMapUnmanaged(usize) = .empty;
@@ -6860,7 +7010,17 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
         if (try repeatKey(scratch, &row)) |key| {
             const first = try firsts.getOrPut(scratch, key);
             if (first.found_existing) {
-                rows.items[first.value_ptr.*].joined_calls += row.count;
+                const kept_row = &rows.items[first.value_ptr.*];
+                try kept_row.notices.appendSlice(scratch, row.notices.items);
+                if (row.detail.?.outcome == null) {
+                    const entry_id = kept_row.entry_id;
+                    const notices = kept_row.notices;
+                    const calls = rowCalls(kept_row);
+                    kept_row.* = row;
+                    kept_row.entry_id = entry_id;
+                    kept_row.notices = notices;
+                    kept_row.joined_calls = calls;
+                } else kept_row.joined_calls += row.count;
                 continue;
             }
             first.value_ptr.* = kept;
@@ -6874,8 +7034,8 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
 /// The widest row joinRepeatedRows compares, so no row's text is clipped.
 const repeat_key_cols = std.math.maxInt(u16);
 
-/// What a row says once its calls finished, which a later row must say too
-/// to join it. Null for a row that keeps its own.
+/// The unclipped phrase a successful call would show. Null for a row that
+/// keeps its own, including failures, retries and background sessions.
 fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
     if (record.activity_kind == .subagent and !isSubagentMessage(scratch, record)) return null;
@@ -6889,7 +7049,15 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
         .single => if (record.activity_kind == .command or joinsByArgument(record) or !storyHasArgs(record)) return null,
         else => {},
     }
-    if (record.outcome != .completed or record.streaming or row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
+    if (row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
+    if (record.outcome == null) {
+        if (row.identity.kind != .command and row.identity.kind != .commands) return null;
+        const body = (try storyRowText(scratch, row, .{}, repeat_key_cols)).body;
+        const running = "Running ";
+        if (!std.mem.startsWith(u8, body, running)) return null;
+        return try std.mem.concat(scratch, u8, &.{ "Ran ", body[running.len..] });
+    }
+    if (record.outcome != .completed or record.streaming) return null;
     // A web search's row says only its words (`webSearchRowText`), so its
     // key needs none of the rest of a row's work.
     if (row.web_search) |call| return (try webSearchRowText(scratch, call, .lone)).phrase;
@@ -10134,37 +10302,48 @@ fn sortedDetailForEntry(
         null;
 }
 
+fn inToolRun(entry: TranscriptEntry) bool {
+    return toolStatusEntryId(entry) != null or isAttachedEntry(entry) or isTransparentCompactEntry(entry);
+}
+
+/// The memo and the rebuilt suffix must never split a group. A reply can
+/// arrive between two streamed calls of one group, so the cut itself need
+/// not be a tool entry (`tests/tla/incremental_transcript/IncrementalTranscript.tla` ShownMatchesFull).
 pub fn incrementalRebuildStart(
+    alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,
     dirty_entry_index: usize,
-) ?usize {
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !?usize {
     if (dirty_entry_index >= entries.len) return null;
     var first = dirty_entry_index;
-    const dirty_entry_id = entries[first].id();
+    if (first == 0) return first;
 
-    const dirty_group = presentationGroupId(sortedDetailForEntry(details, dirty_entry_id));
-    if (dirty_group) |group_id| {
-        for (entries, 0..) |entry, index| {
-            const detail = sortedDetailForEntry(details, entry.id()) orelse continue;
-            const candidate = detail.presentation_group_id orelse continue;
-            if (candidate.turn_id != group_id.turn_id or
-                candidate.anchor_step_id != group_id.anchor_step_id) continue;
-            first = @min(first, index);
-        }
+    var end = first;
+    while (end < entries.len and !breaksPresentationGroup(entries[end])) : (end += 1) {
+        try build_checkpoint.tick(checkpoint);
     }
-
-    const first_entry = entries[first];
-    if (toolStatusEntryId(first_entry) == null and
-        !isAttachedEntry(first_entry) and
-        !isTransparentCompactEntry(first_entry)) return first;
-
-    while (first > 0) {
-        const previous = entries[first - 1];
-        if (toolStatusEntryId(previous) == null and
-            !isAttachedEntry(previous) and
-            !isTransparentCompactEntry(previous)) break;
-        first -= 1;
+    // Keep the last member, not the nearest: widening the cut for one
+    // group can put it inside another.
+    var last: std.AutoHashMapUnmanaged(types.ToolPresentationGroupId, usize) = .empty;
+    defer last.deinit(alloc);
+    var index = end;
+    while (index > 0) {
+        try build_checkpoint.tick(checkpoint);
+        index -= 1;
+        const entry = entries[index];
+        if (index + 1 == first and inToolRun(entries[first]) and inToolRun(entry)) first = index;
+        if (index < first and last.count() == 0) break;
+        if (breaksPresentationGroup(entry)) break;
+        const id = toolStatusEntryId(entry) orelse continue;
+        if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
+        const detail = sortedDetailForEntry(details, id) orelse continue;
+        const group = detail.presentation_group_id orelse continue;
+        if (statusNamesAsk(entry, detail)) continue;
+        const member = try last.getOrPut(alloc, group);
+        if (!member.found_existing) member.value_ptr.* = index;
+        if (member.value_ptr.* >= first) first = @min(first, index);
     }
     return first;
 }
@@ -13970,7 +14149,7 @@ test "ordinary append does not reopen a retained tool run" {
 
     try std.testing.expectEqual(
         retained_count,
-        incrementalRebuildStart(entries, &.{}, @intCast(retained_count)).?,
+        (try incrementalRebuildStart(alloc, entries, &.{}, retained_count, null)).?,
     );
 }
 
@@ -13983,7 +14162,7 @@ test "incremental rebuild uses transcript order after lifecycle reposition" {
 
     try std.testing.expectEqual(
         @as(usize, 2),
-        incrementalRebuildStart(&entries, &.{}, 2).?,
+        (try incrementalRebuildStart(std.testing.allocator, &entries, &.{}, 2, null)).?,
     );
 }
 
@@ -14975,6 +15154,81 @@ test "a command run again after another joins its first row" {
     );
 }
 
+fn childLinesForTest(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, "\n");
+    return std.mem.trimStart(u8, trimmed[firstLineForTest(trimmed).len..], "\n");
+}
+
+test "a repeat after a read updates the first command row while running and after it finishes" {
+    const alloc = std.testing.allocator;
+    const args = "{\"command\":\"sh check.sh\"}";
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran sh check.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Running sh check.sh\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{ storyCommandDetail(1, args, 0, null), storyReadDetailForTest(2, "a.txt"), storyCommandDetail(3, args, 0, null) };
+    details[0].command_display = @constCast("sh check.sh");
+    details[2].command_display = @constCast("sh check.sh");
+    details[2].command_process_presentation = null;
+    details[2].outcome = null;
+    for ([_]bool{ true, false }) |streaming| {
+        details[2].streaming = streaming;
+        const live = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(live);
+        try std.testing.expectEqualStrings("├ Running sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(live));
+        try std.testing.expect(std.mem.find(u8, live, "✓") == null);
+    }
+    entries[2].raw_bytes.bytes = "● Ran sh check.sh\n";
+    details[2].outcome = .completed;
+    details[2].command_process_presentation = .{ .exit_code = 0 };
+    const done = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("├ Ran sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(done));
+
+    entries[2].raw_bytes.bytes = "● Exited 1 sh check.sh\n";
+    details[2].command_process_presentation = .{ .exit_code = 1 };
+    details[2].result = @constCast("Error: missing file");
+    const failed = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(failed);
+    try std.testing.expect(std.mem.find(u8, failed, "├ Ran sh check.sh\n├ Read a.txt\n└ Exited 1 sh check.sh") != null);
+    try std.testing.expect(std.mem.find(u8, failed, "missing file") != null);
+}
+
+test "a running pair of git grep calls stays on the earlier git grep row" {
+    const alloc = std.testing.allocator;
+    const first = "git grep -n first -- src/ui/transcript/tool_group_projection.zig";
+    const second = "git grep -n second";
+    const third = "git grep -n third";
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran " ++ first ++ "\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran " ++ second ++ "\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "● Running " ++ third ++ "\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"command\":\"" ++ first ++ "\"}", 0, null),
+        storyReadDetailForTest(2, "a.txt"),
+        storyCommandDetail(3, "{\"command\":\"" ++ second ++ "\"}", 0, null),
+        storyCommandDetail(4, "{\"command\":\"" ++ third ++ "\"}", 0, null),
+    };
+    details[0].command_display = @constCast(first);
+    details[2].command_display = @constCast(second);
+    details[3].command_display = @constCast(third);
+    details[3].outcome = null;
+    details[3].command_process_presentation = null;
+    const live = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("├ Running git grep · 3 calls\n└ Read a.txt", childLinesForTest(live));
+
+    entries[3].raw_bytes.bytes = "● Ran " ++ third ++ "\n";
+    details[3].outcome = .completed;
+    details[3].command_process_presentation = .{ .exit_code = 0 };
+    const done = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("├ Ran git grep · 3 calls\n└ Read a.txt", childLinesForTest(done));
+}
+
 test "a row said again in its group joins the first and counts its calls" {
     const alloc = std.testing.allocator;
     // Three calls share the first "Ran sed, grep" row. After a read, one call
@@ -14998,6 +15252,17 @@ test "a row said again in its group joins the first and counts its calls" {
         storyCommandDetail(6, "{\"command\":\"sed -n 3p d.ts; grep -c z d.ts\"}", 1, null),
     };
     for ([_]usize{ 0, 1, 2, 4, 5 }, commands) |index, command| details[index].command_display = @constCast(command);
+    // The three-call row and the single call have the same short form.
+    // The first row keeps its place while the other call runs.
+    var running = entries;
+    running[4].raw_bytes.bytes = "● Running sed -n 2p c.ts; grep -c z c.ts\n";
+    var live_details = details;
+    live_details[4].outcome = null;
+    live_details[4].command_process_presentation = null;
+    const live = try groupTextForTest(alloc, running[0..5], live_details[0..5]);
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("├ Running sed, grep · 4 calls\n└ Read b.ts", childLinesForTest(live));
+
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("group:\n{s}\n", .{text});
@@ -18197,6 +18462,20 @@ test "starting a subagent after a batch close shows Starting instead of Messagin
         "● Messaging a subagent, read a file\n├ Read notes.md\n└ Messaging a",
         std.mem.trim(u8, conflict_text, "\n"),
     );
+}
+
+test "shell follow-ups with a null placeholder session_id count as unnamed, never as a session called null" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    var tally: StoryTally = .{};
+    for ([_][]const u8{ "{\"action\":\"interact\",\"session_id\":\"null\"}", "{\"action\":\"stop\",\"session_id\":\" NULL \"}" }, 1..) |arguments, id| {
+        const entry: TranscriptEntry = .{ .raw_bytes = .{ .id = @intCast(id), .bytes = "● Stopping shell\n", .class = .tool_status } };
+        const record: ToolDetailRecord = .{ .entry_id = @intCast(id), .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast(arguments) };
+        try tally.observe(scratch, entry, &record);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tally.followed_sessions.items.len);
+    try std.testing.expectEqual(@as(usize, 2), tally.unnamed_session_calls);
 }
 
 test "a turn with only a batch close tallies every agent name like single closes" {

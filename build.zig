@@ -76,7 +76,17 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "libfx_kernel", false);
     build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
 
-    const fuzz_corpora = readFuzzCorpora(b);
+    const fuzz_target = b.option(
+        []const u8,
+        "fuzz-target",
+        "Run only this fuzz target from " ++ fuzz_registry_path,
+    );
+    const fuzz_extra_input = b.option(
+        []const u8,
+        "fuzz-extra-input",
+        "Replay this file as one more saved input of the -Dfuzz-target target",
+    );
+    const fuzz_corpora = withFuzzExtraInput(b, readFuzzCorpora(b), fuzz_target, fuzz_extra_input);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
     // Encodes the fuzz tests' inline seeds the way they read them.
     const fuzz_seed = b.createModule(.{
@@ -225,6 +235,10 @@ pub fn build(b: *std.Build) void {
     test_fx_step.dependOn(&watcher_check.step);
 
     const test_step = b.step("test", "Run tests");
+    // Deferred, so it runs at the end of build(), after the last build joins
+    // `test`, wherever that is.
+    const test_other_step = b.step("test-other", "Run the test builds that `test` runs besides fx's own unit tests");
+    defer addTestOtherStep(test_step, test_fx_step, test_other_step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&watcher_check.step);
     test_step.dependOn(&run_session_manager_tests.step);
@@ -240,11 +254,6 @@ pub fn build(b: *std.Build) void {
     const fuzz_step = b.step(
         "fuzz",
         "Replay the fuzz targets' saved inputs; add --fuzz=N to search N new inputs",
-    );
-    const fuzz_target = b.option(
-        []const u8,
-        "fuzz-target",
-        "Run only this fuzz target from " ++ fuzz_registry_path,
     );
     const fuzz_root = b.createModule(.{
         .root_source_file = b.path("src/fuzz_targets.zig"),
@@ -504,6 +513,25 @@ pub fn build(b: *std.Build) void {
 
     addTestCompileStep(b, exe, test_step);
     refuseTestRunsWithTmux(b);
+}
+
+/// `test-other` runs every build that `test` runs and `test-fx` does not: the
+/// session manager's, fuzz seed's, lab's, and benchmark tests. build() defers
+/// this call, so a build added to `test` anywhere in it lands in `test-other`
+/// with no edit here. Then `test` is exactly `test-fx` and `test-other`
+/// together, unless `test-fx` runs a build that `test` does not, which fails
+/// the build here. Linux CI runs `test-other` in its own unit job, beside the
+/// shards that each run `test-fx` with their filters
+/// (.github/workflows/ci.yml, scripts/unit_test_shards.py).
+fn addTestOtherStep(test_step: *std.Build.Step, test_fx_step: *std.Build.Step, test_other_step: *std.Build.Step) void {
+    for (test_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) test_other_step.dependOn(dependency);
+    }
+    for (test_fx_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_step.dependencies.items, dependency) == null) {
+            std.debug.panic("test-fx runs '{s}', which test does not run, so test is not test-fx and test-other together", .{dependency.name});
+        }
+    }
 }
 
 /// `test-compile` compiles fx and every unit test binary that `test` runs, for
@@ -868,6 +896,38 @@ fn readFuzzCorpora(b: *std.Build) []const FuzzCorpus {
     return corpora;
 }
 
+/// `corpora` with the file at `path`, absolute or from the working folder,
+/// as one more saved input of the target that `selected` names, after its
+/// own. A caller such as scripts/fuzz_nightly.py replays an input this way
+/// without writing it into tests/fuzz/corpus/, where a run stopped before
+/// its cleanup would leave it for every later build to replay (FXC-4208).
+/// The file needs a selected target to join, and is held to a saved input's
+/// size limit.
+fn withFuzzExtraInput(
+    b: *std.Build,
+    corpora: []const FuzzCorpus,
+    selected: ?[]const u8,
+    path: ?[]const u8,
+) []const FuzzCorpus {
+    const extra_path = path orelse return corpora;
+    const name = selected orelse
+        std.process.fatal("-Dfuzz-extra-input needs -Dfuzz-target, the target whose saved inputs it joins", .{});
+    for (corpora, 0..) |corpus, index| {
+        if (!std.mem.eql(u8, corpus.target.name, name)) continue;
+        const input = std.Io.Dir.cwd().readFileAlloc(b.graph.io, extra_path, b.allocator, .limited(max_fuzz_input_bytes + 1)) catch |err| switch (err) {
+            error.StreamTooLong => std.process.fatal("{s} is larger than 1 MiB", .{extra_path}),
+            else => std.process.fatal("could not read {s}: {t}", .{ extra_path, err }),
+        };
+        const joined = b.allocator.dupe(FuzzCorpus, corpora) catch |err|
+            std.process.fatal("could not add {s} to {s}: {t}", .{ extra_path, name, err });
+        joined[index].inputs = std.mem.concat(b.allocator, []const u8, &.{ corpus.inputs, &.{input} }) catch |err|
+            std.process.fatal("could not add {s} to {s}: {t}", .{ extra_path, name, err });
+        return joined;
+    }
+    // An unknown target fails the fuzz step itself (`addFuzzStep`).
+    return corpora;
+}
+
 fn isFuzzTargetName(name: []const u8) bool {
     if (name.len == 0 or !std.ascii.isLower(name[0])) return false;
     for (name) |byte| {
@@ -1013,8 +1073,7 @@ fn addFuzzStep(
 /// environment `build_test_env.zig` names: no `TMUX` or `TMUX_PANE`, and
 /// `TMUX_TMPDIR` the build's cache folder, so tmux puts any server a test or
 /// a program it starts reaches there and never finds the server the build
-/// was started in. `src/ui/tmux_command.zig` also gives every test call a
-/// private socket. Every test run goes through here, and
+/// was started in. Every test run goes through here, and
 /// `refuseTestRunsWithTmux` stops the build at a test run that does not.
 fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);

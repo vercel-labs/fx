@@ -545,6 +545,16 @@ pub fn Runtime(comptime App: type) type {
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
                 app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
+                // A terminal that only names itself kitty or Ghostty may have
+                // inherited the name: only its answer turns tool images on.
+                if (comptime @hasField(App, "tool_image_display")) {
+                    if (app.tool_image_display != null) {
+                        app.terminal_input_runtime.terminal_theme_monitor.expectImageReply();
+                        app.terminal.requestImageSupport() catch |err| {
+                            debug_trace.logf("terminal", "image query failed err={t}", .{err});
+                        };
+                    }
+                }
                 if (startup.theme_monitor_enabled) {
                     app.terminal.enableThemeNotifications() catch |err| {
                         debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});

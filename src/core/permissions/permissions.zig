@@ -122,8 +122,7 @@ pub fn permissionDecisionFromIndex(index: u8) ToolPermissionDecision {
 
 pub fn clearAllowedTools(alloc: std.mem.Allocator, grants: *std.ArrayList(types.PermissionGrant)) void {
     for (grants.items) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        types.freePermissionGrant(alloc, grant);
     }
     grants.clearRetainingCapacity();
 }
@@ -1523,6 +1522,10 @@ pub fn sessionGrantAllowed(grants: []const types.PermissionGrant, tool_name: []c
     return sessionGrantMatch(grants, tool_name, target_path) != null;
 }
 
+/// The grant domain of one reminder (`tool_admission.reminderGrantToolName`).
+/// It matches exactly, as command grants do, but no shell refresh retires it.
+pub const reminder_grant_prefix = "monitor:reminder:";
+
 /// Whether a session grant permission name belongs to a shell command or a
 /// command monitor (`bash`, `monitor:stream`, `monitor:scheduled:<every>`).
 /// Each lives in its own tool-name domain so grants never cross between single
@@ -1567,11 +1570,11 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
     }
 
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const is_command_grant = isCommandGrantPermission(permission);
+    const exact = isCommandGrantPermission(permission) or std.mem.startsWith(u8, permission, reminder_grant_prefix);
     for (grants) |grant| {
-        if (is_command_grant) {
-            // Command and monitor command grants match exact permission domain
-            // and exact target identity, never wildcards or other monitor kinds.
+        if (exact) {
+            // Command, monitor command, and reminder grants match exact permission
+            // domain and exact target identity, never wildcards or other monitor kinds.
             if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), permission)) continue;
             if (!std.mem.eql(u8, grant.target_path, pattern)) continue;
         } else {
@@ -1752,8 +1755,7 @@ fn appendNormalizedFileGrant(
         }
         if (directoryTreePatternContains(pattern, current.target_path)) {
             const removed = grants.orderedRemove(index);
-            alloc.free(removed.tool_name);
-            alloc.free(removed.target_path);
+            types.freePermissionGrant(alloc, removed);
             continue;
         }
         index += 1;
@@ -1791,15 +1793,9 @@ fn appendOwnedGrant(
     pattern: []const u8,
     shell_epoch: u64,
 ) !void {
-    const owned_permission = try alloc.dupe(u8, permission_name);
-    errdefer alloc.free(owned_permission);
-
-    const owned_pattern = try alloc.dupe(u8, pattern);
-    errdefer alloc.free(owned_pattern);
-
-    try grants.append(alloc, .{
-        .tool_name = owned_permission,
-        .target_path = owned_pattern,
+    try types.appendPermissionGrantCopy(alloc, grants, .{
+        .tool_name = @constCast(permission_name),
+        .target_path = @constCast(pattern),
         .shell_epoch = shell_epoch,
     });
 }
@@ -2332,14 +2328,6 @@ fn expectGrant(grant: types.PermissionGrant, permission: []const u8, pattern: []
     try std.testing.expectEqualStrings(pattern, grant.target_path);
 }
 
-fn freeGrants(alloc: std.mem.Allocator, grants: []types.PermissionGrant) void {
-    for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
-    }
-    alloc.free(grants);
-}
-
 fn checkAllowToolForSessionAllocFailures(alloc: std.mem.Allocator) !void {
     var grants: std.ArrayList(types.PermissionGrant) = .empty;
     defer {
@@ -2352,10 +2340,10 @@ fn checkAllowToolForSessionAllocFailures(alloc: std.mem.Allocator) !void {
 
 fn checkSuggestedSessionGrantsAllocFailures(alloc: std.mem.Allocator) !void {
     const command_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, command_grants);
+    defer types.freePermissionGrantSlice(alloc, command_grants);
 
     const path_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, path_grants);
+    defer types.freePermissionGrantSlice(alloc, path_grants);
 }
 
 test "PermissionEngine stores deduplicates clears replaces and deinitializes owned state" {
@@ -2904,7 +2892,7 @@ test "out of memory while saving a grant's pattern relative to the workspace is 
 
 fn checkExternalGrantAllocationFailures(alloc: std.mem.Allocator, external_path: []const u8, expected_pattern: []const u8) !void {
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", external_path, .path_existing, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
     try std.testing.expectEqual(@as(usize, 1), grants.len);
     try std.testing.expectEqualStrings("read", grants[0].tool_name);
     try std.testing.expectEqualStrings(expected_pattern, grants[0].target_path);
@@ -2953,6 +2941,18 @@ test "a deny or ask written with an alias an older fx cut short or numbered stil
         .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast(long[0..64]), .action = .deny },
     };
     try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", names));
+}
+
+test "a deny of an older name holds its tool whatever other servers list, beside a broader allow (#120)" {
+    // docs and docs_prod overlap, so docs_prod's `delete` has a hashed alias. Whatever docs lists, such as a
+    // `prod_delete_2` whose permission name is `mcp_docs_prod_delete_2`, the rule decides from this tool's own names.
+    const delete: McpNames = .{ .alias = "mcp_docs_prod_delete_0123456789abcdef", .permission = "mcp_docs_prod_delete" };
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_docs_prod_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_docs_prod_delete_2"), .pattern = @constCast("*"), .action = .deny },
+    };
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &rules }, null, delete));
+    try std.testing.expect(mcpRulesHide(.{ .rules = &rules }, delete));
 }
 
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {
@@ -3502,7 +3502,7 @@ test "suggestedSessionGrants returns exact command suggestions with stripped cwd
     const alloc = std.testing.allocator;
 
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, 1), grants.len);
     try expectGrant(grants[0], "bash", "git status --short");
@@ -3512,7 +3512,7 @@ test "suggestedSessionGrants returns exact broad workspace path suggestions" {
     const alloc = std.testing.allocator;
 
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, path_always_permissions.len), grants.len);
     for (path_always_permissions, 0..) |permission, i| {
@@ -3530,7 +3530,7 @@ test "suggestedSessionGrants uses registered path metadata for provider tools" {
         .path_optional_existing,
         shell_snapshot.processOwner().approvalEpoch(),
     );
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, path_always_permissions.len), grants.len);
     for (path_always_permissions, 0..) |permission, i| {
@@ -3545,7 +3545,7 @@ test "suggestedSessionGrants uses registered path metadata for provider tools" {
         .none,
         shell_snapshot.processOwner().approvalEpoch(),
     );
-    defer freeGrants(alloc, unknown);
+    defer types.freePermissionGrantSlice(alloc, unknown);
     try std.testing.expectEqual(@as(usize, 1), unknown.len);
     try expectGrant(unknown[0], "unknown_tool", "/tmp/workspace/src");
 }
@@ -3554,7 +3554,7 @@ test "suggestedSessionGrants returns external directory tree read grant" {
     const alloc = std.testing.allocator;
 
     const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", "/tmp/external/hosts", .path_existing, shell_snapshot.processOwner().approvalEpoch());
-    defer freeGrants(alloc, grants);
+    defer types.freePermissionGrantSlice(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, 1), grants.len);
     try expectGrant(grants[0], "read", "/tmp/external/**");
@@ -3738,25 +3738,15 @@ test "generic session matcher retains wildcard tree semantics" {
 test "formatPermissionsStatus adapts core grants and rules without taking field ownership" {
     const alloc = std.testing.allocator;
 
-    var grants = [_]types.PermissionGrant{.{
+    var grants = [_]types.PermissionGrant{try types.dupePermissionGrant(alloc, .{
         .shell_epoch = 0,
-        .tool_name = try alloc.dupe(u8, "edit"),
-        .target_path = try alloc.dupe(u8, "/tmp/workspace/src/main.zig"),
-    }};
-    defer {
-        alloc.free(grants[0].tool_name);
-        alloc.free(grants[0].target_path);
-    }
+        .tool_name = @constCast("edit"),
+        .target_path = @constCast("/tmp/workspace/src/main.zig"),
+    })};
+    defer types.freePermissionGrant(alloc, grants[0]);
 
-    var rules = types.PermissionRuleSet{
-        .rules = try alloc.alloc(types.PermissionRule, 1),
-    };
+    var rules = try ownedRuleSet(alloc, "edit", "src/*", .allow);
     defer rules.deinit(alloc);
-    rules.rules[0] = .{
-        .permission = try alloc.dupe(u8, "edit"),
-        .pattern = try alloc.dupe(u8, "src/*"),
-        .action = .allow,
-    };
 
     const text = try formatPermissionsStatus(alloc, "/tmp/workspace", .ask, grants[0..], rules);
     defer alloc.free(text);

@@ -783,8 +783,10 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (self.transcript_window) |*window| window.reset(alloc);
         if (comptime @hasDecl(@TypeOf(self.*), "discardTranscriptArchive")) self.discardTranscriptArchive();
     }
-    // This call frees every entry, so no resumed row is owed any more.
-    if (comptime @hasField(@TypeOf(self.*), "installed_flow_unwritten")) self.installed_flow_unwritten = false;
+    // The notebook now holds a fresh flow, and the terminal holds none of
+    // its rows: the flow is unwritten until its first stable commit, which
+    // owes the rows above its view (`TranscriptRuntime.flow_unwritten`).
+    if (comptime @hasField(@TypeOf(self.*), "flow_unwritten")) self.flow_unwritten = true;
     for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
     self.notebook.folded_command_blocks.clearRetainingCapacity();
     for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
@@ -906,6 +908,18 @@ pub fn appendPinnedToolStatusAtomic(
     alloc: Allocator,
     text: []const u8,
 ) !u32 {
+    return appendPinnedLineAtomic(self, alloc, text, .tool_status);
+}
+
+/// Appends `text` as a line of `class` that stays live, so it can change in
+/// place wherever later lines put it, until its pin is released
+/// (`settlePinnedLineAtomic`, `releasePinnedLineAtomic`). Returns its entry id.
+pub fn appendPinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    text: []const u8,
+    class: RawEntryClass,
+) !u32 {
     std.debug.assert(text.len > 0);
     try self.assertCanMutateTranscript();
 
@@ -919,7 +933,7 @@ pub fn appendPinnedToolStatusAtomic(
         &shadow,
         alloc,
         owned,
-        .tool_status,
+        class,
     );
     handed_off = true;
     const entry_index = rawEntryIndex(&shadow, entry_id) orelse
@@ -1630,6 +1644,54 @@ pub fn clearLifecyclePinsAtomic(
         .preserve_same_epoch,
         if (retention_changed) null else dirty_entry_id,
     );
+}
+
+/// Changes the pinned line `entry_id` to `text` in place, wherever it now
+/// sits, keeps its class, and releases its pin, as one mutation. False, with
+/// nothing changed, when the line is gone or no longer pinned.
+pub fn settlePinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    entry_id: u32,
+    text: []const u8,
+) !bool {
+    std.debug.assert(text.len > 0);
+    try self.assertCanMutateTranscript();
+    const index = rawEntryIndex(self, entry_id) orelse return false;
+    if (!self.notebook.entries.items[index].raw_bytes.lifecycle_pinned) return false;
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    const shadow_index = rawEntryIndex(&shadow, entry_id) orelse
+        return error.MissingLifecycleTranscriptEntry;
+    const raw = &shadow.notebook.entries.items[shadow_index].raw_bytes;
+    noteRawChange(&shadow.notebook, shadow_index, text, raw.class);
+    const replacement = try alloc.dupe(u8, text);
+    alloc.free(raw.bytes);
+    raw.bytes = replacement;
+    raw.lifecycle_pinned = false;
+    const retention_changed = try pruneOrphanedCommandStateAndReport(&shadow, alloc);
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "pinned line settle");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationStateFromEntry(
+        self,
+        &shadow,
+        alloc,
+        "pinned_line_settle",
+        .preserve_same_epoch,
+        if (retention_changed) null else entry_id,
+    );
+    return true;
+}
+
+/// Releases the pin of line `entry_id` and leaves its text as it is. False
+/// when the line is gone or no longer pinned.
+pub fn releasePinnedLineAtomic(self: anytype, alloc: Allocator, entry_id: u32) !bool {
+    const index = rawEntryIndex(self, entry_id) orelse return false;
+    if (!self.notebook.entries.items[index].raw_bytes.lifecycle_pinned) return false;
+    try clearLifecyclePinsAtomic(self, alloc, &.{entry_id});
+    return true;
 }
 
 noinline fn rawEntryIndex(self: anytype, entry_id: u32) ?usize {

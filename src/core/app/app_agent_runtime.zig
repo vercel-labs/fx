@@ -1693,19 +1693,22 @@ pub fn Runtime(comptime App: type) type {
             return agent.session.cacheWarmer();
         }
 
-        /// Gives the turn's session the worker's flag for the person's
-        /// cancel, so the session writes the cancel's durable mark and tells
-        /// the worker once it is synced, and gives the turn's request the
-        /// same flag, so a close saves no clean record for it (D108). Main's
-        /// agent and each subagent's have a worker and a session of their
-        /// own, so a child's mark goes in the child's own log. The mark names
-        /// turn `turn_id`, so it settles that turn's cancel and no other.
+        /// Gives the turn's session the worker's record of cancels, so the
+        /// session writes a cancel's durable mark into the log turn of the
+        /// turn it names and reports there each turn that can never resume,
+        /// and tells the session that the writes from now on are turn
+        /// `turn_id`'s. The turn's request reads that turn's own cancel, so a
+        /// close saves no clean record for it (D108). Main's agent and each
+        /// subagent's have a worker and a session of their own, so a child's
+        /// mark goes in the child's own log
+        /// (`tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn).
         fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps, turn_id: u64) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
-                !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
+                !@hasField(@TypeOf(agent.worker), "turn_marks")) return;
             const v2 = agent.session_persistence.v2 orelse return;
-            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced, turn_id);
-            deps.cancel_intent = &agent.worker.cancel_intent;
+            v2.watchTurns(&agent.worker.turn_marks);
+            v2.turnBegins(turn_id);
+            deps.turn_cancel = .{ .marks = &agent.worker.turn_marks, .turn = turn_id };
         }
 
         pub fn processContextCompaction(
@@ -2232,6 +2235,12 @@ pub fn Runtime(comptime App: type) type {
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
+                // A subagent's screen draws no image, so its images take no
+                // file of the main transcript's store.
+                .tool_image_display = if (comptime @hasField(App, "tool_image_display"))
+                    if (parent_run != null) null else if (app.tool_image_display) |*display| display else null
+                else
+                    null,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
                 .origin = if (parent_run != null) .subagent else .root,
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
@@ -2353,11 +2362,15 @@ fn formatWebSearchAction(arena: Allocator, call: ToolCall, state: ToolActionStat
     return formatToolActionValue(arena, label, try tool_presentation.formatWebSearchActionDetail(arena, args));
 }
 
+/// The row of a call no spec describes. Live, such a call is one fx doesn't
+/// have. A completed one did run, through a route the registry doesn't
+/// list, such as an MCP server that no longer names its tool or a tool of an
+/// older fx in a saved session, so it reads as used.
 fn formatMissingSpecToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8, name: []const u8) ![]const u8 {
     const shown = try arena.print("{f}", .{text_utils.terminalSafe(name)});
     return switch (state) {
         .active => formatToolActionValue(arena, tool_presentation.unknown_tool_active_label, shown),
-        .completed => formatToolActionValue(arena, tool_presentation.unknown_tool_completed_label, shown),
+        .completed => formatToolActionValue(arena, "Used", shown),
         .denied => formatToolActionValue(arena, denied_label.?, shown),
     };
 }
@@ -2371,6 +2384,12 @@ test "a tool fx doesn't have says so in words, with its name terminal-safe" {
     try std.testing.expect(std.mem.find(u8, active, "frob\\x1b[2Jnicate") != null);
     try std.testing.expect(std.mem.find(u8, active, "\x1b[2J") == null);
     try std.testing.expect(std.mem.find(u8, active, "Working") == null);
+
+    // A completed call ran, so it is not one fx doesn't have.
+    const completed = try formatMissingSpecToolAction(arena, .completed, null, "frob\x1b[2Jnicate");
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "frob\\x1b[2Jnicate\x1b[0m", completed);
+    const failed = try formatMissingSpecToolAction(arena, .denied, "Couldn't run", "frob\x1b[2Jnicate");
+    try std.testing.expectEqualStrings("● Couldn't run\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "frob\\x1b[2Jnicate\x1b[0m", failed);
 }
 
 fn formatInvalidArgsToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8) ![]const u8 {
@@ -2980,8 +2999,7 @@ test "a merge of approvals makes one copy of the instance's list: a slice and tw
         try std.testing.expectEqual(@as(usize, 1 + 2 * count), counting.alloc_index);
         try std.testing.expectEqual(own.len + count, merged.len);
         for (merged[own.len..]) |grant| {
-            alloc.free(grant.tool_name);
-            alloc.free(grant.target_path);
+            types.freePermissionGrant(alloc, grant);
         }
         alloc.free(merged);
     }
@@ -3523,7 +3541,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
         .arguments_json = "{\"action\":\"list\"}",
     };
     const historical_memory_completed = try app.describeToolActionCompleted(app.agent(), arena, historical_memory);
-    try std.testing.expect(std.mem.find(u8, historical_memory_completed, "memory") != null);
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "memory\x1b[0m", historical_memory_completed);
 
     // An MCP tool's line names it in words, by the names its catalog gives,
     // whatever its alias spells, and in every state.
@@ -3547,7 +3565,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     const unsure: ToolCall = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" };
     try std.testing.expectEqualStrings("● Didn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "an MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
     const mcp_action = try app.describeToolActionCompleted(app.agent(), arena, mcp_call);
-    try std.testing.expectEqualStrings("● Used a tool fx doesn't have:\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "mcp_lookup\x1b[0m", mcp_action);
+    try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "mcp_lookup\x1b[0m", mcp_action);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
