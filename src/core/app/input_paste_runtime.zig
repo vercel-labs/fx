@@ -234,7 +234,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             max_input_len: usize,
         ) PasteCaptureTarget {
             const buffer_limit = switch (owner) {
-                .composer => app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len),
+                .composer => composerPasteRoom(app, agent, max_input_len),
                 .auth_code => login_flow.max_manual_code_bytes,
                 .auth_picker => apiKeyRoom(app),
                 .none, .decision_prompt, .question_freeform, .approval_amendment => max_input_len,
@@ -243,6 +243,19 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .owner = owner,
                 .buffer_limit = buffer_limit,
             };
+        }
+
+        /// The bytes a composer paste may hold: the draft's room, and one
+        /// more right after an image's own separator, which takes the
+        /// paste's first space (`pastedTextAtCursor`). `finalizePastedBlock`
+        /// refuses a paste whose text without that space still passes the
+        /// room, so the byte serves only that space.
+        fn composerPasteRoom(app: *App, agent: *AppAgent, max_input_len: usize) usize {
+            const room = app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len);
+            if (app.input_runtime.edit_state.selectionRange() != null) return room;
+            const input = app.input_runtime.edit_state.input.items;
+            if (app.input_runtime.entities.imageWithSeparatorEndingAt(input, app.input_runtime.edit_state.cursor) == null) return room;
+            return room +| 1;
         }
 
         fn composerTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
@@ -745,17 +758,33 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return rejectFilteredPaste(app, .composer, .footer);
             }
 
+            const pasted = pastedTextAtCursor(app);
+            if (pasted.len == 0) {
+                debug_trace.logf("input", "composer paste took the image separator bytes=1", .{});
+                app.input_runtime.paste.buffer.clearRetainingCapacity();
+                return;
+            }
+            // The capture's extra byte after an image's separator is only for
+            // the space that separator takes (`composerPasteRoom`).
+            if (pasted.len > app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len)) {
+                const attempted_bytes = app.input_runtime.paste.buffer.items.len;
+                debug_trace.logf("input", "composer paste dropped bytes={d} reason=input_limit", .{attempted_bytes});
+                app.input_runtime.paste.buffer.clearRetainingCapacity();
+                try input_limit_feedback.report(App, app, .composer, attempted_bytes);
+                return;
+            }
+
             // Inline image paths create pending attachments, not pasted-text blocks.
-            if (image_attachments.hasImagePathToken(app.input_runtime.paste.buffer.items)) {
+            if (image_attachments.hasImagePathToken(pasted)) {
                 if (!composerBorrowedAsQuery(app)) {
-                    try handlePastedBytes(app, agent, app.input_runtime.paste.buffer.items, max_input_len);
+                    try handlePastedBytes(app, agent, pasted, max_input_len);
                     app.input_runtime.paste.buffer.clearRetainingCapacity();
                     return;
                 }
                 debug_trace.logf("input", "image path paste kept as text reason=menu_borrows_composer", .{});
             }
 
-            const text = try app.alloc.dupe(u8, app.input_runtime.paste.buffer.items);
+            const text = try app.alloc.dupe(u8, pasted);
             var text_owned_by_block = false;
             errdefer if (!text_owned_by_block) app.alloc.free(text);
 
@@ -817,6 +846,20 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 app.input_runtime.historyBoundary(app.alloc);
             }
             app.input_runtime.paste.buffer.clearRetainingCapacity();
+        }
+
+        /// The paste buffer as the composer inserts it: without its first
+        /// space right after an image's own separator, which stands in for
+        /// it. Every later step, from the size check to the image tokens'
+        /// offsets, measures this text. Borrows the paste buffer.
+        fn pastedTextAtCursor(app: *App) []const u8 {
+            const pasted = app.input_runtime.paste.buffer.items;
+            if (app.input_runtime.edit_state.selectionRange() != null) return pasted;
+            return app.input_runtime.entities.textToPasteAt(
+                app.input_runtime.edit_state.input.items,
+                app.input_runtime.edit_state.cursor,
+                pasted,
+            );
         }
 
         /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no
