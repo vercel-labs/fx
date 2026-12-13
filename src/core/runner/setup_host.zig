@@ -16,7 +16,9 @@ const config_write = @import("config_write.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -108,6 +110,8 @@ pub const Host = struct {
     home: []const u8,
     loaded: config.Fingerprint,
     base: vercel.BaseUrl,
+    /// A test sets `env.vercel_token` to give a fixed token. Null reads
+    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (R4.8).
     env: vercel.Env,
     os: std.Target.Os.Tag,
     files: vercel.Files,
@@ -161,8 +165,10 @@ pub fn fxCommandWord(alloc: std.mem.Allocator, fx_bin: []const u8) std.mem.Alloc
     return alloc.print("{f}", .{text_utils.terminalSafe(word)});
 }
 
+/// The installed fx that a fix command runs (`self_exe.installedPath`), so a
+/// command given after an update replaced fx on disk still names a file.
 pub fn runningBinaryPath(arena: std.mem.Allocator) []const u8 {
-    return std.process.executablePathAlloc(io_mod.getIo(), arena) catch "fx";
+    return self_exe.installedPathAlloc(arena) catch "fx";
 }
 
 fn binaryOf(host: *const Host, arena: std.mem.Allocator) []const u8 {
@@ -249,9 +255,18 @@ fn needsFlight(decision: setup.Decision) bool {
     };
 }
 
+/// The login environment for one check. The token borrows the process
+/// environment, which libfx's host can change at any time, so it is read here
+/// and `vercel.load` copies it at once.
+fn loginEnv(host: *const Host) vercel.Env {
+    var env = host.env;
+    if (env.vercel_token == null) env.vercel_token = io_mod.getenv("VERCEL_TOKEN");
+    return env;
+}
+
 /// The login's token is a copy on the call's arena; the caller frees it with `Token.wipe`.
 fn localLogin(host: *Host, call: Call) std.mem.Allocator.Error!HostLogin {
-    const auth = try vercel.load(call.arena, host.env, host.os, host.files, host.trace, host.clock.unixS());
+    const auth = try vercel.load(call.arena, loginEnv(host), host.os, host.files, host.trace, host.clock.unixS());
     return switch (auth) {
         .missing => .{ .state = .none, .token = unused_token },
         .expired => .{ .state = .expired, .token = unused_token },
@@ -333,7 +348,7 @@ fn effectiveDestination(
 ) std.mem.Allocator.Error!EffectiveDestination {
     const team_ref: ?[]const u8 = if (intent.team) |slug|
         slug
-    else if (try vercel.loadCliTeamId(arena, host.env, host.os, host.files, host.trace)) |cli_id|
+    else if (try vercel.loadCliTeamId(arena, loginEnv(host), host.os, host.files, host.trace)) |cli_id|
         cli_id
     else if (token_hash) |hash|
         try host.slot.checkedDefaultTeam(hash, arena)
@@ -837,8 +852,8 @@ fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure
 pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "fx did not run this command: could not read settings {f} ({s}). Fix it and try again.",
-        .{ try outsideValue(arena, settings_path), @errorName(err) },
+        "fx did not run this command: could not read settings {f} ({f}). Fix it and try again.",
+        .{ try outsideValue(arena, settings_path), error_words.of(err) },
     );
 }
 
@@ -846,7 +861,7 @@ pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, er
 /// `terminalSafe` writes it, as `outsideValue` does, for `refusalWithDetail`.
 fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return arena.print("the workspace folder {f} could not be resolved: {s}", .{ text_utils.terminalSafe(workspace_root), @errorName(err) });
+    return arena.print("the workspace folder {f} could not be resolved: {f}", .{ text_utils.terminalSafe(workspace_root), error_words.of(err) });
 }
 
 fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
@@ -1777,21 +1792,21 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
 
     const workspace = try workspaceRefusalText(a, "/w\x1b\"x", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: the file was not found",
         workspace.model,
     );
     try testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: the file was not found",
         workspace.display.?,
     );
 
     const settings = try settingsErrorText(a, "/home/a\x1b\"/settings.json", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (FileNotFound). Fix it and try again.",
+        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (the file was not found). Fix it and try again.",
         settings.model,
     );
     try testing.expectEqualStrings(
-        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (FileNotFound). Fix it and try again.",
+        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (the file was not found). Fix it and try again.",
         settings.display.?,
     );
 }

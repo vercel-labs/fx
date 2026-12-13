@@ -418,13 +418,14 @@ async function time(
 function processStats(pid: number): { rssKib: number; threads: number; fileDescriptors: number } {
   const rssKib = Number(execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim());
   const threads = platform() === "darwin"
-    ? execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8" })
+    ? execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim().split("\n").length - 1
     : readdirSync(`/proc/${pid}/task`).length;
   const fileDescriptors = platform() === "darwin"
-    ? execFileSync("/usr/sbin/lsof", ["-p", String(pid)], { encoding: "utf8" })
+    ? execFileSync("/usr/sbin/lsof", ["-p", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim().split("\n").length - 1
     : readdirSync(`/proc/${pid}/fd`).length;
   return { rssKib, threads, fileDescriptors };

@@ -46,12 +46,14 @@ from scripts.pgso.model import (
     read_sha256,
     read_start,
     remove_file,
+    remove_left_file,
     resolved,
     write_text_replacing,
 )
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
+from scripts import zig_verbose
 from scripts.zig_imports import display
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.runner import cancellation_guard, emit_progress, error_with_notes, hermetic_environment, run_checked
@@ -207,9 +209,9 @@ def addon_compile_argv(build_output: str) -> list[str]:
     """The addon compile that `zig build libfx-napi --verbose` printed, without
     its build-runner pipe."""
     compiles = [
-        line.split("info(verbose): ", 1)[1]
-        for line in build_output.splitlines()
-        if "info(verbose): " in line and " build-lib " in line and f"-Mroot={ADDON_ROOT_SOURCE}" in line
+        command
+        for command in zig_verbose.commands(build_output)
+        if " build-lib " in command and f"-Mroot={ADDON_ROOT_SOURCE}" in command
     ]
     if len(compiles) != 1:
         raise PgsoError(f"zig build libfx-napi must print one addon compile, found {len(compiles)}")
@@ -371,7 +373,9 @@ def check_llvm_version(tools: Tools) -> None:
 def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], update_channel: str) -> list[str]:
     """Build the ReleaseSafe addon as publish-libfx.yml does, and return its compile."""
     result = run_checked(
-        zig_build_argv(tools, paths, target_flags, update_channel), cwd=REPO_ROOT, env=os.environ.copy(),
+        zig_build_argv(tools, paths, target_flags, update_channel), cwd=REPO_ROOT,
+        # The compile that `addon_compile_argv` reads comes without color.
+        env=zig_verbose.without_color(os.environ),
         timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "build-control.json",
     )
     if result.stdout_truncated or result.stderr_truncated:
@@ -384,17 +388,24 @@ def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], 
 
 def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], outline_helpers: bool) -> None:
     unoptimized = paths.root / "addon-unoptimized.bc"
-    run_checked(
-        bitcode_argv(compile_argv, unoptimized), cwd=REPO_ROOT, env=os.environ.copy(),
-        timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "emit-bitcode.json",
-    )
-    if read_start(unoptimized, 4, "unoptimized addon bitcode") != b"BC\xc0\xde":
-        raise PgsoError("Zig did not write the addon bitcode")
-    if not outline_helpers:
-        move_file(unoptimized, paths.bitcode, "addon bitcode")
-        return
-    # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
-    _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
+    made = False
+    try:
+        run_checked(
+            bitcode_argv(compile_argv, unoptimized), cwd=REPO_ROOT, env=os.environ.copy(),
+            timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "emit-bitcode.json",
+        )
+        made = True
+        if read_start(unoptimized, 4, "unoptimized addon bitcode") != b"BC\xc0\xde":
+            raise PgsoError("Zig did not write the addon bitcode")
+        if not outline_helpers:
+            move_file(unoptimized, paths.bitcode, "addon bitcode")
+            return
+        # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
+        _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
+    except BaseException as error:
+        # Also on Ctrl+C: no unoptimized addon bitcode is left behind.
+        remove_left_file(unoptimized, "unoptimized addon bitcode", error, made=made)
+        raise
     remove_file(unoptimized, "unoptimized addon bitcode")
 
 

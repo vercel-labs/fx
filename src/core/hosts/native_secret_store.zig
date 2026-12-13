@@ -62,7 +62,10 @@ fn store(alloc: Allocator, value: []const u8) StoreError!void {
     if (value.len == 0) return error.StoredKeyWriteFailed;
     if (activeBackend() == .macos_keychain) {
         if (comptime builtin.target.os.tag == .macos) {
-            keychain.storeValue(value) catch |err| return writeFailed("keychain", err);
+            keychain.storeValue(value) catch |err| return switch (err) {
+                error.KeychainValueUnsupported => writeUnsupported("keychain", err),
+                else => writeFailed("keychain", err),
+            };
             return;
         }
     }
@@ -209,6 +212,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
 }
 
 fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
+    if (value.len > max_key_file_bytes) return error.StoredKeyWriteFailed;
     const home = io_mod.homeDir() orelse return writeFailed("home", error.HomeNotSet);
     var home_dir = io_mod.VerifiedDir{
         .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
@@ -239,6 +243,11 @@ fn writeFailed(step: []const u8, err: anyerror) StoreError {
     return error.StoredKeyWriteFailed;
 }
 
+fn writeUnsupported(step: []const u8, err: anyerror) StoreError {
+    debug_trace.logf("stored_key", "store refused step={s} err={s}", .{ step, @errorName(err) });
+    return error.StoredKeyUnsupportedForKeychain;
+}
+
 test "stored key backend selection picks profile file when FX_DISABLE_KEYCHAIN is on" {
     try std.testing.expectEqual(Backend.macos_keychain, selectBackend(.macos, null));
     try std.testing.expectEqual(Backend.macos_keychain, selectBackend(.macos, "0"));
@@ -255,6 +264,31 @@ test "stored key backend selection picks profile file when FX_DISABLE_KEYCHAIN i
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
     try std.testing.expectEqualStrings("profile file", provider.backendLabel());
+}
+
+test "profile file backend keeps its 8 KiB limit beyond the Keychain prompt limit" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const long_key: [keychain.max_prompt_value_bytes + 72]u8 = @splat('v');
+    try provider.store(alloc, &long_key);
+    const loaded = (try provider.load(alloc)) orelse return error.TestUnexpectedResult;
+    defer secret.zeroAndFree(alloc, loaded);
+    try std.testing.expectEqualStrings(&long_key, loaded);
+
+    const too_big: [max_key_file_bytes + 1]u8 = @splat('v');
+    try std.testing.expectError(error.StoredKeyWriteFailed, provider.store(alloc, &too_big));
 }
 
 test "stored key backend label names the platform store" {

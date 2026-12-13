@@ -443,49 +443,49 @@ fn parseSetup(comptime T: type, scratch: Allocator, bytes: []const u8) ParseErro
     };
 }
 
-fn optionalText(arena: Allocator, value: ?std.json.Value, max: usize) ParseError!?[]const u8 {
+fn optionalText(scratch: Allocator, value: ?std.json.Value, max: usize) ParseError!?[]const u8 {
     const found = value orelse return null;
     return switch (found) {
         .null => null,
-        .string => |text| if (text.len == 0) null else try requiredText(arena, found, max),
+        .string => |text| if (text.len == 0) null else try requiredText(scratch, found, max),
         else => return error.BadReply,
     };
 }
 
-fn parseUser(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!User {
+fn parseUser(scratch: Allocator, bytes: []const u8) ParseError!User {
     const user = (try parseSetup(UserReply, scratch, bytes)).user orelse return error.BadReply;
     return .{
-        .id = try requiredText(arena, user.id, max_id_bytes),
-        .default_team_id = try optionalText(arena, user.defaultTeamId, max_id_bytes),
+        .id = try requiredText(scratch, user.id, max_id_bytes),
+        .default_team_id = try optionalText(scratch, user.defaultTeamId, max_id_bytes),
     };
 }
 
-fn teamFrom(arena: Allocator, entry: TeamEntry) ParseError!Team {
+fn teamFrom(scratch: Allocator, entry: TeamEntry) ParseError!Team {
     return .{
-        .id = try requiredText(arena, entry.id, max_id_bytes),
-        .slug = try requiredText(arena, entry.slug, max_name_bytes),
-        .name = try requiredText(arena, entry.name, max_name_bytes),
+        .id = try requiredText(scratch, entry.id, max_id_bytes),
+        .slug = try requiredText(scratch, entry.slug, max_name_bytes),
+        .name = try requiredText(scratch, entry.name, max_name_bytes),
     };
 }
 
-fn parseTeamReply(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!Team {
-    return teamFrom(arena, try parseSetup(TeamEntry, scratch, bytes));
+fn parseTeamReply(scratch: Allocator, bytes: []const u8) ParseError!Team {
+    return teamFrom(scratch, try parseSetup(TeamEntry, scratch, bytes));
 }
 
-fn parseTeamsPage(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!TeamsPage {
+fn parseTeamsPage(scratch: Allocator, bytes: []const u8) ParseError!TeamsPage {
     const page = try parseSetup(TeamsPageReply, scratch, bytes);
     const items = page.teams orelse return error.BadReply;
     if (items.len > max_reply_items) return error.BadReply;
-    const teams = try arena.alloc(Team, items.len);
+    const teams = try scratch.alloc(Team, items.len);
     for (items, 0..) |item, index| {
-        teams[index] = try teamFrom(arena, item);
+        teams[index] = try teamFrom(scratch, item);
     }
-    return .{ .teams = teams, .next = try cursorOf(arena, page.pagination) };
+    return .{ .teams = teams, .next = try cursorOf(scratch, page.pagination) };
 }
 
 /// The `pagination.next` cursor. Absent or null means the last page. A number or
 /// a string is a cursor. Anything else is a bad reply.
-fn cursorOf(arena: Allocator, pagination: ?std.json.Value) ParseError!?[]const u8 {
+fn cursorOf(scratch: Allocator, pagination: ?std.json.Value) ParseError!?[]const u8 {
     const value = pagination orelse return null;
     switch (value) {
         .null => return null,
@@ -496,30 +496,30 @@ fn cursorOf(arena: Allocator, pagination: ?std.json.Value) ParseError!?[]const u
         .null => return null,
         .integer => |number| {
             if (number < 0) return error.BadReply;
-            return try fmt_rt.allocPrint(arena, "{d}", .{number});
+            return try fmt_rt.allocPrint(scratch, "{d}", .{number});
         },
-        .string => return try requiredText(arena, next, max_cursor_bytes),
+        .string => return try requiredText(scratch, next, max_cursor_bytes),
         else => return error.BadReply,
     }
 }
 
-fn projectFrom(arena: Allocator, entry: ProjectEntry) ParseError!Project {
+fn projectFrom(scratch: Allocator, entry: ProjectEntry) ParseError!Project {
     return .{
-        .id = try requiredText(arena, entry.id, max_id_bytes),
-        .name = try requiredText(arena, entry.name, max_name_bytes),
+        .id = try requiredText(scratch, entry.id, max_id_bytes),
+        .name = try requiredText(scratch, entry.name, max_name_bytes),
     };
 }
 
-fn parseProjectReply(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!Project {
-    return projectFrom(arena, try parseSetup(ProjectEntry, scratch, bytes));
+fn parseProjectReply(scratch: Allocator, bytes: []const u8) ParseError!Project {
+    return projectFrom(scratch, try parseSetup(ProjectEntry, scratch, bytes));
 }
 
-fn parseProjectsPage(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError![]const Project {
+fn parseProjectsPage(scratch: Allocator, bytes: []const u8) ParseError![]const Project {
     const items = (try parseSetup(ProjectsPageReply, scratch, bytes)).projects orelse return error.BadReply;
     if (items.len > max_reply_items) return error.BadReply;
-    const projects = try arena.alloc(Project, items.len);
+    const projects = try scratch.alloc(Project, items.len);
     for (items, 0..) |item, index| {
-        projects[index] = try projectFrom(arena, item);
+        projects[index] = try projectFrom(scratch, item);
     }
     return projects;
 }
@@ -680,6 +680,31 @@ test "a 2xx reply refused for a field that quotes the token leaves no decoded co
 
     try std.testing.expect(refused);
     try scan.expectWiped();
+}
+
+fn expectRefusedAndWiped(comptime T: type, comptime parse: Parse(T), bytes: []const u8) !void {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const parsed = parseWiped(T, arena_state.allocator(), bytes, parse);
+    const refused = if (parsed) |_| false else |err| err == error.BadReply;
+    arena_state.deinit();
+
+    try scan.expectWiped();
+    try std.testing.expect(refused);
+}
+
+test "setup replies refused for a later field leave no copy of an earlier field in the arena" {
+    inline for (.{ transport.test_token, escaped_token }) |token| {
+        const text = "\"invalid token " ++ token ++ "\"";
+        const team = "{\"id\":" ++ text ++ ",\"slug\":" ++ text ++ ",\"name\":" ++ text ++ "}";
+        try expectRefusedAndWiped(User, parseUser, "{\"user\":{\"id\":" ++ text ++ ",\"defaultTeamId\":7}}");
+        try expectRefusedAndWiped(Team, parseTeamReply, "{\"id\":" ++ text ++ ",\"slug\":" ++ text ++ ",\"name\":7}");
+        try expectRefusedAndWiped(TeamsPage, parseTeamsPage, "{\"teams\":[" ++ team ++ ",{\"id\":7}]}");
+        try expectRefusedAndWiped(TeamsPage, parseTeamsPage, "{\"teams\":[" ++ team ++ "],\"pagination\":{\"next\":true}}");
+        try expectRefusedAndWiped(Project, parseProjectReply, "{\"id\":" ++ text ++ ",\"name\":7}");
+        try expectRefusedAndWiped([]const Project, parseProjectsPage, "{\"projects\":[{\"id\":" ++ text ++ ",\"name\":" ++ text ++ "},{\"id\":7}]}");
+    }
 }
 
 test "every field a setup reply gives stays readable after its parse is wiped" {

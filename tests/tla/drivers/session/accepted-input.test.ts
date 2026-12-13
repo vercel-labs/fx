@@ -40,7 +40,7 @@ const RESTORE_SINGULAR_NOTICE =
 const RESTORE_PLURAL_NOTICE =
   "prompts you sent before fx stopped were not delivered. They are back in the composer.";
 const SWITCH_SINGULAR_NOTICE =
-  "1 queued prompt was not sent. It comes back when you reopen this session.";
+  "1 queued prompt was not sent. It comes back when you reopen the session you left.";
 
 type Op =
   | "turn_started"

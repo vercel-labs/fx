@@ -20,4 +20,5 @@ test {
     _ = wire;
     _ = bridge;
     _ = capability;
+    _ = @import("sweep.zig");
 }

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
-import { fakeGatewayFinalText, fakeGatewayToolCall, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, processRuns, psStateRuns, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 
 // Sessions share a stdio MCP server through one owner process: one copy per
 // launch config, one owner per profile, and a project server per repo.
@@ -25,6 +25,8 @@ type Root = {
   profile: string;
   wire: string;
   pid: string;
+  callStarted: string;
+  callRelease: string;
 };
 
 type WireEntry = { pid: number; message: { method?: string; params?: { _meta?: Record<string, unknown> } } };
@@ -37,7 +39,7 @@ let tuis: TmuxSession[] = [];
 afterEach(async () => {
   for (const tui of tuis) await tui.kill();
   tuis = [];
-  for (const pid of cleanupPids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+  for (const pid of cleanupPids) if (processRuns(pid)) process.kill(pid, "SIGKILL");
   cleanupPids = new Set();
   for (const gateway of gateways) gateway.stop();
   gateways = [];
@@ -54,6 +56,8 @@ function createRoot(
   options: {
     shared?: boolean;
     callDelayMs?: number;
+    /** Holds each tools/call until `root.callRelease` exists and logs each arrival PID to `root.callStarted`. */
+    holdCalls?: boolean;
     mode?: string;
     profileServer?: boolean;
     listReply?: string;
@@ -71,6 +75,8 @@ function createRoot(
   const profile = join(fxHome, "mcp.json");
   const wire = join(root, "mcp-wire.jsonl");
   const pid = join(root, "mcp.pid");
+  const callStarted = join(root, "call-started.log");
+  const callRelease = join(root, "call-release");
   mkdirSync(fxHome, { recursive: true, mode: 0o700 });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(fxHome, "settings.json"), "{}");
@@ -89,6 +95,7 @@ function createRoot(
               FX_MCP_WIRE_LOG: wire,
               FX_MCP_PID_PATH: pid,
               FX_MCP_CALL_DELAY_MS: String(options.callDelayMs ?? 0),
+              ...(options.holdCalls ? { FX_MCP_CALL_STARTED_PATH: callStarted, FX_MCP_CALL_RELEASE_PATH: callRelease } : {}),
               FX_MCP_MODE: options.mode ?? "normal",
               // The raw `"result":{...}` the server lists its tools with, when a test gives one.
               ...(options.listReply === undefined ? {} : { FX_MCP_LIST_REPLY: options.listReply }),
@@ -110,7 +117,7 @@ function createRoot(
       }),
     );
   }
-  return { root, home, workspace, fxHome, profile, wire, pid };
+  return { root, home, workspace, fxHome, profile, wire, pid, callStarted, callRelease };
 }
 
 /** A terminal session on the root's profile, its `/mcp` list open. */
@@ -212,6 +219,15 @@ function toolCalls(path: string): WireEntry[] {
   return readWire(path).filter((entry) => entry.message.method === "tools/call");
 }
 
+function startedCallPids(path: string): number[] {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => Number(line));
+}
+
 /** The text fx sent the model as one tool call's result. */
 function toolResultText(body: string, callId: string): string {
   const prompt = (JSON.parse(body) as { prompt: Array<{ content?: unknown }> }).prompt;
@@ -220,13 +236,6 @@ function toolResultText(body: string, callId: string): string {
     .find((item) => item.type === "tool-result" && item.toolCallId === callId);
   if (!part) throw new Error(`missing the tool result for ${callId}`);
   return contentText(part.output);
-}
-
-function isRunning(pid: number): boolean {
-  // A killed process stays visible until its parent reaps it, so a running
-  // one must also have a state. `ps` names both.
-  const out = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
-  return out.length > 0 && !out.startsWith("Z");
 }
 
 async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_000) {
@@ -250,17 +259,33 @@ function isOwnerLineFor(line: string, fxHome: string): boolean {
 
 /** Every owner process for `fxHome`, by its arguments. */
 function ownerPids(fxHome: string): number[] {
-  const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"]).stdout.toString();
+  const listed = answeredToolRun(Bun.spawnSync(["ps", "-ww", "-eo", "pid,stat,args"], { timeout: 10_000 }), "ps -ww -eo pid,stat,args").stdout.toString();
   const found: number[] = [];
   for (const line of listed.split("\n")) {
     if (!isOwnerLineFor(line, fxHome)) continue;
     const [pidText, stat] = line.trim().split(/\s+/);
     const pid = Number(pidText);
     if (!Number.isInteger(pid) || pid <= 0) continue;
-    if (stat.startsWith("Z")) continue;
+    if (!psStateRuns(stat)) continue;
     found.push(pid);
   }
   return found;
+}
+
+/**
+ * Waits for a cold-start owner race to settle to one live owner. Bounded
+ * strictly inside the test's active slow-call window so a second owner that
+ * actually stays alive still returns length 2 and fails the assertion.
+ */
+async function waitForSingleOwner(listOwners: () => number[], timeoutMs = 1_000): Promise<number[]> {
+  let owners = listOwners();
+  const deadline = Date.now() + timeoutMs;
+  while (owners.length !== 1 && Date.now() < deadline) {
+    // Polls the losing owner's exit, bounded by the active-call window.
+    await Bun.sleep(25);
+    owners = listOwners();
+  }
+  return owners;
 }
 
 /** Collects every owner seen while `poll` runs, so an owner that exits counts too. */
@@ -279,7 +304,7 @@ function watchOwners(fxHome: string) {
 }
 
 function parentOf(pid: number): number {
-  const out = Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(pid)]).stdout.toString().trim();
+  const out = answeredToolRun(Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(pid)], { timeout: 10_000 }), `ps -o ppid= -p ${pid}`).stdout.toString().trim();
   return Number(out);
 }
 
@@ -287,11 +312,11 @@ async function expectExited(pids: Iterable<number>, timeoutMs = 5_000) {
   const unique = [...new Set(pids)].filter((pid) => pid > 0);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (unique.every((pid) => !isRunning(pid))) return;
+    if (unique.every((pid) => !processRuns(pid))) return;
     // Polls each process's exit, bounded by the deadline.
     await Bun.sleep(25);
   }
-  throw new Error(`processes did not exit: ${unique.filter(isRunning).join(", ")}`);
+  throw new Error(`processes did not exit: ${unique.filter(processRuns).join(", ")}`);
 }
 
 test("an owner line counts only for its own exact fx home", () => {
@@ -306,21 +331,43 @@ test("an owner line counts only for its own exact fx home", () => {
   expect(isOwnerLineFor(`  105 S    /x/fx ask --fx-home ${home}`, home)).toBe(false);
 });
 
+test("waitForSingleOwner lets a losing cold-start owner exit and still exposes two live owners", async () => {
+  let polls = 0;
+  const settled = await waitForSingleOwner(() => (++polls < 3 ? [101, 102] : [101]), 500);
+  expect(settled).toEqual([101]);
+
+  const stuck = await waitForSingleOwner(() => [101, 102], 60);
+  expect(stuck).toEqual([101, 102]);
+});
+
 describe("shared MCP servers", () => {
   test("two fx processes share one stdio server", async () => {
-    // A slow call keeps the first session's server busy while the second
-    // joins, so both calls run on it at once.
-    const root = createRoot("pair", { callDelayMs: 2_000 });
+    // Hold each tools/call in flight until live owner and server checks finish,
+    // so both calls overlap deterministically and the serving owner stays up.
+    const root = createRoot("pair", { holdCalls: true });
     const owners = watchOwners(root.fxHome);
     const first = ask(root, gatewayFor("PAIR_FIRST_DONE"), "Call the shared MCP tool.");
     const second = ask(root, gatewayFor("PAIR_SECOND_DONE"), "Call the shared MCP tool too.");
-    // One server is up for both sessions, run by one owner.
-    await waitFor("the server", () => serverPids(root.wire).length >= 1);
-    const [serverPid] = serverPids(root.wire);
-    cleanupPids.add(serverPid!);
-    const runningOwners = ownerPids(root.fxHome);
-    expect(runningOwners).toHaveLength(1);
-    expect(parentOf(serverPid!)).toBe(runningOwners[0]!);
+    let serverPid = 0;
+    let runningOwners: number[] = [];
+    try {
+      // One server is up for both sessions, run by one owner. Two fx runs that
+      // start at the same moment may each spawn an owner before the winner
+      // listens; wait until both calls are held on the server and any losing
+      // owner has finished exiting (while both calls remain held, so two live
+      // serving owners still stay up and fail).
+      await waitFor("both calls held on the server", () => startedCallPids(root.callStarted).length >= 2);
+      const servers = [...new Set(startedCallPids(root.callStarted))];
+      for (const pid of servers) cleanupPids.add(pid);
+      expect(servers).toHaveLength(1);
+      serverPid = servers[0]!;
+      runningOwners = await waitForSingleOwner(() => ownerPids(root.fxHome), 1_000);
+      for (const pid of runningOwners) cleanupPids.add(pid);
+      expect(runningOwners).toHaveLength(1);
+      expect(parentOf(serverPid)).toBe(runningOwners[0]!);
+    } finally {
+      writeFileSync(root.callRelease, "release\n");
+    }
 
     const [one, two] = await Promise.all([first, second]);
     const seenOwners = owners.stop();
@@ -422,9 +469,10 @@ describe("shared MCP servers", () => {
               env: {
                 FX_MCP_WIRE_LOG: root.wire,
                 FX_MCP_PID_PATH: root.pid,
-                // Slow enough that both copies are still running while their
-                // parents and start directories are read.
-                FX_MCP_CALL_DELAY_MS: "3000",
+                // Hold both calls until their owner, parent, and start
+                // directories are read, then release them.
+                FX_MCP_CALL_STARTED_PATH: root.callStarted,
+                FX_MCP_CALL_RELEASE_PATH: root.callRelease,
               },
             },
           },
@@ -447,19 +495,29 @@ describe("shared MCP servers", () => {
       ask(root, alphaGateway, "Call the project MCP tool.", repos[0]),
       ask(root, betaGateway, "Call the project MCP tool.", repos[1]),
     ]);
-    // Each repo runs its own copy, both under the one owner.
-    await waitFor("both servers", () => serverPids(root.wire).length >= 2);
-    const pids = serverPids(root.wire);
-    const runningOwners = ownerPids(root.fxHome);
-    expect(runningOwners).toHaveLength(1);
-    for (const pid of pids) expect(parentOf(pid)).toBe(runningOwners[0]!);
-    if (process.platform === "linux") {
-      const cwds = pids.map((pid) => readlinkSync(`/proc/${pid}/cwd`));
-      expect(cwds.sort()).toEqual(repos.map((repo) => realpathSync(repo)).sort());
+    let pids: number[] = [];
+    let runningOwners: number[] = [];
+    try {
+      // Each repo runs its own copy, both under the one owner. Wait until both
+      // calls are held on their servers and any losing cold-start owner has
+      // exited (while both calls remain held, so two live owners still fail).
+      await waitFor("both calls held on their servers", () => startedCallPids(root.callStarted).length >= 2);
+      pids = [...new Set(startedCallPids(root.callStarted))];
+      for (const pid of pids) cleanupPids.add(pid);
+      expect(pids).toHaveLength(2);
+      runningOwners = await waitForSingleOwner(() => ownerPids(root.fxHome), 1_000);
+      for (const pid of runningOwners) cleanupPids.add(pid);
+      expect(runningOwners).toHaveLength(1);
+      for (const pid of pids) expect(parentOf(pid)).toBe(runningOwners[0]!);
+      if (process.platform === "linux") {
+        const cwds = pids.map((pid) => readlinkSync(`/proc/${pid}/cwd`));
+        expect(cwds.sort()).toEqual(repos.map((repo) => realpathSync(repo)).sort());
+      }
+    } finally {
+      writeFileSync(root.callRelease, "release\n");
     }
     const results = await resultsPromise;
     const seenOwners = owners.stop();
-    for (const pid of pids) cleanupPids.add(pid);
     for (const result of results) expect(result.code, result.stderr || result.stdout).toBe(0);
     expect(JSON.parse(results[0]!.stdout).output).toContain("REPOS_ALPHA_DONE");
     expect(JSON.parse(results[1]!.stdout).output).toContain("REPOS_BETA_DONE");
@@ -583,7 +641,7 @@ describe("shared MCP servers", () => {
       cleanupPids.add(owner!);
       process.kill(owner!, "SIGKILL");
       // A zombie keeps its pid until its parent, the session, waits for it.
-      const state = () => Bun.spawnSync(["ps", "-o", "stat=", "-p", String(owner)]).stdout.toString().trim();
+      const state = () => answeredToolRun(Bun.spawnSync(["ps", "-o", "stat=", "-p", String(owner)], { timeout: 10_000 }), `ps -o stat= -p ${owner}`).stdout.toString().trim();
       await waitFor("the session to reap its owner", () => state() === "", 5_000).catch((err: Error) => {
         throw new Error(`${err.message}: ps state of owner ${owner} is ${JSON.stringify(state())}`);
       });
@@ -656,6 +714,56 @@ describe("shared MCP servers", () => {
     expect(serverStarts(root.wire).length).toBeGreaterThan(startsBefore);
     for (const pid of serverPids(root.wire)) cleanupPids.add(pid);
   }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("a session that first sees a shared server ready never counts its reconnect as connecting", async () => {
+    const root = createRoot("first-seen-ready");
+    const flakyWire = join(root.root, "flaky-wire.jsonl");
+    const session = async (reply: string) => {
+      const gateway = startFakeGateway([fakeGatewayFinalText(reply)], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+      const tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 30, startupWaitMs: 200, env: envFor(root, gateway) });
+      tuis.push(tui);
+      await tui.waitForComposer(15_000);
+      return tui;
+    };
+    const a = await session("A_RELOADED");
+    const b = await session("B_RELOADED");
+    // A server joins the profile. Each start of it takes a while, so a count in the status line would be seen.
+    const profile = JSON.parse(readFileSync(root.profile, "utf8"));
+    profile.mcp.flaky = {
+      command: process.execPath,
+      args: [FIXTURE],
+      enabled: true,
+      environment: { FX_MCP_WIRE_LOG: flakyWire, FX_MCP_PID_PATH: join(root.root, "flaky.pid"), FX_MCP_DISCOVER_DELAY_MS: "1500" },
+    };
+    writeFileSync(root.profile, JSON.stringify(profile));
+    // A prompt reloads the config: A's owner starts the server, and B joins it once it is ready.
+    await a.sendText("reload");
+    await a.waitForText(/A_RELOADED/, 20_000);
+    await waitFor("the shared server's first start", () => serverStarts(flakyWire).length === 1);
+    await a.sendText("/mcp");
+    await a.waitForText(/flaky +ready · 1 tool/, 20_000);
+    for (const pid of [...ownerPids(root.fxHome), ...serverPids(root.wire), ...serverPids(flakyWire)]) cleanupPids.add(pid);
+    await b.sendText("reload");
+    await b.waitForText(/B_RELOADED/, 20_000);
+    expect(serverStarts(flakyWire).length).toBe(1);
+
+    for (const pid of serverPids(flakyWire)) process.kill(pid, "SIGKILL");
+    // B's status line is read through the reconnect: until A's row leaves ready, the owner starts the server
+    // again, which takes 1.5 s, and A's row is ready once more.
+    const statusLines: string[] = [];
+    let left = false;
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      statusLines.push(...(await b.capturePane()).split("\n").filter((line) => /MCP/.test(line)));
+      const ready = /flaky +ready · 1 tool/.test(await a.capturePane());
+      if (!ready) left = true;
+      if (left && ready && serverStarts(flakyWire).length === 2) break;
+    }
+    expect(left && serverStarts(flakyWire).length === 2).toBe(true);
+    for (const pid of serverPids(flakyWire)) cleanupPids.add(pid);
+    expect(statusLines.filter((line) => /MCP: connecting/.test(line))).toEqual([]);
+  }, 90_000);
 
   test.skipIf(!tmuxAvailable())("fx mcp list shows what the owner runs, and starts nothing", async () => {
     const root = createRoot("list-peek");

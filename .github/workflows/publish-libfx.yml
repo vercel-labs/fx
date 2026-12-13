@@ -81,9 +81,11 @@ jobs:
             fi
           fi
 
-          BASE_VERSION=$(grep 'pub const version' src/main.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          # A tag from before src/version.zig existed, such as v0.0.19, keeps the version in src/main.zig.
+          if [ -f src/version.zig ]; then VERSION_FILE=src/version.zig; else VERSION_FILE=src/main.zig; fi
+          BASE_VERSION=$(grep 'pub const version' "$VERSION_FILE" | head -1 | sed 's/.*"\(.*\)".*/\1/')
           if ! [[ "$BASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::src/main.zig version is not strict SemVer"
+            echo "::error::${VERSION_FILE} version is not strict SemVer"
             exit 1
           fi
           if [ -n "${REQUESTED_TAG:-}" ]; then
@@ -92,7 +94,7 @@ jobs:
               exit 1
             fi
             if [ "$REQUESTED_TAG" != "v${BASE_VERSION}" ]; then
-              echo "::error::Tag ${REQUESTED_TAG} does not match src/main.zig version ${BASE_VERSION}"
+              echo "::error::Tag ${REQUESTED_TAG} does not match ${VERSION_FILE} version ${BASE_VERSION}"
               exit 1
             fi
           fi
@@ -170,9 +172,11 @@ jobs:
           ref: ${{ needs.metadata.outputs.sha }}
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        id: zig
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
+          cache-key: publish-libfx-native-${{ matrix.package_platform }}
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -199,6 +203,12 @@ jobs:
       - name: Build ReleaseSafe addon
         if: ${{ !matrix.profile }}
         run: zig build libfx-napi -Dnapi-surface=core -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Check Linux ABI baseline
         if: startsWith(matrix.package_platform, 'linux-')
@@ -261,9 +271,11 @@ jobs:
           ref: ${{ needs.metadata.outputs.sha }}
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        id: zig
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
+          cache-key: publish-libfx-wasm
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -274,6 +286,12 @@ jobs:
         run: |
           zig build -Dwasm-surface=core -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
           zig build -Dwasm-surface=term -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Shrink WebAssembly surfaces with wasm-opt
         run: |

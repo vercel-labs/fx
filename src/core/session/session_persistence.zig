@@ -4,6 +4,7 @@
 //! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -34,6 +35,31 @@ const Allocator = std.mem.Allocator;
 pub const BackgroundSessionPolicy = enum {
     carry_forward,
     stop_forget,
+};
+
+/// The id of the session whose log holds a switch's recorded input ids, kept
+/// without an allocation, so it is known whenever the ids are: a session id
+/// has at most 255 bytes (`session_layout.validateSessionId`).
+const SwitchInputsSession = struct {
+    bytes: [255]u8 = undefined,
+    len: u8 = 0,
+
+    /// Keeps `id` when no session is kept yet; a longer one is not kept.
+    pub fn keep(self: *SwitchInputsSession, id: []const u8) void {
+        if (self.len != 0 or id.len == 0 or id.len > self.bytes.len) return;
+        @memcpy(self.bytes[0..id.len], id);
+        self.len = @intCast(id.len);
+    }
+
+    /// Whether a session is kept.
+    pub fn kept(self: *const SwitchInputsSession) bool {
+        return self.len != 0;
+    }
+
+    /// Whether the kept session is `id`.
+    pub fn is(self: *const SwitchInputsSession, id: []const u8) bool {
+        return self.len != 0 and std.mem.eql(u8, self.bytes[0..self.len], id);
+    }
 };
 
 /// A save-failure notice in the transcript: its entry and the save's error.
@@ -83,11 +109,16 @@ pub const SessionPicker = struct {
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// The session a launch named, which works in another folder (D112):
+    /// the listing that shows its row selects it, and the picker opens it
+    /// there. Owned by the allocator `deinit` takes.
+    launch_pick: ?[]u8 = null,
 
     pub fn deinit(self: *SessionPicker, alloc: Allocator) void {
         for (self.summaries.items) |*summary| summary.deinit(alloc);
         self.summaries.deinit(alloc);
         if (self.continuation) |*continuation| continuation.deinit(alloc);
+        if (self.launch_pick) |id| alloc.free(id);
         self.* = .{};
     }
 
@@ -363,7 +394,8 @@ pub fn applySessionPickerCatalogPage(
     var page_limit = limit;
     if (!append) {
         page_limit = @max(page_limit, picker.summaries.items.len);
-        if (picker.selectedId(query)) |selected_id| {
+        const kept_id: ?[]const u8 = picker.launch_pick orelse picker.selectedId(query);
+        if (kept_id) |selected_id| {
             var index: usize = 0;
             const listed = session_catalog.pickerFilter(cache.catalog.summaries.items, workspace, query, .resumable);
             for (cache.catalog.summaries.items, 0..) |summary, position| {
@@ -429,6 +461,66 @@ pub fn selectionAfterLoadedPage(
     if (filtered_count > previous_filtered_count) return previous_filtered_count;
     if (has_more) return filtered_count;
     return filtered_count -| 1;
+}
+
+/// What the picker does with the session a launch named (D112) after a
+/// poll. Pure.
+pub const LaunchPickStep = enum {
+    /// No listing shows its row yet, or an open the person chose runs.
+    wait,
+    /// Open the selected row, the session's own, as Enter does: its folder
+    /// question shows there.
+    open_row,
+    /// No listing can show its row, such as when the listing failed: open
+    /// it here, with the line that says it moved, never a silent move.
+    open_here,
+    /// The person's search hides its row: the picker is theirs now.
+    drop,
+};
+
+pub const LaunchPickFacts = struct {
+    load_state: session_catalog.LoadState,
+    /// The picker shows v2's sessions while the listing still reads v1's.
+    rest_loading: bool,
+    row_selected: bool,
+    searching: bool,
+    open_busy: bool,
+};
+
+pub fn planLaunchPick(facts: LaunchPickFacts) LaunchPickStep {
+    if (facts.open_busy) return .wait;
+    if (facts.row_selected) return .open_row;
+    if (facts.load_state == .loading or facts.rest_loading) return .wait;
+    if (facts.searching) return .drop;
+    return .open_here;
+}
+
+test "the launch's session opens on its row once a listing shows it, and here only when none can (D112)" {
+    const listed: LaunchPickFacts = .{ .load_state = .ready, .rest_loading = false, .row_selected = true, .searching = false, .open_busy = false };
+    try std.testing.expectEqual(LaunchPickStep.open_row, planLaunchPick(listed));
+    var loading = listed;
+    loading.row_selected = false;
+    loading.load_state = .loading;
+    try std.testing.expectEqual(LaunchPickStep.wait, planLaunchPick(loading));
+    var partial = listed;
+    partial.row_selected = false;
+    partial.rest_loading = true;
+    try std.testing.expectEqual(LaunchPickStep.wait, planLaunchPick(partial));
+    var failed = loading;
+    failed.load_state = .failed;
+    try std.testing.expectEqual(LaunchPickStep.open_here, planLaunchPick(failed));
+    var unlisted = listed;
+    unlisted.row_selected = false;
+    try std.testing.expectEqual(LaunchPickStep.open_here, planLaunchPick(unlisted));
+}
+
+test "a person's search or open takes the picker from the launch (D112)" {
+    const hidden: LaunchPickFacts = .{ .load_state = .ready, .rest_loading = false, .row_selected = false, .searching = true, .open_busy = false };
+    try std.testing.expectEqual(LaunchPickStep.drop, planLaunchPick(hidden));
+    var opening = hidden;
+    opening.open_busy = true;
+    opening.row_selected = true;
+    try std.testing.expectEqual(LaunchPickStep.wait, planLaunchPick(opening));
 }
 
 pub const SessionPickerLoad = struct {
@@ -918,8 +1010,15 @@ pub const SessionPickerOpen = struct {
             alloc.destroy(self);
         }
 
+        /// Every await of the task goes through here. One whose task has set
+        /// `done`, its last step, returns at once, so on the input loop it
+        /// is a finished wait; one that has not is reported as any other.
         fn await(self: *Task) void {
-            if (self.future) |*future| future.await(io_mod.getIo());
+            if (self.future) |*future| {
+                const finished_wait = input_loop_guard.beginFinishedWait(self.done.load(.acquire));
+                future.await(io_mod.getIo());
+                finished_wait.end();
+            }
             self.future = null;
         }
 
@@ -992,8 +1091,15 @@ pub const SessionPickerOpen = struct {
         return if (task.abandoned) null else task.request.session_id;
     }
 
+    /// Whether anything of the open is left: work, or a question.
     pub fn busy(self: *const SessionPickerOpen) bool {
-        return self.task != null or self.pending != null or self.question != null;
+        return self.working() or self.question != null;
+    }
+
+    /// Whether the open has work in flight or queued, which the main loop
+    /// polls for. A question waits on the person, so it is not work.
+    pub fn working(self: *const SessionPickerOpen) bool {
+        return self.task != null or self.pending != null;
     }
 
     pub fn asking(self: *SessionPickerOpen) ?*Question {
@@ -1187,9 +1293,33 @@ pub const FolderRelaunch = struct {
     folder_len: usize = 0,
     session_id_buf: [max_session_id_bytes]u8 = undefined,
     session_id_len: usize = 0,
+    /// The launch's first prompt, which waited for the answer: the new fx
+    /// sends it in the session, as any launch prompt goes in. Owned by the
+    /// app allocator; whoever holds the restart frees it with `deinit`.
+    launch_prompt: ?[]u8 = null,
+    /// A launch prompt for another session than the one the restart opens,
+    /// or for none: fx prints it before the restart instead of sending it.
+    /// Owned like `launch_prompt`.
+    unsent_prompt: ?[]u8 = null,
+    /// Whether `unsent_prompt` had a session of its own: one the launch
+    /// named, or the new one a plain launch opened. A bare `fx --resume`
+    /// names none (D112).
+    unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
+
+    /// A waiting launch prompt for the restart, whether it is for the
+    /// session the restart opens, and whether it had a session of its own.
+    pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
+
+    /// Why fx prints `unsent_prompt` and does not send it.
+    pub fn unsentReason(self: *const FolderRelaunch) []const u8 {
+        return if (self.unsent_named_session)
+            "the first prompt of the launch was for another session, so it was not sent"
+        else
+            "the launch named no session, so its first prompt was not sent";
+    }
 
     pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
         var relaunch: FolderRelaunch = .{};
@@ -1202,6 +1332,10 @@ pub const FolderRelaunch = struct {
     }
 
     pub fn deinit(self: *FolderRelaunch, alloc: Allocator) void {
+        if (self.launch_prompt) |prompt| alloc.free(prompt);
+        self.launch_prompt = null;
+        if (self.unsent_prompt) |prompt| alloc.free(prompt);
+        self.unsent_prompt = null;
         for (self.args) |arg| alloc.free(arg);
         if (self.args.len > 0) alloc.free(self.args);
         self.args = &.{};
@@ -1233,14 +1367,20 @@ pub const FolderRelaunch = struct {
         return words;
     }
 
-    /// `exe`, the flags, then `--resume <id>`. Borrows every word; caller
-    /// frees the slice.
+    /// `exe`, the flags, then `--resume <id>`, and the launch's first prompt
+    /// after `--` when it waited for the answer, so a prompt that starts with
+    /// `-` stays a prompt. Borrows every word; caller frees the slice.
     pub fn argv(self: *const FolderRelaunch, alloc: Allocator, exe: []const u8) ![]const []const u8 {
-        const words = try alloc.alloc([]const u8, self.args.len + 3);
+        const prompt_words: usize = if (self.launch_prompt != null) 2 else 0;
+        const words = try alloc.alloc([]const u8, self.args.len + 3 + prompt_words);
         words[0] = exe;
         for (self.args, 1..) |arg, index| words[index] = arg;
         words[self.args.len + 1] = "--resume";
         words[self.args.len + 2] = self.sessionId();
+        if (self.launch_prompt) |prompt| {
+            words[self.args.len + 3] = "--";
+            words[self.args.len + 4] = prompt;
+        }
         return words;
     }
 
@@ -1271,6 +1411,32 @@ test "the folder restart waits for no work: it is refused while another instance
     try std.testing.expectError(error.NameTooLong, FolderRelaunch.init(&long, "abc123"));
 }
 
+test "the folder restart passes the launch's waiting first prompt on after --" {
+    const alloc = std.testing.allocator;
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    defer relaunch.deinit(alloc);
+    relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{}, .ask);
+    const plain = try relaunch.argv(alloc, "/bin/fx");
+    defer alloc.free(plain);
+    try std.testing.expectEqual(@as(usize, 4), plain.len);
+    try std.testing.expectEqualStrings("abc123", plain[3]);
+    relaunch.launch_prompt = try alloc.dupe(u8, "-fix the bug");
+    const with_prompt = try relaunch.argv(alloc, "/bin/fx");
+    defer alloc.free(with_prompt);
+    try std.testing.expectEqual(@as(usize, 6), with_prompt.len);
+    try std.testing.expectEqualStrings("--resume", with_prompt[2]);
+    try std.testing.expectEqualStrings("--", with_prompt[4]);
+    try std.testing.expectEqualStrings("-fix the bug", with_prompt[5]);
+}
+
+test "the folder restart says why it prints a launch prompt: it was for another session, or the launch named none (D112)" {
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    // A prompt kept for a restart is for another session unless the launch named none.
+    try std.testing.expectEqualStrings("the first prompt of the launch was for another session, so it was not sent", relaunch.unsentReason());
+    relaunch.unsent_named_session = false;
+    try std.testing.expectEqualStrings("the launch named no session, so its first prompt was not sent", relaunch.unsentReason());
+}
+
 test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
     const alloc = std.testing.allocator;
     var relaunch = try FolderRelaunch.init("/a/b", "abc123");
@@ -1295,6 +1461,10 @@ test "the folder restart starts fx with the launch's flags and the mode the pers
 
 pub const TitleGenerationLoad = struct {
     task: ?*session_title_generation.Task = null,
+    /// The request a bare `/rename` started, which names the session again
+    /// from its newest messages. Kept apart from `task`, so neither request
+    /// drops the other.
+    rename_task: ?*session_title_generation.Task = null,
     last: LastResult = .{},
     /// The session whose title request started. The gate checks it, because
     /// a first turn the next prompt interrupts reaches the history only after
@@ -1344,11 +1514,36 @@ pub const TitleGenerationLoad = struct {
             debug_trace.logf("session", "event=title_generation_dropped reason=deinit", .{});
             task.destroy();
         }
+        self.dropRename("deinit");
         self.* = .{};
     }
 
     pub fn requestStop(self: *TitleGenerationLoad) void {
         if (self.task) |task| task.cancel();
+        if (self.rename_task) |task| task.cancel();
+    }
+
+    /// Holds the task a bare `/rename` spawned; the caller checks first that
+    /// none runs (`rename_task == null`).
+    pub fn startRename(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {
+        std.debug.assert(self.rename_task == null);
+        self.rename_task = task;
+    }
+
+    /// Cancels and frees a `/rename` request that has not been applied, such
+    /// as when the person types a title of their own first.
+    pub fn dropRename(self: *TitleGenerationLoad, reason: []const u8) void {
+        const task = self.rename_task orelse return;
+        debug_trace.logf("session", "event=title_rename_dropped reason={s} session={s}", .{ reason, task.session_id });
+        self.rename_task = null;
+        task.destroy();
+    }
+
+    pub fn takeCompletedRename(self: *TitleGenerationLoad) ?*session_title_generation.Task {
+        const task = self.rename_task orelse return null;
+        if (!task.isDone()) return null;
+        self.rename_task = null;
+        return task;
     }
 
     pub fn start(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {
@@ -1585,6 +1780,10 @@ pub const TranscriptArchiveBoundaries = struct {
 /// `std.heap.c_allocator`, which any thread can free with.
 pub const TranscriptArchiveRead = struct {
     task: ?*Task = null,
+    /// Reads a newer load or a drop asked to stop, which may still run. The
+    /// main thread frees each once it ended (`reapRetired`), and `deinit`
+    /// awaits the rest, so a cancel never waits on the input loop (R2.1).
+    retired_head: ?*Task = null,
 
     /// What a read is for, which the main thread checks when it finishes.
     pub const Request = struct {
@@ -1615,6 +1814,8 @@ pub const TranscriptArchiveRead = struct {
         /// turns per loop turn so no frame waits for the whole cycle. The
         /// app owns its state and frees it through `deinit_fn`.
         replay: ?Replay = null,
+        /// The next read on `retired_head`.
+        next: ?*Task = null,
 
         pub const Replay = struct {
             state: *anyopaque,
@@ -1624,7 +1825,11 @@ pub const TranscriptArchiveRead = struct {
         const alloc = std.heap.c_allocator;
 
         fn run(self: *Task) void {
+            // Runs after `done` is set, so a test that waits for it sees the
+            // read ended.
+            defer if (comptime builtin.is_test) ArchiveReadHold.noteEnded();
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) ArchiveReadHold.pause();
             const Visitor = struct {
                 task: *Task,
 
@@ -1666,6 +1871,7 @@ pub const TranscriptArchiveRead = struct {
     /// any read already running. Without threads the read runs here.
     pub fn start(self: *TranscriptArchiveRead, reader: session_adapter.CycleReader, request: Request) !void {
         self.cancel();
+        self.reapRetired();
         var owned_reader = reader;
         const task = Task.alloc.create(Task) catch |err| {
             owned_reader.deinit();
@@ -1686,9 +1892,14 @@ pub const TranscriptArchiveRead = struct {
     /// The finished read, which stays here, and busy, while the main thread
     /// replays its turns; `finish` frees it.
     pub fn completed(self: *TranscriptArchiveRead) ?*Task {
+        self.reapRetired();
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         task.future = null;
         return task;
     }
@@ -1712,15 +1923,64 @@ pub const TranscriptArchiveRead = struct {
         task.deinit();
     }
 
-    /// Stops a running read and waits for its task. The turns it read are
-    /// dropped; the log keeps them.
+    /// Asks a running read to stop and returns at once. The turns it read
+    /// are dropped, the log keeps them, and the task goes on `retired_head`
+    /// until it ended. Nothing reads its result: `completed` sees only the
+    /// newer read.
     pub fn cancel(self: *TranscriptArchiveRead) void {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
-        if (task.future) |*future| future.await(io_mod.getIo());
         debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
-        task.deinit();
+        if (task.future == null) return task.deinit();
+        task.next = self.retired_head;
+        self.retired_head = task;
+    }
+
+    /// Frees each retired read that ended. The await finds its task done.
+    pub fn reapRetired(self: *TranscriptArchiveRead) void {
+        var prev: ?*Task = null;
+        var curr = self.retired_head;
+        while (curr) |task| {
+            const next = task.next;
+            if (task.done.load(.acquire)) {
+                if (prev) |p| p.next = next else self.retired_head = next;
+                if (task.future) |*future| {
+                    const finished_wait = input_loop_guard.beginFinishedWait(true);
+                    future.await(io_mod.getIo());
+                    finished_wait.end();
+                }
+                task.deinit();
+            } else {
+                prev = task;
+            }
+            curr = next;
+        }
+    }
+
+    /// For the owner's end, before the store the readers read through goes:
+    /// stops every read and awaits it. An agent's close runs it on the input
+    /// loop, where a read that has not ended yet is the listed wait
+    /// `archive_read_agent_close`: it ends at its next turn, after the cancel.
+    pub fn deinit(self: *TranscriptArchiveRead) void {
+        self.cancel();
+        while (self.retired_head) |task| {
+            self.retired_head = task.next;
+            if (task.future) |*future| awaitForEnd(task, future);
+            task.deinit();
+        }
+    }
+
+    fn awaitForEnd(task: *Task, future: *std.Io.Future(void)) void {
+        if (task.done.load(.acquire)) {
+            const finished_wait = input_loop_guard.beginFinishedWait(true);
+            future.await(io_mod.getIo());
+            finished_wait.end();
+            return;
+        }
+        const known = input_loop_guard.beginKnownWait(.archive_read_agent_close, &.{.task_await});
+        future.await(io_mod.getIo());
+        known.end();
     }
 };
 
@@ -1764,6 +2024,18 @@ pub const PendingInputRestore = struct {
             };
             self.image_verified = verified;
             self.pending = pending;
+        }
+
+        /// Every await of the task goes through here: a finished wait on the
+        /// input loop once the task has set `done`, its last step, and one
+        /// the guard reports while it runs.
+        fn await(self: *Task) void {
+            if (self.future) |*future| {
+                const finished_wait = input_loop_guard.beginFinishedWait(self.done.load(.acquire));
+                future.await(io_mod.getIo());
+                finished_wait.end();
+            }
+            self.future = null;
         }
 
         pub fn deinit(self: *Task) void {
@@ -1885,7 +2157,7 @@ pub const PendingInputRestore = struct {
             const next = task.next;
             if (task.done.load(.acquire)) {
                 if (prev) |p| p.next = next else self.retired_head = next;
-                if (task.future) |*future| future.await(io_mod.getIo());
+                task.await();
                 task.deinit();
             } else {
                 prev = task;
@@ -1903,8 +2175,7 @@ pub const PendingInputRestore = struct {
             .idle, .queued => return null,
         };
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
-        task.future = null;
+        task.await();
         self.state = .idle;
         return task;
     }
@@ -1922,7 +2193,7 @@ pub const PendingInputRestore = struct {
                     debug_trace.logf("session", "event=pending_input_restore_dropped reason=deinit session={s}", .{task.session_id});
                 }
                 task.cancel_requested.store(true, .release);
-                if (task.future) |*future| future.await(io_mod.getIo());
+                task.await();
                 task.deinit();
             },
         }
@@ -1930,7 +2201,7 @@ pub const PendingInputRestore = struct {
         while (self.retired_head) |task| {
             self.retired_head = task.next;
             task.cancel_requested.store(true, .release);
-            if (task.future) |*future| future.await(io_mod.getIo());
+            task.await();
             task.deinit();
         }
     }
@@ -2032,6 +2303,10 @@ pub const Persistence = struct {
     /// moves it into `launch_choices`, or does not list it, which drops it, as
     /// fx ask does. Owns its model.
     launch_pair_choice: ?session_codec.ProviderModel = null,
+    /// Whether the person chose the provider and model in a session of this
+    /// launch (`personChose`), so `FX_PROVIDER` no longer moves a session
+    /// it resumes (R4.7).
+    chose_pair: bool = false,
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
     /// The picker's open of the session Enter chose, off the UI thread.
@@ -2044,8 +2319,21 @@ pub const Persistence = struct {
     /// How many accepted user prompts stayed queued in the previous session
     /// across `/new` or session switch, for its notice in the opened session.
     switch_kept_queued_prompts: usize = 0,
+    /// How many prompts the person typed were queued and not started with no
+    /// record in the previous session's log, from an unsaved session or a
+    /// failed write, which the switch drops for good, for the same notice.
+    switch_unsaved_queued_prompts: usize = 0,
+    /// The session log's input ids of the prompts `switch_kept_queued_prompts`
+    /// counts, from the allocator `deinit` takes, so a switch that fails after
+    /// it cleared the queue withdraws them and they do not come back later.
+    switch_recorded_input_ids: std.ArrayList(u64) = .empty,
+    /// The saved session the switch began in, whose log holds those ids: a
+    /// withdrawal is written there only while the person is still in it, and
+    /// a switch that failed after it closed that session says so, whatever
+    /// the ids.
+    switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
-    /// no session log keeps, for its notice in the opened session.
+    /// the switch withdrew from the session log, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
     /// How many prompts the last switch's stopped subagents' workers had
     /// queued and not started, for the same notice. A subagent's session does
@@ -2100,7 +2388,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 51) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2126,6 +2414,7 @@ pub const Persistence = struct {
         storage.launch_choices = .{};
         storage.launch_effort_choice = null;
         storage.launch_pair_choice = null;
+        storage.chose_pair = false;
         storage.session_picker = .{};
         storage.session_picker_load = .{};
         storage.session_picker_open = .{};
@@ -2133,6 +2422,9 @@ pub const Persistence = struct {
         storage.fork_menu = .{};
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
+        storage.switch_unsaved_queued_prompts = 0;
+        storage.switch_recorded_input_ids = .empty;
+        storage.switch_recorded_session = .{};
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
@@ -2162,6 +2454,45 @@ pub const Persistence = struct {
         self.deinitWithCatalog(alloc, .free);
     }
 
+    /// What a person chooses in a session: `/model` and `/provider` choose
+    /// the provider and model as one pair, the rest one value each.
+    pub const PersonChoice = enum { pair, effort, fast_mode, ultrafast_mode };
+
+    /// The person chose `choice` in the session. It wins over what the
+    /// launch's flags, its profile, and the environment chose, here and in
+    /// every session this launch opens later. A launch pair that still waits
+    /// for its catalog is dropped too, so it never moves the session back to
+    /// the launch's provider, and `FX_PROVIDER` no longer moves a session
+    /// this launch resumes (R4.7).
+    pub fn personChose(self: *Persistence, alloc: Allocator, choice: PersonChoice) void {
+        switch (choice) {
+            .pair => {
+                if (self.launch_pair_choice) |pair| alloc.free(pair.model);
+                self.launch_pair_choice = null;
+                if (self.launch_choices.pair) |pair| alloc.free(pair.model);
+                self.launch_choices.pair = null;
+                self.launch_choices.pair_model_flagged = false;
+                if (self.process_model_override) |model| alloc.free(model);
+                self.process_model_override = null;
+                self.process_provider_override = null;
+                self.chose_pair = true;
+            },
+            .effort => {
+                self.process_effort_override = null;
+                self.launch_effort_choice = null;
+                self.launch_choices.effort = null;
+            },
+            .fast_mode => {
+                self.process_fast_override = null;
+                self.launch_choices.fast_mode = null;
+            },
+            .ultrafast_mode => {
+                self.process_ultrafast_override = null;
+                self.launch_choices.ultrafast_mode = null;
+            },
+        }
+    }
+
     /// Copies a fork's workspace captures as a `std.Io` task, so the fork
     /// never waits on git (D98), and frees the copies already done.
     pub fn startForkCaptureCopy(self: *Persistence, alloc: Allocator, home: []const u8, source_id: []const u8, fork: *session_adapter.Session, copies: []const session_adapter.Session.ChildCopy) void {
@@ -2177,8 +2508,8 @@ pub const Persistence = struct {
         self.fork_copies.shrinkRetainingCapacity(kept);
         const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
         self.fork_copies.append(alloc, task) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_awaited err={s}", .{@errorName(err)});
-            task.finish();
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={s}", .{@errorName(err)});
+            task.leave();
         };
     }
 
@@ -2186,6 +2517,9 @@ pub const Persistence = struct {
     /// freeing thousands of cached sessions one by one only delays exit.
     pub fn deinitForProcessExit(self: *Persistence, alloc: Allocator) void {
         self.deinitWithCatalog(alloc, .abandon);
+        // The fork copies still running, this session's and those closed
+        // agents left, each end within their own deadline.
+        turn_capture.finishLeftForkCopies();
     }
 
     fn deinitWithCatalog(self: *Persistence, alloc: Allocator, catalog: enum { free, abandon }) void {
@@ -2212,8 +2546,11 @@ pub const Persistence = struct {
         // Before the session closes: a start capture still running uses it.
         self.turn_capture.deinit();
         self.tool_identities.deinit(std.heap.c_allocator);
+        self.switch_recorded_input_ids.deinit(alloc);
         if (self.v2) |v2| v2.close();
-        for (self.fork_copies.items) |copy| copy.finish();
+        // An agent's close runs this on the input loop: a fork copy still
+        // running is left, never waited for (`ForkCopy.leave`).
+        for (self.fork_copies.items) |copy| copy.leave();
         self.fork_copies.deinit(alloc);
         if (self.workspace_preferences) |*preferences| preferences.deinit(alloc);
         if (self.session_preferences) |*preferences| preferences.deinit(alloc);
@@ -2229,7 +2566,7 @@ pub const Persistence = struct {
         self.fork_menu.close(alloc);
         self.title_generation.deinit();
         // Before the store, which the readers read through.
-        self.transcript_archive_read.cancel();
+        self.transcript_archive_read.deinit();
         self.pending_input_restore.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker thread, which lists through it, has joined.
@@ -2297,6 +2634,31 @@ test "persistence in-place initialization preserves empty ownership" {
     try std.testing.expect(persistence.resume_handoff_intent == .none);
 }
 
+test "a switch's recorded input ids that no withdrawal took are freed with the persistence" {
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    defer persistence.deinit(std.testing.allocator);
+    try persistence.switch_recorded_input_ids.appendSlice(std.testing.allocator, &.{ 7, 8 });
+    persistence.switch_recorded_session.keep("session-1");
+}
+
+test "a switch's session is kept once, from 1 to 255 bytes, and the first one stays" {
+    var session: SwitchInputsSession = .{};
+    session.keep("");
+    try std.testing.expect(!session.kept());
+    const longest: [255]u8 = @splat('a');
+    const too_long: [256]u8 = @splat('b');
+    session.keep(&too_long);
+    try std.testing.expect(!session.kept());
+    session.keep(&longest);
+    try std.testing.expect(session.kept());
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is(longest[0..254]));
+    session.keep("another");
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is("another"));
+}
+
 /// A saved session with `turns` turns in one compaction cycle, for the
 /// Ctrl+O archive read tests.
 const ArchiveReadTestHome = struct {
@@ -2353,7 +2715,7 @@ test "a finished Ctrl+O archive read at an older generation is dropped, and one 
     try home.init(2);
     defer home.deinit();
     var read: TranscriptArchiveRead = .{};
-    defer read.cancel();
+    defer read.deinit();
 
     try home.start(&read, 4);
     const task = try waitForArchiveRead(&read);
@@ -2373,7 +2735,7 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
     try home.init(300);
     defer home.deinit();
     var read: TranscriptArchiveRead = .{};
-    defer read.cancel();
+    defer read.deinit();
 
     // Cancelled right after it starts, mostly while it still reads.
     try home.start(&read, 1);
@@ -2387,6 +2749,171 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
     try std.testing.expectEqual(@as(usize, 300), task.turns.items.len);
     read.finish();
     try std.testing.expect(!read.busy());
+}
+
+/// Tests only: holds each archive read before it reads, while armed, until
+/// the test lets it go or `hold_ms` passed, as a read that waits on the disk.
+const ArchiveReadHold = struct {
+    var armed: std.atomic.Value(bool) = .init(false);
+    /// 1 while a held read is inside.
+    var inside: std.atomic.Value(u32) = .init(0);
+    /// 1 once the test let it go.
+    var gate: std.atomic.Value(u32) = .init(0);
+    const hold_ms: i64 = 3_000;
+
+    fn arm() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed.store(true, .seq_cst);
+    }
+
+    fn pause() void {
+        if (!armed.swap(false, .seq_cst)) return;
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + hold_ms;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+        inside.store(0, .seq_cst);
+    }
+
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+
+    /// The reads that ended, held or not.
+    var ended: std.atomic.Value(u32) = .init(0);
+
+    fn noteEnded() void {
+        _ = ended.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &ended.raw, std.math.maxInt(u32));
+    }
+
+    /// Returns once `count` reads ended in all, or after 5 s.
+    fn waitEnded(count: u32) !void {
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (true) {
+            const now = ended.load(.seq_cst);
+            if (now >= count) return;
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return error.TestArchiveReadNeverEnded;
+            io.futexWaitTimeout(u32, &ended.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+};
+
+test "a Ctrl+O archive read cancelled on the input loop returns while the read still runs, and its turns never reach the newer read" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.cancel();
+    const still_reading = ArchiveReadHold.inside.load(.seq_cst) == 1;
+    // A newer load starts beside the stopped read, which stays retired.
+    home.start(&read, 2) catch |err| {
+        input_loop_guard.leave();
+        return err;
+    };
+    input_loop_guard.leave();
+    try std.testing.expect(still_reading);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(read.retired_head != null);
+
+    ArchiveReadHold.letGo();
+    const task = try waitForArchiveRead(&read);
+    try std.testing.expectEqual(@as(u64, 2), task.request.generation);
+    try std.testing.expectEqual(@as(usize, 3), task.turns.items.len);
+    read.finish();
+
+    // Once the stopped read ended, the loop frees it without a wait the
+    // guard reports.
+    try ArchiveReadHold.waitEnded(ended_before + 2);
+    input_loop_guard.enter();
+    read.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(read.completed() == null);
+}
+
+test "closing an agent while its Ctrl+O archive read runs waits only at the listed site" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+
+    // As `Persistence.deinit` does when an agent closes: the read sees the
+    // cancel once the hold ends, and the close waits for it.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(!read.busy());
+    try std.testing.expect(read.retired_head == null);
+}
+
+test "a cancelled Ctrl+O archive read with no newer read is never handed over once it ends" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+
+    try std.testing.expect(read.completed() == null);
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expect(!read.busy());
+    try std.testing.expect(read.completed() == null);
 }
 
 test "Enter starts an open only when none is in flight, and queues one behind an abandoned open" {
@@ -2913,4 +3440,113 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
     try cache.install(&whole, null);
     try std.testing.expect(cache.isFresh());
     try std.testing.expectEqual(@as(usize, 2), cache.catalog.summaries.items.len);
+}
+
+test "a person's choice in a session replaces the launch's for it, and leaves the others" {
+    const alloc = std.testing.allocator;
+    var persistence: Persistence = .{};
+    defer persistence.deinit(alloc);
+    persistence.process_provider_override = .gateway;
+    persistence.process_model_override = try alloc.dupe(u8, "flag/model");
+    persistence.process_effort_override = .literal("low");
+    persistence.process_fast_override = true;
+    persistence.process_ultrafast_override = false;
+    persistence.launch_pair_choice = .{ .provider = .gateway, .model = try alloc.dupe(u8, "flag/model") };
+    persistence.launch_choices = .{
+        .pair = .{ .provider = .gateway, .model = try alloc.dupe(u8, "flag/model") },
+        .pair_model_flagged = true,
+        .effort = .literal("low"),
+        .fast_mode = true,
+        .ultrafast_mode = false,
+    };
+    persistence.launch_effort_choice = .literal("low");
+
+    // `/model` or `/provider`: the pair, which no late catalog brings back.
+    persistence.personChose(alloc, .pair);
+    try std.testing.expect(persistence.launch_pair_choice == null and persistence.launch_choices.pair == null);
+    try std.testing.expect(!persistence.launch_choices.pair_model_flagged);
+    try std.testing.expect(persistence.process_model_override == null and persistence.process_provider_override == null);
+    try std.testing.expect(persistence.chose_pair);
+    try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
+
+    persistence.personChose(alloc, .fast_mode);
+    try std.testing.expect(persistence.launch_choices.fast_mode == null and persistence.process_fast_override == null);
+    try std.testing.expectEqual(@as(?bool, false), persistence.launch_choices.ultrafast_mode);
+
+    persistence.personChose(alloc, .ultrafast_mode);
+    try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
+    try std.testing.expect(persistence.launch_choices.effort != null);
+
+    persistence.personChose(alloc, .effort);
+    try std.testing.expect(persistence.launch_choices.effort == null and persistence.launch_effort_choice == null);
+    try std.testing.expect(persistence.process_effort_override == null);
+    try std.testing.expect(!persistence.launch_choices.any());
+}
+
+test "Esc on an open whose read finished before the tick took it frees it on the input loop as a finished wait" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    const task = open.task.?;
+    var spins: u64 = 0;
+    while (!task.done.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(task.done.load(.acquire));
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    open.cancel("escape");
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(open.task == null);
+}
+
+test "an agent's close leaves a fork copy still running, so the input loop never waits for it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var hold: turn_capture.TestHold = .{};
+    try hold.begin();
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    try persistence.fork_copies.append(std.testing.allocator, try turn_capture.ForkCopy.startEmptyForTest());
+
+    // A closed agent's state is freed on the input loop (`freeInContext`).
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    persistence.deinit(std.testing.allocator);
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    hold.release();
+    turn_capture.finishLeftForkCopies();
+    try std.testing.expectEqual(reports, after);
+}
+
+test "a pending input restore that a session switch retired is freed on the input loop as a finished wait" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    restore.abandonActive("session_switch");
+    const retired = restore.retired_head orelse return error.SkipZigTest;
+    var spins: u64 = 0;
+    while (!retired.done.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(retired.done.load(.acquire));
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    const taken = restore.takeCompleted();
+    input_loop_guard.leave();
+    try std.testing.expect(taken == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(restore.retired_head == null);
 }

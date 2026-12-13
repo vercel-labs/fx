@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -18,10 +19,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { spawnFxSync } from "./fx-spawn";
-import { savedSession, savedText, savedToolResults } from "./saved-sessions";
+import { savedSession, savedText, savedToolResults, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   shellQuote,
   startDynamicFakeGateway,
@@ -31,6 +33,7 @@ import {
 } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
+const MCP_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const TIMEOUT = 30_000;
 
 interface ControlWait {
@@ -47,6 +50,11 @@ interface ControlWait {
   approval?: {
     tool_name: string;
     summary: string;
+    label?: string;
+    explanation?: string | null;
+    subagent?: string | null;
+    mcp?: { server: string; tool: string } | null;
+    arguments_preview?: string | null;
     choices: string[];
   };
 }
@@ -177,12 +185,23 @@ async function waitForAck(ctrl: Controller, sessionId: string, dir: string, id: 
   });
 }
 
-async function waitForWaitJson(ctrl: Controller, sessionId: string, dir: string): Promise<ControlWait> {
+/// The signed wait.json, once `ready` holds for it. With `ready`, a wait.json
+/// an earlier launch signed with its own key reads as not there yet.
+async function waitForWaitJson(
+  ctrl: Controller,
+  sessionId: string,
+  dir: string,
+  ready?: (wait: ControlWait) => boolean,
+): Promise<ControlWait> {
   const waitPath = join(dir, "wait.json");
   return waitFor("wait.json", () => {
     if (!existsSync(waitPath)) return null;
     const wait = ctrl.open<ControlWait>("wait", sessionId, readFileSync(waitPath, "utf8"));
-    if (!wait) throw new Error("wait.json is not signed by fx");
+    if (!wait) {
+      if (ready) return null;
+      throw new Error("wait.json is not signed by fx");
+    }
+    if (ready && !ready(wait)) return null;
     return wait;
   });
 }
@@ -439,7 +458,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       await waitForRejected(dir, "cmd-renamed");
       expect(existsSync(join(dir, "wait.json"))).toBe(true);
 
-      dropCommand(ctrl, sessionId, dir, "cmd-deny", { op: "answer_approval", request_id: waitState.request_id, decision: "deny" });
+      dropCommand(ctrl, sessionId, dir, "cmd-deny", { op: "answer_approval", wait_id: waitState.wait_id, request_id: waitState.request_id, decision: "deny" });
       expect((await waitForAck(ctrl, sessionId, dir, "cmd-deny")).status).toBe("applied");
       await active.waitForReplyAndTurnEnd("CONTROL_APPROVAL_DENIED_OK", TIMEOUT);
       expect(deniedSeen).toBe(true);
@@ -451,6 +470,115 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "an MCP approval's wait.json names its server, tool, and arguments, and only an allow that names that prompt's wait_id and request_id runs it",
+    async () => {
+      // Under /tmp, so the MCP owner's socket path fits macOS's limit.
+      root = realpathSync(mkdtempSync(join("/tmp", "fx-control-dir-m-")));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      const stderrPath = join(root, "stderr.log");
+      const wireLogPath = join(root, "mcp-wire.jsonl");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, MCP_FIXTURE],
+              enabled: true,
+              environment: {
+                FX_MCP_WIRE_LOG: wireLogPath,
+                FX_MCP_PID_PATH: join(root, "mcp.pid"),
+                FX_MCP_MODE: "normal",
+                // The terminal can ask, so fx says so in every request.
+                FX_MCP_EXPECT_ELICITATION: "both",
+              },
+            },
+          },
+        }),
+      );
+      const ctrl = new Controller(root, "mcp");
+      const marker = "CONTROL_MCP_ARGS_7731";
+      let step = 0;
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("MODERN_MCP_TOOL_RESULT")) return fakeGatewayFinalText("CONTROL_MCP_ALLOWED_OK");
+        if (!body.includes("Run the control steps now")) return fakeGatewayFinalText("UNEXPECTED");
+        step += 1;
+        if (step === 1) return fakeGatewayToolCall("ctrl_shell_first", "shell", { action: "run", command: "echo CONTROL_FIRST_PROMPT" });
+        if (step === 2) return fakeGatewayToolCall("ctrl_mcp_open", "toolbox", { open: "mcp_fixture_echo" });
+        if (step === 3) return fakeGatewayToolCall("ctrl_mcp_run", "toolbox", { run: "mcp_fixture_echo", arguments: { text: marker } });
+        return fakeGatewayFinalText("UNEXPECTED_STEP");
+      });
+      const toolCalls = () =>
+        existsSync(wireLogPath)
+          ? readFileSync(wireLogPath, "utf8").split("\n").filter((line) => line.includes('"tools/call"')).length
+          : 0;
+
+      active = await TmuxSession.create({
+        cmd: ctrl.command(FX_BIN, "--ask", controlRoot),
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 120,
+        height: 36,
+      });
+      await active.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(ctrl, sessionId, dir, "cmd-run", { op: "send_prompt", text: "Run the control steps now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-run")).status).toBe("applied");
+
+      // The first prompt, a shell command, is denied; its wait_id goes stale.
+      const first = await waitForWaitJson(ctrl, sessionId, dir);
+      expect(first.approval?.summary).toContain("CONTROL_FIRST_PROMPT");
+      dropCommand(ctrl, sessionId, dir, "cmd-deny-first", { op: "answer_approval", wait_id: first.wait_id, request_id: first.request_id, decision: "deny" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-deny-first")).status).toBe("applied");
+
+      const mcpWait = await waitFor("the MCP approval", () => {
+        const path = join(dir, "wait.json");
+        if (!existsSync(path)) return null;
+        const wait = ctrl.open<ControlWait>("wait", sessionId, readFileSync(path, "utf8"));
+        return wait?.approval?.mcp ? wait : null;
+      });
+      expect(mcpWait.wait_id).not.toBe(first.wait_id);
+      expect(mcpWait.approval?.mcp).toEqual({ server: "fixture", tool: "echo" });
+      expect(mcpWait.approval?.arguments_preview).toBe(`{"text":"${marker}"}`);
+      expect(mcpWait.approval?.label).toBeTruthy();
+      expect(mcpWait.approval?.choices).toEqual(["allow_once", "allow_session", "deny"]);
+
+      // An allow without the wait_id, one with the stale wait_id, and one with
+      // another request's id are each refused, and the tool does not run.
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-no-wait", { op: "answer_approval", request_id: mcpWait.request_id, decision: "allow_once" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-allow-no-wait")).reason).toBe("invalid_command");
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-stale", { op: "answer_approval", wait_id: first.wait_id, request_id: mcpWait.request_id, decision: "allow_once" });
+      const staleAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-stale");
+      expect(staleAck.status).toBe("rejected");
+      expect(staleAck.reason).toBe("wrong_wait_id");
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-other-id", { op: "answer_approval", wait_id: mcpWait.wait_id, request_id: first.request_id, decision: "allow_once" });
+      const otherAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-other-id");
+      expect(otherAck.status).toBe("rejected");
+      expect(otherAck.reason).toBe("wrong_request_id");
+      expect(toolCalls()).toBe(0);
+      expect(existsSync(join(dir, "wait.json"))).toBe(true);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-allow", { op: "answer_approval", wait_id: mcpWait.wait_id, request_id: mcpWait.request_id, decision: "allow_once" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-allow")).status).toBe("applied");
+      await active.waitForReplyAndTurnEnd("CONTROL_MCP_ALLOWED_OK", TIMEOUT);
+      expect(toolCalls()).toBe(1);
+      expect(readFileSync(wireLogPath, "utf8")).toContain(marker);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
   );
 
   test(
@@ -718,6 +846,331 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(results[0].status).toBe("success");
       expect(results[0].output).toContain("CLEAN_BLUE_7731");
       expect(results[0].output).toContain("CLEAN_TWO_7731");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "an answer that waits in inbox/ while fx is down keeps the tool result size limit on resume, as a live answer does",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-limit-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const limit = 1024;
+      writeFileSync(join(workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: limit }));
+      const callId = "ctrl_ask_limit_1";
+      const note = `LIMIT_NOTE_START_${"x".repeat(3000)}_LIMIT_NOTE_END`;
+      const answeredBodies: string[] = [];
+      const resultsFor = (body: string) =>
+        ((JSON.parse(body).prompt ?? []) as Array<{ content: unknown }>)
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+          .filter((part: any) => part.type === "tool-result" && part.toolCallId === callId)
+          .map((part: any) => (typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output)))
+          .map((output: string) => output.split("\n\n<fx-context-update>")[0]!);
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (resultsFor(body).length > 0) {
+          answeredBodies.push(body);
+          return fakeGatewayFinalText("CONTROL_LIMIT_OK");
+        }
+        if (body.includes("Ask for the long note")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [{ question: "Paste the note", options: [{ label: "Short" }, { label: "None" }] }],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask for the long note" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      await active!.kill();
+      active = null;
+
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-limit-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: [note],
+      });
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect((await waitForAck(second, sessionId, dir, "cmd-limit-answer")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_LIMIT_OK", TIMEOUT);
+      expect(answeredBodies).toHaveLength(1);
+      // The model reads a bounded preview with a handle, not the whole answer.
+      const [result] = resultsFor(answeredBodies[0]!);
+      expect(result).toBeDefined();
+      expect(result!.startsWith("<tool_result_preview handle=")).toBe(true);
+      expect(result!.length).toBeLessThanOrEqual(limit);
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "an answer that waits in inbox/ and cannot be saved on resume gets a rejected ack before it moves to rejected/",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-unsaved-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
+      const callId = "ctrl_ask_unsaved_1";
+      const question = "UNSAVED_QUESTION_3307 paste the note";
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("Ask for the note that cannot be saved")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [{ question, options: [{ label: "Short" }, { label: "None" }] }],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask for the note that cannot be saved" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      await active!.kill();
+      active = null;
+
+      // The session cannot store a blob, so the answer's whole body cannot be
+      // kept behind a preview.
+      const blobs = join(sessionDir(home, sessionId), "blobs");
+      rmSync(blobs, { recursive: true, force: true });
+      writeFileSync(blobs, "not a folder");
+
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-unsaved-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: [`UNSAVED_NOTE_${"x".repeat(3000)}`],
+      });
+      await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect(await waitForAck(second, sessionId, dir, "cmd-unsaved-answer")).toEqual({
+        id: "cmd-unsaved-answer",
+        op: "answer_question",
+        status: "rejected",
+        reason: "resume_failed",
+      });
+      await waitForRejected(dir, "cmd-unsaved-answer");
+      expect(existsSync(join(dir, "inbox", "cmd-unsaved-answer.json"))).toBe(false);
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "after a quit with an ask open and no answer waiting, the resumed fx asks it again in a new wait.json, and a live answer by its wait_id continues the turn once",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-a-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const callId = "ctrl_ask_again_1";
+      let answeredRequests = 0;
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("AGAIN_GREEN_6610") && body.includes("AGAIN_THREE_6610")) {
+          answeredRequests += 1;
+          return fakeGatewayFinalText("CONTROL_ASK_AGAIN_OK");
+        }
+        if (body.includes("Ask two, then quit")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [
+              { question: "AGAIN which color?", options: [{ label: "Red" }, { label: "AGAIN_GREEN_6610" }] },
+              { question: "AGAIN how many?", options: [{ label: "One" }, { label: "AGAIN_THREE_6610" }] },
+            ],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask two, then quit" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      dropCommand(first, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+      const asked = gateway.requests.length;
+
+      // Nothing waits in inbox/, so the resumed turn asks again, live.
+      const second = new Controller(root, "second");
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      // Each launch numbers its waits from the start, so the new key's
+      // signature tells the new wait.json from the old one.
+      const newWait = await waitForWaitJson(second, sessionId, dir, () => true);
+      expect(newWait.questions).toEqual(oldWait.questions);
+      expect(gateway.requests.length).toBe(asked);
+      dropCommand(second, sessionId, dir, "cmd-live-answer", {
+        op: "answer_question",
+        wait_id: newWait.wait_id,
+        answers: ["AGAIN_GREEN_6610", "AGAIN_THREE_6610"],
+      });
+      expect((await waitForAck(second, sessionId, dir, "cmd-live-answer")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_ASK_AGAIN_OK", TIMEOUT);
+      expect(answeredRequests).toBe(1);
+      expect(gateway.requests.slice(asked).map((request) => request.body).join("")).not.toContain("may have partly run");
+
+      dropCommand(second, sessionId, dir, "cmd-quit-2", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(second, sessionId, dir, "cmd-quit-2")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+      const results = savedToolResults((await savedSession(home, sessionId)).history).filter(
+        (result) => result.tool_call_id === callId,
+      );
+      expect(results).toHaveLength(1);
+      expect(results[0].status).toBe("success");
+      expect(results[0].output).toContain("AGAIN_GREEN_6610");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "a waiting answer to the first of two open questions survives a kill while the second one shows again",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-two-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const firstQuestion = "TWO_FIRST_8124 which color?";
+      const secondQuestion = "TWO_SECOND_8124 how many?";
+      const answeredBodies: string[] = [];
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("TWO_GREEN_8124") && body.includes("TWO_SEVEN_8124")) {
+          answeredBodies.push(body);
+          return fakeGatewayFinalText("CONTROL_TWO_OK");
+        }
+        if (body.includes("Ask both, then quit")) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "two_q1", toolName: "ask_user_question", input: { questions: [{ question: firstQuestion, options: [{ label: "Red" }, { label: "TWO_GREEN_8124" }] }] } },
+            { type: "tool-call", toolCallId: "two_q2", toolName: "ask_user_question", input: { questions: [{ question: secondQuestion, options: [{ label: "One" }, { label: "TWO_SEVEN_8124" }] }] } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+      const asking = (question: string) => (wait: ControlWait) => wait.questions?.[0]?.question === question;
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask both, then quit" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      await waitForWaitJson(first, sessionId, dir, asking(firstQuestion));
+      dropCommand(first, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+
+      // The first question's answer waits in inbox/; the resumed turn takes it
+      // and asks only the second, which dies with fx.
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-first-answer", { op: "answer_question", call_id: "two_q1", answers: ["TWO_GREEN_8124"] });
+      await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect((await waitForAck(second, sessionId, dir, "cmd-first-answer")).status).toBe("applied");
+      await waitForWaitJson(second, sessionId, dir, asking(secondQuestion));
+      const pid = active!.processPid();
+      process.kill(pid, "SIGKILL");
+      await waitFor("the killed fx to exit", () => (processAlive(pid) ? null : true));
+      await active!.kill();
+      active = null;
+
+      // The first answer is in the session: only the second question shows again.
+      const third = new Controller(root, "third");
+      const thirdStderr = await launch(`--resume ${shellQuote(sessionId)}`, third, "third");
+      const wait = await waitForWaitJson(third, sessionId, dir, () => true);
+      expect(wait.questions?.[0]?.question).toBe(secondQuestion);
+      dropCommand(third, sessionId, dir, "cmd-second-answer", { op: "answer_question", wait_id: wait.wait_id, answers: ["TWO_SEVEN_8124"] });
+      expect((await waitForAck(third, sessionId, dir, "cmd-second-answer")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_TWO_OK", TIMEOUT);
+      expect(answeredBodies).toHaveLength(1);
+      expect(answeredBodies[0]).not.toContain("may have partly run");
+      expect(readFileSync(thirdStderr, "utf8")).toBe("");
     },
     TIMEOUT * 4,
   );
@@ -999,7 +1452,9 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
     test(
       "with no control dir the upgrade relaunch is unchanged",
       async () => {
-        root = mkdtempSync(join(tmpdir(), "fx-control-dir-n-"));
+        // fx relaunches itself by its resolved path, and macOS's temp folder
+        // is a symlink into /private, so the install path is resolved first.
+        root = realpathSync(mkdtempSync(join(tmpdir(), "fx-control-dir-n-")));
         const home = join(root, "home");
         const workspace = join(root, "ws");
         const stderrPath = join(root, "stderr.log");

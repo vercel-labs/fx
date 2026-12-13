@@ -18,7 +18,7 @@
 //!
 //! A large message's buffer is kept for the next one: macOS keeps a freed
 //! 16 MiB block resident instead of reusing it, so copying each message into
-//! a new one grew fx by every message a server sent.
+//! a new one grew fx by every message a server sent. It is wiped when kept.
 
 const std = @import("std");
 const Io = std.Io;
@@ -92,14 +92,21 @@ pub const Budget = struct {
         };
     }
 
-    /// Frees `bytes`, a buffer from `gpa`, or keeps it as the spare when it
-    /// is large and the larger.
+    /// Frees `bytes`, a message's buffer from `gpa`, or keeps it as the spare
+    /// when it is large and the larger. Wiped either way, since a message can
+    /// quote the credential its request carried, so the spare never holds one.
     pub fn recycle(b: *Budget, io: Io, gpa: Allocator, bytes: []u8) void {
-        if (bytes.len < spare_min) return gpa.free(bytes);
+        std.crypto.secureZero(u8, bytes);
+        b.keepSpare(io, gpa, bytes);
+    }
+
+    /// `recycle` for `clean`, a buffer that holds no message.
+    fn keepSpare(b: *Budget, io: Io, gpa: Allocator, clean: []u8) void {
+        if (clean.len < spare_min) return gpa.free(clean);
         b.mutex.lockUncancelable(io);
-        const keep = if (b.spare) |s| bytes.len >= s.len else true;
-        const out = if (keep) b.spare else bytes;
-        if (keep) b.spare = bytes;
+        const keep = if (b.spare) |s| clean.len >= s.len else true;
+        const out = if (keep) b.spare else clean;
+        if (keep) b.spare = clean;
         b.mutex.unlock(io);
         if (out) |o| gpa.free(o);
     }
@@ -188,11 +195,14 @@ pub const Budget = struct {
 
     /// Moves what `list` holds into the spare when the spare is larger, so a
     /// large read reuses the last large buffer (see `recycle`).
+    /// Only `list`'s items are wiped: its room past them must never have held
+    /// a byte.
     pub fn adopt(b: *Budget, io: Io, gpa: Allocator, list: *std.ArrayList(u8)) void {
         const s = b.swap(io, null) orelse return;
-        if (s.len <= list.capacity) return b.recycle(io, gpa, s);
+        if (s.len <= list.capacity) return b.keepSpare(io, gpa, s);
         @memcpy(s[0..list.items.len], list.items);
         const len = list.items.len;
+        std.crypto.secureZero(u8, list.items);
         list.deinit(gpa);
         list.* = .fromOwnedSlice(s);
         list.items.len = len;

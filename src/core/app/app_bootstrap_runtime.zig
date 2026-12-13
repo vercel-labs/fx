@@ -77,9 +77,9 @@ fn writeSessionAssemblyBody(
         facts.effort,
     });
     if (facts.system_prompt_bytes) |bytes| {
-        try writer.print("system prompt: ready · {d} bytes\n", .{bytes});
+        try writer.print("system prompt: {d} bytes\n", .{bytes});
     }
-    try writer.print("tools: {d} advertised", .{facts.tool_names.len});
+    try writer.print("tools the model can use: {d}", .{facts.tool_names.len});
     if (facts.tool_names.len > 0) {
         try writer.writeAll(" (");
         const shown = @min(facts.tool_names.len, session_tool_name_preview_max);
@@ -94,18 +94,15 @@ fn writeSessionAssemblyBody(
     }
     try writer.writeByte('\n');
     if (facts.skill_count) |count| {
-        try writer.print("skills: {d} in catalog\n", .{count});
+        try writer.print("skills the model can open: {d}\n", .{count});
     } else {
-        try writer.writeAll("skills: loading\n");
+        try writer.writeAll("skills: still loading\n");
     }
     if (facts.mcp_servers.len == 0) {
-        try writer.writeAll("mcp: none");
+        try writer.writeAll("MCP servers: none");
         return;
     }
-    try writer.print("mcp: {d} server{s}: ", .{
-        facts.mcp_servers.len,
-        if (facts.mcp_servers.len == 1) "" else "s",
-    });
+    try writer.writeAll("MCP servers: ");
     const shown = @min(facts.mcp_servers.len, session_mcp_server_preview_max);
     for (facts.mcp_servers[0..shown], 0..) |server, index| {
         if (index > 0) try writer.writeAll(", ");
@@ -153,6 +150,7 @@ fn BootstrapDeps(comptime App: type) type {
         const WelcomeMessageFn = *const fn (Allocator) anyerror![]u8;
         const BeginFreshPersistedSessionFn = *const fn (*App) anyerror!void;
         const EnableSessionStoresFn = *const fn (*App) void;
+        const FinishLaunchViewportFn = *const fn (*App, LaunchRows) anyerror!void;
         bootstrap_interactive_app: BootstrapInteractiveAppFn,
         configure_session_preferences: ConfigureSessionPreferencesFn,
         initialize_persistence: InitializePersistenceFn,
@@ -162,8 +160,24 @@ fn BootstrapDeps(comptime App: type) type {
         welcome_message: WelcomeMessageFn,
         begin_fresh_persisted_session: BeginFreshPersistedSessionFn,
         enable_session_stores: EnableSessionStoresFn,
+        /// Places fx's first row right before the first frame
+        /// (`app_lifecycle.finishLaunchViewport`).
+        finish_launch_viewport: FinishLaunchViewportFn,
         terminal_title: host.TerminalTitle,
     };
+}
+
+/// The rows the launch keeps free below fx's first row.
+const LaunchRows = struct {
+    startup_min_body_rows: u16,
+    takes_over_screen: bool,
+};
+
+/// The input runtime's launch cursor, for an app that has one.
+fn launchCursorOf(app: anytype) ?*shell_runtime.launch_cursor.LaunchCursor {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "terminal_input_runtime")) return null;
+    return &app.terminal_input_runtime.terminal_launch_cursor;
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -224,12 +238,24 @@ pub fn Runtime(comptime App: type) type {
                 .welcome_message = welcomeMessageDefault,
                 .begin_fresh_persisted_session = beginFreshPersistedSessionDefault,
                 .enable_session_stores = enableSessionStoresDefault,
+                .finish_launch_viewport = finishLaunchViewportDefault,
                 .terminal_title = capability_providers.terminal_title,
             };
         }
 
         fn bootstrapInteractiveAppDefault(cfg: app_lifecycle.BootstrapConfig) !startup_state.StartupState {
             return app_lifecycle.bootstrapInteractiveApp(cfg);
+        }
+
+        fn finishLaunchViewportDefault(app: *App, rows: LaunchRows) !void {
+            try app_lifecycle.finishLaunchViewport(.{
+                .terminal = &app.terminal,
+                .shell = &app.shell,
+                .metrics = &app.metrics,
+                .launch_cursor = launchCursorOf(app),
+                .startup_min_body_rows = rows.startup_min_body_rows,
+                .takes_over_screen = rows.takes_over_screen,
+            });
         }
 
         fn initializePersistenceDefault(
@@ -428,6 +454,10 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             errdefer app.deinit();
 
+            const launch_rows: LaunchRows = .{
+                .startup_min_body_rows = if (app.requested_resume != null) 0 else ui_render.welcome_message_reserved_rows,
+                .takes_over_screen = launch_overrides.upgrade_relaunch,
+            };
             var startup = try deps.bootstrap_interactive_app(.{
                 .alloc = app.alloc,
                 .terminal = &app.terminal,
@@ -435,8 +465,7 @@ pub fn Runtime(comptime App: type) type {
                 .metrics = &app.metrics,
                 .terminal_title = deps.terminal_title,
                 .footer_rows = footer_rows,
-                .startup_min_body_rows = if (app.requested_resume != null) 0 else ui_render.welcome_message_reserved_rows,
-                .takes_over_screen = launch_overrides.upgrade_relaunch,
+                .launch_cursor = launchCursorOf(app),
                 .default_model = default_model,
                 .default_agent_step_limit = default_agent_step_limit,
                 .secret_store = if (comptime @hasDecl(App, "secretStore"))
@@ -516,6 +545,16 @@ pub fn Runtime(comptime App: type) type {
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
                 app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
+                // A terminal that only names itself kitty or Ghostty may have
+                // inherited the name: only its answer turns tool images on.
+                if (comptime @hasField(App, "tool_image_display")) {
+                    if (app.tool_image_display != null) {
+                        app.terminal_input_runtime.terminal_theme_monitor.expectImageReply();
+                        app.terminal.requestImageSupport() catch |err| {
+                            debug_trace.logf("terminal", "image query failed err={t}", .{err});
+                        };
+                    }
+                }
                 if (startup.theme_monitor_enabled) {
                     app.terminal.enableThemeNotifications() catch |err| {
                         debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
@@ -767,11 +806,7 @@ pub fn Runtime(comptime App: type) type {
                 for (startup.config_diagnostics) |diagnostic| {
                     if (!diagnostic.reportAtStartup()) continue;
                     if (reported > 0) try detail_writer.writer.writeByte('\n');
-                    try detail_writer.writer.print(
-                        "{s}: {s}",
-                        .{ @tagName(diagnostic.layer), @tagName(diagnostic.cause) },
-                    );
-                    try config_runtime.writeDiagnosticMetadata(&detail_writer.writer, diagnostic);
+                    try config_runtime.writeDiagnosticLine(&detail_writer.writer, diagnostic);
                     reported += 1;
                 }
                 if (reported > 0) {
@@ -828,6 +863,9 @@ pub fn Runtime(comptime App: type) type {
                 app_session_runtime.Runtime(App).syncTerminalTitleWith(app, agent, deps.terminal_title);
             }
 
+            // Read only now, so the terminal answers the launch cursor query
+            // while the session loads (`app_lifecycle.finishLaunchViewport`).
+            try deps.finish_launch_viewport(app, launch_rows);
             app.shell.render_requests.request(.first_frame);
         }
     };
@@ -1059,6 +1097,7 @@ fn testDeps() BootstrapDeps(TestApp) {
         .welcome_message = welcomeMessageForTest,
         .begin_fresh_persisted_session = beginFreshPersistedSessionForTest,
         .enable_session_stores = enableSessionStoresForTest,
+        .finish_launch_viewport = finishLaunchViewportForTest,
         .terminal_title = .{
             .set_fn = setTerminalTitleLabelForTest,
             .clear_fn = clearTerminalTitleForTest,
@@ -1070,7 +1109,6 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !startup_s
     const capture = active_capture.?;
     capture.bootstrap_calls += 1;
     capture.footer_rows = cfg.footer_rows;
-    capture.startup_min_body_rows = cfg.startup_min_body_rows;
     capture.default_model = cfg.default_model;
     capture.default_agent_step_limit = cfg.default_agent_step_limit;
     capture.fx_version = cfg.fx_version;
@@ -1155,6 +1193,14 @@ fn initializePersistenceForTest(
 ) !void {
     _ = app;
     active_capture.?.initialize_required = required;
+    active_capture.?.recordEvent("persistence");
+}
+
+fn finishLaunchViewportForTest(app: *TestApp, rows: LaunchRows) !void {
+    _ = app;
+    const capture = active_capture.?;
+    capture.startup_min_body_rows = rows.startup_min_body_rows;
+    capture.recordEvent("launch_viewport");
 }
 
 fn loadSkillsForTest(
@@ -1440,14 +1486,17 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expectEqual(@as(usize, 1), capture.load_skills_workspace_root_count);
     try std.testing.expectEqual(@as(usize, 1), capture.load_skills_global_root_count);
     const events = capture.eventSlice();
-    try std.testing.expectEqual(@as(usize, 6), events.len);
-    try std.testing.expectEqualStrings("load_skills", events[0]);
-    try std.testing.expectEqualStrings("welcome", events[1]);
-    // The session's full-only assembly notice, right after the welcome.
+    try std.testing.expectEqual(@as(usize, 8), events.len);
+    try std.testing.expectEqualStrings("persistence", events[0]);
+    try std.testing.expectEqualStrings("load_skills", events[1]);
     try std.testing.expectEqualStrings("welcome", events[2]);
-    try std.testing.expectEqualStrings("begin_fresh", events[3]);
-    try std.testing.expectEqualStrings("enable_stores", events[4]);
-    try std.testing.expectEqualStrings("title", events[5]);
+    // The session's full-only assembly notice, right after the welcome.
+    try std.testing.expectEqualStrings("welcome", events[3]);
+    try std.testing.expectEqualStrings("begin_fresh", events[4]);
+    try std.testing.expectEqualStrings("enable_stores", events[5]);
+    try std.testing.expectEqualStrings("title", events[6]);
+    // fx's first row is placed last, right before the first frame.
+    try std.testing.expectEqualStrings("launch_viewport", events[7]);
     try std.testing.expectEqual(@as(usize, 1), capture.begin_calls);
     try std.testing.expectEqual(@as(usize, 1), capture.enable_calls);
     try std.testing.expectEqualStrings("fx v" ++ build_options.app_version ++ " | workspace", capture.titleText());
@@ -1549,9 +1598,11 @@ test "app_bootstrap_runtime defers requested session loading until after bootstr
     try std.testing.expectEqualStrings("", app.transcript.items);
     try std.testing.expect(!app.transcript_recorded);
     const events = capture.eventSlice();
+    // The launch cursor answer is read after the session loads, so the
+    // terminal answers while it does.
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{"load_skills"},
+        &.{ "persistence", "load_skills", "launch_viewport" },
         events,
     );
 }
@@ -1569,8 +1620,10 @@ test "app_bootstrap_runtime renders startup notices without a resume cache" {
     try std.testing.expectEqualSlices(
         []const u8,
         &.{
+            "persistence",
             "load_skills",
             "welcome",
+            "launch_viewport",
         },
         capture.eventSlice(),
     );
@@ -1630,7 +1683,7 @@ test "app_bootstrap_runtime collapses config diagnostics into one neutral summar
     try runBootstrapForTest(&app, &capture);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "* config: 2 configuration issues (ctrl+o to view)\n") != null);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "user: malformed_settings\nproject: settings_too_large [full-only]\n") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "~/.fx/settings.json is ignored: fx can't read it as settings\n.fx.json is ignored: it is too large to read [full-only]\n") != null);
 }
 
 test "writeSessionAssemblyBody renders bounded facts" {
@@ -1653,10 +1706,10 @@ test "writeSessionAssemblyBody renders bounded facts" {
     });
     try std.testing.expectEqualStrings(
         "provider: gateway · model: kimi-k3 · effort: high\n" ++
-            "system prompt: ready · 12345 bytes\n" ++
-            "tools: 3 advertised (read_file, edit_file, run_command)\n" ++
-            "skills: 7 in catalog\n" ++
-            "mcp: 2 servers: linear (ready, 12 tools), slack (connecting)",
+            "system prompt: 12345 bytes\n" ++
+            "tools the model can use: 3 (read_file, edit_file, run_command)\n" ++
+            "skills the model can open: 7\n" ++
+            "MCP servers: linear (ready, 12 tools), slack (connecting)",
         body.written(),
     );
 }
@@ -1681,7 +1734,25 @@ test "writeSessionAssemblyBody caps long tool and server lists" {
     });
     try std.testing.expect(std.mem.find(u8, body.written(), "system prompt") == null);
     try std.testing.expect(std.mem.find(u8, body.written(), "+4 more") != null);
-    try std.testing.expect(std.mem.find(u8, body.written(), "mcp: none") != null);
+    try std.testing.expect(std.mem.find(u8, body.written(), "MCP servers: none") != null);
+}
+
+test "writeSessionAssemblyBody says the skills are still loading in words" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeSessionAssemblyBody(&writer, .{
+        .provider = "gateway",
+        .model = "m",
+        .effort = "auto",
+        .system_prompt_bytes = null,
+        .tool_names = &.{},
+        .skill_count = null,
+        .mcp_servers = &.{},
+    });
+    try std.testing.expectEqualStrings(
+        "provider: gateway · model: m · effort: auto\ntools the model can use: 0\nskills: still loading\nMCP servers: none",
+        writer.buffered(),
+    );
 }
 
 test "app_bootstrap_runtime records a full-only session assembly record" {
@@ -1699,8 +1770,8 @@ test "app_bootstrap_runtime records a full-only session assembly record" {
     try std.testing.expect(std.mem.find(u8, record, "session: provider:") != null);
     try std.testing.expect(std.mem.endsWith(u8, record, " [full-only]\n"));
     try std.testing.expect(std.mem.find(u8, record, "model: model-x") != null);
-    try std.testing.expect(std.mem.find(u8, record, "skills: 0 in catalog") != null);
-    try std.testing.expect(std.mem.find(u8, record, "mcp: none") != null);
+    try std.testing.expect(std.mem.find(u8, record, "skills the model can open: 0") != null);
+    try std.testing.expect(std.mem.find(u8, record, "MCP servers: none") != null);
 }
 
 test "app_bootstrap_runtime reserves welcome rows only for fresh launches" {

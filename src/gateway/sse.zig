@@ -204,13 +204,14 @@ test "provider framing stops at the delimiter and observes cancellation" {
 }
 
 test "provider framing bounds lines assembled events and ignored wire" {
-    const cases = [_]struct { wire: []const u8, max: usize, expected: ?[]const u8 }{
-        .{ .wire = "data: 12\n\n", .max = 8, .expected = "12" },
-        .{ .wire = "data: 12\n\n", .max = 7, .expected = null },
-        .{ .wire = "data:12\ndata:34\ndata:56\n\n", .max = 8, .expected = "12\n34\n56" },
-        .{ .wire = "data:12\ndata:34\ndata:56\n\n", .max = 7, .expected = null },
+    const cases = [_]struct { name: []const u8, wire: []const u8, max: usize, expected: ?[]const u8 }{
+        .{ .name = "an event at the limit", .wire = "data: 12\n\n", .max = 8, .expected = "12" },
+        .{ .name = "an event one byte over the limit", .wire = "data: 12\n\n", .max = 7, .expected = null },
+        .{ .name = "joined lines at the limit", .wire = "data:12\ndata:34\ndata:56\n\n", .max = 8, .expected = "12\n34\n56" },
+        .{ .name = "joined lines one byte over the limit", .wire = "data:12\ndata:34\ndata:56\n\n", .max = 7, .expected = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var source = std.Io.Reader.fixed(case.wire);
         var reader = Reader{ .max_event_bytes = case.max };
         defer reader.deinit(std.testing.allocator);

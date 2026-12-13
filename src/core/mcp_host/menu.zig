@@ -58,6 +58,15 @@ pub const Row = struct {
     target: ?[]const u8 = null,
 };
 
+/// The menu's rows, one for each status of one snapshot (`Runtime.statusesNow`), in `a`. Each row's target comes
+/// with its status, so a reload that changes the server list between two reads never pairs a status with another
+/// server, or crashes on lists of unequal length.
+pub fn rowsOf(a: std.mem.Allocator, statuses: []const runtime.Status) std.mem.Allocator.Error![]const Row {
+    const out = try a.alloc(Row, statuses.len);
+    for (statuses, out) |status, *row| row.* = .{ .status = status, .target = status.target };
+    return out;
+}
+
 pub const max_choices = 4;
 
 /// The choices a server offers: its next step first, Remove last.
@@ -535,7 +544,8 @@ pub fn unseen(statuses: []const runtime.Status, seen: *const Seen, out: []runtim
 
 /// What the status line says about MCP, written into `buf`: fresh news,
 /// else the sign-in waiting for the browser, else what needs the user until
-/// it's handled. Empty when nothing does: `/mcp` lists every server.
+/// it's handled. Empty when nothing does, a server that only connects
+/// included: `/mcp` lists every server.
 /// `notes` counts config problems, which `/mcp list` shows.
 pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]const u8, news: ?[]const u8, notes: usize) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
@@ -647,17 +657,35 @@ test "the status line puts news first, then what needs the user, and is quiet wh
     try testing.expectEqualStrings("", statusLine(&buf, &.{}, null, null, 0));
 }
 
+test "the status line says which server keeps failing, and nothing about servers that only connect" {
+    var buf: [96]u8 = undefined;
+    const ready: runtime.Status = .{ .name = "linear", .source = .profile, .transport = .http, .state = .ready };
+    const plain: runtime.Status = .{ .name = "plain", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
+    const starting: runtime.Status = .{ .name = "web", .source = .profile, .transport = .http, .state = .connecting };
+    try testing.expectEqualStrings("", statusLine(&buf, &.{ starting, ready }, null, null, 0));
+    try testing.expectEqualStrings("", statusLine(&buf, &.{starting}, null, null, 0));
+
+    // A server that retries and never got ready since fx loaded its config needs the user.
+    const broken: runtime.Status = .{ .name = "broken", .source = .profile, .transport = .stdio, .state = .retrying, .keeps_failing = true };
+    try testing.expectEqualStrings("broken keeps failing · /mcp", statusLine(&buf, &.{ broken, starting, ready }, null, null, 0));
+    try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ broken, plain }, null, null, 0));
+    // One that was ready and went down only reconnects.
+    var reconnecting = broken;
+    reconnecting.keeps_failing = false;
+    try testing.expectEqualStrings("", statusLine(&buf, &.{ reconnecting, ready }, null, null, 0));
+}
+
 test "the status line waits for servers to finish starting, at most startup_quiet_ms" {
     const ready: runtime.Status = .{ .name = "a", .source = .profile, .transport = .http, .state = .ready };
     const login: runtime.Status = .{ .name = "b", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
     const connecting: runtime.Status = .{ .name = "c", .source = .profile, .transport = .http, .state = .connecting };
     const never_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
-    // A server still starting holds the count back.
+    // A server still starting holds the line back.
     try testing.expect(!startupSettled(&.{ ready, login, connecting }, 100));
     try testing.expect(!startupSettled(&.{ ready, never_started }, 100));
     // Waiting on a login is an answer, not a server still starting.
     try testing.expect(startupSettled(&.{ ready, login }, 100));
-    // A slow server doesn't hide the count for long.
+    // A slow server doesn't hold it back for long.
     try testing.expect(startupSettled(&.{connecting}, startup_quiet_ms));
 }
 

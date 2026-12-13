@@ -9,11 +9,12 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The known key closest to `name` within two edits, if any.
+/// The current name of the known key closest to `name` within two edits, if
+/// any. A typo of an older name, such as `statusLin`, suggests `status_line`.
 pub fn closest(name: []const u8, known: []const []const u8) ?[]const u8 {
     var nearest: cli_flags.Nearest = .{ .word = name };
     for (known) |candidate| nearest.offer(candidate);
-    return nearest.best;
+    return settings_keys.currentPath(nearest.best orelse return null);
 }
 
 /// `unknown setting status_line.contxt in ~/.fx/settings.json (did you mean
@@ -169,6 +170,8 @@ test "a mistyped key on the command line gets the closest known key" {
         .{ .path = "fast_mdoe", .expected = "unknown setting fast_mdoe (did you mean fast_mode?)" },
         .{ .path = "status_line.sesion", .expected = "unknown setting status_line.sesion (did you mean status_line.session?)" },
         .{ .path = "statusLine.sesion", .expected = "unknown setting status_line.sesion (did you mean status_line.session?)" },
+        .{ .path = "statusLin", .expected = "unknown setting statusLin (did you mean status_line?)" },
+        .{ .path = "notifictions", .expected = "unknown setting notifictions (did you mean sound?)" },
         .{ .path = "fast_mode.on", .expected = "unknown setting fast_mode.on" },
     };
     for (cases) |case| {

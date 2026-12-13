@@ -27,9 +27,11 @@ from typing import ClassVar
 from scripts.pgso.model import (
     PgsoError,
     checked_is_file,
+    move_file,
     path_error,
     read_sha256,
     read_text,
+    remove_left_file,
     resolved,
     sha256_file,
     text_lines,
@@ -407,16 +409,23 @@ def prepare_candidate_bitcode(toolchain: Toolchain, paths: PipelinePaths) -> Non
     if paths.selector != "fx":
         return
     named = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".named")
-    run_checked(
-        ir_size_argv(toolchain, "name-functions", paths.profile_use_bitcode, named),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "name-functions.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(named, "named-function bitcode")
-    named.replace(paths.profile_use_bitcode)
+    made = False
+    try:
+        run_checked(
+            ir_size_argv(toolchain, "name-functions", paths.profile_use_bitcode, named),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "name-functions.json",
+            require_empty_stderr=True,
+        )
+        made = True
+        _require_nonempty_file(named, "named-function bitcode")
+        move_file(named, paths.profile_use_bitcode, "profile-use bitcode")
+    except BaseException as error:
+        # Also on Ctrl+C: no named-function bitcode is left behind.
+        remove_left_file(named, "named-function bitcode", error, made=made)
+        raise
 
 
 def candidate_object_flags(paths: PipelinePaths) -> tuple[str, ...]:

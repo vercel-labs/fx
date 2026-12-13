@@ -39,7 +39,7 @@ from scripts.zig_imports import WHITESPACE, display, show_error
 
 REGISTRY = "scripts/cli_shape_registry.json"
 COMMANDS = "src/builtins/commands.zig"
-MAIN = "src/main.zig"
+VERSION_FILE = "src/version.zig"
 COMMAND_SPECS = "src/core/slash_commands/command_specs.zig"
 CLI_SURFACE = "src/core/cli/cli_surface.zig"
 CLI_ASK = "src/core/cli/cli_ask.zig"
@@ -590,7 +590,7 @@ class Checker:
         command_specs = zig_text.read(self.root / COMMAND_SPECS)
         if OLD_SPELLING_REMOVAL.search(command_specs) is None:
             return
-        version = version_tuple(VERSION, zig_text.read(self.root / MAIN), MAIN)
+        version = version_tuple(VERSION, zig_text.read(self.root / VERSION_FILE), VERSION_FILE)
         removal = version_tuple(OLD_SPELLING_REMOVAL, command_specs, COMMAND_SPECS)
         if version >= removal:
             shown = ".".join(str(part) for part in removal)

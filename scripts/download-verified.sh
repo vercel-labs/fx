@@ -8,9 +8,9 @@
 # counts as a failed attempt. After the last attempt the script exits 1, so
 # only an outage longer than the backoff fails the job.
 #
-# DOWNLOAD_ATTEMPTS (default 5) sets the number of attempts, and
-# DOWNLOAD_RETRY_DELAY_SECONDS (default 2) the first wait, which doubles
-# after each failed attempt.
+# DOWNLOAD_ATTEMPTS (default 5) sets the number of attempts, a whole number
+# from 1 to 999, and DOWNLOAD_RETRY_DELAY_SECONDS (default 2) the first wait,
+# which doubles after each failed attempt.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -21,6 +21,13 @@ url=$1
 digest=$2
 output=$3
 attempts=${DOWNLOAD_ATTEMPTS:-5}
+# The loop compares attempts with -ge, which fails on a value that is not a
+# whole number or is too large for the shell, and a failed test in an if never
+# ends the loop. The cap also bounds the wait, which doubles each attempt.
+if ! [[ "$attempts" =~ ^[1-9][0-9]{0,2}$ ]]; then
+  echo "::error::DOWNLOAD_ATTEMPTS must be a whole number from 1 to 999, not '$attempts'" >&2
+  exit 2
+fi
 delay_seconds=${DOWNLOAD_RETRY_DELAY_SECONDS:-2}
 
 digest_of() {

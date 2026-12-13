@@ -20,6 +20,7 @@ import {
   fxChildEnv,
   fxEnvChanges,
   fxPaneEnvArgs,
+  isFxChildEnv,
   PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
@@ -36,6 +37,23 @@ function evalHomes(): Set<string> {
 }
 
 describe("eval helpers", () => {
+  test("fxChildEnv marks its output, a spread keeps the mark, and its names stay as they were", () => {
+    const inherited = { PATH: "/usr/bin", HOME: "/Users/example", FX_TEST_RUNNER_CANARY: "1" };
+    const built = fxChildEnv({ FX_MODEL: "test/model" }, { inherited });
+    expect(isFxChildEnv(built)).toBe(true);
+    expect(isFxChildEnv({ ...built, NO_COLOR: "1" })).toBe(true);
+    expect(isFxChildEnv(Object.assign({}, built))).toBe(true);
+    expect(isFxChildEnv({ PATH: "/usr/bin" })).toBe(false);
+    expect(isFxChildEnv({ ...inherited })).toBe(false);
+    // The mark is a symbol key: no name, entry, or JSON field.
+    expect(Object.keys(built).sort()).toEqual(["FX_MODEL", "FX_SOUND", "HOME", "PATH"]);
+    expect(Object.entries(built).every(([key]) => typeof key === "string")).toBe(true);
+    expect(JSON.parse(JSON.stringify(built))).toEqual({ PATH: "/usr/bin", HOME: "/Users/example", FX_SOUND: "0", FX_MODEL: "test/model" });
+    // A copy through its entries or structuredClone keeps no mark.
+    expect(isFxChildEnv(Object.fromEntries(Object.entries(built)))).toBe(false);
+    expect(isFxChildEnv(structuredClone(built))).toBe(false);
+  });
+
   test("fxChildEnv mutes sound unless the caller sets FX_SOUND", () => {
     const loud = { FX_SOUND: "max", PATH: "/bin" };
     expect(fxChildEnv({}, { inherited: loud }).FX_SOUND).toBe("0");
@@ -95,6 +113,33 @@ describe("eval helpers", () => {
     expect(fxChildEnv({ FX_MODEL: "runner/model" }, { inherited }).FX_MODEL).toBe("runner/model");
     expect(fxChildEnv({ FX_TEST_RUNNER_CANARY: undefined }, { inherited }).FX_TEST_RUNNER_CANARY).toBeUndefined();
     expect(fxPaneEnvArgs({ FX_MODEL: "runner/model" })).toContain("'FX_MODEL=runner/model'");
+  });
+
+  test("fxChildEnv, fxEnvChanges, and fxPaneEnvArgs refuse fxChildEnv output as an own env", () => {
+    const refused = (name: string) => `${name} env is fxChildEnv(...) output, a copy of the whole shell environment.`;
+    // A marked env holds the whole shell, credentials kept: as `own`, each
+    // name would reach fx, or a pane's command line, as if the test set it.
+    const kept = fxChildEnv({}, {
+      keepCredentials: true,
+      inherited: { PATH: "/usr/bin", VERCEL_TOKEN: "vercel-token-sentinel", EXTRA_SHELL_VAR: "v", FX_TEST_RUNNER_CANARY: "1" },
+    });
+    const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+    expect(() => fxChildEnv(kept, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(() => fxChildEnv({ ...kept, HOME: "/tmp/fx-home" }, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(() => fxEnvChanges(kept)).toThrow(refused("fxEnvChanges"));
+    expect(() => fxPaneEnvArgs(kept)).toThrow(refused("fxPaneEnvArgs"));
+    expect(() => fxPaneEnvArgs(Object.assign({}, kept))).toThrow(refused("fxPaneEnvArgs"));
+    expect(fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited })).not.toHaveProperty("VERCEL_TOKEN");
+  });
+
+  test("Object.assign copies one fxChildEnv output onto another, and the mark stays", () => {
+    const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+    const first = fxChildEnv({ FIRST: "1" }, { inherited });
+    const second = fxChildEnv({ SECOND: "2" }, { inherited });
+    expect(() => Object.assign(first, second)).not.toThrow();
+    expect(first.SECOND).toBe("2");
+    expect(isFxChildEnv(first)).toBe(true);
+    expect(isFxChildEnv({ ...first })).toBe(true);
   });
 
   test("passes the selected eval model to fx through FX_MODEL", () => {

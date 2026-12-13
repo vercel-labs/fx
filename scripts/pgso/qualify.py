@@ -30,6 +30,7 @@ from scripts.pgso.pipeline import (
     emit_bitcode,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
 )
 from scripts.pgso.profile_supplement import (
     MappedProfile,
@@ -151,7 +152,7 @@ BENCHMARK_PLANS = (
             "ui.footer.approval_ui.",
             "ui.render_engine.transcript_blocks.",
             "ui.render_engine.transcript_measure.",
-            "core.terminal.vt_emulator.",
+            "core.terminal.engine.",
         ),
         training_argvs=(
             ("transcript", "3", "1"),
@@ -948,19 +949,37 @@ def relink_profile_linked_benchmarks(
                 f"mapped benchmark omitted supplemented functions: "
                 f"{plan.selector}"
             )
-        apply_profile(
-            toolchain,
-            pair_paths,
-            pair.bitcode_sha256,
-            profile_path=mapped_profile_path,
-            production_flags=True,
+        benchmark_profile_names = tuple(
+            f"{plan.profile_module};{name.removeprefix('fx;')}"
+            for name in linked.supplement.function_names
         )
-        candidate = link_candidate(
-            toolchain,
-            pair_paths,
-            require_release_safe_evidence=False,
-            production_flags=True,
-        )
+
+        def build_benchmark(enable_cold_pre_minsize: bool) -> pathlib.Path:
+            extra_kwargs: dict[str, object] = (
+                {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+            )
+            apply_profile(
+                toolchain,
+                pair_paths,
+                pair.bitcode_sha256,
+                profile_path=mapped_profile_path,
+                production_flags=True,
+                **extra_kwargs,
+            )
+            built_candidate = link_candidate(
+                toolchain,
+                pair_paths,
+                require_release_safe_evidence=False,
+                production_flags=True,
+            )
+            verify_supplement_functions(
+                read_text(pair_paths.profile_use_ir, "benchmark profile-use IR", errors="replace"),
+                benchmark_profile_names,
+                production_module=plan.profile_module,
+            )
+            return built_candidate
+
+        candidate = run_with_cold_pre_minsize_fallback(pair_paths, build_benchmark)
         relinked[plan.selector] = dataclasses.replace(
             linked,
             pair=dataclasses.replace(
