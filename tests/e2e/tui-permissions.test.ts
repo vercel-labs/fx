@@ -236,6 +236,17 @@ async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
   expect(payload.length).toBeGreaterThan(restore.length);
 }
 
+/// `text` with each CSI and every other ECMA-35 escape, such as ESC 7 or
+/// ESC ( B, left out, so no byte of one is left as text (FXC-4133). An OSC's
+/// text stays, as it did when only CSI went.
+function withoutEscapes(text: string): string {
+  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b[ -/]*[0-~]/g, "");
+}
+
+test("withoutEscapes leaves no byte of ESC 7 or ESC ( B", () => {
+  expect(withoutEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b[1mpa04")).toBe("pa01pa02pa03pa04");
+});
+
 function sessionIdFromHome(root: IsolatedRoot): string {
   return onlySessionId(root.home);
 }
@@ -700,13 +711,11 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const approvalEnter = stdoutBeforeDecision.indexOf("\x1b[?1049h");
       expect(approvalEnter).toBeGreaterThanOrEqual(0);
       expect(stdoutBeforeDecision.indexOf("\x1b[?1049l")).toBe(-1);
-      const publishedBeforeApproval = stdoutBeforeDecision.slice(0, approvalEnter)
-        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").includes(marker);
+      const publishedBeforeApproval = withoutEscapes(stdoutBeforeDecision.slice(0, approvalEnter)).includes(marker);
       // Complete blocks may publish before approval and be repainted as review
       // context. Only text not yet published must stay out of the owned screen.
       if (!publishedBeforeApproval) {
-        expect(stdoutBeforeDecision.slice(approvalEnter)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutBeforeDecision.slice(approvalEnter))).not.toContain(marker);
       }
 
       const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
@@ -720,8 +729,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const approvalExit = stdoutAfterDecision.indexOf("\x1b[?1049l", approvalEnter);
       expect(approvalExit).toBeGreaterThan(approvalEnter);
       if (!publishedBeforeApproval) {
-        expect(stdoutAfterDecision.slice(approvalEnter, approvalExit)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutAfterDecision.slice(approvalEnter, approvalExit))).not.toContain(marker);
       }
       expect((await session.capturePane()).split(marker)).toHaveLength(2);
       expect(gateway.requests).toHaveLength(2);

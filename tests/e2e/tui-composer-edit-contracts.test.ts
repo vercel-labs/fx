@@ -1815,8 +1815,14 @@ let onPtyOutput: (() => void) | null = null;
 function visibleText(output: string): string {
   return output
     .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "");
+    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "")
+    // Every other ECMA-35 escape, such as ESC 7 or ESC ( B (FXC-4133).
+    .replace(/\x1b[ -\/]*[0-~]/g, "");
 }
+
+test("visibleText leaves no byte of ESC 7 or ESC ( B", () => {
+  expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b]0;title\x07pa04")).toBe("pa01pa02pa03pa04");
+});
 
 // Waits on fx's output, not on a clock: each check runs when fx writes more.
 // The test's own timeout bounds the wait.

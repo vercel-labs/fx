@@ -17366,9 +17366,19 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   const MCP_QUESTION = "Choose a number or enter a value";
   const COPY_QUESTION = "Copy this repository";
 
+  // CSI, OSC, then every other ECMA-35 escape, such as ESC 7 or ESC ( B,
+  // so no byte of one is left as text (FXC-4133).
   function plainText(text: string): string {
-    return text.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\r/g, "");
+    return text
+      .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")
+      .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
+      .replace(/\x1b[ -\/]*[0-~]/g, "")
+      .replace(/\r/g, "");
   }
+
+  test("plainText leaves no byte of ESC 7 or ESC ( B", () => {
+    expect(plainText("pa01\x1b7pa02\x1b(Bpa03\r\n")).toBe("pa01pa02pa03\n");
+  });
 
   function countOf(text: string, needle: string): number {
     return text.split(needle).length - 1;
