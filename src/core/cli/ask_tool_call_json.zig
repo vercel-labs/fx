@@ -415,11 +415,12 @@ fn isLineBreakByte(byte: u8) bool {
     return byte == '\n' or byte == '\r';
 }
 
-/// Whether a value can end at `at`: only space up to a line end, a
-/// separator, a closing bracket, a comment, or the text's end.
+/// Whether a value can end at `at`: only space up to a line end, raw or
+/// escaped, a separator, a closing bracket, a comment, or the text's end.
 fn endsValueAt(text: []const u8, at: usize) bool {
     const next = skipLineSpace(text, at);
     if (next >= text.len) return true;
+    if (lineBreakLenAt(text, next) > 0) return true;
     return switch (text[next]) {
         '\n', '\r', ',', '}', ']', '#' => true,
         else => false,
@@ -454,8 +455,14 @@ fn innerQuotedEnd(text: []const u8, start: usize) usize {
     return text.len;
 }
 
-/// The JSON object or array that starts at `at`, to its closing bracket;
-/// one that never closes runs to the text's end.
+/// The JSON object or array, or the YAML or TOML flow collection, that
+/// starts at `at`, to its closing bracket. A `#` at a line's start or after
+/// space starts a comment to the line's end, as YAML and TOML read it, so a
+/// quote in a comment opens no string. The bracket that closes the
+/// collection counts only where a value can end (`endsValueAt`); one inside
+/// a string that a wrong quote pairing left open is read as text, so a
+/// mistake masks more, never less. One that never closes runs to the
+/// text's end.
 fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
     var depth: usize = 0;
     var end = at;
@@ -466,9 +473,17 @@ fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
             end = if (close.closed) @min(text.len, close.end + quote_len) else @max(close.end, end + quote_len);
             continue;
         }
+        if (startsCommentAt(text, end)) {
+            end = lineEndAt(text, end);
+            continue;
+        }
         switch (text[end]) {
             '{', '[' => depth += 1,
             '}', ']' => {
+                if (depth == 1 and !endsValueAt(text, end + 1)) {
+                    end += 1;
+                    continue;
+                }
                 depth -|= 1;
                 if (depth == 0) return .{ .start = at, .end = end + 1 };
             },
@@ -477,6 +492,15 @@ fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
         end += 1;
     }
     return .{ .start = at, .end = text.len };
+}
+
+fn startsCommentAt(text: []const u8, at: usize) bool {
+    if (text[at] != '#') return false;
+    if (at == 0) return true;
+    return switch (text[at - 1]) {
+        ' ', '\t', '\n', '\r' => true,
+        else => false,
+    };
 }
 
 fn isCountKey(key: []const u8) bool {
@@ -863,6 +887,42 @@ test "maskSecretFields hides a whole secret object whose child object holds stri
     }
 }
 
+test "maskSecretFields reads a comment in a secret array as a comment, so its apostrophe pairs with no quote" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "secrets: [  # the team's keys\n  'abc]opaque-p',\n  opaque-q\n]\nname: demo\n",
+        "api_tokens = [ # it's here\n  'x]opaque-r',\n  'opaque-s',\n]\nname = \"demo\"\n",
+        "1\tsecrets: [  # team's\n2\t  'a]opaque-t',\n3\t  opaque-u\n4\t]\n5\tname: demo\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{masked});
+            return err;
+        };
+        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
+    }
+}
+
+test "maskSecretFields keeps masking a secret collection past a closing bracket where no value can end" {
+    const alloc = std.testing.allocator;
+    const masked = try maskSecretFields(alloc, "secrets: [it's, 'a]opaque-v', opaque-w]\nname: demo\n");
+    defer alloc.free(masked);
+    std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+        std.debug.print("leaked: {s}\n", .{masked});
+        return err;
+    };
+}
+
+test "maskSecretFields ends a secret object at its bracket before an escaped line break" {
+    const alloc = std.testing.allocator;
+    const masked = try maskSecretFields(alloc, "{\\n  \\\"secrets\\\": {\\\"a\\\": \\\"opaque-x\\\"}\\n  \\\"name\\\": \\\"demo\\\"\\n}");
+    defer alloc.free(masked);
+    try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "\\\"name\\\": \\\"demo\\\"") != null);
+}
+
 test "maskSecretFields masks an unclosed quoted secret's first line and the lines indented under its key" {
     const alloc = std.testing.allocator;
     const masked = try maskSecretFields(alloc, "client_secret: \"opaque-g\n  opaque-h\nname: demo\n");
@@ -936,6 +996,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "secret_path: 'C:\\x\\'\napi_key: 'y'\nclient_secret: \"a\\\n  b\"\nname: 'it''s'\n",
             "client_secret: 'a\n  token: b c\n  d'\nx: \"e\n  y: f\nname: g\n",
             "{\"secrets\": {\"c\": {\"a\": \"b\"}, \"o\": \"x\"}, \"n\": 1}",
+            "secrets: [ # it's\n  'a]b',\n  c\n]\nn: 1\n",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
