@@ -5271,6 +5271,7 @@ test "a grant's copy frees what it copied when an allocation fails" {
                 alloc.free(copy.tool_name);
                 alloc.free(copy.target_path);
             }
+            try std.testing.expectEqualStrings("read_file", copy.tool_name);
             try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
             try std.testing.expectEqual(@as(u64, 3), copy.shell_epoch);
         }

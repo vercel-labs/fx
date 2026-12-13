@@ -2959,6 +2959,18 @@ test "a deny or ask written with an alias an older fx cut short or numbered stil
     try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", names));
 }
 
+test "a deny of an older name holds its tool whatever other servers list, beside a broader allow (#120)" {
+    // docs and docs_prod overlap, so docs_prod's `delete` has a hashed alias. Whatever docs lists, such as a
+    // `prod_delete_2` whose permission name is `mcp_docs_prod_delete_2`, the rule decides from this tool's own names.
+    const delete: McpNames = .{ .alias = "mcp_docs_prod_delete_0123456789abcdef", .permission = "mcp_docs_prod_delete" };
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_docs_prod_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_docs_prod_delete_2"), .pattern = @constCast("*"), .action = .deny },
+    };
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &rules }, null, delete));
+    try std.testing.expect(mcpRulesHide(.{ .rules = &rules }, delete));
+}
+
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {
     var rules_buf = [_]types.PermissionRule{
         .{ .permission = @constCast("mcp_fixture_echo"), .pattern = @constCast("*"), .action = .deny },

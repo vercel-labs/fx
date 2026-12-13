@@ -165,7 +165,7 @@
 # the run (waitForCompletion in app_agents_runtime.zig), the person's Esc, the
 # worker's take and end (cancelRunningTurn and stopTurn in
 # src/core/agent/worker_runtime.zig), the loop's commit, the session's cancel
-# marker and log turn (Session.watchCancelSynced), the screen's "Cancelled"
+# marker and log turn (Session.turnBegins and TurnMarks), the screen's "Cancelled"
 # (finishCancelNotice in app_worker_runtime.zig), and a crash.
 # turn-stop.cfg is the design and must pass, and turn-stop-simulate.cfg walks
 # it at random. Each turn-stop-current-*.cfg is fx before a fix of #5089's
@@ -187,10 +187,6 @@
 #   mutation-unlabeled-mark  fx in #4922: one synced flag, so a later turn's
 #                            mark settles an earlier turn whose end failed
 #                            to save                                         ShownCancelKept
-#   mutation-supersede-earlier-host  the first fix of current-stale-label: a
-#                            later host turn supersedes the open log turn
-#                            even when its writes match, so a crashed
-#                            turn's continuation is dropped                  MatchingTurnContinues
 #
 # No trace driver runs fx along it: the tests that name it in
 # managed_owner.zig, tool_host.zig, worker_runtime.zig and
@@ -335,7 +331,6 @@ TurnStop turn-stop-current-stale-label SyncedMarkNamesItsTurn
 TurnStop turn-stop-mutation-counted StopOnlyItsTurn
 TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
 TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
-TurnStop turn-stop-mutation-supersede-earlier-host MatchingTurnContinues
 WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock

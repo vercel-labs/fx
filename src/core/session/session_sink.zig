@@ -154,6 +154,8 @@ pub const Fact = enum {
     /// places it, so a resume places it once, and the turn's end, which
     /// hands back the ones it never placed (`inputsPlaced`).
     input_placement,
+    /// The session's title, which the person may choose (`rename`).
+    title,
     /// The whole session, as one snapshot that each save writes again whole
     /// (`wholeSessionChanged`). A store that keeps it keeps no other fact
     /// one by one.
@@ -325,12 +327,12 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none => false,
             .v2 => switch (fact) {
-                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs => true,
+                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs, .title => true,
                 .checkpoints, .input_placement, .whole_session => false,
             },
             .journal => switch (fact) {
                 .turns, .turn_pieces, .checkpoints, .inputs, .input_placement => true,
-                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session => false,
+                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session, .title => false,
             },
             .snapshot_store => fact == .whole_session,
         };
@@ -547,8 +549,8 @@ pub const SessionSink = union(enum) {
 
     /// The person cancelled the open turn: the store marks it cancelling
     /// before fx says it is cancelled (D108). For the session log, the host
-    /// set the flag that `watchCancel` gave it, and this wakes the cancel
-    /// marker, which marks every watched session whose flag is set. A
+    /// asked for the turn's mark in the record `watchTurns` gave it, and this
+    /// wakes the cancel marker, which marks that turn's log turn. A
     /// journal sends its mark, `turn_cancelling`, now, before the cancel
     /// flag is set, so the turn's end comes after it
     /// (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`). The caller
@@ -560,12 +562,21 @@ pub const SessionSink = union(enum) {
         }
     }
 
-    /// Gives the store the host's flag that says the person cancelled the
-    /// open turn (`turnCancelling`). `flag` outlives the session.
-    pub fn watchCancel(self: SessionSink, flag: *const std.atomic.Value(bool)) void {
+    /// Gives the store the host's record of its turns' cancels
+    /// (`turnCancelling`, `Session.watchTurns`). `marks` outlives the session.
+    pub fn watchTurns(self: SessionSink, marks: *session_adapter.TurnMarks) void {
         switch (self) {
             .none, .snapshot_store, .journal => {},
-            .v2 => |log| log.watchCancel(flag),
+            .v2 => |log| log.watchTurns(marks),
+        }
+    }
+
+    /// The writes that come from now on are host turn `turn`'s
+    /// (`Session.turnBegins`).
+    pub fn turnBegins(self: SessionSink, turn: u64) void {
+        switch (self) {
+            .none, .snapshot_store, .journal => {},
+            .v2 => |log| log.turnBegins(turn),
         }
     }
 
@@ -682,6 +693,14 @@ pub const SessionSink = union(enum) {
             .none, .snapshot_store, .journal => false,
             .v2 => |log| try log.installGeneratedTitle(history, title),
         };
+    }
+
+    /// A title the person chose. A generated title never replaces it.
+    pub fn rename(self: SessionSink, title: []const u8) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => return error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.rename(title),
+        }
     }
 
     /// The client's own system prompt for the session.
@@ -1869,7 +1888,8 @@ fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, no
 /// `const on_wasm = @field(host_target, "is_wasm");`, or
 /// `const logs = !on_wasm;`, until no new name comes. A declaration whose
 /// value only depends on the pick, such as an import that `if` chooses, is
-/// no alias.
+/// no alias, nor is one bound to a builtin call other than `@field`, such
+/// as `@as(type, if (on_wasm) A else B)` or `@TypeOf(on_wasm)`.
 fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, names: *const DecodedNames, picks: *std.ArrayList([]const u8)) !void {
     var added = true;
     while (added) {
@@ -1880,7 +1900,12 @@ fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]
             if (inTest(tree, tests, node)) continue;
             const value = decl.ast.init_node.unwrap() orelse continue;
             switch (tree.nodeTag(value)) {
-                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma, .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
+                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma => {},
+                // `@field(host_target, "is_wasm")` is the pick itself; another
+                // builtin, such as `@as` or `@TypeOf`, only takes it in.
+                .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "@field")) continue;
+                },
                 else => continue,
             }
             const name = tokenName(tree, names, decl.ast.mut_token + 1) orelse continue;
@@ -2019,6 +2044,29 @@ test "a quoted name and a store call named by @field count as Zig reads them" {
         \\}
     , null, &found);
     try std.testing.expectEqualSlices(usize, &.{ 1, 4, 8 }, found.items);
+}
+
+test "a builtin call is a build target alias only when it is an @field call" {
+    const alloc = std.testing.allocator;
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(alloc);
+    try targetPicksBesideStore(alloc,
+        \\const Chosen = @as(type, if (host_target.is_wasm) struct {} else struct {});
+        \\fn useChosen(sink: anytype) !void {
+        \\    _ = Chosen;
+        \\    try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+        \\const PickType = @TypeOf(host_target.is_wasm);
+        \\fn useType(sink: anytype) !void {
+        \\    _ = PickType;
+        \\    try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+        \\const by_field = @field(host_target, "is_wasm");
+        \\fn useField(sink: anytype) !void {
+        \\    if (comptime by_field) try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+    , null, &found);
+    try std.testing.expectEqualSlices(usize, &.{12}, found.items);
 }
 
 const TargetPickCheck = struct {
