@@ -2754,6 +2754,47 @@ class ConstStringsChainTests(unittest.TestCase):
         self.assertEqual(count + 1, len(found))
 
 
+class NameChainLookupTests(unittest.TestCase):
+    """zig_facts follows each name's chain of constants once for the whole
+    file, whichever fact reads it first (#5746's deep review): eql, starts,
+    and fields followed the chain again for every call that named it, so N
+    calls through a chain of N constants took N times N lookups."""
+
+    def test_calls_through_long_chains_look_each_name_up_at_most_twice(self) -> None:
+        count = 1_000
+        end = count - 1
+        call = f"    _ = std.mem.eql(u8, n, s{end});\n    _ = @field(w, s{end});\n    _ = try p{end}.spawn(io, .{{}});\n"
+        text = (
+            'const std = @import("std");\n'
+            'const s0 = "agent_turn_settings";\n'
+            + "".join(f"const s{i} = s{i - 1};\n" for i in range(1, count))
+            + "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, count))
+            + "fn f(w: anytype, n: []const u8, io: std.Io) !void {\n"
+            + call * count
+            + "}\n"
+        )
+        program = zig_facts.tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "chain.zig").write_text(text)
+            listing = root / "paths"
+            listing.write_bytes(b"chain.zig\0")
+            output = root / "facts"
+            result = subprocess.run([str(program), str(root), str(listing), str(output), "--lookups"], capture_output=True, timeout=300)
+            self.assertEqual(0, result.returncode, result.stderr[-500:])
+            entry = json.loads(output.read_bytes().splitlines()[0])
+        # A name is looked up once to follow its chain and once more for
+        # const_strings. Every word counts as a name here, so the bound is
+        # generous; reading each chain again took about 4 times N times N.
+        names = len(re.findall(r"[A-Za-z_]\w*", text))
+        self.assertLessEqual(entry["lookups"], 2 * names)
+        facts = zig_facts.read_text(text)
+        self.assertEqual([("str", "agent_turn_settings")] * count, [eql.values[-1] for eql in facts.eql])
+        self.assertEqual([("agent_turn_settings",)] * count, [names for _line, _in_test, names in facts.fields])
+        self.assertEqual([("std", "process", "spawn")] * count, [start.path for start in facts.starts])
+
+
 class QuotedNameTests(unittest.TestCase):
     """zig_facts reads a quoted name as the name it spells, as Zig does, so a
     constant declared one way and named the other is the same constant."""
