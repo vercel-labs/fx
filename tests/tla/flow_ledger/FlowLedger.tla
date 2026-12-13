@@ -7,7 +7,8 @@
 \* In the code (`src/ui/transcript/runtime.zig`), the ledger is the stable
 \* commit anchor: `history_visual_offset` is what the terminal holds, the
 \* rows from it to `visual_offset` are owed (`history_catchup_pending`), and
-\* `installed_flow_unwritten` marks a flow none of whose rows is written yet.
+\* `flow_unwritten` marks a flow none of whose rows is written yet, as a new
+\* runtime's flow is (Init: `ledger = 0`).
 \* A slice is `history_bytes_per_frame` of the flow (`historySliceRows`).
 \* The code meets L7 only for frames without a content change: a content
 \* change projects the tool groups again only from the first one it changed
