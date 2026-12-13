@@ -363,6 +363,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// (`execution_memory.redactToolArgumentsJson`): what a host sends
         /// or shows.
         arguments_json: ?[]const u8 = null,
+        /// Whether the call's own arguments read as a JSON object. When they
+        /// do not, `arguments_json` holds the `{}` the runtime stood in for
+        /// them, which no host shows as the call's arguments.
+        argument_integrity: ToolArgumentIntegrity = .valid,
         /// The call's own arguments when the masked copy differs from them,
         /// else null. Only the terminal's transcript reads it, and keeps it
         /// as the call's arguments, as its provisional row and a resumed

@@ -16047,6 +16047,48 @@ describe("cli: ask stream events", () => {
   );
 
   test(
+    "fx ask --stream-events tool_start shows null arguments for a non-object call, as its result entry does",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_array", toolName: "read_file", input: "[1]" },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_NON_OBJECT");
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-non-object-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        const run = await runFx(["ask", "--stream-events", "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Read"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        const events = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === "call_array");
+        const entry = events.at(-1).tool_calls.find((call: { call_id: string }) => call.call_id === "call_array");
+        expect(entry.arguments).toBeNull();
+        expect(start.arguments).toBeNull();
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask --stream-events keeps turn_start and tool_start on stdout and exits 143 on SIGTERM during a slow tool",
     async () => {
       const home = createIsolatedTestHome();

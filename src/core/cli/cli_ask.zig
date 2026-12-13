@@ -4843,8 +4843,11 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
     defer target_arena.deinit();
-    // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`).
-    const arguments_json: ?[]const u8 = if (started.arguments_json) |masked|
+    // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`),
+    // and a call whose arguments did not read shows none, as its record does.
+    const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
+        null
+    else if (started.arguments_json) |masked|
         try ask_tool_call_json.boundArguments(target_arena.allocator(), masked)
     else
         null;
@@ -11463,6 +11466,30 @@ test "fx ask json masks a tool's whole output before the runtime's budget can cu
     try std.testing.expect(std.mem.find(u8, shown.text, "opaque") == null);
     try std.testing.expect(std.mem.find(u8, shown.text, "name: demo") != null);
     try std.testing.expectEqual(own_output.len, shown.bytes);
+}
+
+test "fx ask --stream-events tool_start shows null arguments for a call whose arguments fx could not read" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .stream_events;
+
+    // The runtime stands `{}` in for arguments it could not read.
+    try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "bad" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{}",
+        .argument_integrity = .non_object_json,
+    } });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n"), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("arguments").? == .null);
 }
 
 test "fx ask hands the runtime no observer outside its JSON modes" {

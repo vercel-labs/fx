@@ -124,7 +124,7 @@ const field_key_max_bytes = 64;
 /// opaque value under such a key, and this JSON leaves fx for scripts and CI
 /// logs. A count, digits under a key that ends in `tokens`, such as
 /// `max_tokens: 1200`, stays. The caller owns the returned text.
-pub fn maskSecretFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
+fn maskSecretFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var written: usize = 0;
@@ -321,8 +321,8 @@ fn fieldValueAfter(text: []const u8, key_at: usize, value_at: usize) ?FieldValue
 
 /// The quoted string or the one bare word at `at`. A bare word ends at
 /// space, a separator, or a quote or backslash, so a value inside a JSON
-/// string never takes the escape after it. A quoted string may run over
-/// lines, as YAML lets it; one that never closes runs to the text's end.
+/// string never takes the escape after it. A quoted string ends at its
+/// closing quote, or at the end of its line when it never closes there.
 fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
     if (at >= text.len) return null;
     const quote_len = quoteLenAt(text, at);
@@ -343,12 +343,44 @@ fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
     return .{ .start = at, .end = end };
 }
 
-/// Where the string that `quote` opened before `start` closes.
+/// Where the string that `quote` opened before `start` closes: its closing
+/// quote, or its line's end. A backslash escapes the byte after it, never a
+/// line break, so an open string never takes the next line.
 fn quotedEnd(text: []const u8, start: usize, quote: []const u8) usize {
+    if (quote.len == 2) return innerQuotedEnd(text, start);
     var end = start;
-    while (end < text.len) : (end += 1) {
-        if (std.mem.startsWith(u8, text[end..], quote)) return end;
-        if (quote.len == 1 and text[end] == '\\') end += 1;
+    while (end < text.len) {
+        if (text[end] == '\n' or text[end] == '\r' or text[end] == quote[0]) return end;
+        const escapes_next = text[end] == '\\' and end + 1 < text.len and text[end + 1] != '\n' and text[end + 1] != '\r';
+        end += if (escapes_next) 2 else 1;
+    }
+    return text.len;
+}
+
+/// Where a string inside a JSON string, opened by `\"`, closes. The outer
+/// escapes are read first: `\\` is a backslash and `\"` a quote, so the
+/// inner string's own escaped quote, `\\\"`, does not close it. It closes
+/// at a quote no inner backslash escapes, or at an escaped line break or the
+/// outer string's end, where it never closed.
+fn innerQuotedEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    var inner_escape = false;
+    while (end < text.len) {
+        if (text[end] == '"' or text[end] == '\n') return end;
+        if (text[end] == '\\' and end + 1 < text.len) {
+            const decoded: u8 = switch (text[end + 1]) {
+                'n', 'r' => return end,
+                '\\' => '\\',
+                '"' => '"',
+                else => 0,
+            };
+            if (decoded == '"' and !inner_escape) return end;
+            inner_escape = decoded == '\\' and !inner_escape;
+            end += 2;
+            continue;
+        }
+        inner_escape = false;
+        end += 1;
     }
     return text.len;
 }
@@ -434,8 +466,11 @@ pub const CallTimes = struct {
     started_ms: i64,
     ended_ms: i64,
 
+    /// Never negative, and saturates rather than overflow on a clock at the
+    /// ends of i64.
     pub fn durationMs(self: CallTimes) i64 {
-        return @max(0, self.ended_ms - self.started_ms);
+        if (self.ended_ms <= self.started_ms) return 0;
+        return std.math.sub(i64, self.ended_ms, self.started_ms) catch std.math.maxInt(i64);
     }
 };
 
@@ -605,11 +640,11 @@ test "previewResult and argument strings mask secret fields" {
 test "boundArguments hides the value of every member whose key names a secret, nested too" {
     const alloc = std.testing.allocator;
     const shown = (try boundArguments(alloc,
-        \\{"api_token":"opaque-1","env":{"AWS_SECRET_ACCESS_KEY":"opaque-2","REGION":"us-east-1"},"list":[{"github_token":"opaque-3"}],"secrets":{"a":"opaque-4"},"db_password":7,"max_tokens":1200,"has_token":true,"path":"x"}
+        \\{"api_token":"opaque-1","env":{"AWS_SECRET_ACCESS_KEY":"opaque-2","REGION":"us-east-1"},"list":[{"github_token":"opaque-3"}],"secrets":{"a":"opaque-4"},"db_password":7,"stripe_api_key":"o5","database_url":"postgres://u:p@h/o6","webhook_secret":"o7","aws_access_key_id":"o8","max_tokens":1200,"has_token":true,"path":"x"}
     )).?;
     defer alloc.free(shown);
     try std.testing.expectEqualStrings(
-        \\{"api_token":"[redacted]","env":{"AWS_SECRET_ACCESS_KEY":"[redacted]","REGION":"us-east-1"},"list":[{"github_token":"[redacted]"}],"secrets":"[redacted]","db_password":"[redacted]","max_tokens":1200,"has_token":true,"path":"x"}
+        \\{"api_token":"[redacted]","env":{"AWS_SECRET_ACCESS_KEY":"[redacted]","REGION":"us-east-1"},"list":[{"github_token":"[redacted]"}],"secrets":"[redacted]","db_password":"[redacted]","stripe_api_key":"[redacted]","database_url":"[redacted]","webhook_secret":"[redacted]","aws_access_key_id":"[redacted]","max_tokens":1200,"has_token":true,"path":"x"}
     , shown);
 }
 
@@ -648,6 +683,37 @@ test "maskSecretFields hides the indented block under a secret key" {
         try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
         try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
     }
+}
+
+test "maskSecretFields hides a JSON-in-JSON secret whole across its escaped quotes and keeps the JSON valid" {
+    const alloc = std.testing.allocator;
+    // A shell result: its output is a JSON string holding JSON, whose secret
+    // holds an escaped quote.
+    const shell_result = "{\"output_delta\":\"{\\\"client_secret\\\":\\\"head\\\\\\\"LEAK_TAIL_999\\\",\\\"name\\\":\\\"demo\\\"}\"}";
+    const masked = try maskSecretFields(alloc, shell_result);
+    defer alloc.free(masked);
+    try std.testing.expect(std.mem.find(u8, masked, "LEAK_TAIL") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "head") == null);
+    var outer = try std.json.parseFromSlice(std.json.Value, alloc, masked, .{});
+    defer outer.deinit();
+    var inner = try std.json.parseFromSlice(std.json.Value, alloc, outer.value.object.get("output_delta").?.string, .{});
+    defer inner.deinit();
+    try std.testing.expectEqualStrings("[redacted]", inner.value.object.get("client_secret").?.string);
+    try std.testing.expectEqualStrings("demo", inner.value.object.get("name").?.string);
+}
+
+test "maskSecretFields ends a quoted value at its line, also after a backslash, and keeps the next line" {
+    const alloc = std.testing.allocator;
+    const masked = try maskSecretFields(alloc, "1\tapi_key: \"opaque-head\\\n2\tpublic_name: visible_demo\n");
+    defer alloc.free(masked);
+    try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "2\tpublic_name: visible_demo\n") != null);
+}
+
+test "durationMs never overflows on clocks at the ends of i64" {
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), (CallTimes{ .started_ms = std.math.minInt(i64), .ended_ms = std.math.maxInt(i64) }).durationMs());
+    try std.testing.expectEqual(@as(i64, 0), (CallTimes{ .started_ms = std.math.maxInt(i64), .ended_ms = std.math.minInt(i64) }).durationMs());
+    try std.testing.expectEqual(@as(i64, 5), (CallTimes{ .started_ms = 10, .ended_ms = 15 }).durationMs());
 }
 
 /// The most bytes of a call's arguments or result the `ask_tool_call_json`
@@ -704,6 +770,8 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\n  \"api_key\":\n    \"opaque\",\n  \"secrets\": {\"a\": [\"b\"]}\n}",
             "1\tdeploy_token: |\n2\t  opaque\n3\tname: demo\n",
             "{\"api_token\":\"x\",\"env\":{\"AWS_SECRET_ACCESS_KEY\":\"y\"},\"max_tokens\":5}",
+            "{\"output_delta\":\"{\\\"client_secret\\\":\\\"a\\\\\\\"b\\\"}\"}",
+            "1\tapi_key: \"open\\\n2\tpublic: x\n",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
