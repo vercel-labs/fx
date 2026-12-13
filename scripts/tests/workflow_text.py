@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import textwrap
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
 # GitHub runs every .github/workflows/*.yml and *.yaml file.
@@ -55,11 +56,75 @@ def step_end(workflow: str, body_start: int) -> int:
     return len(workflow) if end is None else end.start()
 
 
+def step_start(workflow: str, name_line: str) -> int:
+    """Return where the first whole line `name_line` starts, or -1. A deeper
+    copy of the line, such as one in a block scalar, does not count."""
+    found = re.search(rf"(?m)^{re.escape(name_line)}", workflow)
+    return -1 if found is None else found.start()
+
+
+def step_index(workflow: str, name_line: str) -> int:
+    """Return where the first whole line `name_line` starts, or raise
+    ValueError. A deeper copy of the line does not count."""
+    start = step_start(workflow, name_line)
+    if start == -1:
+        raise ValueError(f"no step line {name_line!r}")
+    return start
+
+
 def workflow_step(workflow: str, name_line: str) -> str:
-    """Return the text of the step that starts with `name_line`, up to the next
-    step or the end of its job."""
-    body_start = workflow.index(name_line) + len(name_line)
+    """Return the text of the step that starts with the whole line
+    `name_line`, up to the next step or the end of its job."""
+    body_start = step_index(workflow, name_line) + len(name_line)
     return workflow[body_start : step_end(workflow, body_start)]
+
+
+def step_or_empty(workflow: str, name_line: str) -> str:
+    """Return the text of the step that starts with the whole line
+    `name_line`, or an empty string when there is no such step, so a check
+    reports a missing step as a problem instead of raising."""
+    return workflow_step(workflow, name_line) if step_start(workflow, name_line) != -1 else ""
+
+
+def run_script(step: str, key_indent: str) -> str:
+    """Return the script of `step`'s `run: |` block, dedented: the lines
+    below the whole line `run: |` at `key_indent`, which may end in a
+    comment, up to the first line with content at that indent or less. A
+    deeper copy of the line, such as one in another key's block scalar, and a
+    commented-out one do not count, so a step that lost its `run:` raises
+    ValueError instead of reading another block. A line left of the block's
+    own indent but right of `key_indent`, which YAML refuses, raises too."""
+    header = re.search(rf"(?m)^{re.escape(key_indent)}run: \|[ \t]*(?:#.*)?\n", step)
+    if header is None:
+        raise ValueError(f"no step line {key_indent + 'run: |'!r}")
+    lines = []
+    block_indent: int | None = None
+    for line in step[header.end() :].splitlines():
+        if line.strip() and not line.startswith(f"{key_indent} "):
+            break
+        if line.strip():
+            indent = len(line) - len(line.lstrip(" "))
+            if block_indent is None:
+                block_indent = indent
+            elif indent < block_indent:
+                raise ValueError(f"a line left of the run block's indent: {line!r}")
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
+
+
+def first_code_line(text: str, needle: str, start: int = 0, end: int | None = None) -> int:
+    """Return where the first line of `text[start:end]` that names `needle`
+    starts, or -1. A comment line, YAML's or the shell's, does not count; any
+    other line does, in any form or at any indent, so a second real use of a
+    step or command is found where a whole-line read would miss it."""
+    stop = len(text) if end is None else end
+    for found in re.finditer(r"(?m)^.*$", text[:stop]):
+        if found.start() < start:
+            continue
+        line = found.group(0)
+        if needle in line and not line.lstrip().startswith("#"):
+            return found.start()
+    return -1
 
 
 def header_line(indent: str, key: str) -> re.Pattern[str]:
@@ -120,3 +185,241 @@ def comment_out(text: str, line: str) -> str:
     if found is None:
         raise AssertionError(f"no whole line {line!r} to comment out")
     return f"{text[: found.start()]}{found.group(1)}# {line}{found.group(2)}{text[found.end() :]}"
+
+
+class WorkflowYamlError(ValueError):
+    """The workflow text is not YAML that read_workflow can read."""
+
+
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_BLOCK_SCALAR = re.compile(r"[|>][-+]?")
+_FLOW_ITEM = re.compile(r"[^\s\[\]{},:#'\"&*!|>%@`][^\[\]{},#]*")
+
+
+class _Reader:
+    """Reads the block YAML that the workflows use: mappings, sequences, `|`
+    block scalars, quoted and plain scalars, and flow lists of plain
+    words. Every value is a str, a list, a dict, or None. It refuses what YAML
+    refuses in that subset, such as a tab in an indent, a line at an indent
+    that fits no block, a repeated key, an unclosed quote, and `: ` inside a
+    plain scalar, and also what it does not read, such as anchors, tags,
+    flow mappings, folded `>` scalars, a plain scalar over several lines,
+    and a second document."""
+
+    def __init__(self, text: str) -> None:
+        self.lines = text.split("\n")
+        self.pos = 0
+        # A sequence item that opens a mapping (`- key: value`) is read as a
+        # line of its own at the key's column, which overrides the real line.
+        self.override: tuple[int, int, str] | None = None
+
+    def fail(self, message: str, line: int | None = None) -> WorkflowYamlError:
+        number = (self.pos if line is None else line) + 1
+        return WorkflowYamlError(f"line {number}: {message}")
+
+    def peek(self) -> tuple[int, str] | None:
+        """The next line with content, as (indent, text), skipping blank and
+        comment lines, or None at the end."""
+        while self.pos < len(self.lines):
+            if self.override is not None and self.override[0] == self.pos:
+                return self.override[1], self.override[2]
+            raw = self.lines[self.pos]
+            body = raw.lstrip(" ")
+            if body.startswith("\t"):
+                raise self.fail("a tab in an indent")
+            if body.strip(" ") == "" or body.startswith("#"):
+                self.pos += 1
+                continue
+            if raw.startswith(("---", "...", "%")):
+                raise self.fail("a document marker or directive")
+            return len(raw) - len(body), body.rstrip(" ")
+        return None
+
+    def advance(self) -> None:
+        if self.override is not None and self.override[0] == self.pos:
+            self.override = None
+        self.pos += 1
+
+    def document(self) -> dict[str, object]:
+        first = self.peek()
+        if first is None:
+            raise self.fail("no content")
+        if first[0] != 0:
+            raise self.fail("the document does not start at column 0")
+        if first[1] == "-" or first[1].startswith("- "):
+            raise self.fail("a workflow is a mapping, not a sequence")
+        # A mapping at column 0 reads every line to the end, or raises.
+        return self.mapping(0)
+
+    def node(self, indent: int) -> object:
+        line = self.peek()
+        assert line is not None and line[0] == indent
+        if line[1] == "-" or line[1].startswith("- "):
+            return self.sequence(indent)
+        return self.mapping(indent)
+
+    def split_key(self, text: str) -> tuple[str, str] | None:
+        """(key, rest) for a `key:` or `key: value` line, else None."""
+        if text[:1] in ("'", '"'):
+            key, after = self.quoted(text)
+        else:
+            found = _PLAIN_KEY.match(text)
+            if found is None:
+                return None
+            key, after = found.group(0), text[found.end() :]
+        if after == ":" or after.startswith(": "):
+            return key, after[1:].strip(" ")
+        return None
+
+    def mapping(self, indent: int) -> dict[str, object]:
+        result: dict[str, object] = {}
+        while True:
+            line = self.peek()
+            if line is None or line[0] < indent:
+                return result
+            if line[0] > indent:
+                raise self.fail("a line at an indent that fits no block")
+            if line[1] == "-" or line[1].startswith("- "):
+                raise self.fail("a sequence item inside a mapping")
+            split = self.split_key(line[1])
+            if split is None:
+                raise self.fail(f"not a `key: value` line: {line[1]!r}")
+            key, rest = split
+            if key in result:
+                raise self.fail(f"the key {key!r} appears twice")
+            key_line = self.pos
+            self.advance()
+            result[key] = self.value_after_key(indent, rest, key_line)
+
+    def value_after_key(self, indent: int, rest: str, key_line: int) -> object:
+        if rest == "" or rest.startswith("#"):
+            nxt = self.peek()
+            if nxt is None or nxt[0] < indent:
+                return None
+            if nxt[0] == indent:
+                if nxt[1] == "-" or nxt[1].startswith("- "):
+                    return self.sequence(indent)
+                return None
+            return self.node(nxt[0])
+        header = rest.split(" #", 1)[0].rstrip(" ")
+        if _BLOCK_SCALAR.fullmatch(header):
+            if header[0] == ">":
+                raise self.fail("a folded `>` block scalar, which this reader does not read")
+            return self.block_scalar(indent, header[1:])
+        return self.scalar(rest, key_line)
+
+    def sequence(self, indent: int) -> list[object]:
+        result: list[object] = []
+        while True:
+            line = self.peek()
+            if line is None or line[0] < indent:
+                return result
+            if line[0] > indent:
+                raise self.fail("a line at an indent that fits no block")
+            if not (line[1] == "-" or line[1].startswith("- ")):
+                return result
+            item_line = self.pos
+            rest = line[1][1:]
+            inner = rest.lstrip(" ")
+            if inner == "" or inner.startswith("#"):
+                self.advance()
+                nxt = self.peek()
+                if nxt is None or nxt[0] <= indent:
+                    result.append(None)
+                else:
+                    result.append(self.node(nxt[0]))
+                continue
+            column = indent + 1 + len(rest) - len(inner)
+            if inner == "-" or inner.startswith("- ") or self.split_key(inner) is not None:
+                self.override = (item_line, column, inner)
+                result.append(self.node(column))
+                continue
+            self.advance()
+            result.append(self.scalar(inner, item_line))
+
+    def block_scalar(self, indent: int, chomp: str) -> str:
+        body: list[str] = []
+        content_indent: int | None = None
+        while self.pos < len(self.lines):
+            raw = self.lines[self.pos]
+            if raw.strip(" ") == "":
+                body.append("")
+                self.pos += 1
+                continue
+            own = len(raw) - len(raw.lstrip(" "))
+            if own <= indent:
+                break
+            if content_indent is None:
+                content_indent = own
+            elif own < content_indent:
+                raise self.fail("a block scalar line left of the block's indent")
+            body.append(raw[content_indent:])
+            self.pos += 1
+        if content_indent is None:
+            raise self.fail("an empty block scalar")
+        if chomp == "+":
+            return "\n".join(body) + "\n"
+        while body and body[-1] == "":
+            body.pop()
+        return "\n".join(body) + ("" if chomp == "-" else "\n")
+
+    def quoted(self, text: str) -> tuple[str, str]:
+        """(value, rest after the closing quote) for a quoted scalar."""
+        quote = text[0]
+        i = 1
+        out: list[str] = []
+        while i < len(text):
+            ch = text[i]
+            if quote == "'" and ch == "'":
+                if text[i + 1 : i + 2] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                return "".join(out), text[i + 1 :]
+            if quote == '"' and ch == "\\":
+                if i + 1 >= len(text):
+                    break
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            if quote == '"' and ch == '"':
+                return "".join(out), text[i + 1 :]
+            out.append(ch)
+            i += 1
+        raise self.fail("an unclosed quote (a quoted scalar must close on its line here)")
+
+    def scalar(self, text: str, line: int) -> object:
+        if text[:1] in ("'", '"'):
+            value, after = self.quoted(text)
+            after = after.strip(" ")
+            if after and not after.startswith("#"):
+                raise self.fail(f"text after a quoted scalar: {after!r}", line)
+            return value
+        if text.startswith("["):
+            close = text.find("]")
+            if close < 0:
+                raise self.fail("an unclosed flow list", line)
+            after = text[close + 1 :].strip(" ")
+            if after and not after.startswith("#"):
+                raise self.fail(f"text after a flow list: {after!r}", line)
+            inside = text[1:close].strip(" ")
+            if inside == "":
+                return []
+            items = [item.strip(" ") for item in inside.split(",")]
+            for item in items:
+                if not _FLOW_ITEM.fullmatch(item):
+                    raise self.fail(f"a flow list item it does not read: {item!r}", line)
+            return items
+        if text[0] in "{&*!|>%@`,]}#?:" or text.startswith("- "):
+            raise self.fail(f"a scalar that starts with {text[0]!r}", line)
+        value = re.split(r"\s#", text, maxsplit=1)[0].rstrip(" ")
+        if ": " in value or value.endswith(":"):
+            raise self.fail(f"`: ` inside a plain scalar: {value!r}", line)
+        return value
+
+
+def read_workflow(text: str) -> dict[str, object]:
+    """Parse workflow `text` as YAML into dicts, lists, and strings, or raise
+    WorkflowYamlError. The repository has no YAML library, so this reads the
+    subset that the workflows use and refuses everything else."""
+    return _Reader(text).document()

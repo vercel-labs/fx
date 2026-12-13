@@ -17,6 +17,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_commands = @import("../session/session_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -452,6 +453,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .effort => try routeEffortMenuMove(app, agent, delta),
                 .usage => try routeUsageMenuMove(app, agent, delta),
                 .mcp => try routeMcpHostMenuMove(app, agent, delta),
+                .monitors => app_monitor_runtime.Runtime(App).moveMenu(app, delta),
                 .skills => try routeSkillsMenuMove(app, agent, delta),
                 .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
                     try routeSessionPickerMove(app, agent, delta)
@@ -622,10 +624,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             // footer, and its keys go to the composer: a `$` mention can
             // keep the menu open with nothing drawn.
             if (!app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return false;
-            const moved = app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
-            // A `$` list's highlight is its draft's.
-            if (comptime @hasDecl(App, "keepSkillHighlightWithDraft")) app.keepSkillHighlightWithDraft();
-            return moved;
+            return app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
         }
 
         fn skillsMenuVisibleRows(app: *App, agent: *AppAgent) !u16 {
@@ -1623,22 +1622,19 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// Null picks the model of the agent on screen, for main's worker.
         /// `reason` names the opener in the traces of what it closes.
         pub fn openModelPickerForAgent(app: *App, agent: ?*AppAgent, reason: []const u8) !void {
+            // A model picker already open gives its draft back as the menus
+            // close, so the draft the picker sets aside is the person's and
+            // not a picker's query.
+            closeComposerMenusForPicker(app, reason);
+            // After the close, which lets go of an earlier picker's agent. A
+            // picker that cannot open lets go of this one as the draft comes
+            // back, so the card comes back.
+            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
-            // made for a subagent never costs them what they typed.
-            if (comptime @hasField(App, "input_runtime")) {
-                // A model picker already open gives its draft back as the
-                // menus close, so the draft set aside below is the person's
-                // and not a picker's query.
-                closeComposerMenusForPicker(app, reason);
-                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
-            }
-            // After the close, which lets go of an earlier picker's agent.
-            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
-            // A picker that cannot open closes as Esc closes it: it lets go
-            // of its agent, so the card comes back, and gives the draft back.
-            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraft(app, reason);
-            try openCurrentModelPicker(app);
+            // made for a subagent never costs them what they typed
+            // (`app_commands.openModelPickerOverDraft`).
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .agent_choice, openCurrentModelPicker, .{});
         }
 
         /// A model picker or key prompt that a worker or a card opens takes
@@ -1705,7 +1701,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             provider_picker_runtime.Runtime(App).abandon(app);
         }
 
-        fn composerAgentOf(app: *App) *AppAgent {
+        /// The agent whose composer the person sees: the agent on screen,
+        /// read from `agent_on_screen` and not `screenAgentOf`, since a visit
+        /// puts a hidden agent in `screen_owner` while its events run. The
+        /// composer and every menu that holds it, such as Ctrl+P, are its.
+        pub fn composerAgentOf(app: *App) *AppAgent {
             if (comptime @hasField(App, "agent_on_screen")) {
                 return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
             }

@@ -28,7 +28,8 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
-import { bunSpawnFx } from "./fx-spawn";
+import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
+import { writtenBytesHolding } from "./tape-writes";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
@@ -44,6 +45,7 @@ const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_
 const SEARCH_NO_TEXT_NOTICE = "the search takes only text, and the clipboard holds no text";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
 const STALLED_PASTE_NOTICE = "The paste stopped before it finished, so fx dropped it. Paste again.";
+const COMPACT_MENU_PASTE_NOTICE = "paste not added while a menu is open; paste again";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
 
@@ -74,6 +76,7 @@ async function startFx(
   duplicateReview = false,
   traceScopes?: string,
   tapePath?: (root: string) => string,
+  extraEnv: Record<string, string> = {},
 ): Promise<TmuxSession> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-edit-contracts-")));
   const home = join(root, "home");
@@ -172,6 +175,7 @@ async function startFx(
       FX_TRACE_SCOPES: traceScopes,
       FX_RECORD: tapePath?.(root!),
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      ...extraEnv,
     },
     width: 112,
     height: 32,
@@ -520,6 +524,41 @@ tmuxTest(
   TIMEOUT,
 );
 
+const PASTE_ARRIVING_NOTICE = "clipboard paste not added while another paste was arriving; paste again";
+
+// tmux keeps fx's OSC 5522 read request, so the test types the terminal's
+// paste event and its text reply into the pane, as kitty sends them.
+tmuxTest(
+  "a paste event's text that lands while a bracketed paste is still arriving leaves that paste whole and sends nothing to the model",
+  async () => {
+    const active = await startFx(true, 1, false, "input,clipboard");
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\"));
+    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("text/plain").toString("base64")}\x1b\\`));
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
+    await waitForTraceOrExit(active, "paste event outcome=paste_event");
+
+    // The text reply and the start of a bracketed paste come in one read.
+    await active.sendHexBytes(hexBytes(
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("cliptext").toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~line1",
+    ));
+    await waitForTraceOrExit(active, "clipboard text reply outcome=text");
+    // The rest of the paste, with a carriage return in it, in a later read.
+    await active.sendHexBytes(hexBytes("line2\rline3\x1b[201~"));
+    await waitForTraceOrExit(active, "paste end owner=composer");
+
+    const pane = await active.waitForPane((pane) => pane.includes("line3"), TIMEOUT);
+    expect(gateway!.requests).toHaveLength(0);
+    expect(pane).toContain(PASTE_ARRIVING_NOTICE);
+    expect(pane).toMatch(/line1line2\s*\n.*line3/);
+    expect(pane).not.toContain("cliptext");
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
 tmuxTest(
   "bracketed paste of only dropped control bytes shows the unsupported notice without a clipboard check",
   async () => {
@@ -530,6 +569,41 @@ tmuxTest(
     const pane = await active.waitForText(UNSUPPORTED_BYTES_NOTICE, TIMEOUT);
     expect(hasEmptyComposer(pane)).toBe(true);
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+// `/statusline` draws in the composer's place and takes no text, so a paste
+// there is dropped with a notice and never reaches the draft behind it.
+tmuxTest(
+  "a bracketed paste while /statusline is open adds nothing to the composer behind it",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const payload = "PASTED_BEHIND_STATUSLINE";
+
+    await active.sendText("/statusline");
+    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await pasteExact(active, payload);
+    // The note shows for five seconds; the composer check below says more
+    // when it never comes.
+    const noticePane = await active
+      .waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), 10_000)
+      .catch(() => "");
+
+    await active.sendKeys("Escape");
+    await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    // Input is handled in order, so the key that follows shows what the
+    // composer held behind the menu.
+    await active.sendLiteralText("Z");
+    const typed = await active.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
+    const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));
+    expect(composer?.trimEnd()).toBe("┃ Z");
+    expect(noticePane).toContain(COMPACT_MENU_PASTE_NOTICE);
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`compact menu paste dropped bytes=${payload.length} reason=compact_menu_active`);
+    expect(trace).not.toContain(payload);
+    expect(gateway!.requests).toHaveLength(0);
     expectCleanRuntime(active);
   },
   TIMEOUT,
@@ -1315,7 +1389,7 @@ tmuxTest(
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
-    expect(finalUserText()).toBe("[Image #2][Image #3]");
+    expect(finalUserText()).toBe("[Image #2] [Image #3] ");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
     expectCleanRuntime(active);
   },
@@ -1334,7 +1408,7 @@ tmuxTest(
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
-    expect(finalUserText()).toBe("[Image #2]");
+    expect(finalUserText()).toBe("[Image #2] ");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
     expectCleanRuntime(active);
   },
@@ -1554,6 +1628,15 @@ tmuxTest(
   TIMEOUT,
 );
 
+/// fx's writes, once they hold the sent message's row, which shows each
+/// control as text and comes after every draw of the draft. fx records a
+/// write after the terminal takes it, so the tape can lag the screen; the
+/// checks for controls read these bytes, which cover every draw so far.
+async function writtenBytesHoldingSentMessage(tape: string): Promise<Buffer> {
+  return writtenBytesHolding(tape, "the sent message's row", (bytes) =>
+    bytes.includes("pre\\u{0085}post\\u{009b}31m o"), TIMEOUT);
+}
+
 tmuxTest(
   "pasted C1 controls never reach the terminal and still reach the model",
   async () => {
@@ -1569,7 +1652,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(`${pasted}X`);
-    const written = readFileSync(tape);
+    const written = await writtenBytesHoldingSentMessage(tape);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b", "\u0080"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
@@ -1593,7 +1676,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(typed);
-    const written = readFileSync(tape);
+    const written = await writtenBytesHoldingSentMessage(tape);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
@@ -1649,6 +1732,93 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe("[Image #2] duplicate [Image #1]");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a pasted image placeholder keeps one space before the text typed after it",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await active.sendLiteralText("a");
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] a"), TIMEOUT);
+    // A space the person types after it is the one fx added, not a second one.
+    await active.sendKeys("BSpace");
+    await active.sendLiteralText(" ");
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 2]", TIMEOUT);
+    await active.sendLiteralText(" ");
+    for (const key of Array.from("look")) await active.sendLiteralText(key);
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] [Image 2] look"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] [Image #2] look");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a second image path pasted with a leading space after an image keeps both images",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, ` ${fixtureImagePath!}`);
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] [Image 2]"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] [Image #2] ");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a paste of two spaces after an image keeps the second space",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, "  ");
+    for (const key of Array.from("end")) await active.sendLiteralText(key);
+    await active.waitForPane((pane) => composerContains(pane, "end"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1]  end");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Backspace after a pasted space removes only the space and keeps the image",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, " ");
+    await active.sendKeys("BSpace");
+    await active.sendLiteralText("x");
+    await active.waitForPane((pane) => composerContains(pane, "x"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1]x");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
     expectCleanRuntime(active);
   },
@@ -1731,8 +1901,14 @@ let onPtyOutput: (() => void) | null = null;
 function visibleText(output: string): string {
   return output
     .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "");
+    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "")
+    // Every other ECMA-35 escape, such as ESC 7 or ESC ( B (FXC-4133).
+    .replace(/\x1b[ -\/]*[0-~]/g, "");
 }
+
+test("visibleText leaves no byte of ESC 7 or ESC ( B", () => {
+  expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b]0;title\x07pa04")).toBe("pa01pa02pa03pa04");
+});
 
 // Waits on fx's output, not on a clock: each check runs when fx writes more.
 // The test's own timeout bounds the wait.
@@ -1753,12 +1929,17 @@ function writeToFx(bytes: string): void {
   ptyFx!.terminal!.write(bytes);
 }
 
-// tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, so these
-// tests are the terminal themselves: they run fx on its own pty and answer the
-// way Ghostty 1.4 and kitty answer over SSH.
+// tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, and tmux
+// 3.7 and later answer its mode query (DECRQM 5522) themselves with "not
+// recognized". So these tests are the terminal themselves: they run fx on its
+// own pty and answer the way Ghostty 1.4 and kitty answer over SSH.
 // A test that sets `answer` gets every gateway request; the others get one
-// final reply.
-async function startFxOnPty(answer?: (body: string) => Response | Promise<Response>): Promise<void> {
+// final reply. With `stderrToFile`, fx's stderr goes to `stderrPath`, not to
+// the pty.
+async function startFxOnPty(
+  answer?: (body: string) => Response | Promise<Response>,
+  spawn: { stderrToFile?: boolean } = {},
+): Promise<void> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-clipboard-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1779,7 +1960,16 @@ async function startFxOnPty(answer?: (body: string) => Response | Promise<Respon
     : startFakeGateway([fakeGatewayFinalText("clipboard image received")], options);
 
   ptyOutput = "";
-  ptyFx = bunSpawnFx([], {
+  let args: string[] = [];
+  let bin: string | undefined;
+  if (spawn.stderrToFile) {
+    stderrPath = join(root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    args = ["-c", 'exec "$0" 2>"$1"', FX_BIN, stderrPath];
+    bin = "/bin/sh";
+  }
+  ptyFx = bunSpawnFx(args, {
+    bin,
     cwd: workspace,
     env: fxChildEnv({
       HOME: home,
@@ -1849,6 +2039,104 @@ test(
   TIMEOUT,
 );
 
+// The deep review of #5841 found these two overlaps (PROBE3 and PROBE4):
+// a paste event's listing, or the terminal's image reply, in the same read
+// as the start of a bracketed paste (`input_paste_runtime.pasteArriving`).
+test(
+  "a paste event that comes while a bracketed paste is still arriving asks the terminal for nothing, and the paste arrives whole",
+  async () => {
+    await startFxOnPty();
+    const before = ptyOutput.length;
+    const readRequest = "\x1b]5522;type=read:pw=c2VjcmV0MTIz";
+    writeToFx(
+      "\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("text/plain").toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~userA",
+    );
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(before)).includes(PASTE_ARRIVING_NOTICE) || ptyOutput.slice(before).includes(readRequest),
+      "the notice or a read request",
+    );
+    const asked = ptyOutput.slice(before).includes(readRequest);
+    // A terminal answers a read request at once, so its reply would land
+    // inside the paste that is still arriving.
+    if (asked) {
+      writeToFx(
+        "\x1b]5522;type=read:status=OK\x1b\\" +
+          `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("cliptext").toString("base64")}\x1b\\` +
+          "\x1b]5522;type=read:status=DONE\x1b\\",
+      );
+    }
+    writeToFx("userB\x1b[201~");
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("userB"), "the end of the paste");
+
+    const screen = visibleText(ptyOutput.slice(before));
+    expect(asked).toBe(false);
+    expect(screen).toContain(PASTE_ARRIVING_NOTICE);
+    expect(screen).toContain("userAuserB");
+    expect(screen).not.toContain("5522");
+    expect(screen).not.toContain("cliptext");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl+V over SSH: an image the terminal sends while a bracketed paste is still arriving stays out of the composer, and the paste arrives whole",
+  async () => {
+    await startFxOnPty();
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    const before = ptyOutput.length;
+    writeToFx(
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~imgA",
+    );
+    await waitForOutput(
+      () => {
+        const screen = visibleText(ptyOutput.slice(before));
+        return screen.includes(PASTE_ARRIVING_NOTICE) || screen.includes("[Image");
+      },
+      "the notice or the image badge",
+    );
+    writeToFx("imgB\x1b[201~");
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("imgB"), "the end of the paste");
+
+    const screen = visibleText(ptyOutput.slice(before));
+    expect(screen).not.toContain("[Image");
+    expect(screen).toContain(PASTE_ARRIVING_NOTICE);
+    expect(screen).toContain("imgAimgB");
+    expect(screen).not.toContain("status=");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl+V puts one space between the clipboard image and the text typed after it",
+  async () => {
+    await startFxOnPty();
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+    writeToFx(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`);
+    writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(() => visibleText(ptyOutput).includes("[Image 1]"), "the image badge");
+
+    writeToFx("a");
+    writeToFx("\r");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] a");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
 test(
   "a clipboard reply that stalls inside its prefix never reaches the composer",
   async () => {
@@ -1878,10 +2166,232 @@ test(
   TIMEOUT,
 );
 
+const KEY_FIELD_IMAGE_NOTICE = "image not attached while the key field is open; paste again";
+
+function hexBytes(text: string): string[] {
+  return [...Buffer.from(text, "latin1")].map((byte) => byte.toString(16).padStart(2, "0"));
+}
+
+// The text fx wrote to its pty from `from` on, decoded as UTF-8, without
+// escape sequences.
+function ptyText(from = 0): string {
+  return visibleText(Buffer.from(ptyOutput.slice(from), "latin1").toString("utf8"));
+}
+
+// The screen fx's pty output draws now, rebuilt on fx's own terminal engine
+// through `fx replay`, one row per string with trailing blanks removed.
+function ptyScreen(): string[] {
+  // A tape header (src/core/workspace/record_tape.zig buildHeader) and one
+  // stdout frame holding every byte.
+  const bytes = Buffer.from(ptyOutput, "latin1");
+  const header = Buffer.alloc(18);
+  header.write("FXTP\x01", 0, "binary");
+  header.writeUInt16LE(112, 5);
+  header.writeUInt16LE(32, 7);
+  header.writeBigInt64LE(0n, 9);
+  header.writeUInt8(0, 17);
+  const frame = Buffer.alloc(9);
+  frame.writeInt32LE(0, 0);
+  frame.writeUInt8(1, 4);
+  frame.writeUInt32LE(bytes.length, 5);
+  const tapePath = join(root!, "pty.fxtape");
+  const gridPath = join(root!, "pty.grid.txt");
+  writeFileSync(tapePath, Buffer.concat([header, frame, bytes]));
+  const replay = bunSpawnFxSync(["replay", tapePath, "--golden", gridPath], {
+    env: fxChildEnv({ HOME: join(root!, "home"), FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (replay.exitCode !== 0) throw new Error(`fx replay failed: ${replay.stderr.toString()}`);
+  return readFileSync(gridPath, "utf8").split("\n")
+    .filter((line) => line.startsWith("|") && line.endsWith("|"))
+    .map((line) => line.slice(1, -1).trimEnd());
+}
+
+test(
+  "Ctrl+V over SSH: an image the terminal sends after a /provider key field opened stays out of the key line, and the key stays masked",
+  async () => {
+    await startFxOnPty(undefined, { stderrToFile: true });
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+
+    writeToFx("/provider vercel api-key ");
+    await waitForOutput(() => ptyText().includes("new · paste a key"), "the key menu");
+    writeToFx("\x1b[B");
+    writeToFx("\r");
+    await waitForOutput(
+      () => ptyText().includes("Paste or type a key") && ptyText().includes("enter saves"),
+      "the key field",
+    );
+    const beforeKey = ptyOutput.length;
+    writeToFx("zq7kx");
+    await waitForOutput(() => ptyText(beforeKey).includes("\u2022".repeat(5)), "the masked key");
+
+    const beforeReply = ptyOutput.length;
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+    writeToFx(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`);
+    writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(
+      () => ptyText(beforeReply).includes(KEY_FIELD_IMAGE_NOTICE) || ptyText(beforeReply).includes("[Image"),
+      "the reply's outcome",
+    );
+    expect(ptyText(beforeReply)).toContain(KEY_FIELD_IMAGE_NOTICE);
+    expect(ptyScreen().join("\n")).toContain(KEY_FIELD_IMAGE_NOTICE);
+
+    // Keys typed after the reply still go to the masked field.
+    const beforeTyped = ptyOutput.length;
+    writeToFx("wv");
+    await waitForOutput(() => ptyText(beforeTyped).includes("\u2022".repeat(7)), "the longer masked key");
+    const typed = ptyScreen();
+    expect(typed).toContain("┃ /provider vercel api-key");
+    expect(typed.join("\n")).toContain("enter saves");
+    expect(typed.join("\n")).not.toContain("[Image");
+    expect(typed.join("\n")).not.toContain("zq7kx");
+
+    // Escape, as a terminal sends it with the kitty keyboard protocol on.
+    writeToFx("\x1b[27u");
+    await waitForOutput(() => !ptyScreen().join("\n").includes("enter saves"), "the key field to close");
+    const closed = ptyScreen().join("\n");
+    expect(closed).not.toContain("[Image");
+    expect(closed).not.toContain("zq7kxwv");
+    // No frame fx drew showed the key or an image badge.
+    expect(ptyText()).not.toContain("zq7kx");
+    expect(ptyText()).not.toContain("[Image");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+// The staged key field of the sign-in picker, which is not the inline
+// `/provider` one, holds the composer the same way
+// (`provider_picker_runtime.keyEntryHoldsComposer`).
+tmuxTest(
+  "a paste event's image the terminal sends after the sign-in picker's staged key field opened stays out of the composer, and the key stays masked",
+  async () => {
+    // No credential and no skip, so fx opens its sign-in picker.
+    const active = await startFx(false, 1, false, undefined, undefined, {
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+      FX_TEST_SKIP_ONBOARDING: "0",
+    });
+    await active.waitForPane((pane) => pane.includes("Add an API key"), TIMEOUT);
+    // A paste event while the picker lists sign-in options targets the
+    // composer and closes the picker; fx asks the terminal for the image.
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\"));
+    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("image/png").toString("base64")}\x1b\\`));
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
+    await active.waitForPane((pane) => !pane.includes("Add an API key"), TIMEOUT);
+
+    // A prompt with no credential opens the sign-in picker again.
+    await active.sendLiteralText("hello");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("Add an API key"), TIMEOUT);
+    for (let step = 0; step < 10; step++) {
+      if ((await active.capturePane()).includes("› Add an API key")) break;
+      await active.sendKeys("Down");
+      await active.waitForPane((pane) => pane.includes("›"), TIMEOUT);
+    }
+    await active.waitForPane((pane) => pane.includes("› Add an API key"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("Paste your AI Gateway API key") && pane.includes("enter saves"), TIMEOUT);
+    await active.sendLiteralText("zq7kx");
+    await active.waitForPane((pane) => pane.includes("\u2022".repeat(5)), TIMEOUT);
+
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK\x1b\\"));
+    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`));
+    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
+    const answered = await active.waitForPane(
+      (pane) => pane.includes(KEY_FIELD_IMAGE_NOTICE) || pane.includes("[Image"),
+      TIMEOUT,
+    );
+    expect(answered).not.toContain("[Image");
+    expect(answered).toContain(KEY_FIELD_IMAGE_NOTICE);
+
+    await active.sendLiteralText("wv");
+    const typed = await active.waitForPane((pane) => pane.includes("\u2022".repeat(7)), TIMEOUT);
+    expect(typed).toContain("Paste your AI Gateway API key");
+    expect(typed).not.toContain("[Image");
+    expect(typed).not.toContain("zq7kx");
+
+    await active.sendKeys("Escape");
+    const closed = await active.waitForPane((pane) => !pane.includes("enter saves"), TIMEOUT);
+    expect(closed).not.toContain("[Image");
+    expect(closed).not.toContain("zq7kxwv");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  TIMEOUT,
+);
+
 function sendPasteEventListing(passwordBase64: string, mimes: string): void {
   writeToFx(`\x1b]5522;type=read:status=OK:pw=${passwordBase64}\x1b\\`);
   writeToFx(`\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from(mimes).toString("base64")}\x1b\\`);
   writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+}
+
+const KEY_FIELD_PASTE_NOTICE = "paste not added while the key field is open; paste again";
+// fx's output is read as latin1, so a mask bullet is its three UTF-8 bytes.
+const MASK_BULLET = Buffer.from("\u2022", "utf8").toString("latin1");
+
+// The longest run of mask bullets in `output`.
+function longestMask(output: string): number {
+  let longest = 0;
+  for (const run of output.match(new RegExp(`(?:${MASK_BULLET})+`, "g")) ?? []) {
+    longest = Math.max(longest, run.length / MASK_BULLET.length);
+  }
+  return longest;
+}
+
+// A paste event's text that fx asked for the composer arrives after a key
+// field opened, in the same read as the start of a bracketed paste of the
+// key, whose end comes in a later read (`input_paste_runtime.pasteDecodedText`).
+for (const tail of ["part2\x1b[201~", "part2\r\x1b[201~"]) {
+  test(
+    `a paste event's text for the composer that lands while a key paste is still arriving drops alone, and the key arrives whole${tail.includes("\r") ? " with its Enter ignored" : ""}`,
+    async () => {
+      await startFxOnPty();
+      const beforeListing = ptyOutput.length;
+      sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+      await waitForOutput(
+        () => ptyOutput.slice(beforeListing).includes("\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\"),
+        "the paste event text read request",
+      );
+
+      const beforeField = ptyOutput.length;
+      writeToFx("/provider vercel api-key ");
+      await waitForOutput(() => visibleText(ptyOutput.slice(beforeField)).includes("paste a key"), "the key choices");
+      const beforeEntry = ptyOutput.length;
+      writeToFx("\x1b[B");
+      writeToFx("\r");
+      await waitForOutput(() => visibleText(ptyOutput.slice(beforeEntry)).includes("enter saves"), "the key field");
+
+      const beforeBurst = ptyOutput.length;
+      writeToFx(
+        "\x1b]5522;type=read:status=OK\x1b\\" +
+          `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("clip text").toString("base64")}\x1b\\` +
+          "\x1b]5522;type=read:status=DONE\x1b\\" +
+          "\x1b[200~sk-part1",
+      );
+      await waitForOutput(
+        () => visibleText(ptyOutput.slice(beforeBurst)).includes(KEY_FIELD_PASTE_NOTICE),
+        "the dropped composer text's notice",
+      );
+      const beforeTail = ptyOutput.length;
+      writeToFx(tail);
+      // fx before this fix typed the end of the key as keys, and an Enter in
+      // it saved the half key.
+      await waitForOutput(
+        () => longestMask(ptyOutput.slice(beforeTail)) >= 5 || visibleText(ptyOutput.slice(beforeTail)).includes("saving the key"),
+        "the key's mask",
+      );
+
+      const after = ptyOutput.slice(beforeTail);
+      expect(visibleText(after)).not.toContain("saving the key");
+      expect(longestMask(after)).toBe("sk-part1part2".length);
+      expect(visibleText(ptyOutput.slice(beforeBurst))).not.toContain("clip text");
+      expect(ptyFx!.exitCode).toBeNull();
+    },
+    TIMEOUT,
+  );
 }
 
 test(

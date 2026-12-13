@@ -1119,7 +1119,7 @@ const TestApp = struct {
         self.held_work_logs += 1;
     }
 
-    fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
         if (self.notice_fail_always) return error.WriteNoticeFailed;
         if (self.notice_fail_once) {
             self.notice_fail_once = false;
@@ -1148,7 +1148,7 @@ const StreamOnlyApp = struct {
     fn requestUpgradeRelaunch(_: *StreamOnlyApp, _: []const u8) !void {}
     fn requestResumeHandoffForUpgrade(_: *StreamOnlyApp, _: anytype) void {}
 
-    fn writeDomainNotice(self: *StreamOnlyApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *StreamOnlyApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 
@@ -1530,7 +1530,7 @@ const NoUpgradeHostApp = struct {
     fn requestUpgradeRelaunch(_: *NoUpgradeHostApp, _: []const u8) !void {}
     fn requestResumeHandoffForUpgrade(_: *NoUpgradeHostApp, _: anytype) void {}
 
-    fn writeDomainNotice(self: *NoUpgradeHostApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *NoUpgradeHostApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 

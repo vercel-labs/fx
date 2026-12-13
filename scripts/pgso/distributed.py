@@ -43,6 +43,11 @@ from scripts.pgso.model import (
     verify_identity,
     write_text_replacing,
 )
+from scripts.pgso.ir_cold_pre_minsize import (
+    append_github_step_summary,
+    format_cold_pre_minsize_summary_markdown,
+    summarize_cold_pre_minsize_evidence,
+)
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
@@ -52,8 +57,10 @@ from scripts.pgso.pipeline import (
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
     verify_candidate,
 )
+from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
     STARTUP_COMMANDS,
@@ -68,7 +75,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import PipelineCancelled, cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
+from scripts.pgso.runner import PipelineCancelled, cancellation_guard, emit_progress, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -216,6 +223,9 @@ def run_shard_scenarios(
         return run(limited)
     except CorpusRunError as error:
         shard_error = copy_notes(error, CorpusRunError(f"{shard_id}: {error}", error.result))
+        # What a run on the control found goes with the error, so the shard's
+        # manifest and job summary still record it.
+        shard_error.control_check = error.control_check
         failed = next(
             (item.name for item in error.result.results if item.status == "failed"),
             None,
@@ -1260,28 +1270,44 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         instrumented_binary=seed_paths.instrumented_binary,
         repo_root=REPO_ROOT,
     )
-    apply_profile(
-        toolchain,
-        paths,
-        identity.bitcode_sha256,
-        opt_size_functions=paths.startup_exempt if startup_scenarios else None,
-        no_outline_functions=paths.startup_order if startup_scenarios else None,
-        no_merge_functions=no_merge_functions,
-        cold_rodata_exclude_functions=cold_rodata_exclude,
-    )
-    link_candidate(toolchain, paths)
+    control = _mapping(seed_evidence.get("control"), "seed control evidence")
+    control_identity = toolchain.platform.control_identity_from_evidence(control)
+
+    def build_and_verify_fx(enable_cold_pre_minsize: bool) -> tuple[object, str]:
+        extra_kwargs: dict[str, object] = (
+            {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+        )
+        apply_profile(
+            toolchain,
+            paths,
+            identity.bitcode_sha256,
+            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
+            no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
+            cold_rodata_exclude_functions=cold_rodata_exclude,
+            **extra_kwargs,
+        )
+        link_candidate(toolchain, paths)
+        verified = verify_candidate(toolchain, paths, control_identity)
+        if not verified.artifact.preferred_headroom_met:
+            raise PgsoError(
+                "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
+            )
+        ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
+        for linked in linked_benchmarks.values():
+            verify_supplement_functions(
+                ir_text,
+                linked.supplement.function_names,
+                production_module="fx",
+            )
+        return verified, ir_text
+
+    candidate, production_ir = run_with_cold_pre_minsize_fallback(paths, build_and_verify_fx)
     linked_benchmarks = relink_profile_linked_benchmarks(
         toolchain,
         paths,
         linked_benchmarks,
     )
-    control = _mapping(seed_evidence.get("control"), "seed control evidence")
-    control_identity = toolchain.platform.control_identity_from_evidence(control)
-    candidate = verify_candidate(toolchain, paths, control_identity)
-    if not candidate.artifact.preferred_headroom_met:
-        raise PgsoError(
-            "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
-        )
     artifacts = {
         "control": {
             **hash_and_size(paths.control_binary, "candidate control binary"),
@@ -1295,12 +1321,14 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         },
         "warnings": 0,
         "linker": _read_json(paths.logs / "candidate-layout.json", "candidate layout"),
+        "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
+            paths.logs, heavy_root=paths.root / "heavy"
+        ),
     }
     smoke_profile = _mapping(
         instrumented.get("smoke_profile"),
         "seed smoke profile evidence",
     )
-    production_ir = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
     supplement_evidence = profile_linked_benchmark_evidence(
         linked_benchmarks,
         production_ir,
@@ -1361,6 +1389,7 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
                 candidate_paths.candidate_binary,
                 output / "behavior",
                 bun=bun,
+                control_binary=candidate_paths.control_binary,
             ),
         )
         payload: dict[str, object] = {
@@ -1385,10 +1414,30 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "result": dataclasses.asdict(error.result),
             "error": error_with_notes(error),
         }
+        if error.control_check is not None:
+            payload["control_check"] = dataclasses.asdict(error.control_check)
+            _write_step_summary(
+                f"### {arguments.shard_id}: {error.control_check.scenario} failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {error.control_check.verdict}.\n"
+            )
         _write_json(manifest_path, payload)
         raise
     _write_json(manifest_path, payload)
     return manifest_path
+
+
+def _write_step_summary(text: str) -> None:
+    """Appends `text` to the GitHub Actions job summary, when there is one.
+    The summary only explains; a summary that cannot be written is said on
+    stderr and changes nothing else."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    try:
+        with open(summary, "a", encoding="utf-8") as stream:
+            stream.write(text)
+    except OSError as error:
+        show(sys.stderr, f"Distributed PGSO could not write the job summary: {entry_text(str(error))}\n")
 
 
 def _measure_one(
@@ -1636,6 +1685,29 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     }
     manifest_path = output / "manifest.json"
     _write_json(manifest_path, payload)
+    cand_artifacts = candidate_evidence.get("artifacts")
+    cold_pre = cand_artifacts.get("cold_pre_minsize") if isinstance(cand_artifacts, Mapping) else None
+    if isinstance(cold_pre, Mapping):
+        fallbacks = cold_pre.get("fallbacks") or []
+        if fallbacks:
+            emit_progress(
+                "warning: cold pre-minsize fell back to base pipeline for: "
+                + ", ".join(str(name) for name in fallbacks)
+            )
+        else:
+            fx_entry = cold_pre.get("fx") if isinstance(cold_pre.get("fx"), Mapping) else None
+            if fx_entry is None:
+                emit_progress("cold pre-minsize: not recorded (fallbacks=0)")
+            elif fx_entry.get("skipped"):
+                emit_progress(f"cold pre-minsize: skipped ({fx_entry['skipped']}, fallbacks=0)")
+            elif fx_entry.get("applied"):
+                emit_progress(
+                    f"cold pre-minsize: applied (fx marked={fx_entry.get('marked_cold', 0)}, "
+                    f"attempts={fx_entry.get('attempts', 0)}, fallbacks=0)"
+                )
+            else:
+                emit_progress("cold pre-minsize: inactive (fallbacks=0)")
+        append_github_step_summary(format_cold_pre_minsize_summary_markdown(cold_pre))
     return manifest_path
 
 
