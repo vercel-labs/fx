@@ -7142,6 +7142,41 @@ test "two earlier turns' cancels that wait below a later turn each say Cancelled
     agent.worker.finishProcessing();
 }
 
+test "of three earlier turns' cancels that wait below a later turn, the middle one says Cancelled first when only its turn is final, and the others keep waiting in order (D108)" {
+    // #6032's deep review: a notice that settles while an older one still
+    // waits leaves the others waiting, oldest first
+    // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeKept).
+    var app: NoticeApp = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    for ([_]u64{ 41, 42, 43 }) |turn| {
+        try std.testing.expect(agent.worker.beginDirectProcessing(turn));
+        takeCancelNotice(agent, testNotice(turn, .line));
+        try app.endCancelledTurn(turn);
+    }
+    try std.testing.expect(agent.worker.beginDirectProcessing(44));
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 3), agent.closing_cancel_notices.len);
+
+    // Only turn 42 is final.
+    agent.worker.turn_marks.noteFinal(42);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.below_lines);
+    const waiting = agent.closing_cancel_notices.slice();
+    try std.testing.expectEqual(@as(usize, 2), waiting.len);
+    try std.testing.expectEqual(@as(u64, 41), waiting[0].turn.id());
+    try std.testing.expectEqual(@as(u64, 43), waiting[1].turn.id());
+
+    // Then turns 43 and 41 are final.
+    agent.worker.turn_marks.noteFinal(43);
+    agent.worker.turn_marks.noteFinal(41);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.below_lines);
+    try std.testing.expectEqual(@as(usize, 0), agent.closing_cancel_notices.len);
+    agent.worker.finishProcessing();
+}
+
 test "an earlier turn's cancel that a later turn's write settled before the loop looked says Cancelled below, never on the later turn's rows (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows: the later
     // turn's rows and lines follow the earlier turn's, whether it still runs
