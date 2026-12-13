@@ -369,8 +369,8 @@ test "a listed site inside another keeps its wait to itself, so the outer site t
     const stale = stale_reports_for_test;
 
     const outer = beginKnownWait(.close_agent_workers, &.{.thread_join});
-    const inner = beginKnownWait(.close_instance_worker, &.{.group_await});
-    noteBlockingWork(.group_await);
+    const inner = beginKnownWait(.keychain_child, &.{.process_run_child});
+    noteBlockingWork(.process_run_child);
     inner.end();
     try std.testing.expectEqual(stale, stale_reports_for_test);
     outer.end();
@@ -380,8 +380,8 @@ test "a listed site inside another keeps its wait to itself, so the outer site t
     // An outer site that waited on its own is not stale.
     const waiting = beginKnownWait(.close_agent_workers, &.{.thread_join});
     noteBlockingWork(.thread_join);
-    const nested = beginKnownWait(.close_instance_worker, &.{.group_await});
-    noteBlockingWork(.group_await);
+    const nested = beginKnownWait(.keychain_child, &.{.process_run_child});
+    noteBlockingWork(.process_run_child);
     nested.end();
     waiting.end();
     try std.testing.expectEqual(stale + 1, stale_reports_for_test);
