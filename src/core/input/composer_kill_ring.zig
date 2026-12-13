@@ -421,22 +421,17 @@ test "a line end delete that cannot allocate, at any allocation, keeps the stick
         try std.testing.expect(try fixture.state().delete(probe.allocator(), .line_end));
     }
 
-    var failures: usize = 0;
+    try std.testing.expect(probe.alloc_index > 0);
     for (0..probe.alloc_index) |fail_index| {
         var fixture: Fixture = .{};
         defer fixture.deinit(base);
         try stageLineEndKill(&fixture, base);
         var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_index });
 
-        _ = fixture.state().delete(failing.allocator(), .line_end) catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqualStrings("alpha\nbeta", fixture.edit.input.items);
-            try std.testing.expectEqual(@as(?usize, 3), fixture.vertical_navigation.preferredColumn());
-            failures += 1;
-            continue;
-        };
+        try std.testing.expectError(error.OutOfMemory, fixture.state().delete(failing.allocator(), .line_end));
+        try std.testing.expectEqualStrings("alpha\nbeta", fixture.edit.input.items);
+        try std.testing.expectEqual(@as(?usize, 3), fixture.vertical_navigation.preferredColumn());
     }
-    try std.testing.expect(failures > 0);
 }
 
 test "plain kill and yank each record one edit history delta" {
