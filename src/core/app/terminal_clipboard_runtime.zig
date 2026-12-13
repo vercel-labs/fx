@@ -55,8 +55,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn collectFacts(app: *App) !void {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             const now_ms = io_mod.milliTimestamp();
-            if (app.terminal_input_runtime.terminal_theme_monitor.takeDroppedClipboardStart()) {
-                reader.dropReplyStart(app.alloc, now_ms);
+            if (app.terminal_input_runtime.terminal_theme_monitor.takeDroppedClipboardStart()) |start| {
+                reader.dropReplyStart(app.alloc, now_ms, start);
             }
             // A reply whose rest waits unread was only read late, so a due
             // deadline waits while terminal bytes wait.

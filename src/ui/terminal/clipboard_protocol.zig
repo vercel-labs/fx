@@ -371,7 +371,37 @@ const InputOwner = enum {
     /// (`tests/tla/clipboard_protocol/ClipboardRead.tla`, mutation
     /// `resync_timeout`).
     resync,
+    /// The start of a control sequence timed out, such as a mode report or
+    /// a cursor position report that the theme monitor held. Its parameter
+    /// and intermediate bytes are dropped up to and with its final byte, so
+    /// the keys typed after it get through
+    /// (`tests/tla/clipboard_protocol/ClipboardRead.tla` KeysKept).
+    sequence_resync,
 };
+
+/// How the rest of a reply start that the theme monitor dropped ends.
+pub const DroppedStart = enum {
+    /// `ESC ]`: a packet, whose rest ends at its terminator.
+    packet,
+    /// `ESC [`: a control sequence, whose rest ends at its final byte.
+    control_sequence,
+};
+
+pub fn droppedStartKind(candidate: []const u8) DroppedStart {
+    if (candidate.len >= 2 and candidate[1] == '[') return .control_sequence;
+    return .packet;
+}
+
+/// A control sequence's intermediate (0x20 to 0x2F) and parameter (0x30 to
+/// 0x3F) bytes, then its final byte (ECMA-48 5.4).
+const sequence_inner_first: u8 = 0x20;
+const sequence_inner_last: u8 = 0x3f;
+const sequence_final_first: u8 = 0x40;
+const sequence_final_last: u8 = 0x7e;
+
+/// A terminal reply's control sequence is far shorter, so a longer run of
+/// parameter bytes is keys.
+const max_sequence_resync_bytes: usize = 64;
 
 const Packet = struct {
     kind: []const u8,
@@ -503,7 +533,7 @@ pub const Reader = struct {
     }
 
     /// Whether the reader takes input bytes before anything else: a packet has
-    /// started and not ended, or the late rest of a timed-out packet may still
+    /// started and not ended, or the late rest of a timed-out reply may still
     /// come. No byte of a reply after its first few reaches the composer
     /// (`tests/tla/clipboard_protocol/ClipboardRead.tla` NoReplyInComposer).
     pub fn ownsInput(self: *const Reader) bool {
@@ -512,12 +542,14 @@ pub const Reader = struct {
 
     /// The theme monitor dropped the start of a reply that stalled for
     /// `packet_idle_timeout_ms` (`holdsReplyStart`). Its rest may still
-    /// come, so it is dropped like the rest of a stalled packet, and the open
-    /// request ends (`tests/tla/clipboard_protocol/ClipboardRead.tla`
-    /// StartTimeout).
-    pub fn dropReplyStart(self: *Reader, alloc: Allocator, now_ms: i64) void {
+    /// come, so it is dropped by the grammar of `start`, and the open request
+    /// ends (`tests/tla/clipboard_protocol/ClipboardRead.tla` StartTimeout).
+    pub fn dropReplyStart(self: *Reader, alloc: Allocator, now_ms: i64, start: DroppedStart) void {
         if (self.owner != .none) return;
-        self.owner = .resync;
+        self.owner = switch (start) {
+            .packet => .resync,
+            .control_sequence => .sequence_resync,
+        };
         self.resync_dropped_bytes = 0;
         self.failCurrent(alloc, .timed_out, now_ms);
     }
@@ -547,6 +579,7 @@ pub const Reader = struct {
                 return true;
             },
             .resync => return self.feedResyncByte(byte),
+            .sequence_resync => return self.feedSequenceResyncByte(byte),
         }
     }
 
@@ -554,7 +587,7 @@ pub const Reader = struct {
     /// deadline counts.
     pub fn due(self: *const Reader, now_ms: i64) bool {
         switch (self.owner) {
-            .none, .resync => {},
+            .none, .resync, .sequence_resync => {},
             .packet => return now_ms >= self.owner_deadline_ms,
         }
         const busy_due = switch (self.busy_listing) {
@@ -589,7 +622,7 @@ pub const Reader = struct {
                 self.failCurrent(alloc, .timed_out, now_ms);
                 return;
             },
-            .resync => {},
+            .resync, .sequence_resync => {},
         }
         switch (self.busy_listing) {
             .none => {},
@@ -703,8 +736,29 @@ pub const Reader = struct {
         return true;
     }
 
+    /// Drops a byte of a timed-out control sequence's late rest, by its
+    /// grammar. Any other byte ends the resync and stays ordinary input.
+    fn feedSequenceResyncByte(self: *Reader, byte: u8) bool {
+        switch (byte) {
+            sequence_inner_first...sequence_inner_last => {
+                self.resync_dropped_bytes += 1;
+                if (self.resync_dropped_bytes == max_sequence_resync_bytes) self.endResync("sequence_size");
+                return true;
+            },
+            sequence_final_first...sequence_final_last => {
+                self.resync_dropped_bytes += 1;
+                self.endResync("final_byte");
+                return true;
+            },
+            else => {
+                self.endResync("other_byte");
+                return false;
+            },
+        }
+    }
+
     fn endResync(self: *Reader, reason: []const u8) void {
-        std.debug.assert(self.owner == .resync);
+        std.debug.assert(self.owner == .resync or self.owner == .sequence_resync);
         debug_trace.logf(
             "clipboard",
             "clipboard resync ended dropped_bytes={d} reason={s}",
@@ -1612,7 +1666,7 @@ test "a dropped reply start ends the request and drops the rest of its packet" {
     defer reader.deinit(testing.allocator);
     try reader.begin(0, 1024);
     reader.noteModeReport(testing.allocator, .supported, 1);
-    reader.dropReplyStart(testing.allocator, 1 + packet_idle_timeout_ms);
+    reader.dropReplyStart(testing.allocator, 1 + packet_idle_timeout_ms, .packet);
     try expectOutcome(&reader, .timed_out);
 
     const now = 2 + packet_idle_timeout_ms;
@@ -1631,10 +1685,39 @@ test "a dropped mode report start drops the rest of the report" {
     var reader: Reader = .{};
     defer reader.deinit(testing.allocator);
     try reader.begin(0, 1024);
-    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms);
+    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, .control_sequence);
     try expectOutcome(&reader, .timed_out);
     for ("22;2$y") |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, packet_idle_timeout_ms + 1));
-    try testing.expect(!reader.feedOwnedByte(testing.allocator, '\r', packet_idle_timeout_ms + 2));
+    try testing.expect(!reader.ownsInput());
+}
+
+test "a dropped cursor report start drops the report's rest and gives the next keys back" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    for ([_][]const u8{ ";1R", "2;1;1R", ";2R" }) |rest| {
+        reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, droppedStartKind("\x1b[?55"));
+        for (rest) |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, packet_idle_timeout_ms + 1));
+        try testing.expect(!reader.ownsInput());
+    }
+
+    // With no rest at all, a key that cannot be part of one is read as typed.
+    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, .control_sequence);
+    try testing.expect(!reader.feedOwnedByte(testing.allocator, '\r', packet_idle_timeout_ms + 1));
+    try testing.expect(!reader.ownsInput());
+}
+
+test "a dropped reply start's rest is read by the grammar its first bytes start" {
+    try testing.expectEqual(DroppedStart.packet, droppedStartKind("\x1b]"));
+    try testing.expectEqual(DroppedStart.packet, droppedStartKind("\x1b]55"));
+    try testing.expectEqual(DroppedStart.control_sequence, droppedStartKind("\x1b[?"));
+    try testing.expectEqual(DroppedStart.control_sequence, droppedStartKind("\x1b[?5522;2$"));
+}
+
+test "a dropped control sequence start stops at its size limit" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    reader.dropReplyStart(testing.allocator, 0, .control_sequence);
+    for (0..max_sequence_resync_bytes) |_| try testing.expect(reader.feedOwnedByte(testing.allocator, '1', 1));
     try testing.expect(!reader.ownsInput());
 }
 
@@ -1750,16 +1833,16 @@ fn fuzzReaderOnTerminalInput(_: void, smith: *std.testing.Smith) !void {
         }
         try drive.settle();
     }
-    // A long silence ends every request. A packet that timed out leaves a
-    // resync, which the next key that cannot be packet text ends.
+    // A long silence ends every request. A reply that timed out leaves a
+    // resync, which the next key that cannot be reply text ends.
     for (0..3) |_| {
         drive.pause();
         drive.now_ms += reply_timeout_ms + 1;
         try drive.settle();
     }
     if (drive.reader.ownsInput()) {
-        try testing.expectEqual(InputOwner.resync, drive.reader.owner);
-        try testing.expect(!drive.reader.feedOwnedByte(testing.allocator, ' ', drive.now_ms));
+        try testing.expect(drive.reader.owner == .resync or drive.reader.owner == .sequence_resync);
+        try testing.expect(!drive.reader.feedOwnedByte(testing.allocator, '\r', drive.now_ms));
     }
     try testing.expect(!drive.reader.ownsInput());
     try testing.expect(!drive.reader.pending());
@@ -1830,7 +1913,8 @@ const FuzzDrive = struct {
     /// start, and the reader then drops its rest; it types any other start.
     fn pause(self: *FuzzDrive) void {
         if (self.candidate_len > 0 and self.candidate_held) {
-            self.reader.dropReplyStart(testing.allocator, self.now_ms + packet_idle_timeout_ms);
+            const start = droppedStartKind(self.candidate[0..self.candidate_len]);
+            self.reader.dropReplyStart(testing.allocator, self.now_ms + packet_idle_timeout_ms, start);
         }
         self.candidate_len = 0;
     }
