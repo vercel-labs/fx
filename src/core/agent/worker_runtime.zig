@@ -1210,6 +1210,11 @@ pub const WorkerRuntime = struct {
     /// app installs it once, when the agent comes to exist
     /// (`installCooperativePulse`); a threaded host never reads it.
     cooperative_pulse: ?stream_provider.CooperativePulse = null,
+    /// Set while `publishContextCompaction` holds a save behind a finished
+    /// turn's commit. The host's pulse then also reveals paced text, whose
+    /// boundary can hold that commit; outside the hold it reveals none.
+    /// Guarded by `worker_mutex`.
+    compaction_save_held: bool = false,
     /// The main loop let a turn held for the restart return. Guarded by `worker_mutex`.
     yield_released: bool = false,
     /// The running turn holds at its step boundary for the restart. Guarded by `worker_mutex`.
@@ -4707,6 +4712,18 @@ pub const WorkerRuntime = struct {
         self.history_publication_response = .committed;
     }
 
+    /// Saves a compaction on the turn's own stack, for a one-thread host,
+    /// which runs no main loop beside the worker. A finished turn's commit
+    /// still waits in the queue when the host's drain stopped before it, as
+    /// it does while paced text holds a boundary, so the save first runs the
+    /// host's pulse until no finish waits: saved first, the compaction would
+    /// come before the finished turn, which its summary covers, and a reload
+    /// would show that turn twice (`tests/tla/subagent/MainMail.tla`
+    /// CommitBeforeCompaction, Cooperative). While the save waits, the pulse
+    /// also reveals the paced text at its pace (`compaction_save_held`), so
+    /// the boundary ends as it does between work items (PacerAdvances). A
+    /// stop ends the hold, and so does a pulse that fails, as every other
+    /// one-thread wait treats it.
     pub fn publishContextCompaction(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
@@ -4716,7 +4733,34 @@ pub const WorkerRuntime = struct {
     ) !void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        self.compaction_save_held = true;
+        defer self.compaction_save_held = false;
+        while (self.finishWaitsLocked()) {
+            if (self.worker_stop_requested) return error.Aborted;
+            if (self.cooperative_pulse == null) {
+                // No host loop can drain it here, as in a host with a main
+                // loop of its own, which saves through the queue instead.
+                debug_trace.logf("worker", "compaction saved before a waiting finish reason=no_pulse", .{});
+                break;
+            }
+            self.waitThroughPulse(.none) catch return error.Aborted;
+        }
         try self.publishContextCompactionLocked(alloc, event, ctx, handler);
+    }
+
+    /// Whether `publishContextCompaction` holds a save behind a finished
+    /// turn's commit, so the host's pulse reveals paced text as its loop
+    /// does between work items.
+    pub fn compactionSaveHeld(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.compaction_save_held;
+    }
+
+    /// A finished turn's finish waits in the queue for the host to commit it.
+    fn finishWaitsLocked(self: *const WorkerRuntime) bool {
+        for (self.worker_events.pending()) |event| if (event == .finish_prompt) return true;
+        return false;
     }
 
     fn publishContextCompactionLocked(
@@ -6884,6 +6928,94 @@ test "a compaction the worker hands over waits behind the finish it pushed befor
     joined = true;
     try std.testing.expect(probe.failure == null);
     try std.testing.expectEqual(@as(usize, 1), probe.commits);
+}
+
+test "on a one-thread host, a compaction is saved only after the host's pulse committed the finished turn that waited behind paced text" {
+    // The browser terminal: its drain stopped before turn 41's finish while
+    // paced text held a boundary, and turn 42 compacts on the same stack.
+    // Saved at once, the compaction came before turn 41's commit
+    // (`tests/tla/subagent/MainMail.tla` CommitBeforeCompaction, Cooperative).
+    const Host = struct {
+        runtime: *WorkerRuntime,
+        pulses: usize = 0,
+        order: [4]u8 = undefined,
+        len: usize = 0,
+        held_in_pulse: bool = true,
+
+        fn note(self: *@This(), kind: u8) void {
+            self.order[self.len] = kind;
+            self.len += 1;
+        }
+
+        /// The host's loop: its first pass finds the boundary still held and
+        /// drains nothing; the next one commits what waits.
+        fn pulse(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.pulses += 1;
+            self.held_in_pulse = self.held_in_pulse and self.runtime.compactionSaveHeld();
+            if (self.pulses == 1) return;
+            var events = self.runtime.takeEvents();
+            defer events.deinit(std.testing.allocator);
+            for (events.items) |event| {
+                if (event == .finish_prompt) self.note('f');
+                freeWorkerEvent(std.testing.allocator, event);
+            }
+        }
+
+        fn commit(raw: *anyopaque, _: ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.note('c');
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    var host: Host = .{ .runtime = &runtime };
+    runtime.installCooperativePulse(.{ .ctx = &host, .run = Host.pulse });
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+
+    try runtime.publishContextCompaction(alloc, .{
+        .turn_id = 42,
+        .summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 },
+        .max_history_turns = 8,
+    }, &host, Host.commit);
+    try std.testing.expectEqualStrings("fc", host.order[0..host.len]);
+    try std.testing.expectEqual(@as(usize, 2), host.pulses);
+    // The pulse reveals paced text only while the save waits.
+    try std.testing.expect(host.held_in_pulse);
+    try std.testing.expect(!runtime.compactionSaveHeld());
+}
+
+test "on a one-thread host, a stop ends the hold of a compaction behind a finished turn that never commits" {
+    const Host = struct {
+        runtime: *WorkerRuntime,
+        commits: usize = 0,
+
+        fn pulse(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runtime.requestShutdown();
+        }
+
+        fn commit(raw: *anyopaque, _: ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.commits += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    var host: Host = .{ .runtime = &runtime };
+    runtime.installCooperativePulse(.{ .ctx = &host, .run = Host.pulse });
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    try std.testing.expectError(error.Aborted, runtime.publishContextCompaction(alloc, .{
+        .turn_id = 42,
+        .summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 },
+        .max_history_turns = 8,
+    }, &host, Host.commit));
+    try std.testing.expectEqual(@as(usize, 0), host.commits);
+    try std.testing.expect(!runtime.compactionSaveHeld());
 }
 
 test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
