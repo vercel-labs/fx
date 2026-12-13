@@ -782,7 +782,9 @@ pub const TurnHooks = struct {
 
     /// Runs PreToolUse for one ready call and applies the answer to `prepared` and `subject`.
     /// An MCP call's `mcp_permission` holds its names, which the hooks match
-    /// beside its alias.
+    /// beside its alias. A deny or a stop blocks `prepared` and keeps
+    /// `subject`, so the rest of the step names the call as its hooks did:
+    /// PostToolBatch, the row, and the record.
     pub fn preToolUse(
         self: *TurnHooks,
         arena: std.mem.Allocator,
@@ -819,7 +821,6 @@ pub const TurnHooks = struct {
         if (outcome.stop_reason) |stop_reason| {
             const reason = try fmt_rt.allocPrint(arena, "A hook ended the turn: {s}", .{stop_reason});
             prepared.* = try runtime_lifecycle.makePreparedBlocked(arena, prepared.call(), .lifecycle_block, reason);
-            subject.* = null;
             return .{ .stop_reason = stop_reason };
         }
 
@@ -834,7 +835,6 @@ pub const TurnHooks = struct {
                 .lifecycle_block,
                 outcome.reason orelse "A hook blocked this call.",
             );
-            subject.* = null;
             return .{};
         }
 
@@ -2521,7 +2521,9 @@ test "a block on failure denies a carried tool use whose hook input is too deep"
         .blocked => {},
         else => return error.ExpectedBlocked,
     }
-    try std.testing.expect(subject == null);
+    // The blocked run keeps its carried tool, which the step's later hooks name.
+    try std.testing.expectEqualStrings("read_file", subject.?.name);
+    try std.testing.expectEqualStrings("toolbox", subject.?.carried_by.?);
 }
 
 /// Writes one `event` hook that writes its pid to `pid_signal`, then sleeps, and fails into a block.
@@ -3229,6 +3231,92 @@ test "a skill open reaches PostToolBatch as skill" {
     try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"skill\",\"tool_use_id\":\"call-skill\"") != null);
     // A search is still toolbox, as its other hooks name it.
     try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"toolbox\",\"tool_use_id\":\"call-search\"") != null);
+}
+
+test "a skill open that PreToolUse denies or stops keeps its subject, which later hooks name skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    for ([_][]const u8{ deny_file, stop_file }) |file| {
+        try writeHookFile(alloc, &fixture, file);
+        runtime.refresh();
+        var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = skill_open_call.id, .name = skill_open_call.name, .arguments_json = skill_open_call.arguments_json } };
+        var subject: ?types.ToolCall = skill_open_call;
+        _ = try turn.preToolUse(arena, &prepared, &subject);
+        switch (prepared) {
+            .blocked => {},
+            else => return error.ExpectedBlocked,
+        }
+        try std.testing.expectEqualStrings("skill", hookToolOf(subject orelse return error.SubjectDropped).name);
+    }
+}
+
+test "a cut PostToolUse replacement of a skill open names the tool skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long = try arena.alloc(u8, 300);
+    @memset(long, 'x');
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, try postToolReplaceFile(arena, &fixture, long));
+    runtime.refresh();
+
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    turn.max_tool_result_bytes = 200;
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const applied = turn.postToolResult(arena, &batch, skill_open_call, "skill body", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expect(std.mem.find(u8, applied.output, "tool result truncated for skill:") != null);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expectEqualStrings("Hook output for skill was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
+}
+
+test "a failed skill open's PostToolUseFailure context names the tool skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const marker = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "failure-ran" });
+    try writeHookFile(alloc, &fixture, try postToolFailureMarkerFile(arena, marker));
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    _ = turn.postToolResult(arena, &batch, skill_open_call, "no such skill", false);
+    try std.testing.expectEqual(@as(usize, 1), batch.pending_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PostToolUseFailure\" tool=\"skill\">\nran\n</hook-context>",
+        batch.pending_notices.items[0].content.?,
+    );
 }
 
 test "a SubagentStart hook gets the subagent id once, as agent_id" {

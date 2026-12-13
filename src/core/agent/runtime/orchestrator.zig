@@ -15055,7 +15055,9 @@ fn processQueuedPromptLoop(
             };
         }
         // A toolbox run is prepared, admitted, and run as the call it
-        // carries; the assistant's call and its result stay toolbox.
+        // carries; the assistant's call and its result stay toolbox. A call
+        // that PreToolUse denies or stops keeps its subject, so the row, the
+        // record, and PostToolBatch name it as its hooks did.
         const toolbox_subjects = try arena.alloc(?ToolCall, prepared_tool_calls.len);
         for (prepared_tool_calls, toolbox_subjects) |prepared_call, *subject| subject.* = switch (prepared_call) {
             .ready => try toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, &advertised_dynamic_tools, &advertised_dynamic_tool_names),
