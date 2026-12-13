@@ -8147,6 +8147,12 @@ const ProviderAdmission = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.deps.withdraw_model_request) |withdraw_request| withdraw_request(self.deps.ctx, self.turn_id);
     }
+
+    /// A response byte came back (`DeliveryCertainty.confirmDelivery`).
+    fn confirm(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.confirm_model_request) |confirm_request| confirm_request(self.deps.ctx, self.turn_id);
+    }
 };
 
 fn pushTerminalProviderFailureStatus(
@@ -12485,7 +12491,7 @@ fn processQueuedPromptLoop(
                 .turn_id = turn_id,
                 .cancel_flag = config.cancel_flag,
             };
-            gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw };
+            gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
                 .starts_user_turn = step == 0 and config.origin == .root,

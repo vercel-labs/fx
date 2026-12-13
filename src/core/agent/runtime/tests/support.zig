@@ -916,7 +916,7 @@ pub const FakeAgentRuntimeDeps = struct {
     /// As `exit_closes_queue_before_admit`, as the first request is about to send its first byte: after its
     /// admission, before it may reach the provider.
     exit_closes_queue_before_delivery: bool = false,
-    exit_count: worker_runtime.PendingUserPrompts = .{},
+    exit_count: worker_runtime.ExitQueueCount = .{},
     exit_queue_left: ?usize = null,
     /// A host whose main loop holds mail for the turn in a hand-off until it
     /// posts it: what the fake does when an empty reply asks it to wait. Null

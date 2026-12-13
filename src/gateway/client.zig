@@ -2529,6 +2529,10 @@ fn streamGatewayCompletionCoreWithOptions(
                     if (conn.protocol == .tls) conn.stream_reader.interface.buffered().len else 0,
                 .elapsed_ms = sent_at.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .boot)).raw.toMilliseconds(),
             };
+            // A response byte came back, so the server has the request, even though its head failed.
+            if (evidence.received_bytes > 0) {
+                if (request.delivery) |delivery| delivery.confirmDelivery();
+            }
             if (!stale_retry_used and isStaleConnectionFailure(evidence)) {
                 stale_retry_used = true;
                 attempt_limit += 1;
@@ -2547,6 +2551,7 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             return @as(anyerror!StreamResult, mapped);
         };
+        if (request.delivery) |delivery| delivery.confirmDelivery();
         if (active_connected_watch) |watch| {
             if (watch.commit_response_head()) |err| return @as(anyerror!StreamResult, err);
         }
@@ -10506,6 +10511,7 @@ const LoopbackGatewayMode = enum {
     response_body_progress,
     retry_once,
     retry_once_then_success,
+    close_after_request_then_success,
     success,
     success_capture,
     model_catalog_success,
@@ -10755,6 +10761,26 @@ const LoopbackGatewayFixture = struct {
                         "Connection: close\r\n\r\n",
                 );
 
+                var recovered_stream = (try self.acceptNext(zio)) orelse return;
+                defer recovered_stream.close(zio);
+                _ = self.accepted_count.fetchAdd(1, .seq_cst);
+                try readLoopbackGatewayRequest(zio, recovered_stream, self);
+                try writeLoopbackGatewayBytes(
+                    zio,
+                    recovered_stream,
+                    "HTTP/1.1 200 OK\r\n" ++
+                        "Content-Type: text/event-stream\r\n" ++
+                        "Connection: close\r\n\r\n" ++
+                        "data: {\"type\":\"text-delta\",\"id\":\"answer\",\"delta\":\"ok\"}\n\n" ++
+                        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n",
+                );
+            },
+            .close_after_request_then_success => {
+                // Read the request, then close the fresh connection before any response byte: the client resends a
+                // retryable failure, and the next connection answers.
+                try readLoopbackGatewayRequest(zio, stream, self);
+                self.markStage();
+                stream.shutdown(zio, .both) catch {};
                 var recovered_stream = (try self.acceptNext(zio)) orelse return;
                 defer recovered_stream.close(zio);
                 _ = self.accepted_count.fetchAdd(1, .seq_cst);
@@ -11456,21 +11482,8 @@ test "an attempt on a pooled connection the server closed while idle is withdraw
     // The server goes away: the pooled connection is dead, and the resend cannot connect.
     harness.fixture.deinit();
 
-    const Gate = struct {
-        delivered: usize = 0,
-        withdrawn: usize = 0,
-        fn maySend(raw: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.delivered += 1;
-            return true;
-        }
-        fn withdraw(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.withdrawn += 1;
-        }
-    };
-    var gate: Gate = .{};
-    var delivery: DeliveryCertainty = .{ .gate = .{ .context = &gate, .may_send_fn = Gate.maySend, .withdraw_fn = Gate.withdraw } };
+    var gate: TestDeliveryGate = .{};
+    var delivery = gate.certainty();
     var cancel_flag = std.atomic.Value(bool).init(false);
     var callback_ctx: u8 = 0;
     const result = streamGatewayCompletionCoreWithOptions(
@@ -11501,6 +11514,122 @@ test "an attempt on a pooled connection the server closed while idle is withdraw
     // resend never got as far as its first byte.
     try std.testing.expectEqual(@as(usize, 1), gate.delivered);
     try std.testing.expectEqual(@as(usize, 1), gate.withdrawn);
+    try std.testing.expectEqual(@as(usize, 0), gate.confirmed);
+}
+
+/// Test-only: counts what the client tells a request's delivery gate.
+const TestDeliveryGate = struct {
+    delivered: usize = 0,
+    withdrawn: usize = 0,
+    confirmed: usize = 0,
+
+    fn certainty(self: *TestDeliveryGate) DeliveryCertainty {
+        return .{ .gate = .{ .context = self, .may_send_fn = maySend, .withdraw_fn = withdraw, .confirm_fn = confirm } };
+    }
+    fn maySend(raw: *anyopaque) bool {
+        const self: *TestDeliveryGate = @ptrCast(@alignCast(raw));
+        self.delivered += 1;
+        return true;
+    }
+    fn withdraw(raw: *anyopaque) void {
+        const self: *TestDeliveryGate = @ptrCast(@alignCast(raw));
+        self.withdrawn += 1;
+    }
+    fn confirm(raw: *anyopaque) void {
+        const self: *TestDeliveryGate = @ptrCast(@alignCast(raw));
+        self.confirmed += 1;
+    }
+};
+
+/// Test-only: one unpooled transport-owned request to `url`, with its delivery gate.
+fn gatedLoopbackCall(url: []const u8, delivery: *DeliveryCertainty, cancel_flag: *std.atomic.Value(bool), retry_count: u8) anyerror!StreamResult {
+    var callback_ctx: u8 = 0;
+    return streamGatewayCompletionCoreWithOptions(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = retry_count,
+            .chat_url = url,
+            .payload = "{}",
+            .delivery = delivery,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        cancel_flag,
+        null,
+        false,
+        .{},
+    );
+}
+
+test "a request cancelled while it waits for its response head is neither withdrawn nor confirmed" {
+    var fixture = try LoopbackGatewayFixture.init(.response_head_stall, 5000);
+    defer fixture.deinit();
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{fixture.port()});
+    defer std.testing.allocator.free(url);
+
+    var gate: TestDeliveryGate = .{};
+    var delivery = gate.certainty();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request_done = std.atomic.Value(bool).init(false);
+    // The server has read the whole request and never answers; the person exits while fx waits.
+    const Cancel = struct {
+        fn run(server: *LoopbackGatewayFixture, flag: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) void {
+            if (!server.waitForStageOrDone(done)) return;
+            flag.store(true, .seq_cst);
+        }
+    };
+    const cancel_thread = try std.Thread.spawn(.{}, Cancel.run, .{ &fixture, &cancel_flag, &request_done });
+    defer {
+        request_done.store(true, .seq_cst);
+        cancel_thread.join();
+    }
+    try std.testing.expectError(error.Cancelled, gatedLoopbackCall(url, &delivery, &cancel_flag, 1));
+    try std.testing.expect(fixture.reached_stage.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), gate.delivered);
+    try std.testing.expectEqual(@as(usize, 0), gate.withdrawn);
+    try std.testing.expectEqual(@as(usize, 0), gate.confirmed);
+}
+
+test "a 503 the transport sends again confirms each attempt and gives nothing back" {
+    var harness = try ConnectionSetupHarness.init(.retry_once_then_success, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var gate: TestDeliveryGate = .{};
+    var delivery = gate.certainty();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var result = try gatedLoopbackCall(harness.url, &delivery, &cancel_flag, 2);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expectEqual(@as(usize, 2), gate.delivered);
+    try std.testing.expectEqual(@as(usize, 0), gate.withdrawn);
+    try std.testing.expectEqual(@as(usize, 2), gate.confirmed);
+    harness.fixture.deinit();
+    if (harness.fixture.failure) |err| return err;
+}
+
+test "a retryable failure before any response byte is sent again and gives nothing back" {
+    var harness = try ConnectionSetupHarness.init(.close_after_request_then_success, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var gate: TestDeliveryGate = .{};
+    var delivery = gate.certainty();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    // The server read the first attempt, so it may have it: the resend keeps the steer out of the count.
+    var result = try gatedLoopbackCall(harness.url, &delivery, &cancel_flag, 2);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expectEqual(@as(usize, 2), gate.delivered);
+    try std.testing.expectEqual(@as(usize, 0), gate.withdrawn);
+    try std.testing.expectEqual(@as(usize, 1), gate.confirmed);
+    harness.fixture.deinit();
+    if (harness.fixture.failure) |err| return err;
 }
 
 test "a deadline on a reused connection ends the request without a resend" {

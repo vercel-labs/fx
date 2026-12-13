@@ -302,6 +302,7 @@ pub fn openPost(
         if (status_result < 0) return error.HostStreamFailed;
         try pulse(request.cooperative_pulse);
     }
+    request.delivery.confirmDelivery();
     const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
     const retry_after: ?u64 = if (transport.retry_after_fn) |read| blk: {
         const seconds = read(transport.context, handle);

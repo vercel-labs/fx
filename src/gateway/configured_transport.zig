@@ -320,6 +320,7 @@ fn post(
     try body.end();
     if (http.connection) |connection| try connection.flush();
     var response = http.receiveHead(&.{}) catch |err| return watch.failure(err);
+    request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     wait.* = .streaming;
     if (response.head.status != .ok) {

@@ -3834,12 +3834,22 @@ pub fn Runtime(comptime App: type) type {
         /// with `discardChildSubmissions`, so a cut says them too (R3.8).
         pub fn closeQueuesForExit(app: *App) app_lifecycle.ExitPrompts {
             var prompts: app_lifecycle.ExitPrompts = .{};
-            if (firstOpen(app)) prompts.unsaved += app.main_agent.worker.closeQueueForExit().unrecorded;
+            if (firstOpen(app)) {
+                const pending = app.main_agent.worker.closeQueueForExit();
+                prompts.unsaved += pending.unrecorded;
+                prompts.unconfirmed += pending.unconfirmed.unrecorded;
+            }
             for (app.child_agents.items) |child| {
                 const pending = child.agent.worker.closeQueueForExit();
                 switch (child.agent.role) {
-                    .subagent => prompts.subagent += pending.total(),
-                    .instance => prompts.unsaved += pending.unrecorded,
+                    .subagent => {
+                        prompts.subagent += pending.total();
+                        prompts.subagent_unconfirmed += pending.unconfirmed.total();
+                    },
+                    .instance => {
+                        prompts.unsaved += pending.unrecorded;
+                        prompts.unconfirmed += pending.unconfirmed.unrecorded;
+                    },
                 }
             }
             return prompts;

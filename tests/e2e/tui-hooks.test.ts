@@ -2748,6 +2748,77 @@ for (const [exit, name] of [
   TEST_TIMEOUT,
 );
 
+// The turn's second request carries the steer, and the gateway reads it but never answers, as a pooled connection
+// that died with no reset after a network change, or a gateway slow to send its headers. The provider may or may not
+// have the steer, so an exit in an unsaved session names it with that doubt, and never as not sent (R3.8).
+const DOUBT_STEER_PROMPT = "STEER_SENT_NO_ANSWER";
+const UNSAVED_DOUBT_EXIT_LINE = "1 prompt may not have reached the model. It was not saved, so it cannot come back.";
+
+for (const [exit, name] of [
+  ["quit", "/quit names a steer whose request got no answer as one that may not have reached the model"],
+  ["ctrl_c_twice", "Ctrl+C twice names a steer whose request got no answer as one that may not have reached the model"],
+] as const) test.skipIf(!tmuxAvailable())(
+  name,
+  async () => {
+    const fixture = makeFixture();
+    const startedFile = join(fixture.root, "command-started");
+    const goFile = join(fixture.root, "command-go");
+    const tracePath = join(fixture.root, "trace.log");
+    const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fixture.home, ".fx", "sessions"), "not a folder");
+    let turnRequests = 0;
+    let steerRequestHeld = false;
+    const gateway = startDynamicFakeGateway((raw) => {
+      turnRequests++;
+      if (turnRequests === 1) {
+        return fakeShellRun("steer-hold", `touch '${startedFile}'; while [ ! -f '${goFile}' ]; do sleep 0.1; done`);
+      }
+      if (raw.includes(DOUBT_STEER_PROMPT)) {
+        steerRequestHeld = true;
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    });
+    const session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: join(fixture.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+      env: fxEnv(fixture, gateway, { FX_TEST_STEER_YIELD_GRACE_MS: "600000", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker" }),
+    });
+    shell = { session, gateway, fixture };
+    await session.waitForText("Sessions are not saved", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the command.");
+    expect(await waitForCondition(() => existsSync(startedFile), TIMEOUT)).toBe(true);
+    await session.sendText(DOUBT_STEER_PROMPT);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┋") && line.includes(DOUBT_STEER_PROMPT)), TIMEOUT);
+    writeFileSync(goFile, "");
+    // The next request carries the steer, and the gateway holds it with no response byte.
+    expect(await waitForCondition(() => steerRequestHeld && traced("prompt_steering_consumed"), TIMEOUT)).toBe(true);
+
+    if (exit === "quit") {
+      await session.sendText("/quit");
+    } else {
+      session.sendKeysImmediate(["C-c"]);
+      await session.waitForPane((pane) => pane.includes("Cancelled"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(await waitForCondition(() => traced("processing_finished"), TIMEOUT)).toBe(true);
+      session.sendKeysImmediate(["C-c"]);
+    }
+    expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
+    expect(session.paneStatus().status).toBe(0);
+    const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(count(printed, UNSAVED_DOUBT_EXIT_LINE)).toBe(1);
+    expect(count(printed, UNSAVED_STEER_EXIT_LINE)).toBe(0);
+    expect(turnRequests).toBe(2);
+  },
+  TEST_TIMEOUT,
+);
+
 const STEER_SKILL = "steer-skill";
 const SKILL_BODY = "SKILL_STEER_BODY";
 const SKILL_STEER_TEXT = "SKILL_STEER_NOW";

@@ -564,15 +564,24 @@ pub const ExitPrompts = struct {
     unsaved: usize = 0,
     /// The subagents' queued prompts.
     subagent: usize = 0,
+    /// An instance's prompts that a model request carried with no response byte back, so the provider may not have
+    /// them, and that its session log does not keep.
+    unconfirmed: usize = 0,
+    /// The subagents' prompts that a model request carried with no response byte back.
+    subagent_unconfirmed: usize = 0,
+
+    fn any(self: ExitPrompts) bool {
+        return self.unsent > 0 or self.unsaved > 0 or self.subagent > 0 or self.unconfirmed > 0 or self.subagent_unconfirmed > 0;
+    }
 };
 
 /// Room for the longest line, with the largest count in each sentence.
-pub const exit_prompts_line_max_bytes = 256;
+pub const exit_prompts_line_max_bytes = 512;
 
 /// The line that says which prompts the exit drops, one sentence for each group, written into `buffer`, or null
 /// for none (R3.8). Each sentence says what happens to its prompts, and only what is true for them.
 pub fn unsentPromptsLine(buffer: []u8, prompts: ExitPrompts) ?[]const u8 {
-    if (prompts.unsent == 0 and prompts.unsaved == 0 and prompts.subagent == 0) return null;
+    if (!prompts.any()) return null;
     var w = std.Io.Writer.fixed(buffer);
     writeExitPromptSentences(&w, prompts) catch return null;
     w.writeAll("\n") catch return null;
@@ -593,12 +602,28 @@ fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writ
             try w.print("{d} queued prompts were not sent. They were not saved, so they cannot come back.", .{prompts.unsaved});
         }
     }
+    if (prompts.unconfirmed > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (prompts.unconfirmed == 1) {
+            try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+        } else {
+            try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{prompts.unconfirmed});
+        }
+    }
     if (prompts.subagent > 0) {
         if (w.end > 0) try w.writeAll(" ");
         if (prompts.subagent == 1) {
             try w.writeAll("1 queued subagent prompt was not sent.");
         } else {
             try w.print("{d} queued subagent prompts were not sent.", .{prompts.subagent});
+        }
+    }
+    if (prompts.subagent_unconfirmed > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (prompts.subagent_unconfirmed == 1) {
+            try w.writeAll("1 subagent prompt may not have reached the model.");
+        } else {
+            try w.print("{d} subagent prompts may not have reached the model.", .{prompts.subagent_unconfirmed});
         }
     }
 }
@@ -3050,14 +3075,22 @@ test "the exit's line says each group of prompts it drops once, in order, and on
             .prompts = .{ .unsent = 2, .unsaved = 3, .subagent = 4 },
             .text = "2 prompts had not started, so they were not sent. 3 queued prompts were not sent. They were not saved, so they cannot come back. 4 queued subagent prompts were not sent.\n",
         },
+        .{ .prompts = .{ .unconfirmed = 1 }, .text = "1 prompt may not have reached the model. It was not saved, so it cannot come back.\n" },
+        .{ .prompts = .{ .unconfirmed = 2 }, .text = "2 prompts may not have reached the model. They were not saved, so they cannot come back.\n" },
+        .{ .prompts = .{ .subagent_unconfirmed = 1 }, .text = "1 subagent prompt may not have reached the model.\n" },
+        .{ .prompts = .{ .subagent_unconfirmed = 2 }, .text = "2 subagent prompts may not have reached the model.\n" },
+        .{
+            .prompts = .{ .unsaved = 1, .unconfirmed = 1, .subagent = 1, .subagent_unconfirmed = 1 },
+            .text = "1 queued prompt was not sent. It was not saved, so it cannot come back. 1 prompt may not have reached the model. It was not saved, so it cannot come back. 1 queued subagent prompt was not sent. 1 subagent prompt may not have reached the model.\n",
+        },
     };
     for (cases) |case| {
         const line = unsentPromptsLine(&buffer, case.prompts);
         if (case.text) |text| try std.testing.expectEqualStrings(text, line.?) else try std.testing.expect(line == null);
     }
     const max = std.math.maxInt(usize);
-    const longest = unsentPromptsLine(&buffer, .{ .unsent = max, .unsaved = max, .subagent = max }).?;
-    try std.testing.expect(std.mem.endsWith(u8, longest, " queued subagent prompts were not sent.\n"));
+    const longest = unsentPromptsLine(&buffer, .{ .unsent = max, .unsaved = max, .subagent = max, .unconfirmed = max, .subagent_unconfirmed = max }).?;
+    try std.testing.expect(std.mem.endsWith(u8, longest, " subagent prompts may not have reached the model.\n"));
 }
 
 test "the exit's last words are claimed once, by the exit's end or by a cut, and kept ready to write" {

@@ -159,6 +159,12 @@ pub const DeliveryCertainty = struct {
         if (gate.withdraw_fn) |withdraw| withdraw(gate.context);
     }
 
+    /// A response byte came back: the provider has the request. Tells the gate.
+    pub fn confirmDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.confirm_fn) |confirm| confirm(gate.context);
+    }
+
     pub fn load(self: *const DeliveryCertainty) State {
         return self.state.load(.seq_cst);
     }
@@ -169,6 +175,7 @@ pub const DeliveryGate = struct {
     context: *anyopaque,
     may_send_fn: *const fn (context: *anyopaque) bool,
     withdraw_fn: ?*const fn (context: *anyopaque) void = null,
+    confirm_fn: ?*const fn (context: *anyopaque) void = null,
 };
 
 /// Selects the layer that owns retries for a provider request.
