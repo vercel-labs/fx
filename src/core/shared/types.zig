@@ -64,6 +64,11 @@ pub const SemanticNotice = struct {
     /// the full transcript goes just above that line, where a resume shows
     /// it; any other one, such as a later command's, goes after it.
     of_stopped_turn: bool = false,
+    /// Whether AI Gateway refused the request with a 403 whose JSON error
+    /// message says the team has no active Token Pass. Only the code that
+    /// reads AI Gateway's reply sets it; the Token Pass check reads this and
+    /// never the body, which can quote any text, such as a profile's.
+    gateway_no_active_token_pass: bool = false,
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
@@ -95,6 +100,7 @@ pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.
         .detail_visibility = notice.detail_visibility,
         .at_ms = notice.at_ms,
         .of_stopped_turn = notice.of_stopped_turn,
+        .gateway_no_active_token_pass = notice.gateway_no_active_token_pass,
     };
 }
 
@@ -5306,12 +5312,45 @@ test "a grant's copy frees what it copied when an allocation fails" {
             const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
             const copy = try dupePermissionGrant(alloc, grant);
             defer {
-                alloc.free(copy.tool_name);
-                alloc.free(copy.target_path);
+                freePermissionGrant(alloc, copy);
             }
             try std.testing.expectEqualStrings("read_file", copy.tool_name);
             try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
             try std.testing.expectEqual(@as(u64, 3), copy.shell_epoch);
+        }
+    }.run, .{});
+}
+
+/// Frees the two strings of a grant that `dupePermissionGrant` copied.
+pub fn freePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) void {
+    alloc.free(grant.tool_name);
+    alloc.free(grant.target_path);
+}
+
+/// Appends a copy of `grant` to `grants`. When an allocation fails, nothing
+/// is appended and the copy is freed.
+pub fn appendPermissionGrantCopy(alloc: std.mem.Allocator, grants: *std.ArrayList(PermissionGrant), grant: PermissionGrant) std.mem.Allocator.Error!void {
+    const copy = try dupePermissionGrant(alloc, grant);
+    errdefer freePermissionGrant(alloc, copy);
+    try grants.append(alloc, copy);
+}
+
+test "a grant appended to a list frees its copy when an allocation fails" {
+    // From #5831's deep review: four list appends copied a grant by hand,
+    // and three of them left the copy when the append failed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var grants: std.ArrayList(PermissionGrant) = .empty;
+            defer {
+                for (grants.items) |grant| freePermissionGrant(alloc, grant);
+                grants.deinit(alloc);
+            }
+            try appendPermissionGrantCopy(alloc, &grants, .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 });
+            try appendPermissionGrantCopy(alloc, &grants, .{ .tool_name = @constCast("shell"), .target_path = @constCast("git status"), .shell_epoch = 4 });
+            try std.testing.expectEqual(@as(usize, 2), grants.items.len);
+            try std.testing.expectEqualStrings("shell", grants.items[1].tool_name);
+            try std.testing.expectEqualStrings("git status", grants.items[1].target_path);
+            try std.testing.expectEqual(@as(u64, 4), grants.items[1].shell_epoch);
         }
     }.run, .{});
 }
@@ -5324,8 +5363,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     errdefer {
         var i: usize = 0;
         while (i < copied) : (i += 1) {
-            alloc.free(copy[i].tool_name);
-            alloc.free(copy[i].target_path);
+            freePermissionGrant(alloc, copy[i]);
         }
     }
 
@@ -5339,8 +5377,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
 
 pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGrant) void {
     for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        freePermissionGrant(alloc, grant);
     }
     alloc.free(grants);
 }

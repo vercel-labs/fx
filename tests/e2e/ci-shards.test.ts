@@ -306,12 +306,17 @@ describe("macOS platform E2E list", () => {
 
   test("includes every E2E file that branches on the platform", () => {
     const platformBranch = /\bplatform(\(\))?\s*[!=]==\s*["'](darwin|linux)["']/;
-    const missing = rootTests.filter((name) =>
-      platformBranch.test(readFileSync(join(import.meta.dir, name), "utf8")) &&
-      !(listed as string[]).includes(name)
-    );
+    // A listed file needs no read, and a search of the raw bytes skips a file
+    // that never names platform before any decoding.
+    const missing = rootTests.filter((name) => {
+      if ((listed as string[]).includes(name)) return false;
+      const bytes = readFileSync(join(import.meta.dir, name));
+      return bytes.indexOf("platform") >= 0 && platformBranch.test(bytes.toString("utf8"));
+    });
     expect(missing).toEqual([]);
-  });
+    // It reads every root test file, which on a loaded runner can pass Bun's
+    // 5 s default (FXC-4159).
+  }, 30_000);
 
   test("plans the listed files with their checked-in weights", () => {
     const manifest = [
@@ -1916,8 +1921,18 @@ function directFxStarts(root: string): string[] {
         continue;
       }
       if (!/\.(ts|mjs|js)$/.test(entry.name) || doors.has(name)) continue;
-      const text = readFileSync(path, "utf8");
-      const matches = [...text.matchAll(programStart), ...text.matchAll(binPath)].sort((a, b) => a.index - b.index);
+      // Each pattern names its own word: a search of the raw bytes skips a
+      // file, or a pattern, without it before any decoding. Most of the time
+      // is the patterns' own, so binPath runs only where zig-out is.
+      const bytes = readFileSync(path);
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      const namesZigOut = bytes.indexOf("zig-out") >= 0;
+      if (!namesBin && !namesZigOut) continue;
+      const text = bytes.toString("utf8");
+      const matches = [
+        ...(namesBin ? text.matchAll(programStart) : []),
+        ...(namesZigOut ? text.matchAll(binPath) : []),
+      ].sort((a, b) => a.index - b.index);
       for (const match of matches) {
         const line = text.slice(0, match.index).split("\n").length;
         starts.push(`${name}:${line}: ${match[0].replace(/\s+/g, " ")}`);
@@ -1931,7 +1946,9 @@ function directFxStarts(root: string): string[] {
 describe("fx process door", () => {
   test("no file in tests/e2e starts FX_BIN or a path to zig-out/bin/fx outside fx-spawn.ts", () => {
     expect(directFxStarts(import.meta.dir)).toEqual([]);
-  });
+    // It reads every source file under tests/e2e, which on a loaded runner
+    // can pass Bun's 5 s default (FXC-4159).
+  }, 30_000);
 
   test("the scan sees each form of a direct start, and passes the door and a shell command", () => {
     // Each "@" keeps this file's own text out of the scan; the files get the

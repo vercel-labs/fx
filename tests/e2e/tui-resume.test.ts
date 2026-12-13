@@ -52,7 +52,7 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
-import { tapeBytes } from "./render-lab/joined-stdout";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
 import { writtenBytes, writtenBytesAfterExit } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
@@ -211,7 +211,9 @@ function withoutEscapes(text: string): string {
 // whose final byte is from `@` to `_`, so ESC 7, ESC 8, ESC =, ESC >, ESC c,
 // and ESC ( B left a byte as text, joined to the word after it.
 test("withoutEscapes leaves no byte of an escape as text", () => {
-  const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
+  // ESC 0 and ESC ~ are the first and last final bytes, and ESC $ ( B has
+  // two intermediates (FXC-4133).
+  const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b0", "\x1b~", "\x1b$(B", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
   for (const escape of escapes) expect(withoutEscapes(`pa01${escape}pa02`), JSON.stringify(escape)).toBe("pa01pa02");
 });
 
@@ -227,14 +229,31 @@ function tapesShowed(tapes: readonly string[], texts: readonly string[], framesR
       const screen = grid.join("\n");
       for (const text of texts) if (screen.includes(text)) seen.add(text);
     }
-    for (const frame of readTapeFrames(tape, { ignoreTruncatedTail: true })) {
-      if (frame.kind !== 1) continue;
-      const written = withoutEscapes(frame.payload.toString("utf8"));
-      for (const text of texts) if (written.includes(text)) seen.add(text);
-    }
+    // fx's writes, joined, so a text that two writes split reads whole
+    // (FXC-4165).
+    const joined = joinStdout(readTapeFrames(tape, { ignoreTruncatedTail: true }));
+    const written = withoutEscapes(Buffer.from(joined.text, "binary").toString("utf8"));
+    for (const text of texts) if (written.includes(text)) seen.add(text);
   });
   return texts.filter((text) => seen.has(text));
 }
+
+// FXC-4165: tapesShowed read each write on its own, so a text that two
+// writes split and the second one erased at once showed on no grid and in no
+// write.
+test("tapesShowed finds a text that two writes split and the second one erased", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-tapes-showed-joined-"));
+  try {
+    const text = "Resuming the interrupted request";
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: `${text.slice(cut)}\r\x1b[2K` }]));
+      expect({ cut, shown: tapesShowed([tapePath], [text], join(dir, `frames-${cut}`)) }).toEqual({ cut, shown: [text] });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 async function waitForScrollbackOccurrences(
   session: TmuxSession,
@@ -1446,6 +1465,36 @@ test("the normal viewport check after the alternate screen reads markers that tw
     const clearsFirstRow = join(dir, "clears-first-row.fxtape");
     writeFileSync(clearsFirstRow, tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" }]));
     await expect(expectAltExitToPreserveNormalViewport(clearsFirstRow)).rejects.toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// FXC-4134: both live callers check the tape while fx still runs, and fx
+// writes a frame's header and its payload in two writes
+// (`src/core/workspace/record_tape.zig`), so the check can find the last
+// frame cut short. It waits until the frame is whole, and then still sees a
+// first normal frame that clears row 1.
+test("the normal viewport check waits for a running fx's half-written last frame", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-half-written-"));
+  try {
+    const viewer = { kind: 1, payload: "\x1b[?1049h\x1b[?2026hviewer\x1b[?2026l" };
+    const exit = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l" };
+    const clearsFirstRow = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" };
+    for (const [last, clears] of [[exit, false], [clearsFirstRow, true]] as const) {
+      const whole = tapeBytes([viewer, last]);
+      // Each cut leaves the last frame's header or its payload short.
+      for (let cut = tapeBytes([viewer]).length + 1; cut < whole.length; cut += 1) {
+        const tapePath = join(dir, `cut-${cut}.fxtape`);
+        writeFileSync(tapePath, whole.subarray(0, cut));
+        // An async check reads the tape once before its first wait, so this
+        // read finds the frame cut; the timer then writes the rest, as fx does.
+        const check = expectAltExitToPreserveNormalViewport(tapePath);
+        setTimeout(() => writeFileSync(tapePath, whole), 1);
+        if (clears) await expect(check).rejects.toThrow("expect(received).toBe(expected)");
+        else await check;
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -16960,6 +17009,15 @@ test.skipIf(!tmuxAvailable())(
       await waitForScrollback(active, "SHIPPED_AFTER_ANSWER_6120");
       expect(await active.capturePane()).not.toContain(QUESTION_BOX_HINT);
       expect(gateway.requests.length).toBe(asked + 1);
+      // The saved history holds the answered turn once.
+      await active.sendText("Anything else?");
+      await active.waitForReplyAndTurnEnd("SHIPPED_AFTER_ANSWER_6120", TIMEOUT);
+      const next = gateway.requests.at(-1)!.body;
+      expect(next).toContain("Anything else?");
+      expect(requestMessages(next).filter((text) => text.includes(prompt))).toHaveLength(1);
+      expect(toolResultsFor(next, "stopped_question").map((output) => JSON.parse(output))).toEqual([
+        [{ question, answer: "Ship" }],
+      ]);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
@@ -17204,6 +17262,94 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a question that toolbox ran shows again after a kill, and its answer comes back under the toolbox call",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-toolbox-");
+    const prompt = "Ask through the toolbox.";
+    const question = "TOOLBOX_QUESTION_4471: which branch?";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (toolResultsFor(body, "toolbox_question").length > 0) return fakeGatewayFinalText("TOOLBOX_ANSWERED_4471");
+      if (body.includes(prompt)) {
+        return fakeGatewayToolCall("toolbox_question", "toolbox", {
+          run: "ask_user_question",
+          arguments: { questions: [{ question, options: [{ label: "main" }, { label: "release" }] }] },
+        });
+      }
+      return fakeGatewayFinalText("UNRELATED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(QUESTION_BOX_HINT, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      const second = await launchFxToQuestion(fixture, gateway, "-c", "second");
+      active = second.session;
+      expect(second.box).toContain(question);
+      expect(gateway.requests.length).toBe(asked);
+      await active.sendLiteralText("2");
+      await active.waitForReplyAndTurnEnd("TOOLBOX_ANSWERED_4471", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      expect(toolResultsFor(sent[0]!.body, "toolbox_question").map((output) => JSON.parse(output))).toEqual([
+        [{ question, answer: "release" }],
+      ]);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer to a question shown again keeps the tool result size limit, as a live answer does",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-limit-");
+    const limit = 1024;
+    writeFileSync(join(fixture.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: limit }));
+    const prompt = "Ask for the long note.";
+    const question = "LIMIT_QUESTION_6650: paste the note";
+    const note = `NOTE_START_${"x".repeat(3000)}_NOTE_END`;
+    const gateway = questionGateway(prompt, "limit_question", [
+      { question, options: [{ label: "Short" }, { label: "None" }] },
+    ], "LIMIT_ANSWERED_6650");
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(QUESTION_BOX_HINT, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      const second = await launchFxToQuestion(fixture, gateway, "-c", "second");
+      active = second.session;
+      await active.sendLiteralText("3");
+      await active.sendLiteralText(note);
+      await active.sendKeys("Enter");
+      await active.waitForReplyAndTurnEnd("LIMIT_ANSWERED_6650", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      const [result] = toolResultsFor(sent[0]!.body, "limit_question");
+      // The model reads a bounded preview with a handle, not the whole answer.
+      expect(result).toBeDefined();
+      expect(result!.startsWith("<tool_result_preview handle=")).toBe(true);
+      expect(result!.length).toBeLessThanOrEqual(limit);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
 );
 
 /// The model-facing messages of a gateway request, as text.
@@ -17593,6 +17739,8 @@ async function launchQueuingFx(
   name: string,
   extraEnv: Record<string, string | undefined> = {},
   waitEmptyComposer = true,
+  // Keeps the pane after fx ends, so a test can read what fx printed last.
+  remainOnExit = false,
 ) {
   const stderrPath = join(fixture.root, `${name}-stderr.log`);
   writeFileSync(stderrPath, "");
@@ -17608,6 +17756,7 @@ async function launchQueuingFx(
     stderrPath,
     width: 120,
     height: 40,
+    remainOnExit,
   });
   if (waitEmptyComposer) {
     await session.waitForComposer(TIMEOUT);
@@ -17709,6 +17858,83 @@ test.skipIf(!tmuxAvailable())(
 
       expect(resumed.scrollback).toContain(RESTORE_SINGULAR_NOTICE);
       expect(composerText(resumed.pane)).toBe(p2);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      mcpFixture.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a prompt queued behind an MCP call comes back after /quit, so the exit does not say it was lost",
+  async () => {
+    // The session log keeps the queued prompt, so the exit's last words leave it out, and the next launch gives it
+    // back (R3.8).
+    const fixture = resumeFixture("fx-eb03-mcp-quit-");
+    const mcpFixture = startModernMcpHttpFixture("stall_call");
+    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+
+    const p1 = "Start the stalled MCP call before /quit.";
+    const p2 = "QUEUED_BEFORE_QUIT";
+    let inResume = false;
+    let resumeReqCount = 0;
+
+    const gateway = startDynamicFakeGateway((body) => {
+      if (inResume) {
+        resumeReqCount += 1;
+        return fakeGatewayFinalText("UNEXPECTED_RESUME");
+      }
+      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
+      if (body.includes("select_mcp")) {
+        return fakeGatewayToolCall("call_mcp", "toolbox", {
+          run: "mcp_fixture_echo",
+          arguments: { text: "hello" },
+        });
+      }
+      if (body.includes(p1)) {
+        return fakeGatewayToolCall("select_mcp", "toolbox", {
+          open: "mcp_fixture_echo",
+        });
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchQueuingFx(fixture, gateway, "", "first", {}, true, true)).session;
+      await active.sendText(p1);
+      await waitForCondition(
+        () => mcpFixture.requests.some((req) => req.message.method === "tools/call"),
+        "MCP tools/call held",
+      );
+
+      active.sendLiteralImmediate(p2);
+      active.sendKeysImmediate(["Enter"]);
+      await waitForQueuedRow(active, p2);
+
+      await active.sendText("/quit");
+      const ended = active;
+      await waitForCondition(() => ended.paneStatus().dead, "fx ended after /quit");
+      expect(ended.paneStatus().status).toBe(0);
+      const printed = (await ended.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(printed).toContain("Resume this session with:");
+      expect(printed).not.toContain("was not sent");
+      await active.kill();
+      active = null;
+
+      inResume = true;
+      const second = await launchQueuingFx(fixture, gateway, "-c", "second", {}, false);
+      active = second.session;
+      // The quit ended the turn, so nothing is sent again: the prompt waits in the composer.
+      const resumed = await waitForResumedPaneSettled(active, p1, null, "UNEXPECTED_RESUME", true);
+
+      expect(resumed.scrollback).toContain(RESTORE_SINGULAR_NOTICE);
+      expect(composerText(resumed.pane)).toBe(p2);
+      expect(resumeReqCount).toBe(0);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();

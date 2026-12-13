@@ -482,10 +482,18 @@ test "the space after a pasted image counts as the first space typed after it, a
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
     try runtime.insertionState().insertByte(alloc, ' ');
     try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
+}
 
-    try setDraftWithSeparatedImage(&runtime, alloc, "", "");
-    try runtime.insertionState().insertSlice(alloc, " pasted text");
-    try std.testing.expectEqualStrings("[Image #1] pasted text", runtime.edit_state.input.items);
+test "an insert that fails to allocate leaves the image's separator its own" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    try setDraftWithSeparatedImage(&runtime, std.testing.allocator, "", "");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+
+    try std.testing.expectError(error.OutOfMemory, runtime.insertionState().insertSlice(failing.allocator(), " x"));
+
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+    try std.testing.expect(runtime.entities.image_tokens.items[0].owns_trailing_separator);
 }
 
 test "deleting a pasted image takes the space fx added after it, from either side and from after it" {

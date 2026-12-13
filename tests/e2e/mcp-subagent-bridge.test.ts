@@ -284,6 +284,20 @@ describe("a subagent's fx mcp call", () => {
     expect(run.texts.child_open).not.toContain("inputSchema");
   }, 240_000);
 
+  // A profile written with the names a toolbox open was decided as is read as before: leaving mcp_select_tool out, or
+  // listing only capability_search, still keeps the child from opening an MCP tool.
+  for (const [label, tools] of [["no-open", ["toolbox", "!mcp_select_tool"]], ["search-only", ["capability_search"]]] as const) {
+    test(`a subagent whose profile tools are ${JSON.stringify(tools)} still can't open an MCP tool`, async () => {
+      const run = await runPaths({
+        bin: FX_BIN, mode: "full", agent: "child", rules: {}, childTools: [...tools], only: [], label: `profile-${label}`,
+        extra: [{ id: "child_open", name: "toolbox", args: { open: "mcp_fixture_echo" } }],
+      });
+      ok(run);
+      expect(run.texts.child_open).not.toContain("inputSchema");
+      expect(run.fixtureCalls).toEqual([]);
+    }, 240_000);
+  }
+
   test("a subagent's own toolbox run of a hashed tool runs by an allow of its alias beside a deny of every MCP tool", async () => {
     const run = await runPaths({
       bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { "mcp_*": "deny", [hashedEcho]: "allow" },

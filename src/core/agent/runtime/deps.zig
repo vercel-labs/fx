@@ -343,6 +343,19 @@ pub const AgentRuntimeDeps = struct {
         turn_id: u64,
         kind: worker_runtime.SteeringBoundaryKind,
     ) anyerror!worker_runtime.SteeringBoundaryResult = null,
+    /// Asked once as each of the turn's model requests is about to leave (`WorkerRuntime.admitModelRequest`).
+    /// False refuses it, and the turn ends as cancelled: the exit counted the steering it would carry as unsent.
+    admit_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Asked each time one of the turn's model requests is about to send its first byte
+    /// (`WorkerRuntime.deliverModelRequest`). False refuses it as `admit_model_request` does; true lets it go,
+    /// from when it may reach the provider.
+    deliver_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Told when the client judges that the latest attempt never reached the provider and sends the request
+    /// again (`WorkerRuntime.withdrawModelRequest`).
+    withdraw_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
+    /// Told when a response byte of one of the turn's model requests comes back
+    /// (`WorkerRuntime.confirmModelRequest`).
+    confirm_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
     /// Set only by a host whose subagents' reports and messages reach this
     /// agent's worker through a hand-off that the worker cannot see, as the
     /// TUI's main loop is. Called as an empty reply's step ends, with no lock
@@ -390,14 +403,6 @@ pub const AgentRuntimeDeps = struct {
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
     /// null for any other call. A host with no MCP leaves it null.
     mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
-    /// Whether `name` is the current alias of a tool of server `server` on a
-    /// list the host's MCP catalog has loaded now
-    /// (`tool_runtime.mcpAliasOwnedBy`): one lookup, which reads no list and
-    /// starts no server. The hooks ask it, with the called tool's server, for
-    /// a name an older fx's alias reads like
-    /// (`user_hooks.TurnHooks.matchingEvent`). A host with no MCP leaves it
-    /// null, and then no name counts as a listed tool's.
-    mcp_alias_owned_by: ?*const fn (ctx: *anyopaque, arena: Allocator, name: []const u8, server: []const u8) bool = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,

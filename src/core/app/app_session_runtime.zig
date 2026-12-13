@@ -91,6 +91,7 @@ const ui_render = @import("../../ui/render.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const session_persistence = @import("../session/session_persistence.zig");
+const status_note = @import("../output/status_note.zig");
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
 pub const SessionPickerScope = session_persistence.SessionPickerScope;
@@ -565,9 +566,9 @@ pub const ResumeHandoff = struct {
 pub const ShutdownOutcome = struct {
     handoff: ?ResumeHandoff = null,
     failure: ?anyerror = null,
-    /// Prompts the exit dropped before the worker had them, which no session
-    /// keeps, so the exit says they were not sent (R3.8).
-    unsent_prompts: usize = 0,
+    /// The prompts the exit dropped that no session keeps, which the exit says
+    /// were not sent (R3.8).
+    dropped_prompts: app_lifecycle.ExitPrompts = .{},
 
     pub fn deinit(self: *ShutdownOutcome, alloc: Allocator) void {
         if (self.handoff) |*handoff| handoff.deinit(alloc);
@@ -2534,6 +2535,9 @@ pub fn Runtime(comptime App: type) type {
             }
             picker.selection_failure = null;
             const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
+            // The pick is the choice, also while the session opens or asks
+            // where to work.
+            noteConversationChoice(app);
             _ = try open.enter(v2_store, request);
             requestPickerFrame(app);
             return true;
@@ -2959,11 +2963,11 @@ pub fn Runtime(comptime App: type) type {
                 .tone = .warning,
                 .body = "/fork needs a saved session",
             }, true);
-            if (agent.stream.active) return app.writeDomainNotice(.{
+            if (agent.stream.active) return status_note.showOn(app, .{
                 .topic = "session",
                 .tone = .neutral,
                 .body = "/fork is available once the current turn finishes",
-            }, true);
+            });
             const points = v2.forkPoints(app.alloc) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // A damaged line hides prompts the menu would offer; the
@@ -2977,11 +2981,11 @@ pub fn Runtime(comptime App: type) type {
             };
             if (points.len == 0) {
                 session_adapter.Session.freeForkPoints(app.alloc, points);
-                return app.writeDomainNotice(.{
+                return status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
                     .body = "nothing to fork yet",
-                }, true);
+                });
             }
             const menu = &agent.session_persistence.fork_menu;
             menu.close(app.alloc);
@@ -2996,6 +3000,8 @@ pub fn Runtime(comptime App: type) type {
         /// copy of each of them or of none. Returns the chosen prompt's text
         /// for the composer once it forked, else null; caller owns it.
         pub fn submitForkMenu(app: *App, agent: *AppAgent, bring: ?bool) !?[]u8 {
+            // The fork is the choice, also while it asks about subagents.
+            noteConversationChoice(app);
             const menu = &agent.session_persistence.fork_menu;
             if (menu.question) |children| {
                 const yes = bring orelse return null;
@@ -3836,11 +3842,11 @@ pub fn Runtime(comptime App: type) type {
 
         fn openSessionPickerWithScope(app: *App, agent: *AppAgent, scope: SessionPickerScope) !void {
             if (agent.stream.active) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
                     .body = "resume is unavailable until the response finishes",
-                }, true);
+                });
                 return;
             }
             try listSessionPicker(app, agent, scope);
@@ -4056,6 +4062,7 @@ pub fn Runtime(comptime App: type) type {
             const v2_store = agent.session_persistence.v2_store orelse return error.SessionStoreUnavailable;
             var request = try session_persistence.SessionPickerOpen.Request.init(session_id, app.workspace_root);
             request.stay_here = true;
+            noteConversationChoice(app);
             const started = try agent.session_persistence.session_picker_open.enter(v2_store, request);
             requestPickerFrame(app);
             return started;
@@ -4764,9 +4771,20 @@ pub fn Runtime(comptime App: type) type {
         pub fn commitRuntimePreferences(
             app: *App,
             agent: *AppAgent,
-            patch: SessionPreferencePatch,
+            given: SessionPreferencePatch,
         ) PreferenceCommitResult {
             var result = PreferenceCommitResult{};
+            // The model may be `agent`'s own saved one, as a fork's instance
+            // hands in after a provider switch: the session patch frees that
+            // text, so every write below reads this copy.
+            const model_copy: ?[]u8 = if (given.model) |model| app.alloc.dupe(u8, model) catch |err| {
+                result.settings_error = err;
+                result.session_error = err;
+                return result;
+            } else null;
+            defer if (model_copy) |model| app.alloc.free(model);
+            var patch = given;
+            patch.model = model_copy;
             applySessionPreferencePatch(app, agent, patch) catch |err| {
                 result.session_error = err;
             };
@@ -5636,7 +5654,6 @@ pub fn Runtime(comptime App: type) type {
             }
             closeWritableSession(app, agent);
             agent.session_persistence.deinit(app.alloc);
-            finishCaptureMaintenance(app, agent);
         }
 
         pub fn deinitPersistenceForProcessExit(app: *App, agent: *AppAgent) void {
@@ -5653,10 +5670,14 @@ pub fn Runtime(comptime App: type) type {
             finishCaptureMaintenance(app, agent);
         }
 
-        /// Retention's maintenance ends with the app: the main agent's
-        /// persistence goes last, once every worker has stopped (D98). A
-        /// child agent closing leaves it running.
-        fn finishCaptureMaintenance(app: *App, agent: *AppAgent) void {
+        /// Retention's maintenance is the process's, so only the process's
+        /// end finishes it, once every worker has stopped (D98): the main
+        /// agent's persistence goes last. An agent's close, the first
+        /// instance's included, runs on the input loop while fx goes on, so it
+        /// leaves the maintenance running and never waits for it. The
+        /// maintenance owns copies of what it reads and opens its own session
+        /// store, so a close frees nothing it uses.
+        pub fn finishCaptureMaintenance(app: *App, agent: *AppAgent) void {
             if (comptime !turn_capture.supported or !@hasField(App, "main_agent")) return;
             if (agent != &app.main_agent) return;
             turn_capture.finishMaintenance();
@@ -10264,6 +10285,54 @@ test "js-host preference changes snapshot the updated session preferences" {
     try std.testing.expect(fake.committed_state.?.preferences.fast_mode);
 }
 
+test "a preference commit whose model is the agent's own saved model saves it to settings too" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "fork/model",
+        .user_global,
+        "fork/model",
+        .auto,
+        false,
+        true,
+        false,
+        null,
+        null,
+        null,
+        null,
+    );
+    // A fork's instance keeps its model in its own session preferences, so a
+    // finished provider switch hands in that very text
+    // (`provider_runtime.modelOf`), which the session patch replaces.
+    const own_model = app.agent().session_persistence.session_preferences.?.model;
+
+    var result = Runtime(TestApp).commitRuntimePreferences(&app, (&app).agent(), .{
+        .provider = .gateway,
+        .model = own_model,
+    });
+    defer result.deinit(alloc);
+
+    try std.testing.expect(result.settings_error == null);
+    try std.testing.expect(result.session_error == null);
+    try std.testing.expectEqualStrings("fork/model", app.agent().session_persistence.session_preferences.?.model);
+    var settings = try config_runtime.loadMergedSettings(alloc, paths.workspace);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqualStrings("fork/model", settings.models.get(.gateway).?);
+}
+
 test "cold resume image id rebase rejects overflow before admission" {
     var images = [_]types.ImageAttachment{.{
         .id = std.math.maxInt(usize),
@@ -12408,6 +12477,48 @@ test "upgrade notice body identifies stable notes and dev changes" {
         try writeUpgradeNoticeBody(&out.writer, case.upgrade);
         try std.testing.expectEqualStrings(case.expected, out.writer.buffered());
     }
+}
+
+test "an upgrade notice underlines its notes link and nothing after it, on every row the notice wraps to" {
+    // From #5865's deep review (FXC-4189): the notes label is the notice
+    // body that fx builds with styles inside a link, its own underline on
+    // and off (`update_notes.Destination.writeHyperlinkLabel`).
+    const alloc = std.testing.allocator;
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+    const vt_emulator = @import("../terminal/engine.zig");
+    const upgrades = [_]struct { upgrade: UpgradeNotice, label: []const u8 }{
+        .{ .upgrade = .{ .version = "9.9.9", .channel = .stable, .previous_revision = "", .revision = "" }, .label = "notes" },
+        .{ .upgrade = .{ .version = "9.9.9", .channel = .dev, .previous_revision = "", .revision = "abcdef0123456789abcdef0123456789abcdef01" }, .label = "changes" },
+    };
+    const styles = [_]transcript_blocks.Styles{
+        .{},
+        .{ .system_notice_text_style = "\x1b[38;5;250m", .notice_information_style = "\x1b[36m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
+    };
+    for (upgrades) |case| for (styles) |style| for ([_]u16{ 12, 16, 24, 31, 33, 40, 80 }) |cols| {
+        errdefer std.debug.print("{s} at {d} columns\n", .{ case.label, cols });
+        var body: std.Io.Writer.Allocating = .init(alloc);
+        defer body.deinit();
+        try writeUpgradeNoticeBody(&body.writer, case.upgrade);
+        const notice = try transcript_blocks.renderSemanticNotice(alloc, .{ .topic = "", .tone = .information, .body = body.writer.buffered() }, style, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        const fed = try std.mem.replaceOwned(u8, alloc, notice, "\n", "\r\n");
+        defer alloc.free(fed);
+        const rows: u16 = @intCast(std.mem.count(u8, notice, "\n") + 2);
+        var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        // The linked cells spell the label, every one underlined, and no
+        // other cell is underlined.
+        var linked: std.ArrayList(u8) = .empty;
+        defer linked.deinit(alloc);
+        for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            try std.testing.expectEqual(cell.style.hyperlink_id != 0, cell.style.flags.underline);
+            if (cell.style.hyperlink_id != 0) try linked.append(alloc, @intCast(cell.codepoint));
+        };
+        try std.testing.expectEqualStrings(case.label, linked.items);
+    };
 }
 
 test "execution replay projects answered questions as a semantic card and retains detail" {
@@ -16329,6 +16440,29 @@ test "a live session switch drops the finishes it holds, so a later report is no
     const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedReportToStart;
     defer worker_runtime.freeWorkItem(alloc, work);
     try std.testing.expectEqualStrings("a report", work.prompt.prompt);
+}
+
+test "an agent's close on the input loop leaves the capture maintenance running, which only the process's end finishes" {
+    if (comptime !turn_capture.supported) return error.SkipZigTest;
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try turn_capture.HeldMaintenanceForTest.start(home);
+    defer turn_capture.HeldMaintenanceForTest.end();
+    var app = try Eb03SwitchApp.init(alloc, home);
+
+    // The agent is the app's main agent, as the first instance's is when
+    // `/close` closes it while another instance runs.
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    app.deinit();
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, after);
+    try std.testing.expect(turn_capture.HeldMaintenanceForTest.running());
 }
 
 const Eb03SwitchApp = struct {
