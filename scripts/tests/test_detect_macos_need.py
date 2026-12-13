@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.tests.imported_helpers import imported_helpers
 from scripts.tests.workflow_text import top_level_block, workflow_files, workflow_jobs
 
 
@@ -375,6 +376,9 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/smoke-binary.sh",
             "scripts/unit_test_shards.py",
             "scripts/unit_test_weights.json",
+            # zig_facts.py runs zig_facts.zig, which no import names.
+            "scripts/zig_facts.py",
+            "scripts/zig_facts.zig",
             "scripts/zig_imports.py",
             "scripts/zig_text.py",
             "scripts/download-tla2tools.sh",
@@ -386,6 +390,21 @@ class DetectMacosNeedTests(unittest.TestCase):
             "tests/e2e/e2e-part.ts",
             "tests/e2e/macos-shard-weights.json",
         ):
+            with self.subTest(path=path):
+                self.write(path, f"# {path}\n")
+                self.commit(path)
+                self.assertIn(path, self.assert_needed())
+                self.base = self.git("rev-parse", "HEAD")
+
+    # From #6130's review (FXC-4411): a change to scripts/zig_facts.py alone
+    # skipped macOS, though macos.yml runs unit_test_shards.py, which imports it.
+    def test_every_script_the_macos_checks_import_needs_macos(self) -> None:
+        # macos.yml runs unit_test_shards.py, and this script runs
+        # zig_platform_code.py; a script either imports, directly or through
+        # another, can change what the macOS checks do.
+        helpers = imported_helpers("scripts/unit_test_shards.py") | imported_helpers("scripts/zig_platform_code.py")
+        self.assertIn("scripts/zig_facts.py", helpers)
+        for path in sorted(helpers):
             with self.subTest(path=path):
                 self.write(path, f"# {path}\n")
                 self.commit(path)
