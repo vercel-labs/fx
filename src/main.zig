@@ -18696,7 +18696,9 @@ test "a model picker that runs out of memory as it opens, for main's worker, a s
                 if (opened) |_| {
                     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqualStrings(draft, app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-                    const target: @TypeOf(app.model_choice_target) = if (opener == .main_worker) null else &payer.agent;
+                    // The picker names the agent whose pick it is: the
+                    // worker's own, or the card's subagent.
+                    const target: @TypeOf(app.model_choice_target) = if (opener == .main_worker) &app.main_agent else &payer.agent;
                     try std.testing.expect(app.model_choice_target == target);
                 } else |err| {
                     try std.testing.expectEqual(error.OutOfMemory, err);
@@ -22300,6 +22302,200 @@ test "wait card: a model chosen for a subagent in the view is kept in its sessio
     const settings = try readUserSettings(alloc, home);
     defer if (settings) |text| alloc.free(text);
     try std.testing.expect(settings == null);
+}
+
+/// `asker`'s own worker opens the model picker, as a request does after its
+/// "Switch model" answer, and the person picks `model` in it on `screen`'s
+/// screen, as Enter does over the cleared composer.
+fn pickInWorkerModelPicker(app: *App, asker: *agents.Agent, screen: *agents.Agent, model: []const u8) !void {
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(asker);
+    try handlers.open_model_picker(handlers.ctx);
+    app.input_runtime.inputResetState().clearCurrent(app.alloc);
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, screen, model, .auto, false, false);
+}
+
+/// An App on a profile in a temporary home, for picks that save settings.
+const WorkerPickFixture = struct {
+    alloc: Allocator,
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    test_home: *TestHome,
+    sink: std.Io.File,
+    app: App,
+
+    fn init(self: *WorkerPickFixture, alloc: Allocator) !void {
+        self.alloc = alloc;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        errdefer alloc.free(self.home);
+        self.test_home = try TestHome.install(alloc, self.home);
+        errdefer self.test_home.deinit();
+        self.sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        self.app = App{ .alloc = alloc, .shell = .{ .stdout_file = self.sink } };
+    }
+
+    fn deinit(self: *WorkerPickFixture) void {
+        const app = &self.app;
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+        for (app.child_agents.items) |child| deinitTestAgentParts(self.alloc, &child.agent);
+        deinitTestAgentParts(self.alloc, &app.main_agent);
+        App.AgentsAppRuntime.deinitChildren(app);
+        app.provider_selection.deinit();
+        app.input_runtime.deinit(self.alloc);
+        app.pacer.deinit(self.alloc);
+        app.shell.deinit(self.alloc);
+        self.sink.close(io_mod.getIo());
+        self.test_home.deinit();
+        self.alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    fn appModel(self: *WorkerPickFixture) []const u8 {
+        return self.app.provider_selection.selection().model;
+    }
+};
+
+test "a hidden later instance's worker model picker changes that instance's model, not the screen's or the app's" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    // Three instances: the first, a later one that is on screen, and a later
+    // one hidden behind it, whose request asked for another model.
+    const hidden = try addTestInstanceAgent(app, "hidden");
+    try giveTestPreferences(alloc, hidden, "openai/gpt-5");
+    const shown = try addTestInstanceAgent(app, "shown");
+    try giveTestPreferences(alloc, shown, "openai/gpt-5");
+    app.agent_on_screen = shown;
+    app.screen_owner = &shown.agent;
+
+    try pickInWorkerModelPicker(app, &hidden.agent, &shown.agent, "openai/gpt-5-mini");
+
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", hidden.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqualStrings("openai/gpt-5", shown.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqualStrings("openai/gpt-5", fixture.appModel());
+    try std.testing.expect(app.model_choice_target == null);
+}
+
+test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const helper = try addTestChildAgent(app, "helper");
+    try giveTestPreferences(alloc, helper, "openai/gpt-5");
+
+    // A subagent's worker: the pick is the subagent's own, and no settings
+    // are written.
+    try pickInWorkerModelPicker(app, &helper.agent, &app.main_agent, "openai/gpt-5-nano");
+    try std.testing.expectEqualStrings("openai/gpt-5-nano", helper.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqualStrings("openai/gpt-5", fixture.appModel());
+    const settings = try readUserSettings(alloc, fixture.home);
+    defer if (settings) |text| alloc.free(text);
+    try std.testing.expect(settings == null);
+
+    // The first instance's worker: the pick is the app's selection.
+    try pickInWorkerModelPicker(app, &app.main_agent, &app.main_agent, "openai/gpt-5-mini");
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", fixture.appModel());
+    try std.testing.expectEqualStrings("openai/gpt-5-nano", helper.agent.session_persistence.session_preferences.?.model);
+}
+
+test "the hidden first instance's worker model picker changes the app's selection, not the later instance's on screen" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    // The first instance is hidden behind a later one, whose model is its own.
+    const shown = try addTestInstanceAgent(app, "shown");
+    try giveTestPreferences(alloc, shown, "openai/gpt-5");
+    app.agent_on_screen = shown;
+    app.screen_owner = &shown.agent;
+
+    try pickInWorkerModelPicker(app, &app.main_agent, &shown.agent, "openai/gpt-5-mini");
+
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", fixture.appModel());
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expectEqualStrings("openai/gpt-5", shown.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expect(app.model_choice_target == null);
+}
+
+test "a hidden agent's worker model picker, opened as its events run in its visit, takes over the screen agent's Ctrl+P picker" {
+    const alloc = std.testing.allocator;
+    for ([_]agents.Role{ .subagent, .instance }) |role| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const hidden = try addTestChildAgent(&app, "hidden");
+        hidden.agent.role = role;
+        // The first instance is on screen, with its draft set aside by the
+        // Ctrl+P picker, which searches "pro".
+        try app.input_runtime.textReplacementState().replace(alloc, "typed draft");
+        app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+        try app.input_runtime.textReplacementState().replace(alloc, "pro");
+
+        // The hidden agent's worker asks for the picker, and the tick runs its
+        // events in its visit, which puts it in `screen_owner`.
+        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+        try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
+
+        try std.testing.expect(app.screen_owner == null);
+        try std.testing.expect(app.model_choice_target == &hidden.agent);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+        try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+    }
+}
+
+test "closing the first instance while its worker model picker is open lets go of it and gives the draft back" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+    try handlers.open_model_picker(handlers.ctx);
+    try std.testing.expect(app.model_choice_target == &app.main_agent);
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    try std.testing.expect(app.model_choice_target == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+}
+
+test "closing a later instance whose worker model picker is open lets go of it and gives the draft back" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const later = try addTestInstanceAgent(&app, "later");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&later.agent);
+    try handlers.open_model_picker(handlers.ctx);
+    try std.testing.expect(app.model_choice_target == &later.agent);
+
+    try App.AgentsAppRuntime.closeInstance(&app, later);
+
+    try std.testing.expect(app.model_choice_target == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 }
 
 test "wait card: a subagent's pick that a ConfigChange hook allows reaches the subagent after the picker closes" {
