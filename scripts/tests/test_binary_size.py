@@ -387,6 +387,17 @@ def checkout_fetches_full_history(workflow: str) -> bool:
 # base measurement in the workflow, and the comparison in the report action.
 # The cache save step; its push gate keeps pull requests from saving.
 SAVE_STEP = "      - name: Save head binary\n"
+KEEP_STEP = "      - name: Keep head binary for later pull requests\n"
+SAVE_USES = "        uses: actions/cache/save@v4\n"
+
+
+def keep_before_save(workflow: str) -> str:
+    """The text from the step that keeps the head binary to the cache save's
+    whole `uses:` line at its step key indent. A comment or a deeper copy of
+    the line, such as one in a script, is not the save, so a save step that
+    is gone raises instead of ending the text there."""
+    return workflow[step_index(workflow, KEEP_STEP) : step_index(workflow, SAVE_USES)]
+
 GATE_LINES = (
     "if: github.event_name == 'push'",
     "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
@@ -526,9 +537,21 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         )
         self.assertNotIn("actions/cache", self.macos)
         self.assertNotIn("actions/cache", self.report)
-        keep = step_index(self.workflow, "      - name: Keep head binary for later pull requests\n")
-        save = self.workflow.index("uses: actions/cache/save@v4")
-        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', self.workflow[keep:save])
+        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(self.workflow))
+
+    def test_a_commented_out_cache_save_is_not_the_save(self) -> None:
+        broken = comment_out(self.workflow, SAVE_USES.strip())
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            keep_before_save(broken)
+        # A deeper copy of the line in the keep step's script, before its
+        # copy, does not end the text there.
+        decoy = self.workflow.replace(
+            "          set -euo pipefail\n          mkdir -p",
+            "          set -euo pipefail\n          # uses: actions/cache/save@v4\n          mkdir -p",
+            1,
+        )
+        self.assertNotEqual(self.workflow, decoy)
+        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(decoy))
 
     def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
         self.assertIn("::warning title=Base commit does not build::", self.workflow)

@@ -11,6 +11,7 @@ from scripts.tests.workflow_text import (
     comment_out,
     has_line,
     read_workflow,
+    run_script,
     step_index,
     workflow_files,
     workflow_jobs,
@@ -183,6 +184,30 @@ class WorkflowStepTests(unittest.TestCase):
             step_index(workflow, self.STEP)
         real = workflow + self.STEP
         self.assertEqual(len(workflow), step_index(real, self.STEP))
+
+
+class RunScriptTests(unittest.TestCase):
+    def test_it_reads_the_block_under_the_whole_run_line(self) -> None:
+        step = (
+            "        env:\n"
+            "          A: b\n"
+            "        run: |\n"
+            "          echo one\n"
+            "\n"
+            "            echo two\n"
+            "      - name: Next\n"
+        )
+        self.assertEqual("echo one\n\n  echo two", run_script(step, "        "))
+
+    def test_a_deeper_or_commented_run_line_is_not_the_block(self) -> None:
+        # A step whose `run:` became another key keeps a deeper copy of the
+        # line in that key's block, and a commented-out line is no key.
+        for step in (
+            "        with:\n          script: |\n            run: |\n              echo one\n",
+            "        # run: |\n          echo one\n",
+        ):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "no step line"):
+                run_script(step, "        ")
 
 
 class ReadWorkflowTests(unittest.TestCase):

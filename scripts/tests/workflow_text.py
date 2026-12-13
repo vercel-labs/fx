@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import textwrap
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
 # GitHub runs every .github/workflows/*.yml and *.yaml file.
@@ -83,6 +84,23 @@ def step_or_empty(workflow: str, name_line: str) -> str:
     `name_line`, or an empty string when there is no such step, so a check
     reports a missing step as a problem instead of raising."""
     return workflow_step(workflow, name_line) if step_start(workflow, name_line) != -1 else ""
+
+
+def run_script(step: str, key_indent: str) -> str:
+    """Return the script of `step`'s `run: |` block, dedented: the lines
+    below the whole line `run: |` at `key_indent`, up to the first line with
+    content at that indent or less. A deeper copy of the line, such as one in
+    another key's block scalar, and a commented-out one do not count, so a
+    step that lost its `run:` raises ValueError instead of reading another
+    block."""
+    header = f"{key_indent}run: |\n"
+    start = step_index(step, header) + len(header)
+    lines = []
+    for line in step[start:].splitlines():
+        if line.strip() and not line.startswith(f"{key_indent} "):
+            break
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
 
 
 def header_line(indent: str, key: str) -> re.Pattern[str]:

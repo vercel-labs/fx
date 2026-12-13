@@ -8,7 +8,6 @@ import os
 import shlex
 import subprocess
 import tempfile
-import textwrap
 import time
 
 import pathlib
@@ -47,7 +46,7 @@ from scripts.pgso.model import BuildIdentity, PgsoError
 from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
 from scripts.tests.sigterm import default_sigterm
-from scripts.tests.workflow_text import has_line, step_or_empty, step_start, workflow_job, workflow_step
+from scripts.tests.workflow_text import has_line, run_script, step_index, step_or_empty, step_start, workflow_job, workflow_step
 
 
 class RetriedArtifactTests(unittest.TestCase):
@@ -191,6 +190,22 @@ def crash_report_problems(workflow: str) -> list[str]:
         if UPLOAD_ARTIFACT.search(upload) is None or not has_line(upload, f"${{{{ runner.temp }}}}/{folder}", "            "):
             found.append(f"{job}: the upload leaves out {folder}")
     return found
+
+
+# A composite action's step ends at the next line with content at its step
+# indent of four spaces or less: the next step, its comment, or a later key.
+ACTION_STEP_END = re.compile(r"(?m)^ {0,4}\S")
+
+
+def action_step_script(action: str, step_id: str) -> str:
+    """The script of the composite action step whose whole line is
+    `id: step_id` at its key indent. A deeper copy or a comment of the line
+    is not the step, and a step with no `run: |` raises instead of reading
+    the next step's script."""
+    id_line = f"      id: {step_id}\n"
+    start = step_index(action, id_line) + len(id_line)
+    end = ACTION_STEP_END.search(action, start)
+    return run_script(action[start : len(action) if end is None else end.start()], "      ")
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -361,19 +376,26 @@ class WorkflowContractTests(unittest.TestCase):
             expected = expected.replace(arm64, x86_64)
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
 
+    def test_a_setup_step_is_read_only_from_its_own_whole_lines(self) -> None:
+        action = (pathlib.Path(__file__).resolve().parents[3] / ".github/actions/setup-pgso/action.yml").read_text()
+        real = action_step_script(action, "hyperfine")
+        self.assertIn("aarch64-apple-darwin", real)
+        # A deeper copy and a comment of the id line come first, and the
+        # step's own script is still the one read.
+        decoys = "#      id: hyperfine\n" + "  " + "      id: hyperfine\n"
+        self.assertEqual(real, action_step_script(decoys + action, "hyperfine"))
+        # The step lost its `run:`; the next step's script is not its own.
+        start = step_index(action, "      id: hyperfine\n")
+        broken = action[:start] + action[start:].replace("      run: |\n", "      # run: |\n", 1)
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            action_step_script(broken, "hyperfine")
+
     def test_setup_pins_archives_for_each_runner(self) -> None:
         actions = pathlib.Path(__file__).resolve().parents[3] / ".github/actions"
 
         def step_script(step_id: str) -> str:
             owner = "setup-llvm" if step_id.startswith("llvm") else "setup-pgso"
-            action = (actions / owner / "action.yml").read_text()
-            step = action.split(f"      id: {step_id}\n", 1)[1].split("      run: |\n", 1)[1]
-            lines = []
-            for line in step.splitlines():
-                if line.strip() and not line.startswith("        "):
-                    break
-                lines.append(line)
-            return textwrap.dedent("\n".join(lines))
+            return action_step_script((actions / owner / "action.yml").read_text(), step_id)
 
         llvm = "llvmorg-22.1.8/LLVM-22.1.8-Linux"
         hyperfine = "v1.20.0/hyperfine-v1.20.0"

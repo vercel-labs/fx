@@ -1338,6 +1338,24 @@ RELEASE_ARM64_COPIED_STEPS = (
 SIGN_FROM_RUN_GUARD_STEP = "      - name: Confirm the run is a Release push run on main\n"
 SIGN_FROM_RUN_HASH_STEP = "      - name: Confirm the candidate is the expected binary\n"
 SIGN_FROM_RUN_CANDIDATE = '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'
+# The sign-from-run job's checkout step, its artifact download, and its
+# signing command, each the start of a whole line at its indent.
+SIGN_FROM_RUN_CHECKOUT = "      - uses: actions/checkout@"
+SIGN_FROM_RUN_DOWNLOAD = "        uses: actions/download-artifact@"
+SIGN_FROM_RUN_SIGN = "        run: scripts/sign-and-notarize-macos.sh "
+
+
+def sign_from_run_fetches(job: str) -> tuple[int, int]:
+    """Where the job's checkout and artifact download start. A comment or a
+    deeper copy of either line is not the step, so a step that is gone
+    raises instead of matching a mention of its action."""
+    return step_index(job, SIGN_FROM_RUN_CHECKOUT), step_index(job, SIGN_FROM_RUN_DOWNLOAD)
+
+
+def sign_from_run_signs(job: str) -> int:
+    """Where the job's signing command starts, as the whole `run:` line of
+    its step. A comment or a deeper copy is not the command."""
+    return step_index(job, SIGN_FROM_RUN_SIGN)
 GOOD_RUN_FIELDS = (
     ".github/workflows/release.yml",
     "push",
@@ -1461,12 +1479,26 @@ class SignFromRunWorkflowTests(unittest.TestCase):
     def test_the_run_guard_comes_before_checkout_and_download(self) -> None:
         guard = step_index(self.job, SIGN_FROM_RUN_GUARD_STEP)
         self.assertIsNone(re.search(r"(?m)^      - ", self.job[:guard]))
-        self.assertLess(guard, self.job.index("actions/checkout@"))
-        self.assertLess(guard, self.job.index("actions/download-artifact@"))
+        checkout, download = sign_from_run_fetches(self.job)
+        self.assertLess(guard, checkout)
+        self.assertLess(guard, download)
         step = workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP)
         self.assertIn("GH_TOKEN: ${{ github.token }}", step)
         self.assertIn("RUN_ID: ${{ inputs.run_id }}", step)
         self.assertIn("run-id: ${{ inputs.run_id }}", self.job)
+
+    def test_a_commented_out_checkout_download_or_signing_line_is_not_the_step(self) -> None:
+        for line, read in (
+            (SIGN_FROM_RUN_CHECKOUT, sign_from_run_fetches),
+            (SIGN_FROM_RUN_DOWNLOAD, sign_from_run_fetches),
+            (SIGN_FROM_RUN_SIGN, sign_from_run_signs),
+        ):
+            with self.subTest(line=line):
+                indent = line[: len(line) - len(line.lstrip(" "))]
+                broken = self.job.replace(line, f"{indent}# {line.lstrip(' ')}", 1)
+                self.assertNotEqual(self.job, broken)
+                with self.assertRaisesRegex(ValueError, "no step line"):
+                    read(broken)
 
     def run_guard(self, fields: tuple[str, ...], run_id: str = "48386029908") -> subprocess.CompletedProcess[str]:
         script = step_script(workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP))
@@ -1542,7 +1574,7 @@ class SignFromRunWorkflowTests(unittest.TestCase):
         step = workflow_step(self.job, SIGN_FROM_RUN_HASH_STEP)
         self.assertIn("EXPECTED_SHA256: ${{ inputs.expected_sha256 }}", step)
         self.assertNotIn("manifest", step)
-        self.assertLess(step_index(self.job, SIGN_FROM_RUN_HASH_STEP), self.job.index("scripts/sign-and-notarize-macos.sh"))
+        self.assertLess(step_index(self.job, SIGN_FROM_RUN_HASH_STEP), sign_from_run_signs(self.job))
         script = step_script(step)
         expected = hashlib.sha256(b"qualified").hexdigest()
         for shipped, given, expected_exit in (
