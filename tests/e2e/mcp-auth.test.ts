@@ -37,6 +37,7 @@ import {
   type FakeGatewayResponse,
 } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
+import { waitForCondition } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -102,13 +103,9 @@ afterAll(() => {
   }
 });
 
-async function waitForFile(path: string, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return true;
-    await Bun.sleep(10);
-  }
-  return existsSync(path);
+/** Whether `path` exists within `timeoutMs`. A `signal` that aborts ends the wait with its reason. */
+async function waitForFile(path: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  return waitForCondition(() => existsSync(path), timeoutMs, 10, signal);
 }
 
 async function waitForFileText(
@@ -287,6 +284,8 @@ function startAuthFixtureOnce(
     codeBarrierReleasePath?: string;
     /** Lists a registration endpoint, so a server added without a client ID can sign in. */
     registration?: boolean;
+    /** Sets `client_id_metadata_document_supported`, so a client may sign in with its document's URL as its client ID. */
+    clientIdMetadataDocuments?: boolean;
     /**
      * Every 401 names this error in its challenge and body, as ClickState's does:
      * `Bearer error="invalid_token", error_description="No authorization provided"`.
@@ -338,6 +337,10 @@ function startAuthFixtureOnce(
   let revocations = 0;
   const revocationWaiters: Array<() => void> = [];
   let registrations = 0;
+  // The client ID and redirect of each authorization request, and the client ID and secret of each code exchange.
+  const authorizations: Array<{ clientId: string | null; redirectUri: string | null }> = [];
+  const codeExchanges: Array<{ clientId: string | null; clientSecret: string | null; authorization: string | null }> = [];
+  const refreshClientIds: Array<string | null> = [];
   let protectedToolCalls = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
@@ -346,6 +349,9 @@ function startAuthFixtureOnce(
   let callHold: { arrived: () => void; released: Promise<void> } | null = null;
   // The MCP server is down: its sessions are gone, and it refuses every new start.
   let down = false;
+  // `stop()` ends the barrier waits, so a test that ends while one holds leaves
+  // no wait polling its removed folder.
+  const stopBarrierWaits = new AbortController();
 
   // The answer that carries tokens; `tokenTypeJson` writes its `token_type` as raw text, which
   // JSON.stringify can't, since it never escapes a letter.
@@ -408,7 +414,8 @@ function startAuthFixtureOnce(
         }
         if (options.checkBarrierStartedPath && options.checkBarrierReleasePath && token === ACCESS_REFRESHED) {
           writeFileSync(options.checkBarrierStartedPath, "check-started");
-          if (!await waitForFile(options.checkBarrierReleasePath, options.checkBarrierMs ?? 20_000)) return new Response("", { status: 504 });
+          const released = await waitForFile(options.checkBarrierReleasePath, options.checkBarrierMs ?? 20_000, stopBarrierWaits.signal).catch(() => false);
+          if (!released) return new Response("", { status: 504 });
         }
         const refusedCall = options.refuseToolCalls === true && body.includes("\"tools/call\"");
         if (!validTokens.has(token) || refusedCall) {
@@ -478,6 +485,7 @@ function startAuthFixtureOnce(
           code_challenge_methods_supported: ["S256"],
           authorization_response_iss_parameter_supported: true,
           ...(options.registration ? { registration_endpoint: `${origin}/register` } : {}),
+          ...(options.clientIdMetadataDocuments ? { client_id_metadata_document_supported: true } : {}),
         };
         if (options.pkceMethodsJson !== undefined || options.scopesSupportedJson !== undefined) {
           // Raw text, which JSON.stringify can't write for an escape, since it never escapes a letter.
@@ -501,6 +509,7 @@ function startAuthFixtureOnce(
       }
       if (url.pathname === "/authorize") {
         authorizationRequests += 1;
+        authorizations.push({ clientId: url.searchParams.get("client_id"), redirectUri: url.searchParams.get("redirect_uri") });
         expect(url.searchParams.get("resource")).toBe(new URL(resource).href);
         expect(url.searchParams.get("code_challenge_method")).toBe("S256");
         expectedChallenge = url.searchParams.get("code_challenge") ?? "";
@@ -523,6 +532,7 @@ function startAuthFixtureOnce(
         expect(form.get("resource")).toBe(new URL(resource).href);
         if (form.get("grant_type") === "refresh_token") {
           refreshes += 1;
+          refreshClientIds.push(form.get("client_id"));
           if (refreshHold) {
             const hold = refreshHold;
             refreshHold = null;
@@ -582,9 +592,10 @@ function startAuthFixtureOnce(
           });
         }
         tokenExchanges += 1;
+        codeExchanges.push({ clientId: form.get("client_id"), clientSecret: form.get("client_secret"), authorization: request.headers.get("authorization") });
         if (options.codeBarrierStartedPath && options.codeBarrierReleasePath) {
           writeFileSync(options.codeBarrierStartedPath, "code-started");
-          if (!await waitForFile(options.codeBarrierReleasePath, 10_000)) {
+          if (!await waitForFile(options.codeBarrierReleasePath, 10_000, stopBarrierWaits.signal).catch(() => false)) {
             return Response.json({ error: "code barrier timed out" }, { status: 504 });
           }
         }
@@ -689,6 +700,9 @@ function startAuthFixtureOnce(
     get registrations() {
       return registrations;
     },
+    authorizations,
+    codeExchanges,
+    refreshClientIds,
     /** The `scope` of the last authorization request, or null before one. */
     get requestedScope() {
       return requestedScope;
@@ -715,6 +729,7 @@ function startAuthFixtureOnce(
       return protectedToolCalls;
     },
     stop() {
+      stopBarrierWaits.abort();
       server.stop(true);
     },
   };
@@ -1999,6 +2014,67 @@ describe("MCP login", () => {
     expectExit0(login);
     expect(login.stdout).toContain("Signed in to fixture.");
     expect(auth.registrations).toBe(1);
+  }, 60_000);
+
+  test("fx mcp login signs in as fx's client ID metadata document, before registering, when the authorization server supports them and the config names no client", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { clientIdMetadataDocuments: true, registration: true });
+    const root = createRoot(auth, false);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.stderr).toBe("");
+    expectExit0(login);
+    expect(login.stdout).toContain("Signed in to fixture.");
+    expect(auth.registrations).toBe(0);
+    expect(auth.authorizations).toHaveLength(1);
+    expect(auth.authorizations[0].clientId).toBe("https://fx.sh/oauth/client-metadata.json");
+    // The document registers this redirect on any loopback port.
+    expect(auth.authorizations[0].redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    // A public client: the client ID goes in the form, with no secret.
+    expect(auth.codeExchanges).toEqual([{ clientId: "https://fx.sh/oauth/client-metadata.json", clientSecret: null, authorization: null }]);
+  }, 60_000);
+
+  test("a config's client_metadata_url, and then its client_id, win over fx's client ID metadata document", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { clientIdMetadataDocuments: true, registration: true });
+    const root = createRoot(auth, false);
+    const profile = join(root.home, ".fx", "mcp.json");
+    const config = JSON.parse(readFileSync(profile, "utf8"));
+    config.mcp.fixture.oauth = { client_metadata_url: "https://client.example/fx.json" };
+    writeFileSync(profile, JSON.stringify(config));
+    const own = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(own.stderr).toBe("");
+    expectExit0(own);
+    config.mcp.fixture.oauth = { client_id: "fx-mcp-auth-test", client_metadata_url: "https://client.example/fx.json" };
+    writeFileSync(profile, JSON.stringify(config));
+    const registered = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(registered.stderr).toBe("");
+    expectExit0(registered);
+    expect(auth.authorizations.map((a) => a.clientId)).toEqual(["https://client.example/fx.json", "fx-mcp-auth-test"]);
+    expect(auth.codeExchanges.map((c) => c.clientId)).toEqual(["https://client.example/fx.json", "fx-mcp-auth-test"]);
+    expect(auth.registrations).toBe(0);
+  }, 60_000);
+
+  test("a login saved with a registered client keeps refreshing as that client once its server supports client ID metadata documents", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { clientIdMetadataDocuments: true, registration: true });
+    const root = createRoot(auth, false);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(JSON.parse(show.stdout).status).toBe("ready");
+    expect(auth.refreshClientIds).toEqual(["fx-mcp-auth-test"]);
+    expect(auth.authorizations).toHaveLength(0);
+    expect(auth.registrations).toBe(0);
+  }, 60_000);
+
+  test("fx mcp login registers as before when the authorization server doesn't support client ID metadata documents", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { registration: true });
+    const root = createRoot(auth, false);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.stderr).toBe("");
+    expectExit0(login);
+    expect(auth.registrations).toBe(1);
+    expect(auth.authorizations.map((a) => a.clientId)).toEqual(["fx-mcp-auth-test"]);
   }, 60_000);
 
   // A list in the authorization server's metadata may write an entry with a JSON escape too.

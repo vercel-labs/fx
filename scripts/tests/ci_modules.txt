@@ -34,4 +34,5 @@ scripts.tests.test_version_file
 scripts.tests.test_workflow_temp_paths
 scripts.tests.test_workflow_text
 scripts.tests.test_zig_cache
+scripts.tests.test_zig_cache_prune
 scripts.tests.test_zig_imports

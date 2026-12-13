@@ -6,7 +6,7 @@
 // from the recorded tape through fx's own virtual terminal (vt_emulator),
 // then checks it against what fx was told and did.
 import { expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   closedAsBefore,
@@ -21,7 +21,7 @@ import {
   waitForPanel,
   type PanelReport,
 } from "./info-panel";
-import { Profile } from "./shell-sessions";
+import { Profile, type Shell } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, tmuxAvailable } from "./tmux-helpers";
 import { assertSingleFooter } from "./tui-render-assertions";
 
@@ -166,6 +166,76 @@ scenario("a remembered rule shows with the id /permissions revoke takes, and is 
   expectPanel(revoked!, "auto");
   expect(revoked!.fields["Saved rules"]).toBe("none");
   expect(revoked!.items["Saved rules"]).toBeUndefined();
+});
+
+/// The result the model got for tool call `id`, as JSON text, from the last
+/// request that carried it.
+function toolResult(profile: Profile, id: string): string {
+  for (const body of profile.gateway.requests.map((request) => request.body).reverse()) {
+    let prompt: Array<{ role?: string; content?: unknown }> = [];
+    try {
+      prompt = JSON.parse(body).prompt ?? [];
+    } catch {}
+    for (const message of prompt) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content as Array<Record<string, unknown>>) {
+        if (part.toolCallId === id) return JSON.stringify(part.output ?? part.result ?? part);
+      }
+    }
+  }
+  return "";
+}
+
+/// `/permissions remember <decision> shell` for the exact command, confirmed.
+async function rememberCommand(shell: Shell, decision: "allow" | "deny", command: string) {
+  await shell.session.sendText(`/permissions remember ${decision} shell ${JSON.stringify({ action: "run", command })}`);
+  await shell.session.waitForText(`Remember ${decision} for this saved session`, STEP);
+  await shell.session.sendKeys("1");
+  await shell.session.waitForText("saved-session permission rule updated", STEP);
+  await shell.session.waitForStableComposer(STEP);
+}
+
+// A fork takes every rule its source saved, allows and denies, as they stand
+// when it forks, with their ids, and the person is not asked again for
+// them (D116). A rule the source saves after the fork stays out of it.
+scenario("a /fork keeps the source's saved rules, and a rule the source saves after the fork stays out of it", async (profile) => {
+  const denied = "touch fork-denied-marker";
+  const allowed = "touch fork-allowed-marker";
+  profile.script("Run both commands.", [
+    () => fakeGatewayToolCall("fork_denied", "shell", { action: "run", command: denied }),
+    () => fakeGatewayToolCall("fork_allowed", "shell", { action: "run", command: allowed }),
+    () => fakeGatewayFinalText("FORK_RULES_HELD"),
+  ]);
+  const first = await profile.launch({ env: { FX_PERMISSION_MODE: "ask" } });
+  const source = first.current()!;
+  await first.prompt("Save this session first.", "SESSION_SAVED");
+  await rememberCommand(first, "deny", denied);
+  await rememberCommand(first, "allow", allowed);
+  const saved = (await first.permissions()).items["Saved rules"];
+  expect(saved).toHaveLength(2);
+
+  const fork = await first.fork(0);
+  expect(fork).not.toBe(source);
+  expect((await first.permissions()).items["Saved rules"]).toEqual(saved);
+  // In ask mode a rule the fork lacked would ask; these run as saved.
+  await first.session.sendText("Run both commands.");
+  await first.session.waitForReplyAndTurnEnd("FORK_RULES_HELD", STEP);
+  expect(toolResult(profile, "fork_denied")).toContain("policy_denied");
+  expect(existsSync(join(profile.workspace, "fork-denied-marker"))).toBe(false);
+  expect(existsSync(join(profile.workspace, "fork-allowed-marker"))).toBe(true);
+  expect(await first.quit()).toBe(fork);
+  expect(first.stderrText()).toBe("");
+
+  const second = await profile.launch({ args: ["-r", source], env: { FX_PERMISSION_MODE: "ask" } });
+  await rememberCommand(second, "deny", "touch saved-after-the-fork");
+  expect((await second.permissions()).items["Saved rules"]).toHaveLength(3);
+  expect(await second.quit()).toBe(source);
+  expect(second.stderrText()).toBe("");
+
+  const third = await profile.launch({ args: ["-r", fork], env: { FX_PERMISSION_MODE: "ask" } });
+  expect((await third.permissions()).items["Saved rules"]).toEqual(saved);
+  expect(await third.quit()).toBe(fork);
+  expect(third.stderrText()).toBe("");
 });
 
 scenario("a session grant an approval adds while the panel is open shows when the panel comes back", async (profile) => {

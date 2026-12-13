@@ -20,6 +20,7 @@ const skills_menu_presentation = @import("skills_menu_presentation.zig");
 const help_menu_presentation = @import("help_menu_presentation.zig");
 const settings_menu_presentation = @import("settings_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
 const fork_menu_presentation = @import("fork_menu_presentation.zig");
@@ -394,6 +395,7 @@ fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
     open.setPresent(.agents, ctx.agents_menu.active());
     open.setPresent(.settings, ctx.settings_menu.active);
     open.setPresent(.mcp, ctx.mcp_host_menu.active());
+    open.setPresent(.monitors, ctx.monitor_menu.active());
     open.setPresent(.help, ctx.help_menu.active);
     open.setPresent(.sessions, ctx.session_menu.active);
     open.setPresent(.fork_question, ctx.fork_menu.active() and ctx.fork_menu.question != null);
@@ -444,6 +446,7 @@ fn buildFooterSurfaceProjection(
     const show_auth_picker = top_surface == .sign_in;
     const show_settings_menu = top_surface == .settings;
     const show_mcp_menu = top_surface == .mcp;
+    const show_monitor_menu = top_surface == .monitors;
     const show_help_menu = top_surface == .help;
     const show_session_menu = top_surface == .sessions;
     // The fork menu draws its question in place of its list.
@@ -452,7 +455,7 @@ fn buildFooterSurfaceProjection(
     const show_models_menu = top_surface == .model;
     const show_effort_menu = top_surface == .effort;
     const show_usage_menu = top_surface == .usage;
-    const show_inline_catalog = show_settings_menu or show_mcp_menu or show_help_menu or show_session_menu or show_fork_menu or show_agents_menu or show_models_menu or show_effort_menu or show_usage_menu;
+    const show_inline_catalog = show_settings_menu or show_mcp_menu or show_monitor_menu or show_help_menu or show_session_menu or show_fork_menu or show_agents_menu or show_models_menu or show_effort_menu or show_usage_menu;
     const show_skills_query = top_surface == .skills;
     const show_model_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
         ctx.model_query_active;
@@ -554,6 +557,8 @@ fn buildFooterSurfaceProjection(
         .settings
     else if (show_mcp_menu)
         .mcp
+    else if (show_monitor_menu)
+        .monitors
     else if (show_help_menu)
         .help
     else if (show_session_menu)
@@ -639,6 +644,12 @@ fn buildFooterSurfaceProjection(
         banner_rows,
         mcp_host_menu_presentation.maxInlineRows(ctx.mcp_host_menu),
     );
+    const monitor_picker_row_budget = picker_presentation.inlinePickerRowBudgetCapped(
+        shell.layout.rows,
+        geometry.input_extra,
+        banner_rows,
+        monitor_menu_presentation.max_inline_rows,
+    );
     const fork_picker_row_budget = picker_presentation.inlinePickerRowBudgetCapped(
         shell.layout.rows,
         geometry.input_extra,
@@ -697,6 +708,13 @@ fn buildFooterSurfaceProjection(
             ctx.mcp_host_menu,
             shell.layout.cols,
             mcp_picker_row_budget,
+        )
+    else if (show_monitor_menu)
+        try monitor_menu_presentation.menuRowCount(
+            alloc,
+            ctx.monitor_menu,
+            shell.layout.cols,
+            monitor_picker_row_budget,
         )
     else if (show_help_menu)
         help_menu_presentation.menuRowCount(
@@ -2456,6 +2474,7 @@ test "the footer reads each surface of its menu block as composer_menu names it"
             .agents => ctx.agents_menu.search = "x",
             .settings => ctx.settings_menu.active = true,
             .mcp => ctx.mcp_host_menu.state.active = true,
+            .monitors => ctx.monitor_menu.state.active = true,
             .help => ctx.help_menu.active = true,
             .sessions => ctx.session_menu.active = true,
             .fork_question => ctx.fork_menu = .{ .points = &points, .question = 1 },
