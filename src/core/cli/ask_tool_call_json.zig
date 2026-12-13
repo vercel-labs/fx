@@ -321,8 +321,8 @@ fn fieldValueAfter(text: []const u8, key_at: usize, value_at: usize) ?FieldValue
 
 /// The quoted string or the one bare word at `at`. A bare word ends at
 /// space, a separator, or a quote or backslash, so a value inside a JSON
-/// string never takes the escape after it. A quoted string ends at its
-/// closing quote, or at the end of its line when it never closes there.
+/// string never takes the escape after it. A quoted string ends where
+/// `quotedEnd` says.
 fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
     if (at >= text.len) return null;
     const quote_len = quoteLenAt(text, at);
@@ -343,18 +343,29 @@ fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
     return .{ .start = at, .end = end };
 }
 
-/// Where the string that `quote` opened before `start` closes: its closing
-/// quote, or its line's end. A backslash escapes the byte after it, never a
-/// line break, so an open string never takes the next line.
+/// Where the string that `quote` opened before `start` closes. A YAML
+/// quoted value may run over lines, folded or after a backslash, so the
+/// closing quote is looked for across lines, within `text_max_bytes`. One
+/// that never closes there ends at its first line, so an open quote never
+/// takes the lines after it. A backslash escapes the byte after it.
 fn quotedEnd(text: []const u8, start: usize, quote: []const u8) usize {
     if (quote.len == 2) return innerQuotedEnd(text, start);
+    const limit = @min(text.len, start + text_max_bytes);
+    var first_line_end: ?usize = null;
     var end = start;
-    while (end < text.len) {
-        if (text[end] == '\n' or text[end] == '\r' or text[end] == quote[0]) return end;
-        const escapes_next = text[end] == '\\' and end + 1 < text.len and text[end + 1] != '\n' and text[end + 1] != '\r';
-        end += if (escapes_next) 2 else 1;
+    while (end < limit) {
+        const byte = text[end];
+        if (byte == quote[0]) return end;
+        if (byte == '\\' and end + 1 < text.len) {
+            const next = text[end + 1];
+            if ((next == '\n' or next == '\r') and first_line_end == null) first_line_end = end + 1;
+            end += 2;
+            continue;
+        }
+        if ((byte == '\n' or byte == '\r') and first_line_end == null) first_line_end = end;
+        end += 1;
     }
-    return text.len;
+    return first_line_end orelse end;
 }
 
 /// Where a string inside a JSON string, opened by `\"`, closes. The outer
@@ -708,6 +719,21 @@ test "maskSecretFields ends a quoted value at its line, also after a backslash, 
     defer alloc.free(masked);
     try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
     try std.testing.expect(std.mem.find(u8, masked, "2\tpublic_name: visible_demo\n") != null);
+}
+
+test "maskSecretFields hides a quoted value continued over lines to its closing quote" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "1\tclient_secret: \"\\\n2\t  opaque-continued\"\n3\tname: demo\n",
+        "client_secret: \"part-one\n  opaque-folded\"\nname: demo\n",
+        "api_key: 'first\n  opaque-single'\nname: demo\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
+    }
 }
 
 test "durationMs never overflows on clocks at the ends of i64" {
