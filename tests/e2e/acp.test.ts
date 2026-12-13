@@ -19042,8 +19042,10 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-late-login-provider-switch-");
       let creditsRequests = 0;
+      // A catalog without Token Pass marks, so only the credits answer can
+      // name the team's default, and session/new waits for it.
       const gateway = startFakeGateway([], {
-        models: tokenPassCatalog(true),
+        models: tokenPassCatalog(false),
         usage: (url) => {
           if (url.pathname !== "/coding-agent/v1/credits") return null;
           creditsRequests += 1;
