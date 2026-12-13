@@ -1770,11 +1770,14 @@ test.skipIf(!tmuxAvailable())(
 /// first frame: they reach the terminal before fx starts, and the shell starts
 /// fx only once the test wrote the gate file after typing them. With
 /// `rawEnter`, the terminal passes Enter on as `\r`, as it does for a key
-/// typed after fx set the terminal up and before its first frame.
+/// typed after fx set the terminal up and before its first frame. The keys
+/// then wait until `stty -icrnl` has run: a key that came before it would be
+/// cooked into `\n`, and on macOS the shell often starts that late.
 async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: { rawEnter?: boolean } = {}): Promise<TmuxSession> {
   const gate = join(fixture.root, "start-fx");
   const waitForGate = `n=0; until [ -e ${shellQuote(gate)} ]; do n=$((n+1)); if [ "$n" -gt 200 ]; then echo "the gate never opened" >&2; exit 3; fi; sleep 0.05; done`;
-  const rawEnter = options.rawEnter ? "stty -icrnl; " : "";
+  const rawEnterSet = join(fixture.root, "raw-enter-set");
+  const rawEnter = options.rawEnter ? `stty -icrnl && : > ${shellQuote(rawEnterSet)}; ` : "";
   const active = await TmuxSession.create({
     cmd: `sh -c ${shellQuote(`${rawEnter}${waitForGate}; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
     cwd: fixture.other,
@@ -1784,6 +1787,7 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
     height: 30,
     startupWaitMs: 0,
   });
+  if (options.rawEnter) await waitForFile(rawEnterSet);
   await active.sendLiteral(keys);
   writeFileSync(gate, "");
   return active;
