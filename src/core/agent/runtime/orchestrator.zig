@@ -10724,6 +10724,20 @@ fn compactWithProgress(
     return result;
 }
 
+/// What the person reads when the provider writes no compaction block: fx's
+/// own summary of every turn follows, which takes longer than the block.
+fn providerBlockFailedNotice(reason: compactor.FailureReason) []const u8 {
+    const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+    return switch (reason) {
+        .transport => "The provider's compaction request failed, " ++ after,
+        .provider => "The provider wrote no compaction block, " ++ after,
+        .overflow => "The conversation is too long for the provider to compact, " ++ after,
+        .tool_call => "The provider answered the compaction request with a tool call, " ++ after,
+        .incomplete => "The provider's compaction reply stopped early, " ++ after,
+        .truncated => "The provider's compaction reply was not valid text, " ++ after,
+    };
+}
+
 /// Shows compaction progress. The activity starts once fx-compactor has chosen
 /// what to compact, unless the caller started it already.
 const CompactionProgress = struct {
@@ -10735,7 +10749,14 @@ const CompactionProgress = struct {
     before_summary: ?BeforeSummary,
 
     fn interface(self: *CompactionProgress) compactor.Progress {
-        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked };
+        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked, .provider_failed_fn = providerFailed };
+    }
+
+    fn providerFailed(context: *anyopaque, reason: compactor.FailureReason) void {
+        const self: *CompactionProgress = @ptrCast(@alignCast(context));
+        self.deps.pushWarningNotice(providerBlockFailedNotice(reason)) catch |err| {
+            debug_trace.logf("compaction", "provider block failure notice dropped: {s}", .{@errorName(err)});
+        };
     }
 
     fn asked(context: *anyopaque) void {
@@ -12158,6 +12179,7 @@ fn processQueuedPromptLoop(
                 &gateway_messages,
                 recovery_strategy,
             );
+            for (gateway_messages.items, 0..) |*message, index| message.request_source = @intCast(index);
             const recovery_source_messages = gateway_messages.items;
             // One image decision per request, read from one capability
             // snapshot: the core asks for capabilities first when it must,
@@ -12585,6 +12607,7 @@ fn processQueuedPromptLoop(
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
                         },
+                        .conversation_source = recovery_source_messages,
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();

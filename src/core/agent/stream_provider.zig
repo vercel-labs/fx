@@ -459,7 +459,7 @@ pub fn carryContextNotes(arena: Allocator, messages: []const types.ChatMessage) 
                 }
                 const bytes = if (message.content) |content| content.len else 0;
                 debug_trace.logf("agent", "context_note_sent_alone reason=no_tool_result_or_user_message_before_it bytes={d}", .{bytes});
-                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content });
+                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content, .request_source = message.request_source });
                 continue;
             };
             const result = &carried.items[index];

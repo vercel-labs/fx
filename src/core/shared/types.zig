@@ -2704,6 +2704,11 @@ pub const ChatMessage = struct {
     /// In-memory only: links steering to `input_accepted` until persisted into
     /// `PersistedSteering.input_id`. Never sent to providers or written to JSON.
     input_id: ?u64 = null,
+    /// In-memory only: this message's index in the request before the
+    /// request's own projection merged, dropped, or rewrote any message, so a
+    /// provider compaction finds where the sent request's compacted turns
+    /// end. Never sent to providers or written to JSON.
+    request_source: ?u32 = null,
     /// What a request to any model but the replay's own sends in place of
     /// this message, as a user message: fx's exact text of the turns a
     /// provider's compaction block stands for, which only the model that
