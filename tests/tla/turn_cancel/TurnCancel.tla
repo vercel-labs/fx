@@ -89,7 +89,9 @@ Bugs == {"none",
   "side_write_any_owner",    \* a side writer puts its turn's item into another turn's open log turn
   \* #5962's deep review
   "no_turn_notice",          \* a press that cancelled no turn keeps a notice, in a one-notice slot
-  "one_closing_slot"}        \* one earlier notice waits below a later turn; a second is lost
+  "one_closing_slot",        \* one earlier notice waits below a later turn; a second is lost
+  \* #5918's deep review
+  "mark_takes_records"}      \* a live session's lone mark takes the compaction records that wait
 
 ASSUME /\ Design \in {"a", "b"} /\ Faults \in BOOLEAN /\ Bug \in Bugs
        /\ Full \in BOOLEAN /\ Space \in {"today", "reserved"}
@@ -120,7 +122,8 @@ VARIABLES
   crashed, resumed,
   disk,   \* full: it refuses new blocks; poisoned: D40 marked the session
           \* failed; reserve: the log's reserve is whole; triedFull: the
-          \* turns whose mark the full disk refused
+          \* turns whose mark the full disk refused; due: compaction records
+          \* wait for the next write to take them
   ext     \* lastBegun: the turn that began last; on: where each "Cancelled" was
           \* written; opening, openingMark: a reopening write in flight, and
           \* whether it carries its turn's mark; lost: the turns whose notice
@@ -143,7 +146,8 @@ TypeOK ==
   /\ logOwner \in 0..MaxTurns
   /\ logHolds \subseteq Ids
   /\ notice \in [Ids -> {"none", "cancelling", "cancelled"}]
-  /\ disk \in [full : BOOLEAN, poisoned : BOOLEAN, reserve : BOOLEAN, triedFull : SUBSET Ids]
+  /\ disk \in [full : BOOLEAN, poisoned : BOOLEAN, reserve : BOOLEAN, triedFull : SUBSET Ids,
+              due : BOOLEAN]
   /\ ext \in [lastBegun : 0..MaxTurns, on : [Ids -> {"none", "own", "below", "later"}],
              opening : 0..MaxTurns, openingMark : BOOLEAN, lost : SUBSET Ids,
              noTurnSlot : BOOLEAN, noTurnParked : BOOLEAN]
@@ -163,7 +167,7 @@ Init ==
   /\ ended = {} /\ saved = {}
   /\ notice = [t \in Ids |-> "none"] /\ shownOn = [t \in Ids |-> 0] /\ scr = 0
   /\ crashed = FALSE /\ resumed = {} /\ owed = {}
-  /\ disk = [full |-> FALSE, poisoned |-> FALSE, reserve |-> FALSE, triedFull |-> {}]
+  /\ disk = [full |-> FALSE, poisoned |-> FALSE, reserve |-> FALSE, triedFull |-> {}, due |-> FALSE]
   /\ ext = [lastBegun |-> 0, on |-> [t \in Ids |-> "none"], opening |-> 0, openingMark |-> FALSE,
             lost |-> {}, noTurnSlot |-> FALSE, noTurnParked |-> FALSE]
 
@@ -611,6 +615,19 @@ DiskFills ==
   /\ disk' = [disk EXCEPT !.full = TRUE]
   /\ UNCHANGED core
 
+\* A compaction puts its records, and they wait for the next write, which
+\* lists them with a blob of their map (`Session.writeHeld`, D50). Only a
+\* disk that can fill tells them apart.
+RecordsPut ==
+  /\ Full /\ ~disk.due
+  /\ disk' = [disk EXCEPT !.due = TRUE]
+  /\ UNCHANGED core
+
+\* mark_takes_records: the mark of a session D40 did not fail takes the
+\* records that wait, so it is not a lone mark, needs a new blob and block,
+\* and the reserve never takes it. In the design the lone mark goes alone.
+MarkCarries == Bug = "mark_takes_records" /\ disk.due /\ ~disk.poisoned
+
 \* Whether a write other than the mark lands, when its fault outcome is ok.
 \* On a full disk it needs a new block. reserve_after_write: it lands in
 \* the reserve and asks for the next reserve only after.
@@ -621,7 +638,7 @@ Lands(ok) ==
 \* Whether the mark lands. On a full disk only a whole reserve takes it.
 MarkLands(ok) ==
   /\ ok /\ ~disk.poisoned
-  /\ (~disk.full \/ (Space = "reserved" /\ disk.reserve))
+  /\ (~disk.full \/ (Space = "reserved" /\ disk.reserve /\ ~MarkCarries))
 
 \* A refused write marks the session failed: today, because the refused
 \* write may have left torn bytes (D40). Reserved: the write was refused
@@ -634,6 +651,7 @@ Poisons(lands) ==
 WriteDisk(ok) ==
   disk' = [disk EXCEPT
              !.poisoned = @ \/ Poisons(Lands(ok)),
+             !.due = @ /\ ~Lands(ok),
              !.reserve = CASE Space /= "reserved" -> @
                            [] Lands(ok) /\ disk.full -> FALSE
                            [] Lands(ok) -> TRUE
@@ -644,6 +662,7 @@ WriteDisk(ok) ==
 MarkDisk(ok) ==
   disk' = [disk EXCEPT
              !.poisoned = @ \/ Poisons(MarkLands(ok)),
+             !.due = @ /\ ~(MarkCarries /\ MarkLands(ok)),
              !.reserve = IF disk.full /\ MarkLands(ok) THEN FALSE ELSE @,
              !.triedFull = IF ok /\ disk.full /\ ~MarkLands(ok)
                            THEN @ \cup logHolds ELSE @]
@@ -718,7 +737,7 @@ Next ==
                  \/ Other \/ Reapply \/ Close \/ Esc
            \/ Switch /\ UNCHANGED disk
            \/ EscNoTurn
-           \/ DiskFills /\ UNCHANGED ext
+           \/ (DiskFills \/ RecordsPut) /\ UNCHANGED ext
            \/ ext.opening = 0 /\ SessionStep
            \/ \E ok \in Outcomes : RewriteLand(Lands(ok)) /\ WriteDisk(ok)
            \/ \E t \in Ids : Settle(t) /\ ext' = [ext EXCEPT !.on[t] = NoticeRows(t)] /\ UNCHANGED disk
