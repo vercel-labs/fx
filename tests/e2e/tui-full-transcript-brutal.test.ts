@@ -28,6 +28,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { writtenBytes } from "./tape-writes";
 import { logLines, savedSessionIds, storeRoot } from "./saved-sessions";
@@ -458,6 +459,34 @@ async function waitForTraceAfter(
   throw new Error(
     `Timed out waiting for trace markers ${JSON.stringify(needles)}.\nTrace:\n${appended}`,
   );
+}
+
+/// The resumed fill frames fx committed between its read of Ctrl+O and the
+/// open of the full transcript, in trace text that starts before the key was
+/// sent. A fill frame is a commit that wrote history rows, so its
+/// `history_visual_offset` passed the one before it; a frame drawn for the
+/// footer commits too, but writes none. fx traces its read of Ctrl+O as the
+/// open request. Fill frames that commit before that line ran before fx read
+/// the key, which tmux can deliver late. A pending open pauses the fill, so at
+/// most the frame already asked for commits after the read: the one whose
+/// damage the open waits for. Counting stops at the open, so a frame of the
+/// open screen never counts. With no commit before the read in `trace`, the
+/// first commit after it counts.
+function fillCommitsAfterKeyRead(trace: string): number {
+  const keyRead = trace.search(/open_request state=(?:ready|pending)/);
+  expect(keyRead).toBeGreaterThanOrEqual(0);
+  const opened = trace.indexOf("depth_transition from=inline to=full route=root trigger=ctrl_o", keyRead);
+  expect(opened).toBeGreaterThan(keyRead);
+  const commit = /transcript_transition_commit state=stable [^\n]*history_visual_offset=(\d+)/g;
+  let history = -1;
+  for (const match of trace.slice(0, keyRead).matchAll(commit)) history = Number(match[1]);
+  let fills = 0;
+  for (const match of trace.slice(keyRead, opened).matchAll(commit)) {
+    const next = Number(match[1]);
+    if (next > history) fills += 1;
+    history = next;
+  }
+  return fills;
 }
 
 async function waitForCommittedFrameAfter(
@@ -1237,15 +1266,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           "depth_transition from=inline to=full route=root trigger=ctrl_o",
         ],
       );
-      // fx traces its read of Ctrl+O as the open request. Fill frames that
-      // commit before that line ran before fx read the key, which tmux can
-      // deliver late. After the read, at most one fill frame commits before
-      // Ctrl+O is handled: the one whose damage a pending open waits for.
-      const keyRead = resumeInputTrace.search(/open_request state=(?:ready|pending)/);
-      expect(keyRead).toBeGreaterThanOrEqual(0);
-      expect(
-        resumeInputTrace.slice(keyRead).split("transcript_transition_commit state=stable").length - 1,
-      ).toBeLessThanOrEqual(1);
+      expect(fillCommitsAfterKeyRead(resumeInputTrace)).toBeLessThanOrEqual(1);
       await waitForMode(session, "full", RESUME_DRAFT);
       expect(performance.now() - resumeInputStarted).toBeLessThan(
         INPUT_SANITY_BUDGET_MS,
@@ -1576,6 +1597,88 @@ test.skipIf(!tmuxAvailable())(
       cycles: 20,
       resumeCycles: 4,
     });
+  },
+  240_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Ctrl-O on a resumed big transcript commits at most one fill frame after fx reads the key",
+  async () => {
+    // Ninety six tools and four thousand chat lines, saved by one `fx ask`:
+    // the full transcript's page takes longer to build than a fill frame.
+    const config: StressConfig = {
+      label: "resume-open",
+      batches: 8,
+      toolsPerBatch: 12,
+      chatLinesPerBatch: 500,
+      fileLines: 400,
+      liveLines: 0,
+      cycles: 0,
+      resumeCycles: 0,
+    };
+    const { paths, gateway } = prepareFixture(config);
+    let resumedGateway: ReturnType<typeof startFakeGateway> | null = null;
+    let session: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const seed = bunSpawnFx(["ask", "--json", "Build the prepared mixed history."], {
+        cwd: realpathSync(paths.workspace),
+        env: gatewayEnv(paths.home, gateway),
+        keepCredentials: true,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [seedCode, seedStderr] = await Promise.all([seed.exited, new Response(seed.stderr).text()]);
+      expect(seedCode, seedStderr).toBe(0);
+      resumedGateway = startFakeGateway([]);
+      // The default history slice, and a small one whose frames are many and
+      // quick, as a busy fill's are.
+      for (const sliceBytes of [undefined, 2048]) {
+        writeFileSync(paths.resumedTracePath, "");
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume last`,
+          cwd: realpathSync(paths.workspace),
+          env: {
+            ...gatewayEnv(paths.home, resumedGateway),
+            FX_TRACE_LOG: paths.resumedTracePath,
+            FX_TRACE_SCOPES:
+              "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize,session",
+            ...(sliceBytes === undefined ? {} : { FX_TEST_HISTORY_SLICE_BYTES: String(sliceBytes) }),
+          },
+          stderrPath: paths.resumedStderrPath,
+          width: 96,
+          height: 28,
+          minimumHistoryLines: 50_000,
+          startupWaitMs: 0,
+        });
+        await waitForTraceAfter(paths.resumedTracePath, 0, ["resumed history owed rows="]);
+        const traceStart = traceSize(paths.resumedTracePath);
+        session.sendKeysImmediate(["C-o"]);
+        const trace = await waitForTraceAfter(paths.resumedTracePath, traceStart, [
+          "depth_transition from=inline to=full route=root trigger=ctrl_o",
+        ]);
+        expect(fillCommitsAfterKeyRead(trace), `slice bytes ${sliceBytes ?? "default"}`).toBeLessThanOrEqual(1);
+        await session.waitForPane((pane) => pane.includes(FULL_FOOTER), TIMEOUT);
+        // Closing the screen lets the fill write the rest, the oldest row too.
+        await session.sendKeys("Escape");
+        await session.waitForComposer(TIMEOUT);
+        expect(await waitForScrollback(session, firstChatMarker(config), TIMEOUT * 2)).toContain(HISTORY_DONE);
+        expect(readFileSync(paths.resumedStderrPath, "utf8")).toBe("");
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session.kill();
+        session = null;
+      }
+      expect(resumedGateway.requests).toHaveLength(0);
+      passed = true;
+    } finally {
+      await session?.kill();
+      resumedGateway?.stop();
+      gateway.stop();
+      if (passed) rmSync(paths.root, { recursive: true, force: true });
+      else console.error(`retained resumed Ctrl-O artifacts at ${paths.root}`);
+    }
   },
   240_000,
 );

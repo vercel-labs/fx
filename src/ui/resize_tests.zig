@@ -13272,6 +13272,79 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
     try std.testing.expectEqual(@as(usize, 1), markers);
 }
 
+/// Runs the frames a resumed fill asks for, as fx's event loop does, until
+/// none is asked for, and returns how many ran.
+fn runAskedFillFrames(h: *Harness, screen: *FillScrollback, input: *const InputRuntime, approval: *const approval_prompt.ApprovalPrompt, limit: usize) !usize {
+    var frames: usize = 0;
+    while (h.shell.render_requests.hasPending()) : (frames += 1) {
+        if (frames == limit) return error.TestFillDidNotPause;
+        h.shell.render_requests.pending_reasons = .empty;
+        h.shell.render_requests.clearPendingInvalidations();
+        try fillFrame(h, screen, input, approval);
+    }
+    return frames;
+}
+
+/// How a pending Ctrl+O open ends without opening the screen.
+const PendingOpenEnd = enum { cancelled, second_ctrl_o, failed };
+
+test "a pending Ctrl+O open pauses a resumed fill after the frame it waits for, and an open that ends unopened resumes it" {
+    // After fx reads Ctrl+O, at most one fill frame commits before the open:
+    // the one already asked for, whose damage the open waits for. The page
+    // the screen needs builds on its own, so more fill frames would only hold
+    // the screen back (RULES.md R2.1).
+    const alloc = std.testing.allocator;
+    for ([_]PendingOpenEnd{ .cancelled, .second_ctrl_o, .failed }) |end| {
+        var h = try Harness.init(alloc, 40, 12, 4);
+        defer h.deinit();
+        h.shell.history_slice_bytes = 1024;
+        var screen = try FillScrollback.init(40, 12);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        try installNumberedHistoryForTest(&h, 400);
+        // The first frame shows the live view and asks for the frame that
+        // writes the first slice, which asks for the next.
+        try fillFrame(&h, &screen, &input, &approval);
+        try fillFrame(&h, &screen, &input, &approval);
+        try std.testing.expect(h.shell.historyCatchupPending());
+        try std.testing.expect(h.shell.render_requests.hasPending());
+
+        // No page for the screen is built yet, so the open waits for one.
+        // The frame already asked for commits, and writes no history rows.
+        const history_at_key = h.shell.transcriptCommitDiagnostic().history_visual_offset;
+        try std.testing.expect(!h.shell.requestFullTranscriptOpen());
+        try std.testing.expect(h.shell.full_transcript_open_request != null);
+        try std.testing.expectEqual(@as(usize, 1), try runAskedFillFrames(&h, &screen, &input, &approval, 8));
+        try std.testing.expect(h.shell.historyCatchupPending());
+        try std.testing.expectEqual(history_at_key, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+        // A frame drawn for anything else meanwhile, such as the footer,
+        // writes none either.
+        h.shell.render_requests.request(.footer);
+        _ = try runAskedFillFrames(&h, &screen, &input, &approval, 8);
+        try std.testing.expectEqual(history_at_key, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+
+        switch (end) {
+            // Esc before the screen opens.
+            .cancelled => try std.testing.expect(h.shell.cancelPendingFullTranscriptOpen()),
+            .second_ctrl_o => try std.testing.expect(!h.shell.requestFullTranscriptOpen()),
+            .failed => {
+                h.shell.full_transcript_failure_pending = true;
+                try std.testing.expect(h.shell.takeFullTranscriptPreparationFailure());
+            },
+        }
+        try std.testing.expect(h.shell.full_transcript_open_request == null);
+        // The fill goes on by itself until every row is written once, in order.
+        _ = try runAskedFillFrames(&h, &screen, &input, &approval, 200);
+        try std.testing.expect(try fillWritten(&h));
+        try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
+        try expectFillScrollbackIsStore(&h, &screen, &.{});
+    }
+}
+
 test "a resumed fill asks for every frame it needs, from the first" {
     // The first frame paints the live view and writes no history row, so it
     // must ask for the frame that writes the first slice; an idle terminal
