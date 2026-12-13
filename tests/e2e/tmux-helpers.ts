@@ -2108,11 +2108,12 @@ export class TmuxSession {
   }
 
   /// The names of the sessions the server runs: none when the server is
-  /// gone, and null when tmux failed for another reason, which says nothing
-  /// about them.
+  /// gone, and null when tmux failed for another reason or listed nothing,
+  /// which say nothing about them: a server that runs no session exits.
   private listedSessionNames(): ReadonlySet<string> | null {
     try {
       const listed = this.run(["list-sessions", "-F", "#{session_name}"], { stdio: "pipe", encoding: "utf8" });
+      if (listed.trim() === "") return null;
       return new Set(listed.split("\n").filter((name) => name !== ""));
     } catch (err) {
       const stderr = String((err as { stderr?: unknown }).stderr ?? "");
