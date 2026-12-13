@@ -4,7 +4,7 @@
 import { maxCoreMessageBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
-import { googleApiKeySpec } from "./google.js";
+import { googleApiKeySpec, googlePlanSpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
 import { hostFetch as credentialedFetch } from "./oauth.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
@@ -210,6 +210,10 @@ export function normalizeAgentOptions(value) {
   options.providerName = custom ? custom.name : options.provider;
   const subscription = subscriptionProviders.has(options.provider);
   const hostKeyProvider = apiKeyProviders.has(options.provider);
+  if (options.googlePlan !== undefined) {
+    if (typeof options.googlePlan !== "boolean") throw new TypeError("googlePlan must be a boolean");
+    if (options.provider !== "google") throw new TypeError('googlePlan needs provider "google"');
+  }
   // Gateway needs its key; every other provider runs on the host's credentials.
   options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !hostKeyProvider && !custom);
   if ((subscription || hostKeyProvider) && typeof options.credentials !== "function") {
@@ -568,6 +572,7 @@ function agentEnvironment(options) {
   return {
     ...(options.apiKey === undefined ? {} : { AI_GATEWAY_API_KEY: options.apiKey }),
     ...(options.providerName === undefined ? {} : { FX_PROVIDER: options.providerName }),
+    ...(options.googlePlan === undefined ? {} : { FX_GOOGLE_PLAN: options.googlePlan ? "true" : "false" }),
     ...(options.customProvider === undefined ? {} : { FX_CONFIGURED_PROVIDERS: options.customProvider.json }),
     ...(options.model === undefined ? {} : { FX_MODEL: options.model }),
     ...(options.effort === undefined ? {} : { FX_EFFORT: options.effort }),
@@ -1508,7 +1513,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const providerAuth = subscriptionProviders.has(options.provider)
     ? createSubscriptionAuthorizer([codexSubscription, grokSubscription], { credentials: options.credentials, onCredentials: options.onCredentials, refreshLock: options.refreshLock, fetch: hostFetch, memory: options[credentialMemory] })
     : options.provider === "google"
-      ? createSubscriptionAuthorizer([googleApiKeySpec(() => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+      ? createSubscriptionAuthorizer(
+        [options.googlePlan === true ? googlePlanSpec(() => sessionId) : googleApiKeySpec(() => sessionId)],
+        { credentials: options.credentials, fetch: hostFetch },
+      )
       : options.customProvider && options.credentials
         ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
         : null;

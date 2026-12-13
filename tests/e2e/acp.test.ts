@@ -1,3 +1,4 @@
+import { textReply as geminiText } from "./gemini-review-fake";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
@@ -19163,6 +19164,8 @@ describe("acp: model-independent", () => {
             FX_AUTO_UPGRADE: "0",
             // Anything that leaves loopback goes to a closed port.
             FX_TEST_GOOGLE_TOKEN_URL: "http://127.0.0.1:9/token",
+            FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+            FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
             HTTPS_PROXY: "http://127.0.0.1:9",
             HTTP_PROXY: "http://127.0.0.1:9",
           },
@@ -19172,7 +19175,7 @@ describe("acp: model-independent", () => {
           clientCapabilities: { auth: { terminal: true } },
         }, 1) as any;
         expect(initialized.error).toBeUndefined();
-        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["google", "google-api-key"]);
         const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
         expect(created.error).toEqual({ code: -32000, message: "Sign in with Google again: run fx login google." });
         expect(client.stderr).toBe("");
@@ -19367,13 +19370,15 @@ describe("acp: model-independent", () => {
             FX_AUTO_UPGRADE: "0",
             // Anything that leaves loopback goes to a closed port.
             FX_TEST_GOOGLE_TOKEN_URL: "http://127.0.0.1:9/token",
+            FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+            FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
             HTTPS_PROXY: "http://127.0.0.1:9",
             HTTP_PROXY: "http://127.0.0.1:9",
           },
         });
         const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
         expect(initialized.error).toBeUndefined();
-        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["google", "google-api-key"]);
         const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
         expect(created.error).toEqual({ code: -32000, message: "Your saved Google sign-in is damaged. Run fx login google to sign in again." });
         expect(client.stderr).toBe("");
@@ -28888,4 +28893,283 @@ test(
     }
   },
   LIVE_TIMEOUT,
+);
+
+function startAcpFakeGoogle(options: { modelList?: object; refuseModelList?: boolean } = {}) {
+  const apiKey = "AIza-fake-acp-gemini-key";
+  const modelRequests: Array<{ path: string; apiKey: string | null }> = [];
+  const requests: Array<{ path: string; apiKey: string | null; model: string; thinkingLevel: string | null }> = [];
+  let titleCount = 0;
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (request.method === "GET" && url.pathname === "/v1beta/models") {
+        modelRequests.push({ path: url.pathname, apiKey: request.headers.get("x-goog-api-key") });
+        if (options.refuseModelList) {
+          return Response.json({ error: { code: 500, status: "UNAVAILABLE", message: "list down" } }, { status: 500 });
+        }
+        return Response.json(options.modelList ?? { models: [] });
+      }
+      if (request.method === "POST" && url.pathname === "/v1beta/interactions") {
+        const body = await request.json() as any;
+        const model = String(body?.model ?? "");
+        if (
+          model === "gemini-3.5-flash-lite" &&
+          typeof body?.system_instruction === "string" &&
+          body.system_instruction.includes("Generate a short title")
+        ) {
+          titleCount += 1;
+          return geminiText(model, `int_title_${titleCount}`, "Saved ACP Google Session");
+        }
+        requests.push({
+          path: url.pathname,
+          apiKey: request.headers.get("x-goog-api-key"),
+          model,
+          thinkingLevel: typeof body?.generation_config?.thinking_level === "string"
+            ? body.generation_config.thinking_level
+            : null,
+        });
+        return geminiText(model, `int_acp_google_${requests.length}`, `ACP_GOOGLE_REPLY_${requests.length}:${model}`);
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  return {
+    apiKey,
+    baseUrl: `http://127.0.0.1:${server.port}`,
+    modelRequests,
+    requests,
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+test(
+  "ACP Google direct route accepts model alias without duplicating options and recovers after invalid model",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-google-direct-");
+    const google = startAcpFakeGoogle({ refuseModelList: true });
+    let client: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        args: ["acp", "--provider", "google"],
+        env: {
+          HOME: root.home,
+          GEMINI_API_KEY: google.apiKey,
+          FX_TEST_GEMINI_BASE_URL: google.baseUrl,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_E2E_DISABLE_DOTENV: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_MODEL: undefined,
+          FX_PROVIDER: undefined,
+        },
+      });
+      const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1) as any;
+      expect(init.error).toBeUndefined();
+      const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+      expect(created.error).toBeUndefined();
+
+      const canonicalOptions = [
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-3.5-flash-lite",
+      ];
+      const providerOpt = created.result.configOptions.find((o: any) => o.id === "provider");
+      const modelOpt = created.result.configOptions.find((o: any) => o.id === "model");
+      expect(providerOpt?.currentValue).toBe("google");
+      expect(modelOpt?.currentValue).toBe("gemini-4-hydrogen");
+      expect(modelOpt?.options.map((o: any) => o.value)).toEqual(canonicalOptions);
+
+      const turn1 = await runPrompt(client, "First Google turn.", TIMEOUT);
+      expect(turn1.promptResult.result.stopReason).toBe("end_turn");
+      expect(JSON.stringify(turn1.messages)).toContain("ACP_GOOGLE_REPLY_1:gemini-4-hydrogen");
+      expect(google.requests[0]).toEqual({
+        path: "/v1beta/interactions",
+        apiKey: google.apiKey,
+        model: "gemini-4-hydrogen",
+        thinkingLevel: null,
+      });
+
+      const switchedCanonical = await client.request("session/set_config_option", {
+        configId: "model",
+        value: "gemini-4-carbon",
+      }, 3) as any;
+      expect(switchedCanonical.error).toBeUndefined();
+      const canonicalModelOpt = switchedCanonical.result.configOptions.find((o: any) => o.id === "model");
+      expect(canonicalModelOpt?.currentValue).toBe("gemini-4-carbon");
+      expect(canonicalModelOpt?.options.map((o: any) => o.value)).toEqual(canonicalOptions);
+
+      const turn2 = await runPrompt(client, "Second Google turn.", TIMEOUT);
+      expect(turn2.promptResult.result.stopReason).toBe("end_turn");
+      expect(google.requests[1]?.model).toBe("gemini-4-carbon");
+
+      const switchedAlias = await client.request("session/set_config_option", {
+        configId: "model",
+        value: "gemini-flash-lite-latest",
+      }, 4) as any;
+      expect(switchedAlias.error).toBeUndefined();
+      expect(switchedAlias.result.configOptions.find((o: any) => o.id === "model")?.currentValue)
+        .toBe("gemini-flash-lite-latest");
+      const aliasOptions = switchedAlias.result.configOptions.find((o: any) => o.id === "model").options;
+      expect(aliasOptions.map((o: any) => o.value)).toEqual([...canonicalOptions.slice(0, 3), "gemini-flash-lite-latest"]);
+      const aliasEffortOpt = switchedAlias.result.configOptions.find((o: any) => o.id === "effort");
+      expect(aliasEffortOpt?.options.map((o: any) => o.value)).toEqual(["auto", "minimal", "low", "medium", "high"]);
+
+      const minimalEffort = await client.request("session/set_config_option", {
+        configId: "effort",
+        value: "minimal",
+      }, 5) as any;
+      expect(minimalEffort.error).toBeUndefined();
+      expect(minimalEffort.result.configOptions.find((o: any) => o.id === "effort")?.currentValue).toBe("minimal");
+
+      const turn3 = await runPrompt(client, "Alias Google turn.", TIMEOUT);
+      expect(turn3.promptResult.result.stopReason).toBe("end_turn");
+      expect(JSON.stringify(turn3.messages)).toContain("ACP_GOOGLE_REPLY_3:gemini-flash-lite-latest");
+      expect(google.requests[2]).toEqual({
+        path: "/v1beta/interactions",
+        apiKey: google.apiKey,
+        model: "gemini-flash-lite-latest",
+        thinkingLevel: "minimal",
+      });
+
+      const rejected = await client.request("session/set_config_option", {
+        configId: "model",
+        value: "gemini-not-a-real-model",
+      }, 6) as any;
+      expect(rejected.error).toEqual({
+        code: -32602,
+        message: "Model is not available for the active provider",
+      });
+
+      const turn4 = await runPrompt(client, "Next turn after invalid model.", TIMEOUT);
+      expect(turn4.promptResult.result.stopReason).toBe("end_turn");
+      expect(JSON.stringify(turn4.messages)).toContain("ACP_GOOGLE_REPLY_4:gemini-flash-lite-latest");
+      expect(google.requests[3]).toEqual({
+        path: "/v1beta/interactions",
+        apiKey: google.apiKey,
+        model: "gemini-flash-lite-latest",
+        thinkingLevel: "minimal",
+      });
+
+      const switchedBack = await client.request("session/set_config_option", {
+        configId: "model",
+        value: "gemini-4-hydrogen",
+      }, 7) as any;
+      expect(switchedBack.error).toBeUndefined();
+      expect(switchedBack.result.configOptions.find((o: any) => o.id === "model")?.options.map((o: any) => o.value))
+        .toEqual(canonicalOptions);
+      expect(google.modelRequests.length).toBeGreaterThanOrEqual(1);
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      google.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "ACP Google direct provider switch preserves saved alias and rejects models absent from live catalog",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-google-switch-");
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ models: { google: "gemini-flash-lite-latest" } }),
+    );
+    const gateway = startFakeGateway([]);
+    const google = startAcpFakeGoogle({
+      modelList: {
+        models: [
+          {
+            name: "models/gemini-4-hydrogen",
+            displayName: "Gemini 4 Hydrogen",
+            supportedGenerationMethods: ["generateContent"],
+            thinking: true,
+          },
+          {
+            name: "models/gemini-3.5-flash-lite",
+            displayName: "Gemini 3.5 Flash-Lite",
+            supportedGenerationMethods: ["generateContent"],
+            thinking: true,
+          },
+        ],
+      },
+    });
+    let client: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: {
+          ...fakeGatewayEnv(root, gateway),
+          GEMINI_API_KEY: google.apiKey,
+          FX_TEST_GEMINI_BASE_URL: google.baseUrl,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_E2E_DISABLE_DOTENV: "1",
+          FX_SOUND: "0",
+        },
+      });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+      await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+
+      const switched = await client.request("session/set_config_option", {
+        configId: "provider",
+        value: "google",
+      }, 3) as any;
+      expect(switched.error).toBeUndefined();
+      expect(switched.result.configOptions.find((o: any) => o.id === "provider")?.currentValue).toBe("google");
+      expect(switched.result.configOptions.find((o: any) => o.id === "model")?.currentValue)
+        .toBe("gemini-flash-lite-latest");
+
+      const turn1 = await runPrompt(client, "Saved alias turn.", TIMEOUT);
+      expect(turn1.promptResult.result.stopReason).toBe("end_turn");
+      expect(google.requests[0]?.model).toBe("gemini-flash-lite-latest");
+
+      for (const [id, badModel] of [[4, "gemini-4-neon"], [5, "unlisted-google-model"]] as const) {
+        const rejected = await client.request("session/set_config_option", {
+          configId: "model",
+          value: badModel,
+        }, id) as any;
+        expect(rejected.error).toEqual({
+          code: -32602,
+          message: "Model is not available for the active provider",
+        });
+      }
+
+      const toHydrogen = await client.request("session/set_config_option", {
+        configId: "model",
+        value: "gemini-4-hydrogen",
+      }, 6) as any;
+      expect(toHydrogen.error).toBeUndefined();
+      expect(toHydrogen.result.configOptions.find((o: any) => o.id === "model")?.options.map((o: any) => o.value))
+        .toEqual(["gemini-4-hydrogen", "gemini-3.5-flash-lite"]);
+
+      const backToAlias = await client.request("session/set_config_option", {
+        configId: "model",
+        value: "gemini-flash-lite-latest",
+      }, 7) as any;
+      expect(backToAlias.error).toBeUndefined();
+
+      const turn2 = await runPrompt(client, "Alias turn after invalid rejections.", TIMEOUT);
+      expect(turn2.promptResult.result.stopReason).toBe("end_turn");
+      expect(google.requests[1]?.model).toBe("gemini-flash-lite-latest");
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      google.stop();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
 );

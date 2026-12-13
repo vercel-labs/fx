@@ -57,6 +57,7 @@ import {
   codexProfileBody,
   codexUsageBody,
   DAY_MS,
+  googleUsageBody,
   grokBillingBody,
   grokSettingsBody,
   type ReportRow,
@@ -65,6 +66,7 @@ import {
   usageFake,
   utcDate,
   writeChatGptLogin,
+  writeGoogleLogin as writeGoogleUsageLogin,
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
@@ -7776,6 +7778,108 @@ describe("cli: usage", () => {
 
         const json = await runFx(["usage", "--json"], { env });
         expect(JSON.parse(json.stdout)).toMatchObject({ source: "grok", status: "ready" });
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage with Google isolates accounts, rejects empty replies, and reports source google for key mode",
+    async () => {
+      let answer: object | Response = googleUsageBody();
+      const fixture = usageFixture("fx-e2e-usage-google-", {
+        google: { usage: () => answer },
+      });
+      writeGoogleUsageLogin(fixture.home, "sub-google-a", "ya29.account-a");
+      const env = { ...fixture.env, FX_PROVIDER: "google", FX_MODEL: "gemini-4-hydrogen", TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stderr).toBe("");
+        expect(text.stdout).toContain("Usage: Google AI Ultra plan, updated 15:30 UTC");
+        expect(text.stdout).toContain("5.1% used, 94.9% left this month, resets Nov 1, 2026 07:30 UTC");
+        expect(text.stdout).toContain("Share of usage by model");
+        expect(text.stdout).toContain("- gemini-4-neon  70%");
+        expect(text.stdout).toContain("- gemini-4-hydrogen  30%");
+        expect(text.stdout).not.toContain("AI Gateway");
+        expect(fixture.fake.requests).toHaveLength(1);
+        expect(fixture.fake.requests[0]).toMatchObject({
+          path: "/v1alpha:getUsagePerUserQuota",
+          authorization: "Bearer ya29.account-a",
+          team: null,
+          dpop: null,
+          apiKey: null,
+        });
+
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        expect(JSON.parse(json.stdout)).toMatchObject({
+          kind: "usage",
+          schema_version: 2,
+          source: "google",
+          status: "ready",
+          reason: null,
+          codex: null,
+          grok: null,
+          google: {
+            remaining_percent: 94.9,
+            used_percent: 5.1,
+            reset_time: "2026-11-01T07:30:00Z",
+            models: [
+              { model_id: "gemini-4-neon", used_percent: 70 },
+              { model_id: "gemini-4-hydrogen", used_percent: 30 },
+            ],
+          },
+        });
+
+        // Switch to a second Google account whose response is empty: fails closed and never leaks account A.
+        writeGoogleUsageLogin(fixture.home, "sub-google-b", "ya29.account-b");
+        answer = {};
+        const emptyText = await runFx(["usage"], { env });
+        expect(emptyText.code).toBe(1);
+        expect(emptyText.stdout).toContain("Refresh failed: unexpected Google response.");
+        expect(emptyText.stdout).not.toContain("94.9%");
+        expect(emptyText.stdout).not.toContain("% used");
+
+        const emptyJson = await runFx(["usage", "--json"], { env });
+        expect(emptyJson.code).toBe(1);
+        expect(JSON.parse(emptyJson.stdout)).toMatchObject({
+          source: "google",
+          status: "failed",
+          reason: "bad_response",
+          google: null,
+        });
+
+        // Key mode in an isolated home makes no network request and reports source "google", never "ai_gateway".
+        const keyHome = createIsolatedTestHome("fx-e2e-usage-google-key-");
+        try {
+          const requestsBeforeKey = fixture.fake.requests.length;
+          const keyEnv = {
+            ...fixture.env,
+            HOME: keyHome,
+            FX_PROVIDER: "google",
+            FX_MODEL: "gemini-4-hydrogen",
+            GEMINI_API_KEY: "test-gemini-key",
+          };
+          const keyText = await runFx(["usage"], { env: keyEnv });
+          expect(keyText.code).toBe(1);
+          expect(keyText.stdout).toContain("A Gemini API key has no Google AI Ultra plan allowance.");
+          expect(keyText.stdout).not.toContain("AI Gateway");
+
+          const keyJson = await runFx(["usage", "--json"], { env: keyEnv });
+          expect(keyJson.code).toBe(1);
+          expect(JSON.parse(keyJson.stdout)).toMatchObject({
+            source: "google",
+            status: "unavailable",
+            reason: "google_api_key",
+            google: null,
+          });
+          expect(fixture.fake.requests.length).toBe(requestsBeforeKey);
+        } finally {
+          cleanupIsolatedTestHome(keyHome);
+        }
       } finally {
         fixture.stop();
       }

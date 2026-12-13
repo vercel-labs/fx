@@ -67,9 +67,7 @@ fn selectCatalogModel(
 ) ?[]const u8 {
     for ([_]?[]const u8{ primary, secondary }) |maybe_candidate| {
         const candidate = maybe_candidate orelse continue;
-        for (entries) |entry| {
-            if (std.mem.eql(u8, candidate, entry.id)) return entry.id;
-        }
+        if (model_catalog.findEntry(entries, candidate) != null) return candidate;
     }
     return if (entries.len > 0) entries[0].id else null;
 }

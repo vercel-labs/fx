@@ -380,7 +380,7 @@ const credentials = await completeDeviceSignIn(device);
 
 ### Google Gemini
 
-`provider: "google"` runs on Google's Gemini API with a Gemini API key:
+`provider: "google"` runs on Google's Gemini API with a Gemini API key by default:
 
 ```js
 const agent = createFxAgent({
@@ -390,7 +390,26 @@ const agent = createFxAgent({
 });
 ```
 
-Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Ultra plan sign-in is available in the fx CLI and TUI.
+Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply.
+
+For a local app with an approved Google desktop OAuth client, pass `googlePlan: true` to run on a user's Google AI Ultra plan instead:
+
+```js
+const agent = createFxAgent({
+  provider: "google",
+  googlePlan: true,
+  model: "gemini-4-neon",
+  credentials: async ({ provider, sessionId }) => ({ accessToken: await tokens.load(provider, sessionId) }),
+});
+```
+
+Requests go to `/v1beta/interactions:createPerUserQuota` with `Authorization: Bearer` (never `x-goog-api-key` or `DPoP`). `credentials()` must return only `{ accessToken }`, never a refresh token or API key.
+
+The Google plan route is scoped to local apps only:
+
+- Your app owns user consent, account selection, token renewal, and sign-out. libfx does not run Google OAuth sign-in, does not read fx's saved login, and never switches automatically between plan and API key billing.
+- A rejected token ends the turn with Google's plan error so your app can renew the token or sign the user in again. `onCredentials` and `refreshLock` don't apply.
+- Do not ship Google's desktop OAuth client secret to a browser.
 
 ### Several servers, one account
 

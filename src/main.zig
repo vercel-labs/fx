@@ -5498,25 +5498,7 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
     app_entry_runtime.armCrashRecord(cfg, cli_args);
     const before = try app_entry_runtime.runBeforeInteractive(alloc, cli_args, cfg);
     switch (before) {
-        .interactive => |launch| {
-            const env_block = environBlockFromRaw(raw_env);
-            const process_args = argsFromRaw(raw_args);
-            var threaded = std.Io.Threaded.init(alloc, processIoOptions(process_args, env_block));
-            io_mod.setIo(threaded.io());
-
-            var owned_launch = launch;
-            // Interactive shutdown has already persisted the session and
-            // terminated child processes. What remains is freeing memory and
-            // joining threads that can still be waiting on DNS, the network,
-            // or a disk scan, so end the process here. The app is declared in
-            // this scope because those threads still reference it.
-            var app: App = undefined;
-            const outcome = app_entry_runtime.runInteractive(App, &app, alloc, &owned_launch, auth_mode) catch exitFast(1);
-            exitFast(switch (outcome) {
-                .returned => 0,
-                .exit => |code| code,
-            });
-        },
+        .interactive => |launch| runInteractiveToExit(alloc, raw_args, raw_env, launch, auth_mode),
         .returned => {
             if (comptime !build_options.libfx) command_auth.shutdown();
             exitFast(0);
@@ -5526,6 +5508,27 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
             exitFast(code);
         },
     }
+}
+
+// Keep the interactive app's stack space off noninteractive command paths.
+noinline fn runInteractiveToExit(
+    alloc: Allocator,
+    raw_args: []const [*:0]const u8,
+    raw_env: RawEnviron,
+    launch: cli_surface.InteractiveLaunch,
+    auth_mode: credentials.AuthMode,
+) noreturn {
+    var threaded = std.Io.Threaded.init(alloc, processIoOptions(argsFromRaw(raw_args), environBlockFromRaw(raw_env)));
+    io_mod.setIo(threaded.io());
+    var owned_launch = launch;
+    // Shutdown already saved the session and ended child processes. Keep the
+    // app alive until exit because background threads may still reference it.
+    var app: App = undefined;
+    const outcome = app_entry_runtime.runInteractive(App, &app, alloc, &owned_launch, auth_mode) catch exitFast(1);
+    exitFast(switch (outcome) {
+        .returned => 0,
+        .exit => |code| code,
+    });
 }
 
 fn rawArgs(c_argc: c_int, c_argv: [*][*:0]c_char) []const [*:0]const u8 {
@@ -5688,6 +5691,7 @@ fn needsFullEntryConfig(args: []const [:0]const u8) bool {
 }
 
 fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
+    if (cli_surface.plainCommandHelp(builtin_commands.top_level_registry, args) != null) return false;
     if (needsFullEntryConfig(args)) return true;
     const effective_args = cli_surface.argsAfterGlobalLaunchArgs(args);
     if (effective_args.len == 0) return false;
@@ -5846,6 +5850,15 @@ test "full entry config commands also use early threaded io" {
         @as([:0]const u8, "--no-additional-dirs"),
         @as([:0]const u8, "acp"),
     }));
+}
+
+test "plain command help does not request early threaded io" {
+    for ([_][:0]const u8{ "usage", "ask", "acp", "login", "models", "doctor" }) |command| {
+        try std.testing.expect(!needsEarlyThreadedIo(&.{ command, "--help" }));
+        try std.testing.expect(!needsEarlyThreadedIo(&.{ command, "-h" }));
+    }
+    try std.testing.expect(needsEarlyThreadedIo(&.{ "usage", "--json" }));
+    try std.testing.expect(needsEarlyThreadedIo(&.{ "mcp", "add", "local", "--", "app", "-h" }));
 }
 
 test "lightweight local commands do not request early threaded io" {

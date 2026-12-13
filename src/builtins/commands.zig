@@ -422,6 +422,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &acp_option_docs,
         .details = &.{
             "With login, fx runs the sign-in an ACP client's terminal auth method starts, then exits.",
+            "With Google selected, clients that support terminal authentication can run fx login google or fx login google --api-key.",
         },
     },
     .{
@@ -601,6 +602,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &usage_option_docs,
         .details = &.{
             "With AI Gateway, reads its usage reports: with fx login, your spend on the team and your budget; with an API key, that key's spend.",
+            "With a Google AI Ultra plan, shows the shared monthly allowance and each model's share of usage.",
             "With Codex, reads your ChatGPT plan's limits and activity; with Grok, your plan's allowance and credits.",
             "Finished days are cached under ~/.fx and fetched at most once a day.",
         },
