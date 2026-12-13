@@ -10553,6 +10553,54 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx credits --json reads an answer at its 1 MiB cap and refuses a larger one",
+    async () => {
+      const home = createIsolatedTestHome();
+      // fx reads at most this much of a credits answer (credits_response_max_bytes).
+      const cap = 1024 * 1024;
+      let size = cap;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => {
+          const head = '{"balance":"12.50","total_used":"4.50","pad":"';
+          const tail = '"}';
+          return new Response(head + "x".repeat(size - head.length - tail.length) + tail, {
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "credits-fake-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_GATEWAY_CREDITS_URL: `http://127.0.0.1:${server.port}/v1/credits`,
+        };
+        const atCap = await runFx(["credits", "--json"], { env });
+        expect(atCap.code, atCap.stderr).toBe(0);
+        expect(atCap.stderr).toBe("");
+        expect(JSON.parse(atCap.stdout.trim()).used).toBe("4.50");
+
+        // A 5 MiB answer, as the catalog readers refuse one past their cap.
+        size = 5 * cap;
+        const over = await runFx(["credits", "--json"], { env });
+        expect(over.code).toBe(1);
+        expect(over.stderr).toBe("");
+        const json = JSON.parse(over.stdout.trim());
+        expect(json.kind).toBe("credits");
+        expect(json.error).toContain("unexpected response from gateway");
+      } finally {
+        server.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask starts a team with Token Pass on the Token Pass default, keeps a chosen model, and saves the answer",
     async () => {
       const home = createIsolatedTestHome();

@@ -6,6 +6,7 @@ const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -232,10 +233,24 @@ pub const ParseError = error{ InvalidResponse, OutOfMemory };
 /// which copies every string, so `body` may be freed right after.
 pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
     if (body.len > max_body_bytes) return error.InvalidResponse;
+    // The answer can quote the bearer the request sent, and the parse copies
+    // every string, so it runs in a scratch arena whose blocks go back wiped,
+    // and only the rows are copied out.
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const parsed = try modelRowsIn(scratch.allocator(), body);
+
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const models = try arena.allocator().alloc(ModelRow, parsed.len);
+    for (models, parsed) |*to, from| to.* = .{ .model = try arena.allocator().dupe(u8, from.model), .totals = from.totals };
+    return .{ .arena = arena, .models = models };
+}
 
+/// The summed and sorted rows of a `/v1/report` body. Every string points
+/// into `alloc`.
+fn modelRowsIn(alloc: Allocator, body: []const u8) ParseError![]ModelRow {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -284,14 +299,17 @@ pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
         try rows.append(alloc, .{ .model = model, .totals = totals });
     }
     sort_utils.sort(ModelRow, rows.items, {}, costDescending);
-    return .{ .arena = arena, .models = rows.items };
+    return rows.items;
 }
 
 /// Parses the budget out of a `usage-report` body: `users[0].budget`, or null
 /// when the member has no budget.
 pub fn parseBudget(gpa: Allocator, body: []const u8) ParseError!?Budget {
     if (body.len > max_body_bytes) return error.InvalidResponse;
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    // The answer can quote the bearer the request sent, and the parse copies
+    // its strings, so the arena's blocks go back wiped.
+    var wiping: secret.Wiping = .init(gpa);
+    var arena = std.heap.ArenaAllocator.init(wiping.allocator());
     defer arena.deinit();
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
