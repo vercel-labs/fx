@@ -30,6 +30,12 @@ const gateway_model_id = "typesafe-ai/jev";
 const gateway_eval_suffix = "/v4/ai/evaluation-model";
 const gateway_chat_suffix = "/v4/ai/language-model";
 pub const review_model_id = "typesafeai/jev";
+/// The largest jev answer fx reads. The answer is one small JSON body: a
+/// choice, its probabilities and confidence, and two token counts. So it gets
+/// the cap the Gateway client gives its other small JSON answers, such as the
+/// `/usage` one (`usage_response_max_bytes` in `src/gateway/client.zig`). A
+/// larger answer is a failed review, as a malformed one is (`RULES.md` R3.7).
+const jev_answer_max_bytes: usize = 1024 * 1024;
 
 const decision_instructions =
     "You are the security reviewer for one pending coding-agent action. " ++
@@ -291,12 +297,14 @@ fn parseJevDecision(alloc: Allocator, body: []const u8) error{ Malformed, OutOfM
     if (root.object.get("usage")) |usage| {
         if (usage == .object) {
             // TypeSafe direct uses snake_case; the gateway envelope uses
-            // camelCase.
+            // camelCase. The counts are only reported, never gated on, so a
+            // count that no count can be, such as a negative one, is left
+            // out, as one that is not an integer is.
             if (usage.object.get("input_tokens") orelse usage.object.get("inputTokens")) |value| {
-                if (value == .integer) result.input_tokens = @intCast(value.integer);
+                if (value == .integer) result.input_tokens = std.math.cast(u64, value.integer);
             }
             if (usage.object.get("output_tokens") orelse usage.object.get("outputTokens")) |value| {
-                if (value == .integer) result.output_tokens = @intCast(value.integer);
+                if (value == .integer) result.output_tokens = std.math.cast(u64, value.integer);
             }
         }
     }
@@ -360,6 +368,13 @@ fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.
     return permission_auto_classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
 }
 
+/// How a review whose answer is larger than `jev_answer_max_bytes` ends: fx
+/// drops the answer unread, as it drops a garbled one.
+fn answerTooLarge() permission_auto_classifier.TransportOutcome {
+    debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind=dropped reason=jev_answer_too_large limit_bytes={d}", .{jev_answer_max_bytes});
+    return .{ .failed = .{ .kind = .dropped, .error_name = "jev_answer_too_large" } };
+}
+
 fn sendReview(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -394,8 +409,10 @@ fn sendReview(
     var wiping: secret.Wiping = .init(alloc);
     var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer out.deinit();
+    // One byte past the cap tells an answer at the cap from a larger one.
+    const answer_buffer = try wiping.allocator().alloc(u8, jev_answer_max_bytes + 1);
+    defer wiping.allocator().free(answer_buffer);
+    var out: std.Io.Writer = .fixed(answer_buffer);
 
     debug_trace.logf("permission", "event=auto_review_typesafe_transport_start payload_bytes={d} via_gateway={}", .{ payload.len, config.via_gateway });
     const result = gateway_client.fetchWithClient(&client, .{
@@ -408,10 +425,13 @@ fn sendReview(
             .accept_encoding = .omit,
         },
         .extra_headers = extra_buf[0..extra_len],
-        .response_writer = &out.writer,
+        .response_writer = &out,
         .redirect_behavior = .unhandled,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        // The full room refused the answer's next byte; a write that failed
+        // with room left was the request's own.
+        if (err == error.WriteFailed and out.end == answer_buffer.len) return answerTooLarge();
         const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
             @tagName(outcome),
@@ -429,7 +449,8 @@ fn sendReview(
         return .{ .failed = failure };
     }
 
-    const body = out.written();
+    const body = out.buffered();
+    if (body.len > jev_answer_max_bytes) return answerTooLarge();
     const jev = parseJevDecision(alloc, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => {
@@ -534,6 +555,53 @@ test "jev decision parsing rejects malformed and out-of-contract bodies" {
     try std.testing.expectError(error.Malformed, parseJevDecision(alloc, "{\"answers\":{\"decision\":{\"choice\":\"banana\"}}}"));
 }
 
+test "a jev answer's token count that no count can be is left out, and its decision stands" {
+    const alloc = std.testing.allocator;
+    // A negative count fits the JSON integer but no count. A count past the
+    // JSON integer's range comes as a number string.
+    const cases = [_]struct { body: []const u8, decision: []const u8, input: ?u64, output: ?u64 }{
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":-1,\"output_tokens\":71}}", .decision = "clear", .input = null, .output = 71 },
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"caution\"}},\"usage\":{\"inputTokens\":350,\"outputTokens\":-9223372036854775808}}", .decision = "caution", .input = 350, .output = null },
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":18446744073709551616,\"output_tokens\":9223372036854775808}}", .decision = "clear", .input = null, .output = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("body: {s}\n", .{case.body});
+        const jev = try parseJevDecision(alloc, case.body);
+        try std.testing.expectEqualStrings(case.decision, jev.decision);
+        try std.testing.expectEqual(case.input, jev.input_tokens);
+        try std.testing.expectEqual(case.output, jev.output_tokens);
+    }
+}
+
+/// The room the jev_decision fuzz target reads one answer into.
+const jev_decision_buffer_bytes = 4096;
+
+/// Reads fuzzed bytes as a jev answer: it is refused as malformed, or it
+/// names a clear or caution decision, which the decision arguments carry.
+fn fuzzJevDecision(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var body_buf: [jev_decision_buffer_bytes]u8 = undefined;
+    const body = body_buf[0..smith.slice(&body_buf)];
+    const jev = parseJevDecision(alloc, body) catch |err| switch (err) {
+        error.Malformed => return,
+        error.OutOfMemory => return err,
+    };
+    try std.testing.expect(std.mem.eql(u8, jev.decision, "clear") or std.mem.eql(u8, jev.decision, "caution"));
+    const args = try decisionArgumentsJson(alloc, jev);
+    defer alloc.free(args);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, args, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(jev.decision, parsed.value.object.get("decision").?.string);
+}
+
+test "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzJevDecision, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "{}", "{\"answers\":{\"decision\":{\"choice\":\"caution\"}}}" }) ++ @import("fuzz_corpus").jev_decision.*) });
+}
+
+test "every saved input of the jev_decision fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").jev_decision, jev_decision_buffer_bytes);
+}
+
 test "transport maps a loopback 200 to a permission_decision completion" {
     const alloc = std.testing.allocator;
     var server = try FakeJevServer.init(.ok);
@@ -570,6 +638,35 @@ test "transport maps a loopback 500 to a server failure and cancel to cancelled"
         permission_auto_classifier.TransportOutcome.cancelled,
         try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
     );
+}
+
+test "a jev answer one byte past its cap is a failed review, and one at the cap is read" {
+    const alloc = std.testing.allocator;
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    // The answer two bytes past the cap is longer than the room the client
+    // reads into, so its read stops there.
+    for ([_]usize{ jev_answer_max_bytes, jev_answer_max_bytes + 1, jev_answer_max_bytes + 2 }) |len| {
+        errdefer std.debug.print("answer bytes: {d}\n", .{len});
+        var server = try FakeJevServer.init(.padded_ok);
+        defer server.deinit();
+        server.padded_len = len;
+        try server.start();
+        var config = Config{ .api_key = "test-key", .endpoint = server.url };
+        switch (try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel)) {
+            .completion => |owned| {
+                var held = owned;
+                held.deinit(alloc);
+                try std.testing.expectEqual(jev_answer_max_bytes, len);
+            },
+            .failed => |failure| {
+                try std.testing.expect(len > jev_answer_max_bytes);
+                try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.dropped, failure.kind);
+                try std.testing.expectEqualStrings("jev_answer_too_large", failure.error_name);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 test "a request that fails on a proxy's 407 is not sent again; network failures are" {
@@ -637,7 +734,8 @@ test "the fake jev server stops when no client connects" {
 }
 
 const FakeJevServer = struct {
-    const Mode = enum { ok, internal_error, echoing_unauthorized };
+    /// `padded_ok`: `ok_body` and then spaces, `padded_len` bytes in all.
+    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok };
     const ok_body =
         \\{"model":"jev-1.13.0","answers":{"decision":{"type":"choice","choice":"clear","probabilities":{"clear":0.99,"caution":0.01},"confidence":0.98}},"usage":{"input_tokens":100,"output_tokens":10}}
     ;
@@ -649,6 +747,7 @@ const FakeJevServer = struct {
     server: std.Io.net.Server,
     url: []u8,
     mode: Mode,
+    padded_len: usize = 0,
     path: []const u8 = "/v1/systemone",
     serving: testing_listener.ServerThread = .{},
     failure: ?anyerror = null,
@@ -727,22 +826,26 @@ const FakeJevServer = struct {
             if (std.mem.eql(u8, &tail, "\r\n\r\n")) break;
         }
         const body: []const u8 = switch (self.mode) {
-            .ok => ok_body,
+            .ok, .padded_ok => ok_body,
             .internal_error => "internal error",
             .echoing_unauthorized => echoing_body_head,
         };
         const status: []const u8 = switch (self.mode) {
-            .ok => "200 OK",
+            .ok, .padded_ok => "200 OK",
             .internal_error => "500 Internal Server Error",
             .echoing_unauthorized => "401 Unauthorized",
         };
         // The echoing body is long, so the client's buffer grows while it reads it.
-        const pad: usize = if (self.mode == .echoing_unauthorized) echoing_body_pad else 0;
+        const pad: usize = switch (self.mode) {
+            .echoing_unauthorized => echoing_body_pad,
+            .padded_ok => self.padded_len - ok_body.len,
+            .ok, .internal_error => 0,
+        };
         const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(zio, &write_buffer);
         try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, body.len + pad + body_end.len, body });
-        try writer.interface.splatByteAll('x', pad);
+        try writer.interface.splatByteAll(if (self.mode == .padded_ok) ' ' else 'x', pad);
         try writer.interface.writeAll(body_end);
         try writer.interface.flush();
     }
