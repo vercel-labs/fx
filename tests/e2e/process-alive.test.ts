@@ -37,10 +37,19 @@ function sleepingChild(): number {
   return child.pid;
 }
 
-// The process group of this test process, as `ps` names it.
+// The process group of this test process, as `ps` names it. A `ps` that
+// fails or runs out of time throws: its empty output would read as group 0,
+// which the refusal test then checks in place of the test's own group.
 function ownGroup(): number {
   const ps = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(process.pid)], { timeout: 5_000 });
-  return Number(ps.stdout.toString().trim());
+  const group = Number(ps.stdout.toString().trim());
+  if (!ps.success || !Number.isSafeInteger(group) || group <= 0) {
+    throw new Error(
+      `ps named no process group for ${process.pid}: exit code ${ps.exitCode}, signal ${ps.signalCode ?? "none"}, ` +
+        `output ${JSON.stringify(ps.stdout.toString())}`,
+    );
+  }
+  return group;
 }
 
 describe("signalableProcessId and signalProcess", () => {
