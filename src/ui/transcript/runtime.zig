@@ -5289,6 +5289,15 @@ test "descriptor capped bare carriage return replaces one dropped record" {
     try std.testing.expectEqual(@as(usize, 1), block.lines.items.len);
     try std.testing.expectEqual(kept_entry_id, block.lines.items[0].entry_id.?);
     try std.testing.expect(!block.overflow_open_records[0]);
+
+    // A split pipe read past the cap needs no transcript shadow.
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    for ([_][]const u8{ "one\ntw", "o\n\nthree", "\n" }) |part| {
+        try runtime.writeCommandOutputChunk(failing.allocator(), &metrics, styles, .stdout, part, true);
+    }
+    try std.testing.expectEqual(0, failing.allocations);
+    try std.testing.expectEqual(6, block.total_lines);
+    try std.testing.expect(!block.overflow_open_records[0]);
 }
 
 test "descriptor capped ansi-only prefix keeps later visible overflow record" {

@@ -2057,6 +2057,14 @@ test "full transcript page stays bounded over many trimmed command blocks" {
 }
 
 test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+O shows all 7 lines" {
+    try checkTrimmedReplay(7);
+}
+
+test "trimmed command output bounds empty placeholders without losing replay" {
+    try checkTrimmedReplay(400);
+}
+
+fn checkTrimmedReplay(line_count: usize) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2083,7 +2091,7 @@ test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+
 
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(alloc);
-    for (1..8) |i| {
+    for (1..line_count + 1) |i| {
         const line = try alloc.print("SEVEN_LINE_{d:02}\n", .{i});
         defer alloc.free(line);
         try output.appendSlice(alloc, line);
@@ -2131,6 +2139,7 @@ test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+
 
     try std.testing.expect(runtime.notebook.command_output_blocks.items[0].tail_trimmed);
 
+    if (line_count > 256) try std.testing.expect(runtime.notebook.entries.items.len < line_count);
     var source = try runtime.snapshotFullTranscriptPage(.{
         .content_revision = runtime.notebook.full_transcript_content_revision,
         .cols = 90,
@@ -2168,6 +2177,7 @@ test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+
     try std.testing.expect(std.mem.find(u8, rendered, "SEVEN_LINE_01") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "SEVEN_LINE_06") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "SEVEN_LINE_07") != null);
+    if (line_count == 400) try std.testing.expect(std.mem.find(u8, rendered, "SEVEN_LINE_400") != null);
 }
 
 test "full transcript page keeps prompt and long single-entry transcript on one page when total entries fit" {

@@ -368,6 +368,7 @@ pub const PreparedCommandOutputMutation = union(enum) {
     count_only: struct {
         block_index: usize,
         record_count: usize,
+        open: bool,
     },
     canonical_batch: PreparedCanonicalBatch,
 
@@ -414,17 +415,18 @@ pub fn prepareCommandOutputMutation(
     if (record and
         block.retention_overflow and
         block.open_line_indices[stream_index] == null and
-        !block.overflow_open_records[stream_index] and
-        text.len > 0 and text[text.len - 1] == '\n' and
-        isCountOnlyCommandOutput(text))
+        block.decoders[stream_index].isIdle() and
+        text.len > 0 and isCountOnlyCommandOutput(text))
     {
-        const record_count = std.mem.count(u8, text, "\n");
-        if (record_count > 0) {
-            return .{ .count_only = .{
-                .block_index = block_index,
-                .record_count = record_count,
-            } };
-        }
+        // A pipe read can end mid-record. Its first line may already have
+        // been counted, and a trailing fragment starts the next one.
+        const open = text[text.len - 1] != '\n';
+        const lines = std.mem.count(u8, text, "\n") + @as(usize, @intFromBool(open));
+        return .{ .count_only = .{
+            .block_index = block_index,
+            .record_count = lines - @intFromBool(block.overflow_open_records[stream_index]),
+            .open = open,
+        } };
     }
 
     if (!record or
@@ -555,8 +557,11 @@ fn applyPreparedCommandOutputMutationAt(
         .count_only => |prepared| blk: {
             std.debug.assert(prepared.block_index < shell.notebook.command_output_blocks.items.len);
             noteBlock(shell, prepared.block_index);
-            shell.notebook.command_output_blocks.items[prepared.block_index].total_lines +|=
-                prepared.record_count;
+            const block = &shell.notebook.command_output_blocks.items[prepared.block_index];
+            block.total_lines +|= prepared.record_count;
+            const index = commandStreamIndex(stream);
+            block.overflow_open_records[index] = prepared.open;
+            block.overflow_record_visible[index] = prepared.open;
             requestTranscriptPaint(
                 shell,
                 commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[prepared.block_index]),
@@ -1128,6 +1133,9 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
         record: bool,
         created_at_ms: ?i64,
         first_entry_id: ?u32 = null,
+        // During one decode only this sink adds descriptors. Text remains
+        // live on the block because a carriage return can replace it.
+        descriptor_bytes_held: ?usize = null,
         pending_line_index: ?usize = null,
         pending_bytes: std.ArrayList(u8) = .empty,
 
@@ -1294,6 +1302,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                 .entry_id = entry_id,
                 .visible = false,
             });
+            if (self.descriptor_bytes_held) |held| self.descriptor_bytes_held = held +| descriptor_bytes;
             line_text_owned = false;
             const line_index = block.lines.items.len - 1;
             block.open_line_indices[stream_index] = line_index;
@@ -1330,7 +1339,12 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
 
         fn canRetain(self: *Self, additional_bytes: usize) bool {
             const cap = commandOutputRetentionCap(self.shell);
-            const retained = retainedCommandOutputBytes(self.shell, self.block_index);
+            if (cap == std.math.maxInt(usize)) return true;
+            const block = &self.shell.notebook.command_output_blocks.items[self.block_index];
+            if (self.descriptor_bytes_held == null) {
+                self.descriptor_bytes_held = commandOutputBlockRetainedBytes(block.*) - block.retained_text_bytes;
+            }
+            const retained = self.descriptor_bytes_held.? +| block.retained_text_bytes;
             return retained <= cap and additional_bytes <= cap - retained;
         }
 
@@ -2540,4 +2554,36 @@ test "trimFinishedCommandOutputBlock trims all tail entries when line.entry_id i
         try std.testing.expect(raw.tail_trimmed);
         try std.testing.expectEqual(@as(usize, 0), raw.bytes.len);
     }
+}
+
+test "command output admission tracks new descriptors and replaced text in a single decode" {
+    const Shell = struct {
+        notebook: struct {
+            command_output_block_cap: usize = 2 * command_output_line_descriptor_bytes + 4,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+        } = .{},
+        pub fn appendRawBytesEntryClassified(_: *@This(), _: Allocator, _: []u8, _: anytype) !u32 {
+            unreachable;
+        }
+        pub fn appendRawBytesEntryClassifiedAt(_: *@This(), _: Allocator, _: []u8, _: anytype, _: i64) !u32 {
+            unreachable;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var shell: Shell = .{};
+    defer shell.notebook.command_output_blocks.deinit(alloc);
+    try shell.notebook.command_output_blocks.append(alloc, .{});
+    const block = &shell.notebook.command_output_blocks.items[0];
+    defer block.deinit(alloc);
+    var sink = CommandOutputRecordSink(Shell){ .shell = &shell, .alloc = alloc, .block_index = 0, .stream = .stdout, .record = false, .created_at_ms = null };
+    defer sink.pending_bytes.deinit(alloc);
+    try sink.appendText("ab");
+    try sink.finishLine();
+    try sink.appendText("cd");
+    try sink.flushPending();
+    try std.testing.expect(!sink.canRetain(1));
+    try sink.replaceLine();
+    try std.testing.expect(sink.canRetain(2));
+    try std.testing.expect(!sink.canRetain(3));
+    try std.testing.expectEqual(commandOutputBlockRetainedBytes(block.*), sink.descriptor_bytes_held.? + block.retained_text_bytes);
 }
