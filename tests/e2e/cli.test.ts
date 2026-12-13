@@ -69,7 +69,8 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { ISO_UTC_MS, withoutCallDetails } from "./ask-tool-calls";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -540,6 +541,7 @@ TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw
 Operational progress and diagnostics are written to stderr. JSON \`output\` keeps accumulated assistant Markdown; \`final_output\` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, \`partial\` is \`true\`.
 JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.
 JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.
+Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after 4096 bytes, started_at and ended_at in UTC, and duration_ms. result holds the first 4096 bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.
 --system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.
 With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.
 `;
@@ -10559,6 +10561,8 @@ describe("cli: credits", () => {
         for (const send of held.splice(0)) send();
       };
       let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("SAVING_ASK"),
         async () => {
@@ -10570,6 +10574,7 @@ describe("cli: credits", () => {
             () => trace().includes("[credits] lookup finished"),
             10_000,
             "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
           );
           await lookupFinished.catch(() => {});
           return fakeGatewayFinalText("NO_PASS_ASK");
@@ -10632,6 +10637,7 @@ describe("cli: credits", () => {
         expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
         expect(snapshotTree(home)).toEqual(before);
       } finally {
+        stopLookupWait.abort();
         releaseHeld();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
@@ -10652,6 +10658,8 @@ describe("cli: credits", () => {
       let creditsDown = false;
       let creditsFailed = 0;
       let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("SAVING_ASK"),
         async () => {
@@ -10661,6 +10669,7 @@ describe("cli: credits", () => {
             () => trace().includes("[credits] lookup finished"),
             10_000,
             "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
           );
           await lookupFinished.catch(() => {});
           return fakeGatewayFinalText("CREDITS_DOWN_ASK");
@@ -10720,6 +10729,7 @@ describe("cli: credits", () => {
         expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
         expect(snapshotTree(home)).toEqual(before);
       } finally {
+        stopLookupWait.abort();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
       }
@@ -10926,6 +10936,59 @@ describe("cli: replay failures", () => {
         expect(json.code).toBe(1);
         expect(json.stderr).toBe("");
         expect(JSON.parse(json.stdout.trim())).toMatchObject({ kind: "replay", code: "TerminalTooLarge" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx replay refuses a tape whose bytes its grid does not read, in a plain sentence",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-replay-refused-bytes-"));
+      try {
+        // The engine reads at most 2 intermediate bytes and 16 parameters in a
+        // control sequence, and buffers at most 1 MiB of a synchronized update.
+        const longUpdate = "\x1b[?2026h" + "x".repeat(1024 * 1024 + 1);
+        const cases = [
+          {
+            name: "intermediates",
+            reads: ["hi", "\x1b[   "],
+            code: "TooManyCsiIntermediates",
+            sentence: "fx replay: bad tape: frame 2 writes a control sequence with more intermediate bytes than fx reads.\n",
+          },
+          {
+            name: "parameters",
+            reads: ["\x1b[" + ";".repeat(16) + "m"],
+            code: "TooManyCsiParameters",
+            sentence: "fx replay: bad tape: frame 1 writes a control sequence with more parameters than fx reads.\n",
+          },
+          {
+            name: "synchronized-update",
+            reads: [longUpdate.slice(0, 1024), longUpdate.slice(1024)],
+            code: "SynchronizedUpdateTooLarge",
+            sentence: "fx replay: bad tape: frame 2 writes a synchronized update longer than fx buffers.\n",
+          },
+        ];
+        for (const tape of cases) {
+          const tapePath = join(root, `${tape.name}.fxtape`);
+          writeFileSync(tapePath, stdoutTape(80, 24, tape.reads));
+          const text = await runFx(["replay", tapePath]);
+          expect({ tape: tape.name, code: text.code, stdout: text.stdout, stderr: text.stderr }).toEqual({
+            tape: tape.name,
+            code: 1,
+            stdout: "",
+            stderr: tape.sentence,
+          });
+          const json = await runFx(["replay", tapePath, "--json"]);
+          expect({ tape: tape.name, code: json.code, stderr: json.stderr }).toEqual({ tape: tape.name, code: 1, stderr: "" });
+          expect(JSON.parse(json.stdout.trim())).toMatchObject({
+            kind: "replay",
+            code: tape.code,
+            error: tape.sentence.trimEnd(),
+          });
+        }
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -12907,7 +12970,7 @@ describe("cli: ask success", () => {
           expect(output.exit_code).toBe(0);
           expect(output.session_id).toBe("");
           expect(output.usage).toEqual(expectedUsage);
-          expect(output.tool_calls).toEqual(
+          expect(withoutCallDetails(output.tool_calls)).toEqual(
             toolLoop ? [{ name: "read_file", status: "success" }] : [],
           );
         } else {
@@ -15564,7 +15627,7 @@ describe("fx ask --json recovery", () => {
 
 describe("cli: ask stream events", () => {
   test(
-    "fx ask --stream-events emits turn_start, tool_start, tool_end, result in order and leaves --json byte-identical",
+    "fx ask --stream-events emits turn_start, tool_start, tool_end, result in order and keeps --json the same apart from tool call times",
     async () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
@@ -15620,6 +15683,8 @@ describe("cli: ask stream events", () => {
           call_id: "call_read_1",
           name: "read_file",
           target: "hello.txt",
+          arguments: { path: "hello.txt" },
+          started_at: expect.stringMatching(ISO_UTC_MS),
         });
 
         expect(events[2]).toEqual({
@@ -15627,27 +15692,46 @@ describe("cli: ask stream events", () => {
           call_id: "call_read_1",
           name: "read_file",
           status: "completed",
+          ended_at: expect.stringMatching(ISO_UTC_MS),
+          duration_ms: Date.parse(events[2].ended_at) - Date.parse(events[1].started_at),
         });
 
         expect(events[3].type).toBe("result");
         expect(events[3].exit_code).toBe(0);
         expect(events[3].final_output).toBe("DONE_STREAM_EVENTS");
         expect(events[3].session_id).toBe(events[0].session_id);
-        expect(events[3].tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+        expect(withoutCallDetails(events[3].tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
+        const streamedCall = events[3].tool_calls[0];
+        expect(streamedCall.call_id).toBe("call_read_1");
+        expect(streamedCall.started_at).toBe(events[1].started_at);
+        expect(streamedCall.ended_at).toBe(events[2].ended_at);
 
-        // --json output with --no-save must remain byte-identical across runs.
+        // --json output with --no-save is the same across runs, apart from
+        // each tool call's times.
         step = 0;
         const jsonRunA = await runFx(
           ["ask", "--json", "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Read hello.txt"],
           { cwd: workspace, env, timeoutMs: TIMEOUT },
         );
         expect(jsonRunA.code, jsonRunA.stderr).toBe(0);
+        const withoutTimes = (result: Record<string, any>) => ({
+          ...result,
+          tool_calls: result.tool_calls.map(({ started_at: _s, ended_at: _e, duration_ms: _d, ...call }: Record<string, unknown>) => call),
+        });
         const parsedJsonA = JSON.parse(jsonRunA.stdout);
         const { type: resultType, ...resultWithoutType } = events[3];
         expect(resultType).toBe("result");
-        expect({ ...resultWithoutType, session_id: "" }).toEqual(parsedJsonA);
-        // Exact canonical shape check for --json stdout.
-        expect(jsonRunA.stdout).toBe(
+        expect(withoutTimes({ ...resultWithoutType, session_id: "" })).toEqual(withoutTimes(parsedJsonA));
+        const jsonCall = parsedJsonA.tool_calls[0];
+        expect(jsonCall.started_at).toMatch(ISO_UTC_MS);
+        expect(jsonCall.duration_ms).toBe(Date.parse(jsonCall.ended_at) - Date.parse(jsonCall.started_at));
+        // Exact canonical shape and field order for --json stdout, with the
+        // times set to fixed values.
+        const fixedTimes = jsonRunA.stdout
+          .replace(/"started_at":"[^"]+"/, '"started_at":"T0"')
+          .replace(/"ended_at":"[^"]+"/, '"ended_at":"T1"')
+          .replace(/"duration_ms":\d+/, '"duration_ms":0');
+        expect(fixedTimes).toBe(
           JSON.stringify({
             output: "DONE_STREAM_EVENTS",
             final_output: "DONE_STREAM_EVENTS",
@@ -15656,7 +15740,18 @@ describe("cli: ask stream events", () => {
             resolved_provider: null,
             session_id: "",
             steps: 1,
-            tool_calls: [{ name: "read_file", status: "success" }],
+            tool_calls: [
+              {
+                name: "read_file",
+                status: "success",
+                call_id: "call_read_1",
+                arguments: { path: "hello.txt" },
+                started_at: "T0",
+                ended_at: "T1",
+                duration_ms: 0,
+                result: { text: "<path>hello.txt</path>\n<content>\n1\thello from disk\n</content>", bytes: 61, truncated: false },
+              },
+            ],
             usage: { input_tokens: 3, output_tokens: 5 },
             notices: [],
           }) + "\n",
@@ -15692,6 +15787,120 @@ describe("cli: ask stream events", () => {
         const streamQuietLines = streamQuiet.stdout.trimEnd().split("\n").map((l) => JSON.parse(l));
         expect(streamQuietLines.map((l) => l.type)).toEqual(["turn_start", "result"]);
         expect(streamQuietLines[1].final_output).toBe("DONE_STREAM_EVENTS");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --json and --stream-events give each tool call its id, masked and bounded arguments, times, and result",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const longContent = "x".repeat(5000);
+      const opaqueValues = ["opaque-api-value", "opaque-client-value", "opaque-access-value"];
+      writeFileSync(
+        join(workspace, "config.yaml"),
+        `api_key: ${opaqueValues[0]}\nclient_secret: "${opaqueValues[1]}"\naccess_token = ${opaqueValues[2]}\nname: demo\n`,
+        "utf8",
+      );
+
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step % 4 === 1) {
+          return fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "call_shell",
+              toolName: "shell",
+              input: { action: "run", command: "API_KEY=FAKEVALUE77777 printf done" },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (step % 4 === 3) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_read", toolName: "read_file", input: { path: "config.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (step % 4 === 2) {
+          return fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "call_write",
+              toolName: "write_file",
+              input: { path: "big.txt", content: longContent },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_TOOL_DETAILS");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-tool-details-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        const args = ["--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run and write"];
+
+        const jsonRun = await runFx(["ask", "--json", ...args], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(jsonRun.code, jsonRun.stderr).toBe(0);
+        const calls = JSON.parse(jsonRun.stdout).tool_calls;
+        for (const call of calls) {
+          expect(JSON.stringify(call.arguments)).not.toContain("FAKEVALUE77777");
+          expect(call.result.text).not.toContain("FAKEVALUE77777");
+        }
+        expect(calls.map((call: { call_id: string }) => call.call_id)).toEqual(["call_shell", "call_write", "call_read"]);
+        withoutCallDetails(calls);
+        const [shell, write, read] = calls;
+        for (const value of opaqueValues) expect(jsonRun.stdout).not.toContain(value);
+        expect(read.result.text).toContain("api_key: [redacted]");
+        expect(read.result.text).toContain('client_secret: "[redacted]"');
+        expect(read.result.text).toContain("access_token = [redacted]");
+        expect(read.result.text).toContain("name: demo");
+        expect(shell.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
+        expect(shell.result.text).toContain("done");
+        expect(shell.result.truncated).toBe(false);
+        expect(write.arguments.path).toBe("big.txt");
+        expect(write.arguments.content).toBe(`${"x".repeat(4096)}…[904 more bytes]`);
+        expect(Date.parse(write.started_at)).toBeGreaterThanOrEqual(Date.parse(shell.ended_at));
+
+        step = 0;
+        const streamRun = await runFx(["ask", "--stream-events", ...args], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(streamRun.code, streamRun.stderr).toBe(0);
+        const events = streamRun.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+        for (const event of events.filter((event) => event.type === "tool_start" || event.type === "tool_end")) {
+          expect(JSON.stringify(event)).not.toContain("FAKEVALUE77777");
+        }
+        expect(events.map((event) => event.type)).toEqual(["turn_start", "tool_start", "tool_end", "tool_start", "tool_end", "tool_start", "tool_end", "result"]);
+        for (const value of opaqueValues) expect(streamRun.stdout).not.toContain(value);
+        const [, shellStart, shellEnd, writeStart, writeEnd, , , result] = events;
+        expect(shellStart.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
+        expect(writeStart.arguments.content).toBe(`${"x".repeat(4096)}…[904 more bytes]`);
+        const streamCalls = result.tool_calls;
+        for (const [start, end, call] of [
+          [shellStart, shellEnd, streamCalls[0]],
+          [writeStart, writeEnd, streamCalls[1]],
+        ]) {
+          expect(end.call_id).toBe(start.call_id);
+          expect(call.call_id).toBe(start.call_id);
+          expect(call.started_at).toBe(start.started_at);
+          expect(call.ended_at).toBe(end.ended_at);
+          expect(end.duration_ms).toBe(call.duration_ms);
+        }
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -15767,6 +15976,8 @@ describe("cli: ask stream events", () => {
           call_id: "call_slow_shell",
           name: "shell",
           target: "sleep 10",
+          arguments: { action: "run", command: "sleep 10", yield_time_ms: 10000 },
+          started_at: expect.stringMatching(ISO_UTC_MS),
         });
 
         proc.kill("SIGTERM");
@@ -16063,9 +16274,11 @@ describe("cli: ask stream events", () => {
         const headDonePath = join(home, "head.done");
         const errPath = join(home, "fx.err");
         const statusPath = join(home, "fx.status");
+        // The case's end stops the head.done wait, so it does not poll a removed folder.
+        const stopHeadWait = new AbortController();
         const gateway = startDynamicFakeGateway(async () => {
-          if (!(await waitForCondition(() => existsSync(headDonePath), 5000))) {
-            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}`);
+          if (!(await waitForCondition(() => existsSync(headDonePath), 5000, 25, stopHeadWait.signal))) {
+            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}; its folder holds:\n${shownFileState(dirname(headDonePath))}`);
           }
           return fakeGatewayFinalText("DONE_AFTER_HEAD");
         });
@@ -16108,6 +16321,7 @@ describe("cli: ask stream events", () => {
           const trace = readFileSync(tracePath, "utf8");
           expect(trace).toContain("stream result dropped reason=OutputReaderGone");
         } finally {
+          stopHeadWait.abort();
           gateway.stop();
           cleanupIsolatedTestHome(home);
         }

@@ -2308,6 +2308,100 @@ describe.skipIf(SKIP)("tui: resize", () => {
     TIMEOUT,
   );
 
+  test("a repeated command changes status in place across a file read", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-running-repeat-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "notes.txt"), "sample\n");
+    writeFileSync(join(workspace, "check.sh"), [
+      "if [ -f first ]; then",
+      "  : > running",
+      "  while [ ! -f release ]; do sleep 0.05; done",
+      "fi",
+      ": > first",
+    ].join("\n"));
+    const held = heldFakeGatewayFinalText();
+    const gateway = startFakeGateway([
+      fakeShellRun("first", "sh check.sh"),
+      fakeGatewayToolCall("read", "read_file", { path: "notes.txt" }),
+      fakeShellRun("repeat", "sh check.sh"),
+      () => held.response,
+    ]);
+    gateways.push(gateway);
+    const stderrPath = join(root, "stderr.log");
+    session = await createResizeSession({
+      cwd: workspace, width: 92, height: 24, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-running-repeat", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Check before and after reading the file.");
+    try {
+      const live = await session.waitForPane(pane => existsSync(join(workspace, "running")) && pane.includes("Running sh check.sh"), TIMEOUT);
+      writeFileSync(join(workspace, "release"), "");
+      const done = await session.waitForText("Ran sh check.sh · 2 calls", TIMEOUT);
+      const children = (pane: string) => pane.split("\n").map(line => line.trim()).filter(line => /^[├└] /.test(line));
+      expect(children(live)).toEqual(["├ Running sh check.sh · 2 calls", "└ Read notes.txt"]);
+      expect(children(done)).toEqual(["├ Ran sh check.sh · 2 calls", "└ Read notes.txt"]);
+    } finally {
+      writeFileSync(join(workspace, "release"), "");
+      held.release("REPEAT_FINISHED");
+    }
+    await session.waitForReplyAndTurnEnd("REPEAT_FINISHED", TIMEOUT);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
+
+  test("streamed tool groups enter native scrollback once and in order", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tool-history-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const paths = Array.from({ length: 14 }, (_, step) => `example-${step}.txt`);
+    for (const path of paths) writeFileSync(join(workspace, path), "sample\n");
+    const responses = paths.map((path, step) => {
+      const events: object[] = [];
+      if (step % 2 === 0) {
+        events.push({ type: "text-delta", id: `text-${step}`, delta: `MARK_${step}_ Checking the next group.\n\n` });
+      }
+      // Stream the calls before their results so fx paints and then revises each group.
+      for (const [index, toolName] of ["shell", "read_file", "shell"].entries()) {
+        const id = `call-${step}-${index}`;
+        const input = toolName === "read_file" ? { path } : {
+          request: { action: "run", command: `seq 1 ${20 + step + index}`, profile: "clean" },
+        };
+        events.push(
+          { type: "tool-input-start", id, toolName },
+          { type: "tool-input-delta", id, delta: JSON.stringify(input) },
+          { type: "tool-input-end", id },
+          { type: "tool-call", toolCallId: id, toolName, input },
+        );
+      }
+      return fakeGatewaySse([...events, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]);
+    });
+    const gateway = startFakeGateway([...responses, fakeGatewayFinalText("HISTORY_FINISHED")]);
+    gateways.push(gateway);
+    const stderrPath = join(root, "stderr.log");
+    session = await createResizeSession({
+      cwd: workspace, width: 92, height: 19, minimumHistoryLines: 500, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-tool-history", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Check each item.");
+    await session.waitForReplyAndTurnEnd("HISTORY_FINISHED", TIMEOUT);
+    const full = await session.captureFullScrollback();
+    expect(full.match(/example-\d+\.txt/g)).toEqual(paths);
+    expect(full.match(/MARK_\d+_/g)).toEqual(paths.flatMap((_, i) => i % 2 === 0 ? [`MARK_${i}_`] : []));
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 2);
+
   test(
     "a long assistant stream keeps every row and the collapsed group in order",
     async () => {

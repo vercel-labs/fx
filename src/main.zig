@@ -81,6 +81,7 @@ const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
 const app_worker_runtime = @import("core/app/app_worker_runtime.zig");
 const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
+const monitor_mod = @import("core/monitor/monitor.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
@@ -145,6 +146,8 @@ const subagent_tool_host = @import("core/subagent/tool_host.zig");
 const types = @import("core/shared/types.zig");
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
+const experiments = @import("core/config/experiments.zig");
+const tool_image_display = @import("core/images/tool_image_display.zig");
 const clipboard_read_mod = @import("core/images/clipboard_read.zig");
 const permissions = @import("core/permissions/permissions.zig");
 const shell_snapshot = @import("core/terminal/shell_snapshot.zig");
@@ -202,6 +205,7 @@ const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
 const ui_terminal = @import("ui/terminal/terminal.zig");
+const ui_inline_images = @import("ui/terminal/inline_images.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
@@ -734,6 +738,9 @@ const App = struct {
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
     terminal_progress: ui_terminal_progress.Reporter = .{},
+    /// Where tool images go for the terminal to draw them, when
+    /// `experimental.inline_tool_images` is on and the terminal draws images.
+    tool_image_display: ?tool_image_display.Store = null,
     program_resume: ui_program_resume.Reporter = .{},
     rex_rule: rex_rule.Installer = .{},
 
@@ -742,6 +749,8 @@ const App = struct {
     approval_screen: ApprovalScreenState = .{},
 
     should_exit: bool = false,
+    /// The notices no frame has shown yet, which the exit writes if it comes first.
+    owed_notices: app_lifecycle.OwedNotices = .{},
     /// The restart the picker's folder question asked for, which the exit runs.
     session_folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
     /// This launch's flags as argv words, for the restart in a session's
@@ -817,6 +826,8 @@ const App = struct {
     /// monitor tool is not offered, the loop looks at no monitor, and no
     /// record or file of one is kept.
     monitor_enabled: bool = false,
+    /// Inline `/monitor` catalog menu state, owned by `app_monitor_runtime.zig`.
+    monitor_menu: monitor_mod.menu.State = .{},
     pacer: assistant_pacer.AssistantPacer = .{},
 
     terminal_client: terminal_client_runtime.Runtime = .{},
@@ -964,6 +975,14 @@ const App = struct {
         );
         app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
+        if (experiments.on(.inline_tool_images) and ui_inline_images.supported()) {
+            // Turns on other threads write through it. It writes nothing
+            // until the terminal answers the image query that bootstrap
+            // sends, and from then on every close removes its folder.
+            app.tool_image_display = try .init(std.heap.c_allocator);
+            closer.setRemoveFiles(tool_image_display.removeFolderForClose);
+        }
+        errdefer if (app.tool_image_display) |*display| display.deinit();
         try BootstrapAppRuntime.bootstrap(
             &app,
             &app.main_agent,
@@ -1433,6 +1452,9 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
+        // The notices the input pass that ended fx wrote, which no frame showed. Taken before the exit writes its
+        // own, which its last words already say.
+        const owed_notices = self.owed_notices.take();
         // Shutdown is main's own; its subagents stop in stopChildren and
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
@@ -1466,6 +1488,7 @@ const App = struct {
         // ends next. A cut from here on, also one while the terminal is given
         // back, ends with these words.
         app_lifecycle.beginExit(.{
+            .owed_notices = owed_notices,
             .unsent_prompts = unsent_prompts,
             .resume_line = self.exitResumeLine(&resume_line_buffer),
         });
@@ -1579,7 +1602,8 @@ const App = struct {
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
         // The `/mods` jobs' commands and every other child stop here by how
-        // each stops (`process_group.stopEvery`).
+        // each stops (`process_group.stopEvery`), and the tool images the
+        // terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1649,6 +1673,7 @@ const App = struct {
         self.clipboard_read.deinit(self.alloc);
         ControlAppRuntime.deinit(self);
         self.model_cache.deinit();
+        self.monitor_menu.deinit(self.alloc);
         self.usage_dashboard.deinit();
         self.credits_lookup.deinit();
         self.token_pass_check.deinit();
@@ -1673,6 +1698,9 @@ const App = struct {
         shutdown_trace.begin("transcript_loads_stop");
         self.shell.deinit(self.alloc);
         AgentsAppRuntime.deinitChildren(self);
+        // After main's worker and the children, the turns that write to it.
+        if (self.tool_image_display) |*display| display.deinit();
+        self.tool_image_display = null;
         // Every agent and worker that could place a command has ended, so the policy can go.
         if (self.sandbox_policy) |loaded| loaded.destroy();
         self.sandbox_policy = null;
@@ -2165,6 +2193,7 @@ const App = struct {
             null,
             draft.images,
             draft.turn_id,
+            draft.input_id,
             true,
         )) return error.PendingPromptQueueRejected;
         WorkerAppRuntime.syncState(
@@ -2189,7 +2218,7 @@ const App = struct {
             draft.skill_display_spans,
         );
         defer if (skill_tokens.len > 0) self.alloc.free(skill_tokens);
-        const queued = try self.snapshotPrompt(
+        var queued = try self.snapshotPrompt(
             agent,
             draft.prompt,
             .user,
@@ -2199,6 +2228,8 @@ const App = struct {
             draft.turn_id,
             false,
         );
+        // The record the submit gate wrote goes on with the prompt.
+        queued.input_id = draft.input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
@@ -2471,10 +2502,12 @@ const App = struct {
         recovery_checkpoint: ?*const session_codec.RecoveryCheckpoint,
         prompt_images: ?[]const types.ImageAttachment,
         turn_id: u64,
+        /// The record the submit gate wrote when the prompt left the composer, which goes on with it.
+        input_id: ?u64,
         user_prompt_already_presented: bool,
     ) !bool {
         // The user submitted it: `finalizePendingSubmission` is its only caller.
-        const queued = try self.snapshotPrompt(
+        var queued = try self.snapshotPrompt(
             agent,
             prompt,
             .user,
@@ -2484,6 +2517,7 @@ const App = struct {
             turn_id,
             user_prompt_already_presented,
         );
+        queued.input_id = input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;
@@ -3838,6 +3872,7 @@ const App = struct {
 
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
+        if (record and notice.visibility != .full_only) self.owed_notices.note(agents.screenAgentOf(self).screen_id, notice.body);
     }
 
     /// Shows `notice` in the footer's status line for a few seconds. The transcript and the session log never hold
@@ -4317,12 +4352,7 @@ const App = struct {
             });
             try RenderAppRuntime.applyThemeUpdate(self, update.light, update.rgb);
         }
-        if (InputAppRuntime.terminalPasteActive(self) or
-            self.terminal_input_runtime.native_clear_probe.active() or
-            self.terminal_input_runtime.native_clear_probe.awaitingLateResponse())
-        {
-            return;
-        }
+        if (RenderAppRuntime.themeWritesHeld(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
             // read it left here, so the read's guess waits for the report.
@@ -5065,6 +5095,10 @@ const App = struct {
             },
             .clipboard_mode => |support| if (comptime !host_target.is_wasm) {
                 self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
+            },
+            .image_support => |draws| {
+                debug_trace.logf("terminal", "image query answered draws={}", .{draws});
+                if (self.tool_image_display) |*display| display.noteTerminalDraws(draws);
             },
             .forward => |forwarded| {
                 const batch = forwarded.slice();
@@ -6046,6 +6080,168 @@ test "a switch held by a paste or the probe reads the terminal's background befo
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, ui_terminal.theme_background_query_with_fence));
         try std.testing.expect(std.mem.find(u8, written, "\x1b]11;#").? > query_at);
     }
+}
+
+test "a frame during a paste or the probe keeps the terminal's background, and the frame after it gives the theme's" {
+    // From #5441's gate (F1): a read that ended at its deadline inside the
+    // native clear probe let the next frame give the terminal holly's
+    // background there. tmux derives its color-scheme report from that
+    // background, so the report could reach the held input. The frames and
+    // the loop's passes here are the app's own.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+    const holly_background = "\x1b]11;#0b3d0b";
+
+    for ([_]enum { paste, probe }{ .paste, .probe }) |hold| {
+        errdefer std.debug.print("hold {t}\n", .{hold});
+        const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        defer for (idle_stdin) |fd| {
+            _ = std.c.close(fd);
+        };
+        var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+        defer written_file.close(io);
+        var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+            .cols = 80,
+            .rows = 12,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        } } };
+        defer app.deinit();
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        ui_render.resetTerminalModeForTest();
+        ui_render.applyTheme(shared_theme.off(false), null);
+        shared_theme.setSource(null, .off);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        app.shell.render_requests.request(.first_frame);
+        try flushFrameForTest(&app);
+
+        // A switch held by a paste, whose read the loop starts once the
+        // paste ends: its fence goes out.
+        app.input_runtime.paste.begin(.composer, 1024);
+        try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        app.input_runtime.paste.resetWithTrace(.session_reset);
+        try app.collectThemeFacts();
+
+        // A new hold starts, and the read ends at its deadline in it, as for
+        // a terminal that answers the fence too late.
+        const probe = &app.terminal_input_runtime.native_clear_probe;
+        switch (hold) {
+            .paste => app.input_runtime.paste.begin(.composer, 1024),
+            .probe => try probe.begin(alloc, 1, 'x'),
+        }
+        monitor.poll(io_mod.milliTimestamp() + 60_000);
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        var buffer: [64 * 1024]u8 = undefined;
+        var written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, holly_background));
+        try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+        // Once the hold ends, one frame gives the terminal the theme's
+        // background, with no other change to draw.
+        switch (hold) {
+            .paste => app.input_runtime.paste.resetWithTrace(.session_reset),
+            .probe => _ = probe.settle(),
+        }
+        try app.collectThemeFacts();
+        try app.flushRequestedFrame();
+        written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, holly_background));
+        try std.testing.expectEqual(@as(?u24, 0x0b3d0b), app.shell.shadow_vt.?.default_background);
+    }
+}
+
+test "a switch out of a pin sends the notifications and the scheme request once, after a paste held one for a pin that came back" {
+    // From #5367's deep review (follow-up 1): `off -> geist -> off` during a
+    // paste left the held request, as the loop asks nothing while a pin
+    // holds. The next `off -> geist` sent it at once and the loop sent the
+    // held one again.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+
+    app.input_runtime.paste.begin(.composer, 1024);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"geist\"}" });
+    app.theme_sync.next_check_ms = 0;
+    try app.collectThemeFacts();
+    try std.testing.expect(!ui_render.themeInputLocked());
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"off\"}" });
+    app.theme_sync.next_check_ms = 0;
+    try app.collectThemeFacts();
+    try std.testing.expect(ui_render.themeInputLocked());
+    app.input_runtime.paste.resetWithTrace(.session_reset);
+    try app.collectThemeFacts();
+
+    var buffer: [64 * 1024]u8 = undefined;
+    const before = try written_file.readPositionalAll(io, &buffer, 0);
+    try std.testing.expect(std.mem.find(u8, buffer[0..before], ui_terminal.theme_color_scheme_query) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{ \"theme\": \"geist\" }" });
+    app.theme_sync.next_check_ms = 0;
+    try app.collectThemeFacts();
+    try app.collectThemeFacts();
+    const sent = buffer[before..try written_file.readPositionalAll(io, &buffer, 0)];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent, ui_terminal.theme_notification_enable_sequence));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent, ui_terminal.theme_color_scheme_query));
 }
 
 test "the /new scrollback handoff keeps the terminal's background while a switch's read waits to ask" {
@@ -7862,6 +8058,7 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/still_image.zig");
+    _ = @import("core/images/tool_image_display.zig");
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
     _ = @import("core/shared/leased_lock.zig");
@@ -10891,28 +11088,28 @@ test "a transcript's owed resumed rows stay with it through a visit and while an
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     // Main's resume installed its flow, and no frame has written it yet.
-    app.shell.installed_flow_unwritten = true;
+    app.shell.flow_unwritten = true;
 
     // A hidden agent's work swaps main's transcript out only until it
     // returns; the fact belongs to main's transcript, not the child's.
     const Body = struct {
         fn run(_: void, a: *App, _: *agents.Agent) anyerror!void {
-            try std.testing.expect(!a.shell.installed_flow_unwritten);
+            try std.testing.expect(!a.shell.flow_unwritten);
         }
     };
     try App.AgentsAppRuntime.visit(&app, child, {}, Body.run);
-    try std.testing.expect(app.shell.installed_flow_unwritten);
+    try std.testing.expect(app.shell.flow_unwritten);
 
     // Showing the subagent takes main's rows off the screen; they are still
     // owed when main comes back. Main comes back before the checks, so a
     // failed check never leaves the subagent on screen for the cleanup.
     try App.AgentsAppRuntime.show(&app, child);
     const shown = app.agent_on_screen;
-    const owed_off_screen = app.main_screen.transcript.installed_flow_unwritten;
+    const owed_off_screen = app.main_screen.transcript.flow_unwritten;
     try App.AgentsAppRuntime.show(&app, null);
     try std.testing.expect(shown == child);
     try std.testing.expect(owed_off_screen);
-    try std.testing.expect(app.shell.installed_flow_unwritten);
+    try std.testing.expect(app.shell.flow_unwritten);
 }
 
 test "a picker list Esc hid stays with its own agent's draft, and another agent's list shows at the same count of edits" {
@@ -12825,6 +13022,51 @@ test "a terminal paste event on the agent list over a prompt closes the list, an
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try expectTestPromptShowing(&app, prompt);
     }
+}
+
+test "a terminal paste event's text that lands while a bracketed paste is still arriving leaves that paste whole and submits nothing" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const PasteOwner = @TypeOf(app.input_runtime.paste.owner);
+
+    // fx asked the terminal for the paste event's text for the composer.
+    deliverTestClipboardPacket(&app, "type=read:status=OK:pw=c2VjcmV0MTIz");
+    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+    try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+
+    // The text and the start of a bracketed paste come in one read.
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    // "cliptext"
+    deliverTestClipboardPacket(&app, "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;Y2xpcHRleHQ=");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try sendTerminalBytes(&app, "\x1b[200~line1");
+    try std.testing.expectEqual(PasteOwner.composer, app.input_runtime.paste.owner);
+    try App.TerminalClipboardAppRuntime.collectFacts(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+    try std.testing.expectEqual(PasteOwner.composer, app.input_runtime.paste.owner);
+    try std.testing.expectEqualStrings("line1", app.input_runtime.paste.buffer.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, @import("core/app/input_paste_runtime.zig").paste_arriving_notice) != null);
+
+    // The rest of the paste, with a carriage return in it, in a later read.
+    try sendTerminalBytes(&app, "line2\rline3\x1b[201~");
+    try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
+    try std.testing.expectEqual(PasteOwner.none, app.input_runtime.paste.owner);
+    try std.testing.expectEqualStrings("line1line2\nline3", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.main_agent.submission.pending == null);
 }
 
 test "a search edit that makes the agent list show another agent keeps the cursor and selection where they were in the search" {
@@ -16640,7 +16882,7 @@ test "a subagent's view is rebuilt from its saved conversation without touching 
     };
     try std.testing.expect(saw_task);
     try std.testing.expect(saw_answer);
-    try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
+    try std.testing.expect(child.screen.transcript.flow_unwritten);
     try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     try std.testing.expectEqualStrings("SCREEN_DIM", app.shell.command_output_render.styles.dim_style);
 }
@@ -16722,7 +16964,7 @@ test "a subagent's first run builds its view and owes its rows until its first p
             else => {},
         };
         try std.testing.expect(saw_task);
-        try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
+        try std.testing.expect(child.screen.transcript.flow_unwritten);
         try std.testing.expect(child.view_built);
         try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     }

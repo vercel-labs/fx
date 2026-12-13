@@ -68,7 +68,7 @@ fn pushInner(ctx: *sandbox.Context, options: Options) sandbox.Error!Result {
     if (!validRunId(options.run_id)) return sandbox.refuse(ctx, "push", 0, "the run id is not valid");
     var lock = io_mod.acquireTimedAdvisoryLockCancellable(ctx.state_dir, lock_name, options.lock_wait_ms, ctx.cancel) catch |err| return switch (err) {
         error.LockBusy => sandbox.refuse(ctx, "lock", 0, busy_detail),
-        error.Cancelled => sandbox.refuse(ctx, "lock", 0, "Cancelled"),
+        error.Cancelled => sandbox.refuse(ctx, "lock", 0, "cancelled"),
         else => sandbox.refuseError(ctx, "lock", err),
     };
     defer lock.release();
@@ -279,7 +279,7 @@ fn listTree(repo: Repo, options: Options) sandbox.Error!Listing {
     const ctx = repo.ctx;
     var scanned = indexer.scan(ctx.alloc, ctx.repo_root, .{}, ctx.cancel) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => sandbox.refuse(ctx, "scan", 0, "Cancelled"),
+        error.Canceled => sandbox.refuse(ctx, "scan", 0, "cancelled"),
         error.RootUnavailable => sandbox.refuse(ctx, "scan", 0, "the repository folder is unavailable"),
     };
     defer scanned.deinit();
@@ -1696,7 +1696,7 @@ test "a cancel during the push ends it as Cancelled, and the upload does not han
     var canceller = try std.Thread.spawn(.{}, cancelWhenServed, .{ &server, &cancel });
     defer canceller.join();
     const failure = try expectFailed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqualStrings("Cancelled", failure.detail);
+    try testing.expectEqualStrings("cancelled", failure.detail);
     try expectNoChunk(&state_dir);
 }
 

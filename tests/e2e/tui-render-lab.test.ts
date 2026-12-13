@@ -11,6 +11,7 @@ import {
 } from "./render-lab/analyzer";
 import { fxExitWritten } from "./render-lab/fx-exit";
 import { fxLaunchLine, PANE_FX_VARIABLE, PANE_RUN_VARIABLE, renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
+import { tapeBytes } from "./render-lab/joined-stdout";
 import { nativeFxLaunchLine } from "./render-lab/native";
 import type { RenderLabFrame, RenderLabManifest } from "./render-lab/types";
 import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmux, tmuxAvailable, tmuxShellCommand } from "./tmux-helpers";
@@ -294,6 +295,45 @@ test("render-lab analyzer flags excess gap before transient activity", () => {
   const failures = analyzeRun(manifest).failures.map((failure) => failure.invariant);
 
   expect(failures).toContain("activity-footer-extra-blank");
+});
+
+// FXC-4005: the startup tape check began after the first write that held a
+// whole frame commit, so a commit that two writes split put it off.
+test("render-lab analyzer starts the startup tape checks after a frame commit that two writes split", () => {
+  const commit = "\x1b[?2026h\x1b[?25la\x1b[?2026l";
+  const splitScroll = [{ kind: 1, payload: "\x1b[5;1H" }, { kind: 1, payload: "\n\n" }];
+  for (let cut = 1; cut < commit.length; cut += 1) {
+    outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-analyzer-test-"));
+    const manifest = writeAnalyzerFixture(outDir, ["content", ">"]);
+    manifest.scenario = "startup-overflow";
+    writeFileSync(manifest.tapePath, tapeBytes([{ kind: 1, payload: commit.slice(0, cut) }, { kind: 1, payload: commit.slice(cut) }, ...splitScroll]));
+    const failures = analyzeRun(manifest).failures.map((failure) => failure.invariant);
+    expect({ cut, flagged: failures.includes("tape-no-split-scroll") }).toEqual({ cut, flagged: true });
+    rmSync(outDir, { recursive: true, force: true });
+    outDir = null;
+  }
+  // Before any frame commit, the same writes are no split scroll.
+  outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-analyzer-test-"));
+  const manifest = writeAnalyzerFixture(outDir, ["content", ">"]);
+  manifest.scenario = "startup-overflow";
+  writeFileSync(manifest.tapePath, tapeBytes(splitScroll));
+  expect(analyzeRun(manifest).failures.map((failure) => failure.invariant)).not.toContain("tape-no-split-scroll");
+});
+
+// FXC-4009: the startup tape check matched CSI 3 J in each write on its own,
+// so a write that cut it hid it.
+test("render-lab analyzer finds a CSI 3 J that two writes split in the startup tape", () => {
+  const paint = "\x1b[?2026h\x1b[?25la\x1b[3Jb\x1b[?2026l";
+  for (let cut = 1; cut < paint.length; cut += 1) {
+    outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-analyzer-test-"));
+    const manifest = writeAnalyzerFixture(outDir, ["content", ">"]);
+    manifest.scenario = "startup-overflow";
+    writeFileSync(manifest.tapePath, tapeBytes([{ kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }]));
+    const clears = analyzeRun(manifest).failures.filter((failure) => failure.invariant === "tape-no-clear-scrollback").length;
+    expect({ cut, clears }).toEqual({ cut, clears: 1 });
+    rmSync(outDir, { recursive: true, force: true });
+    outDir = null;
+  }
 });
 
 test("render-lab analyzer treats thinking token counters as activity rows", () => {

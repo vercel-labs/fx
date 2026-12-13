@@ -28,7 +28,7 @@ pub const composeDividerRow = row_text.composeDividerRow;
 pub const appendClipped = row_text.appendClipped;
 pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
-pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, usage, auth };
+pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
 pub const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
@@ -719,7 +719,7 @@ fn layoutHintRow(
         buildModelHintLine(approval_active, ctx, beside_width, beside_buf)
     else
         hint_line;
-    const cut = display_width.visibleWidthIgnoringAnsi(beside_text) > beside_width;
+    const cut = !display_width.fitsWidthIgnoringAnsi(beside_text, beside_width);
     const cut_too_far = !hint_is_model_line or beside_width < min_hint_columns;
     if (right.kind == .status and cut and cut_too_far) return whole_row;
     return .{ .left_text = beside_text, .left_width = beside_width, .right_shown = true, .left_cut = cut };
@@ -807,7 +807,7 @@ fn buildModelHintLine(approval_active: bool, ctx: RenderContext, width: u16, out
 /// Appends `text` cut to `width` columns. A cut ends in "…" in `style`, so a
 /// color that the cut text leaves open does not tint it.
 fn appendHintCut(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16, style: []const u8) !void {
-    if (display_width.visibleWidthIgnoringAnsi(text) <= width) return row_text.appendClipped(alloc, row, text, width);
+    if (display_width.fitsWidthIgnoringAnsi(text, width)) return row_text.appendClipped(alloc, row, text, width);
     if (width == 0) return;
     try row_text.appendClipped(alloc, row, text, width - 1);
     try row.appendSlice(alloc, style);
@@ -1852,6 +1852,36 @@ test "footer suppresses slash rows for streaming model-shaped input" {
     generic_ctx.skills_menu = .{ .items = &skills };
     generic_ctx.stream = .{ .active = true };
     try std.testing.expect(slashCompletionPickerCount(generic_ctx, false, false, false) > 0);
+}
+
+// From #5695's deep review (FXC-4044): the hint row measured its whole left
+// text on every frame only to see whether it fit, so a long hint cost each
+// frame more than a short one (R2.1). It reads now only up to its columns.
+test "the hint row reads its left text only up to the columns it has" {
+    const alloc = std.testing.allocator;
+    var reads: [2][2]usize = undefined;
+    for ([_]usize{ 60, 600 }, 0..) |words, index| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "word ");
+        // The cut of a hint too wide for its columns.
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        var before = display_width.unitReadsForTest();
+        try appendHintCut(alloc, &row, text.items, 20, "");
+        reads[index][0] = display_width.unitReadsForTest() - before;
+        try std.testing.expect(std.mem.endsWith(u8, row.items, "\u{2026}"));
+        // The split of the row between that hint and a warning on its right.
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var beside: [256]u8 = undefined;
+        before = display_width.unitReadsForTest();
+        const layout = layoutHintRow(false, testRenderContext(&input), text.items, false, .{ .text = "warn", .kind = .warning }, 40, &beside);
+        reads[index][1] = display_width.unitReadsForTest() - before;
+        try std.testing.expect(layout.right_shown and layout.left_cut);
+    }
+    errdefer std.debug.print("reads for 60 words {any}, for 600 {any}\n", .{ reads[0], reads[1] });
+    try std.testing.expectEqual(reads[0], reads[1]);
 }
 
 test "compose hint row prioritizes the armed interrupt hint and shrinks it on narrow widths" {
