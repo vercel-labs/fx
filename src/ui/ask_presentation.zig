@@ -541,17 +541,33 @@ pub const Runtime = struct {
         defer self.releaseTerminalKeepingTasksOff();
         try self.checkPendingError();
         if (self.finished) return;
+        if (giveback.stop_waiting.load(.acquire)) return self.finishAfterCancel();
         self.activity_row = .hidden;
         self.markTurnEnd() catch |err| return self.failWith(err);
         try self.render();
         try self.waitForTerminal();
-        // After a Ctrl+C the rest of the reply stays unsent, and the terminal
-        // still gets its modes and colors back, not queued behind that rest
-        // (R2.5).
-        if (giveback.stop_waiting.load(.acquire)) self.shell.terminal_owed.dropAll("cancel");
+        if (giveback.stop_waiting.load(.acquire)) try self.dropReplyAfterCancel();
         try self.restoreTerminal();
         try self.waitForTerminal();
         self.finished = true;
+    }
+
+    /// The end after a Ctrl+C: no last frame and no wait, so nothing more of
+    /// the reply goes out, even when the terminal has room again; the
+    /// terminal only gets its modes and colors back, best effort (R2.5).
+    fn finishAfterCancel(self: *Runtime) !void {
+        debug_trace.logf("ask", "finish after a cancel: no last frame owed={d}", .{self.shell.terminal_owed.totalOwed()});
+        try self.dropReplyAfterCancel();
+        try self.restoreTerminal();
+        self.finished = true;
+    }
+
+    /// Drops the rest of the reply that the terminal is still owed, so the
+    /// restore bytes do not wait behind it. CAN first ends a sequence the
+    /// dropped bytes would have ended, so the terminal reads the restore
+    /// bytes whole.
+    fn dropReplyAfterCancel(self: *Runtime) !void {
+        if (self.shell.terminal_owed.dropAll("cancel")) try self.writeTerminalBytes("\x18");
     }
 
     fn pushTable(raw: *anyopaque, table: assistant_presentation.TablePayload) !void {
@@ -2493,6 +2509,40 @@ test "a Ctrl+C while finish waits for the terminal sends nothing more of the rep
     var buf: [8192]u8 = undefined;
     const n = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
     try std.testing.expect(std.mem.find(u8, buf[0..n], "reply row 001") == null);
+}
+
+test "after a Ctrl+C, finish sends no last frame when the terminal has room again, only the restore bytes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-cancel-then-room.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    defer clearStopWaiting();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+    keepRoomTasksOff(&runtime);
+
+    // The busy terminal takes part of the reply's frame and owes the rest.
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+    var buf: [8192]u8 = undefined;
+    const before = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
+
+    // A Ctrl+C, then the terminal reads again before finish.
+    giveback.stop_waiting.store(true, .release);
+    tty.budget = std.math.maxInt(usize);
+    const colors = if (runtime.shell.shadow_vt) |shadow|
+        ui_terminal.themeColorsResetSequence(shadow.default_foreground != null, shadow.default_background != null)
+    else
+        "";
+    try runtime.finish();
+
+    const after = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
+    var expected_buf: [256]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "\x18{s}{s}", .{ colors, restore_terminal_sequence });
+    try std.testing.expectEqualStrings(expected, buf[before..after]);
 }
 
 test "a Ctrl+Z while a taker stops the room task puts the terminal back and restarts below" {

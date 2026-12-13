@@ -118,8 +118,11 @@ pub const OwedBytes = struct {
 
     /// Drops everything owed, and says so in the trace, for a caller that
     /// gives up on the rest, such as fx ask's end after a Ctrl+C (R2.5).
-    pub fn dropAll(self: *OwedBytes, reason: []const u8) void {
+    /// Returns whether it dropped any byte: the terminal may then be inside
+    /// a sequence that the dropped bytes would have ended.
+    pub fn dropAll(self: *OwedBytes, reason: []const u8) bool {
         const remaining = self.framePending().len;
+        const dropped = remaining > 0 or self.len > 0;
         if (remaining > 0) debug_trace.logf("terminal", "owed frame bytes dropped bytes={d} reason={s}", .{ remaining, reason });
         if (self.len > 0) debug_trace.logf("terminal", "owed control bytes dropped bytes={d} reason={s}", .{ self.len, reason });
         self.clearFrame();
@@ -127,6 +130,7 @@ pub const OwedBytes = struct {
         self.segment_count = 0;
         self.frame_cut_open = false;
         self.noteState();
+        return dropped;
     }
 
     /// Marks whether the last write stopped because the terminal would
