@@ -3,8 +3,8 @@
 (* Trace validation for Catalog.tla (index.jsonl, delete, heal, rebuild). *)
 (*                                                                         *)
 (* One trace line per action:                                              *)
-(*   event     Publish | IndexPut | Trash | IndexDel | Purge | Heal (with  *)
-(*             s) | Crash | Rebuild                                        *)
+(*   event     Publish | IndexPut | Refresh | Trash | IndexDel | Purge    *)
+(*             | Heal (with s) | Crash | Rebuild                           *)
 (*   s         "s1" | "s2" | "s3"                                          *)
 (*   dir       per session, from the folders: "live" ({id}/), "trash"      *)
 (*             (.trash/{id}/), else "gone" once published, else "none"     *)
@@ -24,13 +24,14 @@ ASSUME TLCSet(1, 0)
 
 Matches(e) ==
     /\ dir' = e.dir
-    /\ index' = e.index
+    /\ index' = [i \in 1..Len(e.index) |-> [id |-> e.index[i].id, op |-> e.index[i].op, turns |-> 0]]
     /\ pending' = e.pending
     /\ everDeleted' = e.everDeleted
 
 Act(e) ==
     CASE e.event = "Publish"  -> Publish(e.s)
       [] e.event = "IndexPut" -> IndexPut(e.s)
+      [] e.event = "Refresh"  -> Refresh(e.s)
       [] e.event = "Trash"    -> Trash(e.s)
       [] e.event = "IndexDel" -> IndexDel(e.s)
       [] e.event = "Purge"    -> Purge(e.s)

@@ -940,6 +940,35 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
+test("fx sessions finds a saved conversation whose first index entry was torn off", async () => {
+  const fixture = createFixture("fx-missing-entry-");
+  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("KEPT_ANSWER"));
+  try {
+    const first = await ask(fixture, gateway, ["Earlier conversation."]);
+    expect(first.code).toBe(0);
+    const index = join(storeRoot(fixture.home), "index.jsonl");
+    const prefix = readFileSync(index);
+    const second = await ask(fixture, gateway, ["Keep this conversation."]);
+    expect(second.code).toBe(0);
+    const id = JSON.parse(second.stdout).session_id;
+    writeFileSync(index, readFileSync(index).subarray(0, prefix.length + 12));
+    const listed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(listed.code).toBe(0);
+    expect(JSON.parse(listed.stdout).sessions.map((row: any) => row.id).sort()).toEqual([
+      JSON.parse(first.stdout).session_id, id,
+    ].sort());
+    const repaired = readFileSync(index, "utf8");
+    expect(endedJsonlLineTexts(repaired).map(line => JSON.parse(line).id).filter(value => value === id)).toEqual([id]);
+    const resumed = await ask(fixture, gateway, ["--resume", id, "Continue this conversation."]);
+    expect(resumed.code).toBe(0);
+    expect(gateway.requests.at(-1)!.body).toContain("Keep this conversation.");
+    expect(gateway.requests.at(-1)!.body).toContain("KEPT_ANSWER");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
 test("fx sessions repairs an entry that a lost index write left behind (D107)", async () => {
   const fixture = createFixture("fx-v2-index-repair-");
   const gateway = startFakeGateway([
