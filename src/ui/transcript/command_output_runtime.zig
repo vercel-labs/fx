@@ -2030,6 +2030,9 @@ pub fn renderFullDetailCommandOutputRecordInterruptible(
     cols: u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
+    // The record counts as work even when it is empty, which its wrap does
+    // not count, so thousands of empty lines still poll (R2.1).
+    try build_checkpoint.tick(checkpoint);
     const wrapped = try assistant_wrap.wrapLiteralToolOutputInterruptible(alloc, text, cols, checkpoint);
     defer alloc.free(wrapped);
 
