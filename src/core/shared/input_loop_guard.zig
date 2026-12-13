@@ -80,8 +80,6 @@ pub const KnownWait = enum {
     command_threads_stop,
     /// N908: a cancelled sign-in joins its poll thread.
     sign_in_cancel_join,
-    /// N908: a provider switch joins the cancelled catalog fetch.
-    catalog_fetch_cancel_join,
     /// N908: the token pass awaits a cancelled credits lookup.
     credits_lookup_cancel,
     /// N908: loading the transcript archive again awaits the cancelled read.
