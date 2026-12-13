@@ -30,6 +30,7 @@ import path holds a NUL byte.
 from __future__ import annotations
 
 import bisect
+import enum
 import os
 import json
 import re
@@ -1329,20 +1330,48 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
     return found
 
 
-def need_each(tree: Tree, paths: Iterable[str], folders: bool = False) -> None:
-    """Fails the check unless each path of `paths` is in the tree, asking for
-    each path once, in their order, so a missing one is named the same way on
-    every run; with `folders`, a path that does not end in `.zig` must be a
-    folder."""
-    for path in dict.fromkeys(paths):
-        tree.need(path, folder=folders and not path.endswith(".zig"))
+class PathKind(enum.Enum):
+    """What a list of paths in a rule may hold."""
+
+    # A file only.
+    FILE = enum.auto()
+    # A folder, or a file when the path ends in `.zig`.
+    PLACE = enum.auto()
+
+
+# Each list of paths of each kind of rule, in the order its scan needs
+# them, and what the list may hold. An entry of a list is a path, or a
+# tuple whose first item is the path.
+RULE_PATHS: dict[type, tuple[tuple[str, PathKind], ...]] = {
+    NoReach: (("banned", PathKind.PLACE), ("step_banned", PathKind.PLACE)),
+    Scan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE)),
+    DoorScan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE), ("allowed_decls", PathKind.FILE)),
+    FieldSwitchScan: (("allowed", PathKind.PLACE),),
+    TargetPickScan: (("picks_allowed_in", PathKind.FILE),),
+    StartDoor: (("allowed", PathKind.FILE), ("exceptions", PathKind.FILE)),
+}
+
+
+def need_paths(tree: Tree, rule: object) -> None:
+    """Fails the check unless each path of the rule's lists is in the tree as
+    its list may hold it (`RULE_PATHS`), asking for each path and kind once,
+    in the rule's order, so a missing one is named the same way on every
+    run. A folder in a list of files fails, even when another list of the
+    rule names it as a place."""
+    wanted: dict[tuple[str, bool], None] = {}
+    for field, kind in RULE_PATHS[type(rule)]:
+        for entry in getattr(rule, field):
+            path = entry if isinstance(entry, str) else entry[0]
+            wanted[(path, kind is PathKind.PLACE and not path.endswith(".zig"))] = None
+    for path, folder in wanted:
+        tree.need(path, folder=folder)
 
 
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.folder)
     # A banned file or folder that moved would leave the rule nothing to guard.
-    need_each(tree, (*rule.banned, *rule.step_banned), folders=True)
+    need_paths(tree, rule)
     own = set(sources)
     tree.load(sources)
     direct, steps = [], []
@@ -1381,7 +1410,7 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
     sources = tree.sources(rule.sources)
-    need_each(tree, (*rule.allowed, *(path for path, _name in rule.allowed_in)), folders=True)
+    need_paths(tree, rule)
     sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
     code = rule.view in ("code", "code_and_strings")
     strings = rule.view in ("strings", "code_and_strings")
@@ -1474,7 +1503,7 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    need_each(tree, (*rule.allowed, *(path for path, _ in (*rule.allowed_in, *rule.allowed_decls))), folders=True)
+    need_paths(tree, rule)
     sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources, code=code, calls=True)
     for source in sources:
@@ -1510,7 +1539,7 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    need_each(tree, rule.allowed, folders=True)
+    need_paths(tree, rule)
     sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources)
     for source in sources:
@@ -1536,7 +1565,7 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.sources)
     allowed = set(rule.picks_allowed_in)
-    need_each(tree, (place for place, _function in rule.picks_allowed_in))
+    need_paths(tree, rule)
     tree.load(sources, names=True)
     for source in sources:
         facts = tree.facts_of(source, names=True)
@@ -1622,7 +1651,7 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
 def start_door(tree: Tree, rule: StartDoor) -> list[str]:
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    need_each(tree, (*rule.allowed, *(path for path, _function, _reason in rule.exceptions)))
+    need_paths(tree, rule)
     excepted: dict[str, set[str]] = {}
     for path, function, _reason in rule.exceptions:
         excepted.setdefault(path, set()).add(function)
