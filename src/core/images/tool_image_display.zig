@@ -803,6 +803,7 @@ test "a close removes the folder in one pass while a turn still makes files in i
         _ = try store.views(arena, &.{try testImage(arena, try testPng(arena, 8, 8, 16), "image/png")});
         var maker: Maker = .{ .dir_path = store.dir_path };
         const thread = try std.Thread.spawn(.{}, Maker.run, .{&maker});
+        // A yield that fails only makes this wait spin.
         while (maker.made.load(.acquire) < 3) std.Thread.yield() catch {};
         store.removeFolder();
         thread.join();
