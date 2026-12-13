@@ -6539,6 +6539,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D119).
+        await session.sendKeys("Up");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
         await session.sendKeys("Enter");
@@ -6569,6 +6571,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D119).
+        await session.sendKeys("Up");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
 
@@ -7222,7 +7226,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         return text("main_done", "SPIKE_MAIN_DONE");
       }, async (session, { workspace, classifierRequests }) => {
         await session.sendText("SPIKE_USER_r1");
-        await session.waitForText("Safety review unavailable: the reviewer refused the request (HTTP 401)", 30_000);
+        await session.waitForText("Safety review unavailable: unauthorized (HTTP 401)", 30_000);
         expect(noteSeen).toBe(true);
         expect(existsSync(join(workspace, file))).toBe(false);
         await session.sendKeys("1");

@@ -85,7 +85,7 @@
   { "file": "tui-rex-session-rename.test.ts", "weight": 17 },
   { "file": "tui-slash-commands.test.ts", "weight": 25 },
   { "file": "tui-slash-extra.test.ts", "weight": 40 },
-  { "file": "tui-slash-menu.test.ts", "weight": 261 },
+  { "file": "tui-slash-menu.test.ts", "weight": 276 },
   { "file": "tui-startup.test.ts", "weight": 99 },
   { "file": "tui-slow-terminal.test.ts", "weight": 6 },
   { "file": "tui-theme-hold.test.ts", "weight": 8 },

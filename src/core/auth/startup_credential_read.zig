@@ -104,7 +104,7 @@ test "a launch credential read runs beside its caller, which takes the login it 
     var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
     try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);

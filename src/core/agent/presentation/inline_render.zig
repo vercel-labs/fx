@@ -74,12 +74,18 @@ pub const Mode = union(enum) {
     }
 };
 
+/// Where an inline run renders. A terminal link cannot hold another link, so
+/// a link label shows a nested link or URL as its text, and an image
+/// description shows as plain text, as CommonMark's alt text does.
+const Nesting = enum { top, link_label, image_description };
+
 const InlineOptions = struct {
     restore_underline_after_link: bool = false,
     suppress_bold: bool = false,
     /// Re-emitted after a code span or link resets the foreground.
     restore_after_close: []const u8 = "",
     mode: Mode = .committed,
+    nesting: Nesting = .top,
 };
 
 /// Inline rendering runs in three passes over one line:
@@ -113,7 +119,37 @@ fn renderInline(
     if (scan.rule_fired or end_closes.items.len > 0 or finalRunLeftLiteral(tokens.items, scan.end)) options.mode.noteFired();
 
     const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
-    try emitTokens(alloc, text, tokens.items, matched, out, options, link_id);
+    try emitTokens(alloc, text, tokens.items, matched, out, options, .{ 0, 0, 0 }, link_id);
+}
+
+const label_scratch_bytes = 4096;
+
+/// Renders a complete link's label as its own inline run, so emphasis pairs
+/// only inside it, as CommonMark's does. `outer_depth` is the styles open
+/// around the link, which a style that closes inside the label keeps on. It
+/// names its error set because it and `emitTokens` call each other.
+fn renderLinkLabel(
+    alloc: Allocator,
+    label: []const u8,
+    out: *std.ArrayList(u8),
+    options: InlineOptions,
+    outer_depth: [3]usize,
+    link_id: *u32,
+) anyerror!void {
+    // A label is short, so its lists usually fit here and take no heap allocation.
+    var scratch_buffer: [label_scratch_bytes]u8 = undefined;
+    var scratch_state = std.heap.BufferFirstAllocator.init(&scratch_buffer, alloc);
+    const scratch = scratch_state.allocator();
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(scratch);
+    const scan = try tokenize(scratch, label, &tokens, null, .committed, null);
+    var matches: std.ArrayList(Match) = .empty;
+    defer matches.deinit(scratch);
+    var end_closes: std.ArrayList(u32) = .empty;
+    defer end_closes.deinit(scratch);
+    try matchDelimiters(scratch, tokens.items, &matches, &end_closes, .committed);
+    const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
+    try emitTokens(alloc, label, tokens.items, matched, out, options, outer_depth, link_id);
 }
 
 const Style = enum { bold, italic, strike };
@@ -916,34 +952,29 @@ fn emitTokens(
     matched: Matched,
     out: *std.ArrayList(u8),
     options: InlineOptions,
+    depth_start: [3]usize,
     link_id: *u32,
 ) !void {
-    var depth: [3]usize = .{ 0, 0, 0 };
+    var depth = depth_start;
     for (tokens) |token| switch (token) {
         .text => |slice| try out.appendSlice(alloc, slice),
         .entity => |entity| try out.appendSlice(alloc, entity.utf8[0..entity.len]),
-        .code => |content| {
-            try out.appendSlice(alloc, ansi.inline_code_open);
-            if (codeSpanUrlEnd(content)) |url_end| {
-                const id = link_id.*;
-                link_id.* +%= 1;
-                var id_buf: [32]u8 = undefined;
-                const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
-                try out.appendSlice(alloc, open);
-                try out.appendSlice(alloc, content[0..url_end]);
-                try out.appendSlice(alloc, "\x1b\\");
-                try out.appendSlice(alloc, content[0..url_end]);
-                try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
-                try out.appendSlice(alloc, content[url_end..]);
-            } else {
+        .code => |content| switch (options.nesting) {
+            .top => try emitCodeSpan(alloc, out, content, options, link_id),
+            .link_label => {
+                try out.appendSlice(alloc, ansi.inline_code_open);
                 try out.appendSlice(alloc, content);
-            }
-            try out.appendSlice(alloc, ansi.inline_code_close);
-            try out.appendSlice(alloc, options.restore_after_close);
+                try out.appendSlice(alloc, ansi.inline_code_close);
+                try out.appendSlice(alloc, options.restore_after_close);
+            },
+            .image_description => try out.appendSlice(alloc, content),
         },
-        .link => |item| {
-            try emitInlineLink(alloc, out, item.link, options.restore_underline_after_link, item.visible_prefix, link_id);
-            try out.appendSlice(alloc, options.restore_after_close);
+        .link => |item| switch (options.nesting) {
+            .top => {
+                try emitInlineLink(alloc, out, item.link, options, item.visible_prefix, depth, link_id);
+                try out.appendSlice(alloc, options.restore_after_close);
+            },
+            .link_label, .image_description => try appendLinkText(alloc, out, item.link),
         },
         .footnote => |number| try writeFootnoteMarker(alloc, out, number),
         .delimiter => |delimiter| {
@@ -965,6 +996,35 @@ fn emitTokens(
     }
 }
 
+/// A code span at the top level, linked when it holds only a URL.
+fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, options: InlineOptions, link_id: *u32) !void {
+    try out.appendSlice(alloc, ansi.inline_code_open);
+    if (codeSpanUrlEnd(content)) |url_end| {
+        const id = link_id.*;
+        link_id.* +%= 1;
+        var id_buf: [32]u8 = undefined;
+        const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
+        try out.appendSlice(alloc, open);
+        try out.appendSlice(alloc, content[0..url_end]);
+        try out.appendSlice(alloc, "\x1b\\");
+        try out.appendSlice(alloc, content[0..url_end]);
+        try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
+        try out.appendSlice(alloc, content[url_end..]);
+    } else {
+        try out.appendSlice(alloc, content);
+    }
+    try out.appendSlice(alloc, ansi.inline_code_close);
+    try out.appendSlice(alloc, options.restore_after_close);
+}
+
+/// A link inside a link label or an image description, as the text it shows.
+fn appendLinkText(alloc: Allocator, out: *std.ArrayList(u8), link: InlineLink) !void {
+    switch (link.label_mode) {
+        .markdown, .escaped => try tu.appendEscapedPunctuation(alloc, out, link.text),
+        .literal => try out.appendSlice(alloc, link.text),
+    }
+}
+
 /// True when the final run of the line keeps marks that open-end hides.
 /// An open line's final run may still become a mark, so it shows nothing.
 fn hidesFinalRun(delimiter: Delimiter, end: usize, mode: Mode) bool {
@@ -983,7 +1043,7 @@ fn emitStyle(alloc: Allocator, out: *std.ArrayList(u8), style: Style, opening: b
         .italic => ansi.italic_close,
         .strike => ansi.strike_close,
     };
-    const visible = !(style == .bold and options.suppress_bold);
+    const visible = options.nesting != .image_description and !(style == .bold and options.suppress_bold);
     if (opening) {
         depth[slot] += 1;
         if (visible) try out.appendSlice(alloc, open_seq);
@@ -1021,15 +1081,19 @@ const InlineLink = struct {
     url: []const u8,
     end: usize,
     destination_prefix: []const u8 = "",
-    label_mode: enum { escaped, literal } = .escaped,
+    /// How the label shows: Markdown for a `[label](url)` link or an image,
+    /// with backslash escapes resolved for a bare URL, as written for an angle autolink.
+    label_mode: enum { markdown, escaped, literal } = .escaped,
 };
 
+/// `outer_depth` is the styles open around the link.
 fn emitInlineLink(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     link: InlineLink,
-    restore_underline_after_link: bool,
+    options: InlineOptions,
     visible_prefix: ?[]const u8,
+    outer_depth: [3]usize,
     link_id: *u32,
 ) !void {
     const id = link_id.*;
@@ -1047,13 +1111,18 @@ fn emitInlineLink(
     if (visible_prefix) |prefix| try out.appendSlice(alloc, prefix);
     const visible_text = if (link.text.len == 0 and visible_prefix != null) "image" else link.text;
     switch (link.label_mode) {
+        .markdown => try renderLinkLabel(alloc, visible_text, out, .{
+            .suppress_bold = options.suppress_bold,
+            .restore_after_close = link_style,
+            .nesting = if (visible_prefix == null) .link_label else .image_description,
+        }, outer_depth, link_id),
         .escaped => try tu.appendEscapedPunctuation(alloc, out, visible_text),
         .literal => try out.appendSlice(alloc, visible_text),
     }
     try out.appendSlice(alloc, ansi.underline_close);
     try out.appendSlice(alloc, shared_theme.closingFor(link_style));
     try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
-    if (restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
+    if (options.restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
 }
 
 /// Rejects control bytes so a URL cannot terminate its OSC 8 wrapper.
@@ -1080,6 +1149,7 @@ fn parseInlineBracketDestination(text: []const u8, start: usize, allow_empty_tex
         .text = text[start + 1 .. text_end],
         .url = destination.url,
         .end = destination.end,
+        .label_mode = .markdown,
     };
 }
 
@@ -1554,6 +1624,148 @@ test "committed mode keeps unclosed marks, brackets, and backticks as text" {
 test "open end keeps a complete link the same as committed text" {
     const alloc = std.testing.allocator;
     const input = "[a](https://x.com) b";
+    const committed = try renderMode(alloc, input, false);
+    defer alloc.free(committed);
+    const open = try renderMode(alloc, input, true);
+    defer alloc.free(open);
+    try std.testing.expectEqualStrings(committed, open);
+}
+
+/// `rendered` without its SGR and OSC 8 sequences: the text a reader sees.
+/// The caller owns the returned slice.
+fn shownTextForTest(alloc: Allocator, rendered: []const u8) ![]u8 {
+    var shown: std.ArrayList(u8) = .empty;
+    errdefer shown.deinit(alloc);
+    var i: usize = 0;
+    while (i < rendered.len) {
+        if (std.mem.startsWith(u8, rendered[i..], "\x1b[")) {
+            i += 2;
+            while (i < rendered.len and (rendered[i] < 0x40 or rendered[i] > 0x7e)) : (i += 1) {}
+            i += 1;
+        } else if (std.mem.startsWith(u8, rendered[i..], "\x1b]")) {
+            const end = std.mem.findPos(u8, rendered, i, "\x1b\\") orelse return error.UnterminatedOsc;
+            i = end + 2;
+        } else {
+            try shown.append(alloc, rendered[i]);
+            i += 1;
+        }
+    }
+    return shown.toOwnedSlice(alloc);
+}
+
+const link_open_for_test = "\x1b]8;id=fx-";
+
+test "a link label shows the emphasis and code inside it as styles, inside one link" {
+    const alloc = std.testing.allocator;
+    const link_style = shared_theme.current().link_style;
+    const Case = struct { input: []const u8, shown: []const u8, styled: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "Opened [**PR #536**](https://example.com/536) end", .shown = "Opened PR #536 end", .styled = ansi.bold_open ++ "PR #536" ++ ansi.bold_close },
+        .{ .input = "[__PR #536__](https://example.com/536)", .shown = "PR #536", .styled = ansi.bold_open ++ "PR #536" ++ ansi.bold_close },
+        .{ .input = "[*PR #536*](https://example.com/536)", .shown = "PR #536", .styled = ansi.italic_open ++ "PR #536" ++ ansi.italic_close },
+        .{ .input = "[~~old~~](https://example.com/536)", .shown = "old", .styled = ansi.strike_open ++ "old" ++ ansi.strike_close },
+        .{ .input = "[PR **#536** here](https://example.com/536)", .shown = "PR #536 here", .styled = "PR " ++ ansi.bold_open ++ "#536" ++ ansi.bold_close ++ " here" },
+        .{ .input = "[a \\* b &amp; c](https://example.com/536)", .shown = "a * b & c", .styled = "a * b & c" },
+    };
+    for (cases) |case| {
+        const out = try renderMode(alloc, case.input, false);
+        defer alloc.free(out);
+        const shown = try shownTextForTest(alloc, out);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, link_open_for_test));
+        const label_start = std.mem.find(u8, out, link_style).? + link_style.len;
+        try std.testing.expect(std.mem.findPos(u8, out, label_start, case.styled) != null);
+    }
+}
+
+test "a code span in a link label shows as code, and the link color comes back after it" {
+    const alloc = std.testing.allocator;
+    const link_style = shared_theme.current().link_style;
+    const out = try renderMode(alloc, "[`PR #536` merged](https://example.com/536)", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("PR #536 merged", shown);
+    const code = try std.mem.concat(alloc, u8, &.{ ansi.inline_code_open, "PR #536", ansi.inline_code_close, link_style, " merged" });
+    defer alloc.free(code);
+    try std.testing.expect(std.mem.find(u8, out, code) != null);
+}
+
+test "emphasis does not pair across the edge of a link label" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "[**a](https://example.com/536)**", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("**a**", shown);
+    try std.testing.expect(std.mem.find(u8, out, ansi.bold_open) == null);
+}
+
+test "closing a bold span inside a link label keeps the bold span around the link on" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "**a [**b**](https://example.com/536) c**", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("a b c", shown);
+    try std.testing.expect(std.mem.find(u8, out, "b" ++ ansi.bold_close ++ ansi.bold_open) != null);
+}
+
+test "a URL inside a link label opens no second link" {
+    const alloc = std.testing.allocator;
+    const Case = struct { input: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "[see https://x.com now](https://example.com/536)", .shown = "see https://x.com now" },
+        .{ .input = "[a <https://x.com> b](https://example.com/536)", .shown = "a https://x.com b" },
+        .{ .input = "[`https://x.com`](https://example.com/536)", .shown = "https://x.com" },
+    };
+    for (cases) |case| {
+        const out = try renderMode(alloc, case.input, false);
+        defer alloc.free(out);
+        const shown = try shownTextForTest(alloc, out);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, link_open_for_test));
+    }
+}
+
+test "a link label in a heading shows its emphasis without bold" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var link_id: u32 = 1;
+    try writeInlineNoBold(alloc, "See [**PR #536**](https://example.com/536)", &out, false, "", null, &link_id, .committed);
+    const shown = try shownTextForTest(alloc, out.items);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("See PR #536", shown);
+    try std.testing.expect(std.mem.find(u8, out.items, ansi.bold_open) == null);
+}
+
+test "an image shows its description as plain text" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "![**alt** `c`](https://example.com/a.png)", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("▧ alt c", shown);
+    try std.testing.expect(std.mem.find(u8, out, ansi.bold_open) == null);
+    try std.testing.expect(std.mem.find(u8, out, ansi.inline_code_open) == null);
+}
+
+test "a bare URL keeps its underscores and stars as text" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "see https://x.com/a_b_c/*d*", false);
+    defer alloc.free(out);
+    const shown = try shownTextForTest(alloc, out);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("see https://x.com/a_b_c/*d*", shown);
+    try std.testing.expect(std.mem.find(u8, out, ansi.italic_open) == null);
+}
+
+test "open end shows a complete link with a styled label as committed text does" {
+    const alloc = std.testing.allocator;
+    const input = "[**a** `b`](https://x.com) c";
     const committed = try renderMode(alloc, input, false);
     defer alloc.free(committed);
     const open = try renderMode(alloc, input, true);

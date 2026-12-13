@@ -3448,7 +3448,7 @@ fn flaggedModel(values: session_codec.RunValues) ?[]const u8 {
     return if (model.source == .flag) model.value else null;
 }
 
-/// Whether the run's provider's catalog lists `model` by its exact id; null
+/// Whether the run's provider's catalog accepts `model`; null
 /// when the provider has no catalog of its own or it could not be read
 /// (`session_codec.RunValues.model_served`).
 fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?bool {
@@ -3457,10 +3457,7 @@ fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?boo
     // A cancelled or failed load leaves the pair that ran to stand.
     _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
     const entries = ctx.capability_resolver.catalogEntries() orelse return null;
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry.id, model)) return true;
-    }
-    return false;
+    return model_catalog.findEntry(entries, model) != null;
 }
 
 /// Saves what a run's flags chose into its session's preferences, so a later
@@ -14789,7 +14786,7 @@ test "fx ask goes on with its setup while a slow Keychain read of the fx login r
     var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
     try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);

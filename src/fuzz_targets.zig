@@ -10,6 +10,7 @@ test {
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("builtins/context.zig");
+    _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
@@ -19,6 +20,7 @@ test {
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("usage/cache.zig");
+    _ = @import("usage/google.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/auth/oauth_session.zig");
