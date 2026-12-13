@@ -2174,26 +2174,12 @@ fn shellArgString(scratch: std.mem.Allocator, record: *const ToolDetailRecord, k
 /// The command a monitor call runs, read as the monitor tool reads it
 /// (`tool_args.monitorStartCommand`): only a start runs one, a call with no
 /// action runs none, and a start whose command is a null placeholder such as
-/// "null", or only spaces, sets a reminder. The tool reads its fields at the
-/// top level, with no "request" wrapper (src/tools/monitor/monitor.zig decode).
+/// "null", or only spaces, sets a reminder.
 fn monitorCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
     // The tool refuses a call with no action, so it runs nothing.
-    const action = topLevelArgString(scratch, record, "action") orelse return null;
+    const action = storyArgString(scratch, record, "action") orelse return null;
     if (!std.mem.eql(u8, action, "start")) return null;
-    return tool_args.monitorStartCommandText(topLevelArgString(scratch, record, "command") orelse return null);
-}
-
-/// A non-empty string field among a call's top-level arguments, with no
-/// "request" wrapper read.
-fn topLevelArgString(scratch: std.mem.Allocator, record: *const ToolDetailRecord, key: []const u8) ?[]const u8 {
-    const json = record.arguments_json orelse return null;
-    const open = skipJsonSpace(json, 0);
-    if (open >= json.len or json[open] != '{') return null;
-    const field = (objectField(scratch, json, open + 1, key, false) catch return null) orelse return null;
-    return switch (field) {
-        .string => |text| if (text.len > 0) text else null,
-        else => null,
-    };
+    return tool_args.monitorStartCommandText(storyArgString(scratch, record, "command") orelse return null);
 }
 
 /// Core's labels for a shell check, an `interact` call that sends no input:
@@ -6617,8 +6603,9 @@ test "a monitor or shell call names the command its tool runs, read as the tool 
         .{ .tool = "monitor", .args = "{\"action\":\"list\",\"command\":\"ls\"}", .command = null },
         .{ .tool = "monitor", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
         .{ .tool = "monitor", .args = "{\"command\":\"sleep 614\"}", .command = null },
-        // The monitor tool reads no "request" wrapper, so it refuses this call.
-        .{ .tool = "monitor", .args = "{\"request\":{\"action\":\"start\",\"command\":\"echo wrapped\"}}", .command = null },
+        // fx takes a terminal tool's call out of its "request" wrapper before it runs
+        // (src/core/agent/runtime/orchestrator.zig), so this start runs its command.
+        .{ .tool = "monitor", .args = "{\"request\":{\"action\":\"start\",\"command\":\"echo wrapped\"}}", .command = "echo wrapped" },
         // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
         .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"null\"}", .command = null },
         .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"echo null\"}", .command = "echo null" },
@@ -6631,7 +6618,8 @@ test "a monitor or shell call names the command its tool runs, read as the tool 
         if (std.mem.eql(u8, case.tool, "monitor")) try std.testing.expectEqual(case.command != null, isShellCommandCall(scratch, &record));
     }
 
-    // A monitor stop names its monitor by "id"; a stray "session_id" joins no shell session's row.
+    // A monitor stop names its monitor by "id" (src/tools/monitor/monitor.zig callStop);
+    // a stray "session_id" joins no shell session's row.
     const stop: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}") };
     try std.testing.expect(!isSessionFollowUp(scratch, &stop));
     try std.testing.expect((try storyIdentity(scratch, &stop)).kind != .session);

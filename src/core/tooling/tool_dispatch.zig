@@ -464,6 +464,8 @@ pub const LabelArgKind = enum {
     server,
     selector,
     session_id,
+    /// A monitor's `id`, which names the monitor, not a shell session.
+    id,
     open,
     run,
     search,
@@ -864,6 +866,7 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
         .session_id => tool_args.optionalStringArg(args, "session_id"),
+        .id => tool_args.optionalStringArg(args, "id"),
         .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),

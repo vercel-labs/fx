@@ -250,7 +250,7 @@ pub fn streamedRunLabelValue(kind: tool_dispatch.LabelArgKind, json: []const u8)
 /// kinds whose value is not such a string.
 fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
     return switch (kind) {
-        .none, .action, .command, .session_id, .open, .run, .search => null,
+        .none, .action, .command, .session_id, .id, .open, .run, .search => null,
         .name, .path, .pattern, .url, .description, .source, .resource, .query, .server, .selector => @tagName(kind),
     };
 }
@@ -1639,7 +1639,9 @@ fn capturedCommandRow(
     call: ToolCall,
     args: std.json.ObjectMap,
 ) StartedCommandRow {
-    const command = tool_args.optionalStringArg(args, "command") orelse {
+    // The shell drops a null placeholder such as "null" before it runs
+    // (src/tools/shell/shell.zig elideKnownNullFields), so the row names no command.
+    const command = tool_args.nullablePlaceholderStringArg(args, "command") orelse {
         debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
         return .unnamed;
     };
@@ -2841,7 +2843,7 @@ test "a monitor call that runs no command never names a command in its permissio
     const alloc = std.testing.allocator;
     const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{test_builtin_tools.monitor} };
     const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
-        .{ .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
+        .{ .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"command\":\"rm -rf /tmp/x\",\"session_id\":\"shell-1\"}", .label = "monitor m1" },
         .{ .arguments_json = "{\"action\":\"list\",\"command\":\"rm -rf /tmp/x\"}", .label = "monitor list" },
         .{ .arguments_json = "{\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
     };
@@ -3114,7 +3116,8 @@ test "a call acts on the session its presentation names, whatever session_id its
     const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
         .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
         .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
-        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"monitor-1\"}", .expected = "monitor-1" },
+        // A monitor stop names its monitor by `id`, and the tool reads no `session_id`.
+        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}", .expected = null },
         // A run takes no session id, and a read acts on no session.
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"null\"}", .expected = null },
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"shell-1\"}", .expected = null },
