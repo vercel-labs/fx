@@ -2239,15 +2239,15 @@ pub fn planToolCallFrame(
         .status = replayStatus(result),
         .raw_input = if (parsed) |p| p.value else null,
         // Result content follows the same unmasked tool-update content
-        // contract as the live path; only arguments are masked for display
-        // (redactToolArgumentsJson).
+        // contract as the live path, escapes stripped as there
+        // (`prompt.AcpContext.sendToolCallFinal`); only arguments are masked
+        // for display (redactToolArgumentsJson).
         .content_text = if (result) |r| blk: {
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
-            break :blk if (content.len > 0)
-                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
-                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
-            else
-                null;
+            if (content.len == 0) break :blk null;
+            const text = try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
+                tool_call_presentation.toolUpdateContentText(r.status == .failure, content);
+            break :blk try prompt_handler.stripAnsiAlloc(arena, text);
         } else null,
         .read_miss = read_miss,
     };

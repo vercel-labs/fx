@@ -2396,6 +2396,60 @@ test("ACP shell completed and replayed updates show the command output", async (
   }
 }, 45000);
 
+test("ACP shell's completed and replayed updates hold no escape byte and no link whose address could hide part of it", async () => {
+  // FXC-4351: the completed update carries the command's whole output, and a
+  // client often shows it in place of what streamed. The command prints a
+  // color, a link whose address holds a control byte, and one whose address
+  // turns text around; each keeps only its text.
+  const command = "printf '\\033[31mred\\033[0m \\033]8;;https://a.example/\\001x\\033\\\\docs\\033]8;;\\033\\\\ \\033]8;;https://b.example/\\342\\200\\256gpj.exe\\007more\\033]8;;\\007 done\\n'";
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "done")
+    : configuredToolCompletion(body.model, "shell", { request: { action: "run", command } }, "call_shell_escapes"));
+  const updatesFor = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_shell_escapes")
+    .map((message: any) => message.params.update);
+  const completedText = (updates: any[]) => updates
+    .filter((update: any) => update.status === "completed")
+    .map((update: any) => update.content?.[0]?.content?.text);
+  const expectNoHiddenText = (updates: any[]) => {
+    for (const update of updates.filter((update: any) => update.sessionUpdate === "tool_call_update")) {
+      const shown = JSON.stringify({ content: update.content, command_result: update.command_result });
+      expect(shown).not.toContain("\\u001b");
+      expect(shown).not.toContain("\\u0001");
+      expect(shown).not.toContain("\u202e");
+    }
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Run the command.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    const live = updatesFor(prompt.messages);
+    expect(completedText(live)).toEqual(["red docs more done\n"]);
+    expectNoHiddenText(live);
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    const replayed = updatesFor(client.rawLines.map(line => JSON.parse(line)));
+    expect(completedText(replayed)).toEqual(["red docs more done\n"]);
+    expectNoHiddenText(replayed);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
 test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")
