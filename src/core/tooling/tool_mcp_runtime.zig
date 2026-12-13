@@ -186,9 +186,14 @@ pub const InputResponder = struct {
     /// Tells the user, where this surface shows MCP warnings, that fx declined a question it could not take.
     /// The text is fx's reason (`elicitation_interaction.declinedText`), safe for a terminal, and valid for the call.
     declined_notice: ?*const fn (*anyopaque, text: []const u8) void = null,
-    /// Set (release) once the terminal behind this responder has hung up. A reader on another task checks it
-    /// with an acquire load, so a question is not asked again on a dead terminal.
-    hung_up: ?*const std.atomic.Value(bool) = null,
+    /// The surface's one check of whether the terminal behind this responder has hung up, however it was
+    /// found. Called with `context` from any task, so a command's result does not reach a dead terminal.
+    hung_up: ?*const fn (*anyopaque) bool = null,
+
+    pub fn terminalHungUp(self: InputResponder) bool {
+        const check = self.hung_up orelse return false;
+        return check(self.context);
+    }
 
     pub fn finish(self: InputResponder, alloc: Allocator, origin: InputOrigin, outcome: ContinuationTerminal) void {
         const callback = self.continuation_terminal orelse return;
