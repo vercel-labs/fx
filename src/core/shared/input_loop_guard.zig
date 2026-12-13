@@ -82,10 +82,6 @@ pub const KnownWait = enum {
     sign_in_cancel_join,
     /// N908: a provider switch joins the cancelled catalog fetch.
     catalog_fetch_cancel_join,
-    /// N908: the token pass awaits a cancelled credits lookup.
-    credits_lookup_cancel,
-    /// N908: loading the transcript archive again awaits the cancelled read.
-    archive_read_cancel,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
     /// N964, macOS only: a Keychain read, write, or delete runs a `security`
