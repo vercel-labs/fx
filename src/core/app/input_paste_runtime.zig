@@ -759,12 +759,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// so. Its owner zeroes the bytes (`clipboard_protocol.TextOutcome`).
         fn dropDecodedPasteOverKeyField(app: *App, byte_count: usize, late: LateComposerWrite) !void {
             debug_trace.logf("input", "decoded composer paste dropped bytes={d} reason={t}", .{ byte_count, late });
-            app.shell.render_requests.request(.footer);
-            try status_note.showOn(app, .{
-                .topic = "input",
-                .tone = .neutral,
-                .body = keyFieldPasteNotice(late),
-            });
+            try noticeKeyFieldHoldsComposer(app, keyFieldPasteNotice(late));
         }
 
         /// Drops a composer paste that the rule for late composer writes
@@ -779,11 +774,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         /// Says with `body` that input bound for the composer went nowhere,
-        /// because a key field takes keys and its line holds the composer
-        /// (`provider_picker_runtime.keyFieldTakesKeys`): a paste that ends
-        /// then, or keys typed while the full transcript hides the field. A
-        /// paste that a key field opened during says so with its own body
-        /// (`keyFieldPasteNotice`).
+        /// because a key entry holds the composer
+        /// (`provider_picker_runtime.keyEntryHoldsComposer`): a paste or a
+        /// terminal's reply that ends then, a Ctrl+V refused before it reads
+        /// the clipboard, or keys typed while the full transcript hides the
+        /// key field. A paste that a key field opened during says so with its
+        /// own body (`keyFieldPasteNotice`).
         pub fn noticeKeyFieldHoldsComposer(app: *App, body: []const u8) !void {
             app.shell.render_requests.request(.footer);
             try status_note.showOn(app, .{

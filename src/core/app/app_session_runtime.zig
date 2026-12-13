@@ -3200,10 +3200,11 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (resumeHandoffPending(app)) return;
-            // While a key field takes keys, its line holds the composer:
-            // prompts added to it would end the field mid-key and leave with
-            // the line. They wait in the log until the field closes.
-            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return;
+            // While a key entry holds the composer, as a key field's line
+            // does until its key saves, prompts added to it would end the
+            // field mid-key or leave with the line. They wait in the log
+            // until the entry lets the composer go.
+            if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return;
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);

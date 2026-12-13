@@ -461,6 +461,7 @@ pub const State = struct {
         self.last_bytes_ms = 0;
         self.seen_bytes_at_last = 0;
         self.seen_bytes = 0;
+        self.key_entries_opened = 0;
         self.buffer.clearRetainingCapacity();
     }
 
@@ -831,6 +832,21 @@ test "paste framing begin clears a stale carried count without a finish" {
     state.begin(.composer, std.math.maxInt(usize));
     try std.testing.expectEqual(@as(usize, 0), state.carried_bytes);
     try std.testing.expectEqualStrings("", state.buffer.items);
+}
+
+test "paste framing forgets the key field count of a paste it finishes or resets" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    for (0..3) |finish| {
+        state.begin(.composer, std.math.maxInt(usize));
+        state.key_entries_opened = 7;
+        switch (finish) {
+            0 => state.finishHandled(),
+            1 => state.finishSecretHandled(),
+            else => state.resetWithTrace(.session_reset),
+        }
+        try std.testing.expectEqual(@as(u32, 0), state.key_entries_opened);
+    }
 }
 
 test "paste framing leaves carried bytes unchanged by a same-epoch suffix" {

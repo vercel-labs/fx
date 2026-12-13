@@ -3091,10 +3091,11 @@ pub const Runtime = struct {
     api_key_inline: bool = false,
     api_key_returns_to_root: bool = false,
     api_key_target: ApiKeyTarget = .gateway,
-    /// How many key fields have opened, inline or staged, counting on and
-    /// wrapping. A clipboard read compares it to learn that a key field
-    /// opened while it ran (`clipboard_read.Runtime.noteKeyEntriesOpened`).
-    api_key_entries_opened: u32 = 0,
+    /// How many secret entries have opened, counting on and wrapping: an
+    /// API key field, inline or staged, or the sign-in code entry. A
+    /// clipboard read compares it to learn that one opened while it ran
+    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`).
+    secret_entries_opened: u32 = 0,
     api_key_save: ApiKeySaveRuntime = .{},
     /// The running save's ticket, or null when its caller keeps no provider
     /// choice generation.
@@ -3204,7 +3205,7 @@ pub const Runtime = struct {
         storage.api_key_inline = false;
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
-        storage.api_key_entries_opened = 0;
+        storage.secret_entries_opened = 0;
         storage.api_key_save = .{};
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
@@ -3989,7 +3990,7 @@ pub const Runtime = struct {
         self.api_key_returns_to_root = returns_to_root;
         self.api_key_inline = is_inline;
         self.api_key_target = target;
-        self.api_key_entries_opened +%= 1;
+        self.secret_entries_opened +%= 1;
     }
 
     pub fn apiKeyInlineActive(self: *const Self) bool {
@@ -4142,6 +4143,7 @@ pub const Runtime = struct {
             return false;
         }
         self.sign_in_code_visible = !self.sign_in_code_visible;
+        if (self.sign_in_code_visible) self.secret_entries_opened +%= 1;
         return true;
     }
 
@@ -4212,8 +4214,8 @@ pub const Runtime = struct {
         return self.picker_active and self.picker_stage == .api_key;
     }
 
-    pub fn apiKeyEntriesOpened(self: *const Self) u32 {
-        return self.api_key_entries_opened;
+    pub fn secretEntriesOpened(self: *const Self) u32 {
+        return self.secret_entries_opened;
     }
 
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
