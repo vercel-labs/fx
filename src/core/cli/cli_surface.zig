@@ -2470,13 +2470,11 @@ fn runNonInteractiveWithDeps(
             return if (exit_code == 0) .handled_success else .{ .handled_exit = exit_code };
         },
         .acp => |rest| {
-            // A client's terminal auth method appends its args to the agent
-            // invocation, so the login `initialize` advertises arrives here.
-            if (acpRunsLogin(rest)) return runLoginCommand(alloc, cfg, deps, &.{});
             var bad: ?BadAgentValue = null;
             var acp_opts = parseAcpArgs(alloc, rest, &bad) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
+                    if (try acpRunsLogin(alloc, rest)) return runLoginCommand(alloc, cfg, deps, &.{});
                     if (bad) |value| {
                         try writeBadAgentValue(alloc, deps, "acp", value);
                     } else {
@@ -3628,23 +3626,35 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
     try writeStderr(deps, message);
 }
 
-/// `fx login google`, which starts the command trace first.
-/// `fx login`. A client's terminal auth method runs it, as `fx acp login`
+/// Whether `fx acp`'s args, which the server refused, are the login a
+/// client's terminal auth method starts: the client appends the method's
+/// args, `login`, to the command its editor starts fx with, flags and all,
+/// so the args before `login` must be flags the server takes. Called only
+/// after the server refused the args, so `--log-file login` still serves.
+fn acpRunsLogin(alloc: Allocator, rest: []const [:0]const u8) Allocator.Error!bool {
+    if (rest.len == 0 or !std.mem.eql(u8, rest[rest.len - 1], "login")) return false;
+    var bad: ?BadAgentValue = null;
+    var acp_opts = parseAcpArgs(alloc, rest[0 .. rest.len - 1], &bad) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    acp_opts.deinit(alloc);
+    return true;
+}
+
+test "fx acp runs the login a client's terminal auth method appends to the editor's command" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try acpRunsLogin(alloc, &.{"login"}));
+    try std.testing.expect(try acpRunsLogin(alloc, &.{ "--full-access", "login" }));
+    try std.testing.expect(try acpRunsLogin(alloc, &.{ "--model", "provider/astra", "--effort", "high", "login" }));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{}));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{ "login", "--model", "provider/astra" }));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{ "--bogus", "login" }));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{"--model"}));
+}
+
+/// `fx login`. A client's terminal auth method runs it as `fx acp login`
 /// when the client appends the method's args to the agent invocation.
-/// Whether `fx acp`'s args are the login a client's terminal auth method
-/// starts: the method's args follow the agent invocation, so a client runs
-/// `fx acp login`.
-fn acpRunsLogin(rest: []const [:0]const u8) bool {
-    return rest.len == 1 and std.mem.eql(u8, rest[0], "login");
-}
-
-test "fx acp runs the login a client's terminal auth method appends" {
-    try std.testing.expect(acpRunsLogin(&.{"login"}));
-    try std.testing.expect(!acpRunsLogin(&.{}));
-    try std.testing.expect(!acpRunsLogin(&.{ "login", "--model", "provider/astra" }));
-    try std.testing.expect(!acpRunsLogin(&.{"--model"}));
-}
-
 fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [:0]const u8) !RunResult {
     const login_args = parseLoginArgs(rest) catch |err| {
         switch (err) {
@@ -3728,6 +3738,7 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     return .handled_success;
 }
 
+/// `fx login google`, which starts the command trace first.
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
