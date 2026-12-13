@@ -113,20 +113,14 @@ pub const FrameCommitInput = struct {
     metrics: *Metrics,
 };
 
-/// Where a busy terminal stopped taking a frame: the row its cursor was on
-/// and the part of the frame its bytes stopped in. The shadow holds what it
+/// Where a busy terminal stopped taking a frame: before its document
+/// append, in the append's leading move and clear (no document byte, so none
+/// of its rows, but a band clear may have erased rows), inside its document,
+/// in the scroll that moves the view after it, or in the paint. Every row the
+/// document wrote before the cut is whole. The shadow holds what the terminal
 /// took; which rows it holds as the frame meant them is the transcript's
 /// screen proof (`src/ui/transcript/screen_proof.zig`).
-pub const FrameCut = struct {
-    /// The row the terminal's cursor was on when its bytes stopped.
-    cursor_row: u16,
-    /// Which part of the frame the bytes stopped in: before its document
-    /// append, in the append's leading move and clear (no document byte, so
-    /// none of its rows, but a band clear may have erased rows), inside its
-    /// document, in the scroll that moves the view after it, or in the paint.
-    /// Every row the document wrote before the cut is whole.
-    phase: enum { before_document_append, document_clear, document_append, after_document_append, paint },
-};
+pub const FrameCut = enum { before_document_append, document_clear, document_append, after_document_append, paint };
 
 pub const TerminalMovementSegment = struct {
     start: usize = 0,
@@ -1286,7 +1280,7 @@ fn recoverPartialFrame(
     // what the terminal did not take, and a frame larger than one write
     // still reaches the terminal, a part each time it reads (FXC-3248;
     // `tests/tla/flow_ledger/FlowLedger.tla` BusyFrame, CutRepaired).
-    const cut_row = shadowAfterCut(
+    shadowAfterCut(
         input.surface.alloc,
         input.previous,
         target,
@@ -1308,19 +1302,16 @@ fn recoverPartialFrame(
     };
     const append = frame_movement_segments.document_append;
     const accepted_bytes = accepted_write.accepted_bytes;
-    const cut: FrameCut = .{
-        .cursor_row = cut_row,
-        .phase = if (append.hasBytes() and accepted_bytes <= append.start)
-            .before_document_append
-        else if (append.hasBytes() and accepted_bytes <= append.document_start)
-            .document_clear
-        else if (append.hasBytes() and accepted_bytes < append.end)
-            .document_append
-        else if (accepted_bytes < frame_movement_segments.movement_end)
-            .after_document_append
-        else
-            .paint,
-    };
+    const cut: FrameCut = if (append.hasBytes() and accepted_bytes <= append.start)
+        .before_document_append
+    else if (append.hasBytes() and accepted_bytes <= append.document_start)
+        .document_clear
+    else if (append.hasBytes() and accepted_bytes < append.end)
+        .document_append
+    else if (accepted_bytes < frame_movement_segments.movement_end)
+        .after_document_append
+    else
+        .paint;
     // A cut inside the history append is a partial write like any other:
     // the rows that scrolled are counted from the bytes the terminal took
     // (`attributeAcceptedTerminalScrollRows`), always a prefix of the
@@ -1399,10 +1390,8 @@ fn cutWrite(
 
 /// Makes the shadow what the terminal got from a cut frame (`CutWrite`):
 /// the frame's first bytes, fed to a clone at `target`'s size, then the
-/// recovery bytes of its cleanup. Returns the cursor's row where the frame's
-/// bytes ended (`FrameCut.cursor_row`). A terminal that took none of
-/// the frame holds what it held, at its old size, so only a cleanup reaches
-/// the shadow.
+/// recovery bytes of its cleanup. A terminal that took none of the frame
+/// holds what it held, at its old size, so only a cleanup reaches the shadow.
 fn shadowAfterCut(
     alloc: Allocator,
     authoritative: *vt_emulator.Grid,
@@ -1410,22 +1399,19 @@ fn shadowAfterCut(
     wire: []const u8,
     cut_write: CutWrite,
     skip: ?WireSkip,
-) !u16 {
+) !void {
     if (consumeShadowTestFault(.cut_feed)) return error.OutOfMemory;
     if (cut_write.frame_taken == 0) {
-        const cut_row = authoritative.cursor_row;
         try authoritative.feed(cut_write.recovery());
-        return cut_row;
+        return;
     }
     var fed = try cloneAuthoritativeShadow(alloc, authoritative, target.cols, target.rows);
     errdefer fed.deinit();
     var stats: vt_emulator.FeedStats = .{};
     try feedWithSkip(&fed, wire, 0, cut_write.frame_taken, skip, &stats);
-    const cut_row = fed.cursor_row;
     try fed.feed(cut_write.recovery());
     authoritative.deinit();
     authoritative.* = fed;
-    return cut_row;
 }
 
 fn retry_result(
@@ -6178,12 +6164,14 @@ test "a cut in an append's leading move or clear is before its document, and a c
             const frame = try flushCutFrame(alloc, &shadow, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, take);
             defer alloc.free(frame.taken);
             const cut = frame.result.cut orelse continue;
-            errdefer std.debug.print("{s}: cut after {d} bytes, document at {d}: phase={t} cursor_row={d}\n", .{ case.name, take, document_start, cut.phase, cut.cursor_row });
+            // The cleanup moves no cursor, so the shadow's cursor is where
+            // the terminal's bytes stopped.
+            errdefer std.debug.print("{s}: cut after {d} bytes, document at {d}: cut={t} cursor_row={d}\n", .{ case.name, take, document_start, cut, shadow.cursor_row });
             if (take <= document_start) {
-                try std.testing.expect(cut.phase != .document_append and cut.phase != .paint);
+                try std.testing.expect(cut != .document_append and cut != .paint);
             } else {
-                try std.testing.expectEqual(.document_append, cut.phase);
-                try std.testing.expect(cut.cursor_row >= case.append.start_row);
+                try std.testing.expectEqual(.document_append, cut);
+                try std.testing.expect(shadow.cursor_row >= case.append.start_row);
             }
         }
     }
