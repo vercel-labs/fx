@@ -3626,10 +3626,10 @@ fn hiddenFetchTargets(arena: std.mem.Allocator, details: anytype) ![]const []con
 /// `fetchTargetSpans` to find it.
 const min_cut_fetch_target_bytes = 8;
 
-/// Where each copy of `targets` is in `text`: a whole copy, or one that a label
-/// or a row cut short, which ends at the end of `text`, an ellipsis, white
-/// space or an escape. The cut can drop the part that makes the rest a
-/// password, so a mask of the cut copy alone would show it. The ranges are
+/// Where each copy of `targets` is in `text`, whole or cut short, in the form
+/// the screen or the trace draws it (`shownCopyEnd`); a label trims the URL
+/// first. A cut can drop the part that makes the rest a password, so a mask
+/// of the cut copy alone would show it. The ranges are
 /// masked with the secrets found in the same text (`maskSecretsAndPieces`),
 /// never by rewriting it first: a target is any string the model chose, such
 /// as `password`, and a rewrite would take a key's name away from the secret
@@ -3638,25 +3638,79 @@ const min_cut_fetch_target_bytes = 8;
 fn fetchTargetSpans(arena: std.mem.Allocator, text: []const u8, targets: []const []const u8) ![]const text_utils.ByteRange {
     var spans: std.ArrayList(text_utils.ByteRange) = .empty;
     for (targets) |target| {
-        const lead = target[0..@min(target.len, min_cut_fetch_target_bytes)];
+        // A label trims the URL it names.
+        const shown = std.mem.trim(u8, target, &std.ascii.whitespace);
+        if (shown.len == 0) continue;
         var at: usize = 0;
-        while (std.mem.findPos(u8, text, at, lead)) |start| {
-            const rest = text[start..];
-            var kept: usize = 0;
-            while (kept < rest.len and kept < target.len and rest[kept] == target[kept]) kept += 1;
-            const after = rest[kept..];
-            const cut = kept < target.len and kept >= min_cut_fetch_target_bytes and
-                (after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '\n' or after[0] == 0x1b or
-                    std.mem.startsWith(u8, after, "\u{2026}"));
-            if (kept != target.len and !cut) {
-                at = start + 1;
+        while (at < text.len) {
+            const end = shownCopyEnd(text, at, shown) orelse {
+                at += 1;
                 continue;
-            }
-            try spans.append(arena, .{ .start = start, .end = start + kept });
-            at = start + kept;
+            };
+            try spans.append(arena, .{ .start = at, .end = end });
+            at = end;
         }
     }
     return spans.items;
+}
+
+/// The end of the copy of `target` that starts at `start` in `text`, or null
+/// when none starts there. A copy can differ from the target as the screen
+/// and the trace draw it: each byte reads as itself or as `\xNN`, and each
+/// character as itself or as `\u{N}`, as a row writes what it cannot draw,
+/// and a control byte can be gone, an escape sequence with it, as
+/// `stripAnsiEscapes` leaves it out. A copy that a label or a row cut short
+/// ends at the end of `text`, an ellipsis, white space or an escape.
+fn shownCopyEnd(text: []const u8, start: usize, target: []const u8) ?usize {
+    var i = start;
+    var j: usize = 0;
+    while (j < target.len) {
+        const byte = target[j];
+        if (i < text.len and text[i] == byte) {
+            i += 1;
+            j += 1;
+        } else if (isByteEscapeAt(text, i, byte)) {
+            i += 4;
+            j += 1;
+        } else if (codepointEscapeAt(text, i, target, j)) |escape| {
+            i += escape.text_len;
+            j += escape.target_len;
+        } else if (byte == 0x1b) {
+            j = @max(j + 1, display_width.ansiSequenceEnd(target, j));
+        } else if (byte < 0x20 or byte == 0x7f) {
+            j += 1;
+        } else break;
+    }
+    if (i == start) return null;
+    if (j == target.len) return i;
+    const after = text[i..];
+    const cut = j >= min_cut_fetch_target_bytes and
+        (after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '\n' or after[0] == 0x1b or
+            std.mem.startsWith(u8, after, "\u{2026}"));
+    return if (cut) i else null;
+}
+
+/// Whether `text` writes `byte` as `\xNN` at `at`.
+fn isByteEscapeAt(text: []const u8, at: usize, byte: u8) bool {
+    if (at + 4 > text.len or text[at] != '\\' or text[at + 1] != 'x') return false;
+    const value = std.fmt.parseInt(u8, text[at + 2 .. at + 4], 16) catch return false;
+    return value == byte;
+}
+
+const CodepointEscape = struct { text_len: usize, target_len: usize };
+
+/// The lengths when `text` writes the character that starts at `target_at`
+/// in `target` as `\u{N}` at `at`, as a row writes a control or format
+/// character such as U+202E; null otherwise.
+fn codepointEscapeAt(text: []const u8, at: usize, target: []const u8, target_at: usize) ?CodepointEscape {
+    if (!std.mem.startsWith(u8, text[@min(at, text.len)..], "\\u{")) return null;
+    const close = std.mem.findScalarPos(u8, text[0..@min(text.len, at + 12)], at + 3, '}') orelse return null;
+    const shown = std.fmt.parseInt(u21, text[at + 3 .. close], 16) catch return null;
+    const target_len = std.unicode.utf8ByteSequenceLength(target[target_at]) catch return null;
+    if (target_at + target_len > target.len) return null;
+    const written = std.unicode.utf8Decode(target[target_at .. target_at + target_len]) catch return null;
+    if (written != shown) return null;
+    return .{ .text_len = close + 1 - at, .target_len = target_len };
 }
 
 /// The command output lines of each entry id, in the order fx shows them. See
@@ -8551,6 +8605,52 @@ test "trace hides a fetch target that no free-text mask reads as a URL, in statu
         try expectNotIn(row, "tok_test_");
         try std.testing.expect(std.mem.startsWith(u8, row, "Fetching "));
     }
+}
+
+test "trace hides a fetch target in the forms rows and entries draw it: trimmed, with a byte or a character written as an escape, or with an escape sequence left out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Detail = struct { tool_name: []const u8, arguments_json: ?[]const u8 };
+    const details = [_]Detail{
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"  alice:Trim7Pw@example.com/p  \"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"\\talice:Tab7Pw@example.com/p\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"alice:Nl7Pw@example.com/pa\\nth\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"alice:Esc7\\u001b[31mRedPw@example.com/p\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"alice:Bidi7\\u202eRtlPw@example.com/p\"}" },
+    };
+    const targets = try hiddenFetchTargets(arena, &details);
+    try std.testing.expectEqual(@as(usize, 5), targets.len);
+    var masking: PieceMasking = .{ .fetch_targets = targets };
+
+    // A row trims the label and writes a byte or a character it cannot draw
+    // as `\xNN` or `\u{N}`.
+    for ([_][]const u8{
+        "├ Couldn't fetch alice:Trim7Pw@example.com/p",
+        "├ Couldn't fetch alice:Tab7Pw@example.com/p",
+        "├ Couldn't fetch alice:Nl7Pw@example.com/pa\\x0ath",
+        "├ Couldn't fetch alice:Esc7\\x1b[31mRedPw@example.com/p",
+        "├ Couldn't fetch alice:Bidi7\\u{202e}RtlPw@example.com/p",
+    }) |text| {
+        const row = (try maskVisibleRow(arena, text, targets, &masking, 1)).?;
+        for ([_][]const u8{ "Trim7Pw", "Tab7Pw", "Nl7Pw", "Esc7", "RedPw", "Bidi7", "RtlPw" }) |secret| try expectNotIn(row, secret);
+        try std.testing.expect(std.mem.startsWith(u8, row, "├ Couldn't fetch "));
+    }
+
+    // An entry holds the URL as the model wrote it, and the trace leaves its
+    // escape sequence out (`stripAnsiEscapes`).
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 1_700_000_000_000, .bytes = "Failed: Fetching alice:Esc7\x1b[31mRedPw@example.com/p (invalid URL)", .class = .tool_status } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    const written = w.out.written();
+    try expectNotIn(written, "Esc7");
+    try expectNotIn(written, "RedPw");
+    try std.testing.expect(std.mem.find(u8, written, "Failed: Fetching ") != null);
 }
 
 test "trace masks a password after its key when a rejected fetch target is that key's name" {
