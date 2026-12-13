@@ -20,7 +20,6 @@
 //! prompt; a prompt still drops them before it reads (`cli_ask.zig`).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const owed_replies = @import("owed_replies.zig");
@@ -272,15 +271,11 @@ test "a cursor report forged inside a bracketed paste is no answer: the paste is
     try expectDroppedWhole("\x1b[200~" ++ "no thanks" ++ "\x1b[1;1R" ++ "y\r" ++ "\x1b[201~");
 }
 
-/// How many bytes wait unread in the pipe or terminal `fd`.
-fn unreadBytes(fd: std.posix.fd_t) usize {
-    var count: c_int = 0;
-    const status = if (builtin.target.os.tag == .linux)
-        std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.FIONREAD, @intFromPtr(&count)))
-    else
-        std.posix.errno(std.c.ioctl(fd, std.c.T.FIONREAD, &count));
-    if (status != .SUCCESS) return 0;
-    return @intCast(count);
+/// Whether bytes wait unread in the pipe `fd`.
+fn hasUnread(fd: std.posix.fd_t) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
 }
 
 test "an answer split across two deliveries is not taken, and the read gives up at its deadline" {
@@ -293,7 +288,7 @@ test "an answer split across two deliveries is not taken, and the read gives up 
         // parts are two deliveries.
         fn rest(read_fd: std.posix.fd_t, write_fd: std.posix.fd_t) void {
             // A failed yield only spins once more.
-            while (unreadBytes(read_fd) > 0) std.Thread.yield() catch {};
+            while (hasUnread(read_fd)) std.Thread.yield() catch {};
             // A failed write leaves the answer cut, which the test's checks
             // still hold for: no answer is taken.
             writeAll(write_fd, cursor_answer[4..]) catch {};
@@ -320,7 +315,7 @@ test "after a dropped delivery, owed replies in a later delivery of the same rea
         // delivery of its own.
         fn answer(read_fd: std.posix.fd_t, write_fd: std.posix.fd_t) void {
             // A failed yield only spins once more.
-            while (unreadBytes(read_fd) > 0) std.Thread.yield() catch {};
+            while (hasUnread(read_fd)) std.Thread.yield() catch {};
             // A failed write leaves no answer, which the checks still hold for.
             writeAll(write_fd, cursor_answer) catch {};
         }
