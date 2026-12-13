@@ -21,6 +21,7 @@ const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const late_answers = @import("terminal/late_answers.zig");
+const paste_marks_mod = @import("terminal/paste_marks.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 const signal_disposition = @import("../core/shared/signal_disposition.zig");
 const job_stop = @import("../core/shared/job_stop.zig");
@@ -65,6 +66,10 @@ const giveback = struct {
     var own_mode_saved = std.atomic.Value(bool).init(false);
     var own_mode: std.posix.termios = undefined;
     var quiet_mode: std.posix.termios = undefined;
+    /// The terminal on which a decision prompt turned bracketed paste mode
+    /// on while it waits for its line (`beginPasteMode`), or -1. A close
+    /// signal and a suspend turn it off, and a resume on again.
+    var paste_mode_fd = std.atomic.Value(std.posix.fd_t).init(-1);
     /// While `suspendHandler` is installed: the action it replaced, and the
     /// forecast for the stop it raises. The forecast is read at the install,
     /// before any raise; the handler cannot trace, so `restartAfterResume`
@@ -132,6 +137,9 @@ const giveback = struct {
         // Signal context cannot recover from a failed tcsetattr; without the
         // quiet mode a late answer is echoed, as before this hold existed.
         if (quiet_held.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, quiet_mode) catch {};
+        // The prompt still waits for its line: pastes are marked again.
+        const paste_fd = paste_mode_fd.load(.acquire);
+        if (paste_fd >= 0) _ = std.c.write(paste_fd, paste_mode_on.ptr, paste_mode_on.len);
         const action = actionOf(suspendHandler);
         std.posix.sigaction(std.posix.SIG.TSTP, &action, null);
         resumed.store(true, .release);
@@ -159,6 +167,10 @@ pub fn giveBackTerminal() void {
     // Signal context cannot recover from a failed tcsetattr either; a
     // terminal that takes no mode has hung up or gone.
     if (giveback.own_mode_saved.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, giveback.own_mode) catch {};
+    // A decision prompt's bracketed paste mode goes off with fx, or while
+    // it is stopped. Signal context cannot recover from a failed write.
+    const paste_fd = giveback.paste_mode_fd.load(.acquire);
+    if (paste_fd >= 0) _ = std.c.write(paste_fd, paste_mode_off.ptr, paste_mode_off.len);
     if (!giveback.prepared.load(.acquire)) return;
     const bytes = giveback.sequence(giveback.colors.load(.acquire));
     // Signal context cannot recover from a failed write.
@@ -1159,7 +1171,7 @@ fn settleLateAnswers(at: []const u8) void {
     const result: late_answers.Read = if (giveback.stop_waiting.load(.acquire))
         .{ .outcome = .stopped }
     else
-        probe_answers.answers.read(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting);
+        probe_answers.answers.readSeen(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, notePastedDelivery);
     late_answers.trace(at, result);
     // A dropped delivery may have been the start of a paste whose rest is
     // still coming: the next prompt waits until the input is quiet before it
@@ -1170,6 +1182,56 @@ fn settleLateAnswers(at: []const u8) void {
 
 /// Set when the late-answer read dropped input before a prompt.
 var input_cut = std.atomic.Value(bool).init(false);
+
+const paste_mode_on = "\x1b[?2004h";
+const paste_mode_off = "\x1b[?2004l";
+
+/// Turns bracketed paste mode on on terminal `fd` while a decision prompt
+/// waits for its line, so a paste comes between markers (vercel-labs/fx/141).
+/// `endPasteMode` turns it off; until then a close signal or a suspend
+/// does (`giveBackTerminal`). Best effort: a terminal that takes no write
+/// leaves pastes unmarked, and the prompt's quiet wait is all that guards
+/// them.
+pub fn beginPasteMode(fd: std.posix.fd_t) void {
+    _ = std.c.write(fd, paste_mode_on.ptr, paste_mode_on.len);
+    giveback.paste_mode_fd.store(fd, .release);
+}
+
+pub fn endPasteMode() void {
+    const fd = giveback.paste_mode_fd.swap(-1, .acq_rel);
+    if (fd >= 0) _ = std.c.write(fd, paste_mode_off.ptr, paste_mode_off.len);
+}
+
+/// Where pastes start and end in every byte fx ask reads from its terminal
+/// for a decision or drops before one, across prompts.
+var paste_marks: paste_marks_mod.PasteMarks = .{};
+var paste_marks_mutex: std.Io.Mutex = .init;
+var paste_left_open_traced = false;
+
+/// Reads `bytes` from the terminal through the paste marks and returns
+/// whether any of them was pasted (`paste_marks.zig`).
+pub fn notePastedBytes(bytes: []const u8) bool {
+    paste_marks_mutex.lockUncancelable(io_mod.getIo());
+    defer paste_marks_mutex.unlock(io_mod.getIo());
+    return paste_marks.feed(bytes);
+}
+
+/// Whether the last paste the marks saw has not ended. Every later
+/// decision then counts as pasted; the next run of fx ask starts fresh.
+/// Traced once.
+pub fn pasteLeftOpen() bool {
+    paste_marks_mutex.lockUncancelable(io_mod.getIo());
+    defer paste_marks_mutex.unlock(io_mod.getIo());
+    if (paste_marks.inside and !paste_left_open_traced) {
+        paste_left_open_traced = true;
+        debug_trace.logf("ask", "a paste has not ended: every decision until its end counts as pasted, and the next fx ask starts fresh", .{});
+    }
+    return paste_marks.inside;
+}
+
+fn notePastedDelivery(bytes: []const u8) void {
+    _ = notePastedBytes(bytes);
+}
 
 /// Whether input was dropped since the last call, so a paste may be coming in
 /// part: a prompt asks it once before it reads (vercel-labs/fx/141).

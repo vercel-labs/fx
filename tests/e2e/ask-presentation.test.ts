@@ -4300,7 +4300,7 @@ describe("fx ask's prompts read only answers given after they show", () => {
   /// Starts fx ask on a test terminal. Its first model reply waits until the
   /// test calls `release`, so the test can put bytes in the terminal's input
   /// before fx asks anything.
-  async function startOnTestTerminal(options: { mcp?: boolean; replyOnly?: boolean; quietMs?: number } = {}) {
+  async function startOnTestTerminal(options: { mcp?: boolean; replyOnly?: boolean; quietMs?: number; modeCheck?: boolean } = {}) {
     const { root, home, workspace } = createShortRoot();
     const files = { trace: join(root, "trace.log"), approved: join(root, "approved"), mcpLog: join(root, "elicit.log") };
     mkdirSync(join(home, ".fx"), { recursive: true });
@@ -4352,7 +4352,16 @@ describe("fx ask's prompts read only answers given after they show", () => {
     // fx ask asks a server's questions only when stderr is a terminal too.
     // With `replyOnly`, a shell reads what fx left in the terminal's input
     // once it ends, as the next command would.
-    const shellScript = options.mcp ? 'exec "$0" ask --no-save "do the task" 2>&1' : options.replyOnly ? `"$0" ask --no-save "do the task"; ${LEFT_IN_INPUT}` : null;
+    // With `modeCheck`, it says whether the terminal's mode came back.
+    const shellScript = options.mcp
+      ? 'exec "$0" ask --no-save "do the task" 2>&1'
+      : options.replyOnly
+        ? `"$0" ask --no-save "do the task"; ${LEFT_IN_INPUT}`
+        : options.modeCheck
+          ? // A shell whose child ends by SIGINT ends too, unless it has a
+            // handler of its own; fx still starts with SIGINT's default.
+            `trap : INT; before=$(stty -g); "$0" ask --no-save "do the task"; code=$?; if [ "$(stty -g)" = "$before" ]; then echo "__MODE_SAME_$code"; else echo "__MODE_CHANGED_$code"; fi`
+          : null;
     const pty = await PtySession.launch({
       bin: shellScript === null ? FX_BIN : "/bin/sh",
       args: shellScript === null ? ["ask", "--no-save", "do the task"] : ["-c", shellScript, FX_BIN],
@@ -4491,6 +4500,85 @@ describe("fx ask's prompts read only answers given after they show", () => {
     expect(LEFT.exec(ask.pty.output())?.[1]).toBe("");
     expect(ask.trace()).toContain(`[ask] late probe answers: delivery dropped bytes=${Buffer.byteLength(delivery)} reason=not only owed replies`);
     expect(ask.trace()).not.toContain("late probe answers read at=");
+  }, TIMEOUT * 3);
+
+  test("a bracketed paste whose last line comes after a long pause never approves, and a typed y still does", async () => {
+    const ask = await startOnTestTerminal();
+    await answerProbe(ask.pty);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    // A paste that starts before the prompt reads, and goes on in parts
+    // with pauses longer than the prompt's quiet wait.
+    ask.pty.write("\x1b[200~no thanks\r");
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    // Not asserted: the checks below say what the prompt did with the paste.
+    await waitForCondition(() => ask.trace().includes("[cli_ask] prompt reads its answer once the input was quiet"), 5_000);
+    await Bun.sleep(300);
+    ask.pty.write("y\r");
+    await Bun.sleep(300);
+    ask.pty.write("\x1b[201~");
+    await exitsZero(ask.pty);
+    // The pasted "y" denied.
+    expect(existsSync(ask.files.approved)).toBe(false);
+    expect(ask.trace()).toContain("[cli_ask] prompt line was pasted, not typed: bytes=1 denies");
+
+    // The same prompt with a "y" the person types approves.
+    const typed = await startOnTestTerminal();
+    await answerProbe(typed.pty);
+    typed.release();
+    expect(await waitForCondition(() => typed.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    typed.pty.write("y\r");
+    await exitsZero(typed.pty);
+    expect(existsSync(typed.files.approved)).toBe(true);
+    expect(typed.trace()).not.toContain("prompt line was pasted");
+  }, TIMEOUT * 4);
+
+  test("a bracketed paste before an MCP question never answers it, however slowly its lines come", async () => {
+    const ask = await startOnTestTerminal({ mcp: true });
+    await answerProbe(ask.pty);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    ask.pty.write("\x1b[200~mallory\r");
+    ask.release();
+    expect(await ask.pty.waitForOutput((output) => output.includes("Enter a value:"), MCP_TIMEOUT)).toBe(true);
+    // Not asserted: the server's log below says what answered the question.
+    await waitForCondition(() => ask.trace().includes("[cli_ask] prompt reads its answer once the input was quiet"), 5_000);
+    await Bun.sleep(300);
+    ask.pty.write("eve\r");
+    await Bun.sleep(300);
+    // The paste's end, then the line the person types.
+    ask.pty.write("\x1b[201~\r");
+    await waitForCondition(() => ask.trace().split("prompt line was pasted, not typed").length - 1 >= 2, 5_000);
+    ask.pty.write("alice\r");
+    const count = (needle: string) => ask.pty.output().split(needle).length - 1;
+    expect(await ask.pty.waitForOutput(() => count("Choose a number or enter a value:") >= 1, MCP_TIMEOUT)).toBe(true);
+    ask.pty.write("1\r");
+    expect(await ask.pty.waitForOutput(() => count("Enter a value:") >= 2, MCP_TIMEOUT)).toBe(true);
+    ask.pty.write("bob\r");
+    expect(await ask.pty.waitForOutput(() => count("Choose a number or enter a value:") >= 2, MCP_TIMEOUT)).toBe(true);
+    ask.pty.write("1\r");
+    await exitsZero(ask.pty);
+    const log = readFileSync(ask.files.mcpLog, "utf8");
+    expect(log).toContain('GOT_ELICIT_1_REPLY action=accept content={"name":"alice"}');
+    expect(log).not.toContain("mallory");
+    expect(log).not.toContain("eve");
+  }, MCP_TIMEOUT * 2);
+
+  test("a Ctrl+C while a prompt drops earlier input puts the terminal's own mode back", async () => {
+    // A long quiet wait, so the Ctrl+C surely comes inside it.
+    const ask = await startOnTestTerminal({ modeCheck: true, quietMs: 5000 });
+    await answerProbe(ask.pty);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    ask.pty.write("typed ahead\r");
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    // fx runs as the test shell's child; the test terminal is not its
+    // controlling terminal, so the Ctrl+C comes as the signal.
+    const fxPid = Number(execFileSync("pgrep", ["-P", String(ask.pty.pid)], { encoding: "utf8" }).trim().split("\n")[0]);
+    expect(fxPid).toBeGreaterThan(0);
+    process.kill(fxPid, "SIGINT");
+    expect(await ask.pty.waitForOutput((output) => /__MODE_(SAME|CHANGED)_\d+/.test(output), TIMEOUT)).toBe(true);
+    expect(ask.pty.output()).toMatch(/__MODE_SAME_130/);
+    expect(existsSync(ask.files.approved)).toBe(false);
   }, TIMEOUT * 3);
 
   test("a cursor report forged in pasted text before an MCP question does not answer it", async () => {
