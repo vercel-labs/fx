@@ -4445,6 +4445,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
+            const first_screen = first.screen_id;
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
             dropInterruptedTurnHintOnClose(first);
@@ -4461,7 +4462,7 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            forgetAgent(app, first);
+            forgetAgent(app, first, first_screen);
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
 
@@ -4675,9 +4676,13 @@ pub fn Runtime(comptime App: type) type {
         /// it, and a hook check it started stops, so its answer is dropped and
         /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
         /// HeldOnlyWhileOpen).
-        fn forgetAgent(app: *App, agent: *AppAgent) void {
+        /// `screen_id` is the agent's own, taken before its teardown reset it.
+        fn forgetAgent(app: *App, agent: *AppAgent, screen_id: u64) void {
             if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
             if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
+            // Its transcript closed with it, so no frame can show the notices it still owed; they stay in its
+            // session and hold no room a later notice on screen needs (`app_lifecycle.OwedNotices.closed`).
+            if (comptime @hasField(App, "owed_notices")) app.owed_notices.closed(screen_id);
         }
 
         /// The open agent at address `key`: the first instance's while it is
@@ -4699,6 +4704,8 @@ pub fn Runtime(comptime App: type) type {
         /// agent freed. Its session closes either way. Returns the prompts it
         /// dropped before they started, for its caller's one notice.
         pub fn dropHosted(app: *App, child: *ChildAgent) DroppedPrompts {
+            // Its teardown below resets the agent, its screen with it.
+            const screen_id = child.agent.screen_id;
             child.agent.worker.requestShutdown();
             // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
             if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
@@ -4730,7 +4737,7 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
-            forgetAgent(app, &child.agent);
+            forgetAgent(app, &child.agent, screen_id);
             if (!released) return dropped;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);

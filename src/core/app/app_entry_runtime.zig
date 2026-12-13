@@ -560,8 +560,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     return .returned;
 }
 
-/// Says how many prompts the exit dropped before they started, on the resume
-/// line's stream and before it, so none is dropped in silence (R3.8).
 /// The exit's own end of its last words, before the resume line: the notices no frame showed, which the exit kept
 /// as it began (`app_lifecycle.OwedNotices`), then the line for the prompts it dropped.
 fn writeLastWords(deps: RunDeps, count: usize) void {
@@ -571,6 +569,8 @@ fn writeLastWords(deps: RunDeps, count: usize) void {
     writeUnsentPrompts(deps, count);
 }
 
+/// Says how many prompts the exit dropped before they started, on the resume
+/// line's stream and before it, so none is dropped in silence (R3.8).
 fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
     var buffer: [96]u8 = undefined;
     const text = app_lifecycle.unsentPromptsLine(&buffer, count) orelse return;

@@ -1657,6 +1657,58 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     );
   }
 
+  for (const stopped of [false, true] as const) {
+    test(
+      stopped
+        ? "a hidden subagent's error is not written again when /quit ends fx after the card stops it"
+        : "a hidden subagent's error is not written again when /quit ends fx after Esc ends its wait",
+      async () => {
+        // The provider refuses alpha's request while main is on screen: the error goes to alpha's own transcript, and
+        // a card on main's screen names it. The person never opens alpha's screen, so the exit owes that notice to no
+        // one, whether Esc on the card ended alpha's wait or the card stopped alpha, and its last words must not write
+        // it (R8.4). The card holds what the person types, so it goes before `/quit`.
+        const marker = "HIDDEN_SUBAGENT_ERROR_5783";
+        const respond = (body: string): Response => {
+          const texts = userTexts(body);
+          if (!texts.some((value) => value.includes("OWED_MAIN"))) {
+            return new Response(JSON.stringify({ error: { type: "invalid_request_error", message: marker } }), {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (!body.includes("start_alpha")) return call("start_alpha", "subagent", { request: { action: "message", agent: "alpha", message: "ALPHA_TASK" } });
+          // Main's later turns, such as alpha's message about its refused request, start nothing more.
+          return answered(body) ? text("main_done", "OWED_MAIN_DONE") : text("main_later", "OWED_MAIN_LATER");
+        };
+        await withHost(respond, { remainOnExit: true }, async ({ session }) => {
+          await session.sendText("OWED_MAIN start alpha");
+          await session.waitForText("OWED_MAIN_DONE", 30_000);
+          const card = await session.waitForPane(
+            (pane) => pane.includes("alpha: The provider rejected this request") && pane.includes("Stop alpha"),
+            30_000,
+          );
+          if (stopped) {
+            const row = card.split("\n").find((line) => line.includes("Stop alpha"));
+            const digit = row ? /([1-9])/.exec(row)?.[1] : undefined;
+            if (digit === undefined) throw new Error(`no Stop alpha choice in:\n${card}`);
+            await session.sendKeys(digit);
+            await session.waitForPane((pane) => pane.includes("alpha was cancelled"), 15_000);
+          } else {
+            await session.sendKeys("Escape");
+          }
+          await session.waitForPane((pane) => !pane.includes("Stop alpha"), 15_000);
+          await session.waitForComposer(15_000);
+          const shown = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          const printed = await quitWith(session, "/quit");
+          expect(session.paneStatus().status).toBe(0);
+          expect(printed).toContain("Resume this session with:");
+          expect(printed.split(marker).length).toBe(shown.split(marker).length);
+        });
+      },
+      TIMEOUT,
+    );
+  }
+
   for (const command of ["/close", "/new"] as const) {
     test(
       `${command} stops every subagent's worker before it waits for the first one's command, so a later subagent's queued prompt is never sent`,
