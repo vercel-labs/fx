@@ -1781,7 +1781,9 @@ const ExpiredGrokLogin = struct {
 /// xAI for one Grok refresh: the token endpoint answers `token_reply`, and the
 /// user-info endpoint answers as `userinfo` says.
 const FakeXai = struct {
-    token_disposition: oauth_transport.Disposition = .accepted,
+    /// The token request's HTTP status, which sets its disposition as every
+    /// transport does: `accepted` only for a 200.
+    token_status: u16 = 200,
     token_reply: []const u8,
     userinfo: union(enum) {
         same_account,
@@ -1805,7 +1807,11 @@ const FakeXai = struct {
         const self: *FakeXai = @ptrCast(@alignCast(raw.?));
         if (request.method == .post_form) {
             self.token_calls += 1;
-            return .{ .disposition = self.token_disposition, .status = 200, .body = try alloc.dupe(u8, self.token_reply) };
+            return .{
+                .disposition = if (self.token_status == 200) .accepted else .rejected,
+                .status = self.token_status,
+                .body = try alloc.dupe(u8, self.token_reply),
+            };
         }
         self.userinfo_calls += 1;
         const same_account = "{\"sub\":\"" ++ ExpiredGrokLogin.account ++ "\"}";
@@ -1945,7 +1951,7 @@ test "a Grok refresh that xAI refuses with invalid_grant deletes the saved login
     var login: ExpiredGrokLogin = undefined;
     try login.install(alloc);
     defer login.deinit();
-    var xai: FakeXai = .{ .token_disposition = .rejected, .token_reply = "{\"error\":\"invalid_grant\"}" };
+    var xai: FakeXai = .{ .token_status = 400, .token_reply = "{\"error\":\"invalid_grant\"}" };
 
     try expectGrokRefreshError(&xai, error.CredentialRefreshRejected);
     try std.testing.expectEqual(@as(usize, 0), xai.userinfo_calls);
