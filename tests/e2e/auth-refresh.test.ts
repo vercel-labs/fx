@@ -32,6 +32,7 @@ import {
 } from "./fx-login-fakes";
 import { endedLogLines, savedSessionIds } from "./saved-sessions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { waitForFileState } from "./fixtures/shared-helpers";
 import {
   authPath,
   barrier,
@@ -47,7 +48,6 @@ import {
   type SharedProvider,
 } from "./shared-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { waitForFileState } from "./fixtures/shared-helpers";
 
 // What a test here starts or makes is stopped or removed after the test, also
 // when the test throws before its own try reaches its finally or times out,
