@@ -83,12 +83,14 @@ function sharedStore() {
 /** Starts fx-core.wasm on `shared`'s store with `env`, and records each prompt's speed on the wire. */
 async function startCore(shared, env = {}) {
   const sent = [];
+  const models = [];
   const fetch = async (url, init = {}) => {
     if (String(init.method ?? "GET").toUpperCase() === "GET") {
       // The model list; no team here has Token Pass.
       return String(url).includes("/models") ? Response.json({ object: "list", data: catalog }) : new Response("not found", { status: 404 });
     }
     const options = JSON.parse(decoder.decode(init.body)).providerOptions;
+    models.push(new Headers(init.headers).get("ai-language-model-id"));
     sent.push(options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard");
     return new Response(new ReadableStream({
       start(controller) {
@@ -101,8 +103,10 @@ async function startCore(shared, env = {}) {
   };
   // FX_EFFORT makes `initialize` read the model list, which the speed checks
   // need, against FX_MODEL. A session never saves an environment value, and
-  // neither changes a speed.
-  const runtime = await instantiate({ wasm, fetch, args: ["acp"], env: { AI_GATEWAY_API_KEY: "speed-store-key", FX_MODEL: speedModel, FX_EFFORT: "low", ...env }, sessionStore: shared.store });
+  // neither changes a speed. A name set to undefined is left out.
+  const merged = { AI_GATEWAY_API_KEY: "speed-store-key", FX_MODEL: speedModel, FX_EFFORT: "low", ...env };
+  const processEnv = Object.fromEntries(Object.entries(merged).filter(([, value]) => value !== undefined));
+  const runtime = await instantiate({ wasm, fetch, args: ["acp"], env: processEnv, sessionStore: shared.store });
   const pending = new Map();
   let nextId = 1;
   runtime.setLineHandler((message) => {
@@ -122,7 +126,7 @@ async function startCore(shared, env = {}) {
     return message.result;
   };
   await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-  return { request, sent };
+  return { request, sent, models };
 }
 
 const options = (result) => {
@@ -145,10 +149,15 @@ const expected = {};
 
 // A pair saved with both on runs as Ultrafast. Turning Ultrafast off, or a
 // model without it, saves both off, so a reload runs standard speed, not Fast.
-for (const [name, change, after] of [
-  ["both on, ultrafast off", { configId: "ultrafast", value: "false" }, { fast: false, ultrafast: false }],
-  ["both on, a model without Ultrafast", { configId: "model", value: fastOnlyModel }, { fast: false, ultrafast: false }],
-  ["both on, fast on", { configId: "fast", value: "true" }, { fast: true, ultrafast: false }],
+// The model switch reloads with no FX_MODEL, so the reload runs the saved model.
+// FX_EFFORT needs a listed model at `initialize`, so that reload has none
+// either; it then never reads the model list and shows no speed option, and
+// the wire shows what it runs: the saved model, at the saved speed.
+const noModelEnv = { FX_MODEL: undefined, FX_EFFORT: undefined };
+for (const [name, change, after, reloadEnv, reloadedOptions, reloadedModel] of [
+  ["both on, ultrafast off", { configId: "ultrafast", value: "false" }, { fast: false, ultrafast: false }, {}, { fast: "false", ultrafast: "false" }, speedModel],
+  ["both on, a model without Ultrafast", { configId: "model", value: fastOnlyModel }, { fast: false, ultrafast: false }, noModelEnv, { fast: "absent", ultrafast: "absent" }, fastOnlyModel],
+  ["both on, fast on", { configId: "fast", value: "true" }, { fast: true, ultrafast: false }, {}, { fast: "true", ultrafast: "false" }, speedModel],
 ]) {
   const shared = sharedStore();
   const sessionId = await savedSession(shared, { fast: true, ultrafast: true });
@@ -158,24 +167,30 @@ for (const [name, change, after] of [
   await first.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "after the load" }] });
   await first.request("session/set_config_option", { sessionId, ...change });
   const saved = shared.speeds(sessionId);
-  const second = await startCore(shared);
+  const second = await startCore(shared, reloadEnv);
   const reloaded = await second.request("session/load", { sessionId, cwd: "/workspace", mcpServers: [] });
   await second.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "after the reload" }] });
-  results[name] = { loaded: options(loaded), saved, reloadedFast: options(reloaded).fast, sent: second.sent };
-  expected[name] = { loaded: { fast: "false", ultrafast: "true" }, saved: after, reloadedFast: String(after.fast), sent: [after.fast ? "fast" : "standard"] };
+  results[name] = { loaded: options(loaded), saved, reloaded: options(reloaded), sent: second.sent, models: second.models };
+  expected[name] = { loaded: { fast: "false", ultrafast: "true" }, saved: after, reloaded: reloadedOptions, sent: [after.fast ? "fast" : "standard"], models: [reloadedModel] };
 }
 
 // FX_ULTRAFAST's effect is never saved: a session saved with Fast, loaded
-// under FX_ULTRAFAST, keeps its Fast when Ultrafast is turned off.
+// under FX_ULTRAFAST, keeps its Fast when Ultrafast is turned off, and a
+// reload with no FX_ULTRAFAST runs Fast.
 {
+  const name = "saved fast, FX_ULTRAFAST, ultrafast off";
   const shared = sharedStore();
   const sessionId = await savedSession(shared, { fast: true, ultrafast: false });
   const first = await startCore(shared, { FX_ULTRAFAST: "true" });
   const loaded = await first.request("session/load", { sessionId, cwd: "/workspace", mcpServers: [] });
   await first.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "after the load" }] });
   await first.request("session/set_config_option", { sessionId, configId: "ultrafast", value: "false" });
-  results["saved fast, FX_ULTRAFAST, ultrafast off"] = { loaded: options(loaded), saved: shared.speeds(sessionId) };
-  expected["saved fast, FX_ULTRAFAST, ultrafast off"] = { loaded: { fast: "false", ultrafast: "true" }, saved: { fast: true, ultrafast: false } };
+  const saved = shared.speeds(sessionId);
+  const second = await startCore(shared);
+  const reloaded = await second.request("session/load", { sessionId, cwd: "/workspace", mcpServers: [] });
+  await second.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "after the reload" }] });
+  results[name] = { loaded: options(loaded), saved, reloaded: options(reloaded), sent: second.sent };
+  expected[name] = { loaded: { fast: "false", ultrafast: "true" }, saved: { fast: true, ultrafast: false }, reloaded: { fast: "true", ultrafast: "false" }, sent: ["fast"] };
 }
 
 assert.deepEqual(results, expected);

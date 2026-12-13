@@ -2301,6 +2301,7 @@ describe("ACP speed options", () => {
         settings: Record<string, unknown>;
         create: "ask" | "acp --fast";
         loadEnv: Record<string, string>;
+        loaded?: { fast: string; ultrafast: string };
         change: { configId: string; value: string };
         saved: { fast: boolean; ultrafast: boolean };
         reloaded: { fast: string; ultrafast: string };
@@ -2309,6 +2310,10 @@ describe("ACP speed options", () => {
       const cases: Case[] = [
         { name: "fx ask saved both on, ultrafast off", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", loadEnv: {}, change: { configId: "ultrafast", value: "false" }, saved: { fast: false, ultrafast: false }, reloaded: { fast: "false", ultrafast: "false" }, sent: "standard" },
         { name: "fx acp --fast saved both on, ultrafast off", settings: { ultrafast_mode: true }, create: "acp --fast", loadEnv: {}, change: { configId: "ultrafast", value: "false" }, saved: { fast: false, ultrafast: false }, reloaded: { fast: "false", ultrafast: "false" }, sent: "standard" },
+        { name: "fx ask saved both on, fast on", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", loadEnv: {}, change: { configId: "fast", value: "true" }, saved: { fast: true, ultrafast: false }, reloaded: { fast: "true", ultrafast: "false" }, sent: "fast" },
+        // With FX_ULTRAFAST=0 the saved ultrafast does not run, and fast on
+        // saves fast alone, so a reload with no environment runs fast.
+        { name: "fx ask saved both on, FX_ULTRAFAST=0, fast on", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", loadEnv: { FX_ULTRAFAST: "0" }, loaded: { fast: "true", ultrafast: "false" }, change: { configId: "fast", value: "true" }, saved: { fast: true, ultrafast: false }, reloaded: { fast: "true", ultrafast: "false" }, sent: "fast" },
         { name: "fx ask saved both on, a model without ultrafast", settings: { fast_mode: true, ultrafast_mode: true }, create: "ask", loadEnv: {}, change: { configId: "model", value: FAST_ONLY_MODEL }, saved: { fast: false, ultrafast: false }, reloaded: { fast: "false", ultrafast: "absent" }, sent: "standard" },
         // FX_ULTRAFAST's effect is not the person's choice: the saved fast stays.
         { name: "saved fast, FX_ULTRAFAST=1, ultrafast off", settings: { fast_mode: true }, create: "ask", loadEnv: { FX_ULTRAFAST: "1" }, change: { configId: "ultrafast", value: "false" }, saved: { fast: true, ultrafast: false }, reloaded: { fast: "true", ultrafast: "false" }, sent: "fast" },
@@ -2365,7 +2370,7 @@ describe("ACP speed options", () => {
             const since = gateway.requests.length;
             await reloader.prompt(sessionId, "After the reload.", 3);
             results[testCase.name] = { loaded: speedOptions(loaded.result), saved, reloaded: speedOptions(reloaded.result), sent: gateway.requests.slice(since).map((request) => speedOf(request.body)) };
-            expected[testCase.name] = { loaded: { fast: "false", ultrafast: "true" }, saved: testCase.saved, reloaded: testCase.reloaded, sent: [testCase.sent] };
+            expected[testCase.name] = { loaded: testCase.loaded ?? { fast: "false", ultrafast: "true" }, saved: testCase.saved, reloaded: testCase.reloaded, sent: [testCase.sent] };
           } finally {
             await reloader.close();
           }
@@ -2376,7 +2381,7 @@ describe("ACP speed options", () => {
       }
       expect(results).toEqual(expected);
     },
-    TIMEOUT * 4,
+    TIMEOUT * 6,
   );
 });
 
