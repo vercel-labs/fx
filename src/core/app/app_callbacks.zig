@@ -1861,20 +1861,18 @@ pub fn Bindings(comptime App: type) type {
                 // A card's picker owns the borrowed composer while a draft is
                 // stashed; seeding the inline "/model " flow there would
                 // overwrite its query or the effort and fast stages. A Ctrl+P
-                // picker already picks main's model for main's own worker. A
+                // picker already picks the screen agent's model for its worker. A
                 // worker's key prompt gives way, as its close below gives back
                 // its draft.
                 if (workerPickerStaysOut(app, agent)) return;
                 // A picker this agent's own worker opened changes that agent's
-                // model, so the choice reaches the subagent or later instance
-                // that asked, not the one on screen
-                // (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner). A
-                // Ctrl+P picker gives its draft back first, as it does for a
-                // card's "Change model". The first instance's selection is the
-                // app's, which a picker with no target changes, as
-                // `provider_runtime.replaceSelectionFor` decides.
-                const target: ?*AppAgent = if (agent != &app.main_agent) agent else null;
-                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, target, "worker_model_picker");
+                // model, whichever agent is on screen, so the picker names it
+                // (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner); a
+                // picker with no target would change the screen's. The first
+                // instance's model is the app's selection
+                // (`provider_runtime.replaceModelFor`). A Ctrl+P picker gives
+                // its draft back first, as it does for a card's "Change model".
+                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
             }
         }
 
@@ -1887,7 +1885,7 @@ pub fn Bindings(comptime App: type) type {
             {
                 const reason = "worker_google_api_key_prompt";
                 // A picker opened for an agent's model holds the composer,
-                // and main's own Ctrl+P picker already serves main's worker.
+                // and a Ctrl+P picker already serves the screen agent's worker.
                 if (workerPickerStaysOut(app, agent)) return;
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
                 // flow or an earlier key prompt gives its draft back as its
@@ -1898,14 +1896,16 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// Whether a picker that set the person's draft aside keeps the
-        /// composer from a picker or key prompt `agent`'s worker asks for.
+        /// composer from a picker or key prompt `agent`'s worker asks for. A
+        /// Ctrl+P picker changes the model of the agent on screen, so it
+        /// already serves that agent's worker, and no other's.
         fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             return switch (picker) {
                 .agent_choice => true,
-                .ctrl_p => agent == &app.main_agent,
+                .ctrl_p => agent == agents.screenAgentOf(app),
                 .google_api_key => false,
             };
         }
@@ -3610,7 +3610,7 @@ test "a worker's model picker that runs out of memory gives back the draft it se
             }
             if (!once.induced) {
                 try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
-                try std.testing.expect(app.model_choice_target == if (subagent) asker else null);
+                try std.testing.expect(app.model_choice_target == asker);
                 break;
             }
         }

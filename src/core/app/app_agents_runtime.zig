@@ -4447,6 +4447,7 @@ pub fn Runtime(comptime App: type) type {
             const first = &app.main_agent;
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
+            letGoOfModelPickerFor(app, first);
             dropInterruptedTurnHintOnClose(first);
             // The close resets the first instance, so a launch prompt it still
             // held goes now, before that reset loses it (R3.8, R3.9).
