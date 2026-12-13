@@ -3289,19 +3289,7 @@ pub fn Runtime(comptime App: type) type {
             if (inBranch(set, app.approval_lender)) _ = returnApproval(app);
             if (inBranch(set, app.question_lender)) _ = returnQuestion(app);
             if (inBranch(set, app.wait_card_lender)) _ = returnWaitCard(app);
-            // A view's picker for one of these agents must not keep pointing at
-            // it after `dropSet` frees it (`tests/tla/subagent/ViewWaits.tla`
-            // ActionReachesOwner).
-            if (comptime @hasField(App, "model_choice_target")) {
-                if (app.model_choice_target) |target| {
-                    for (set) |entry| {
-                        if (target != &entry.agent) continue;
-                        app.model_choice_target = null;
-                        if (comptime @hasField(App, "input_runtime")) _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
-                        break;
-                    }
-                }
-            }
+            for (set) |entry| letGoOfModelPickerFor(app, &entry.agent);
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
@@ -3321,6 +3309,17 @@ pub fn Runtime(comptime App: type) type {
                     if (hostOf(app, entry)) |host| endUserWork(app.alloc, host, run, .cancelled, "");
                 }
             }
+        }
+
+        /// A picker opened for `agent`, a view's or its worker's, must not
+        /// keep pointing at it once its close frees it: it lets go and gives
+        /// back the draft it set aside (`tests/tla/subagent/ViewWaits.tla`
+        /// ActionReachesOwner).
+        fn letGoOfModelPickerFor(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "model_choice_target")) return;
+            if (app.model_choice_target != agent) return;
+            app.model_choice_target = null;
+            if (comptime @hasField(App, "input_runtime")) _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
         }
 
         /// Drops every agent in `set`, stopped by `stopSet`, each after the subagents it started, and returns the
@@ -4433,6 +4432,7 @@ pub fn Runtime(comptime App: type) type {
             var dropped = try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
             // Only once the close can no longer fail and leave it open.
             dropResumeHandoffOnClose(&child.agent, child.id);
+            letGoOfModelPickerFor(app, &child.agent);
             dropped.add(dropHosted(app, child));
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }

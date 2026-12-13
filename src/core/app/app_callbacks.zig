@@ -1866,12 +1866,14 @@ pub fn Bindings(comptime App: type) type {
                 // its draft.
                 if (workerPickerStaysOut(app, agent)) return;
                 // A picker this agent's own worker opened changes that agent's
-                // model, so the choice reaches the subagent that waits, not
-                // the one on screen (`tests/tla/subagent/ViewWaits.tla`
-                // ActionReachesOwner). A Ctrl+P picker gives its draft back
-                // first, as it does for a card's "Change model". Main's own
-                // worker picks the model on screen.
-                const target: ?*AppAgent = if (agent.role == .subagent) agent else null;
+                // model, so the choice reaches the subagent or later instance
+                // that asked, not the one on screen
+                // (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner). A
+                // Ctrl+P picker gives its draft back first, as it does for a
+                // card's "Change model". The first instance's selection is the
+                // app's, which a picker with no target changes, as
+                // `provider_runtime.replaceSelectionFor` decides.
+                const target: ?*AppAgent = if (agent != &app.main_agent) agent else null;
                 try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, target, "worker_model_picker");
             }
         }
@@ -1903,7 +1905,7 @@ pub fn Bindings(comptime App: type) type {
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             return switch (picker) {
                 .agent_choice => true,
-                .ctrl_p => agent.role != .subagent,
+                .ctrl_p => agent == &app.main_agent,
                 .google_api_key => false,
             };
         }
@@ -2307,6 +2309,9 @@ const FakeShell = struct {
 };
 
 const FakeAgent = struct {
+    /// The app of an agent that is not the app's `main_agent`
+    /// (`app_agents_runtime.appOf`).
+    app: ?*anyopaque = null,
     role: agents.Role = .instance,
     change_tracker: change_tracker_mod.ChangeTracker = .{},
     total_input_tokens: u64 = 0,
@@ -2358,6 +2363,9 @@ const FakeApp = struct {
     selected_model: std.ArrayList(u8) = .empty,
     model_completion_values: []const []const u8 = &.{},
     main_agent: FakeAgent = .{},
+    /// A hosted agent: a subagent, or a later instance. `hosted` points it at
+    /// its app.
+    hosted_agent: FakeAgent = .{},
     model_choice_target: ?*FakeAgent = null,
     shell: FakeShell = .{},
     terminal: struct {
@@ -2394,6 +2402,8 @@ const FakeApp = struct {
 
     fn deinit(self: *FakeApp) void {
         self.agent().worker.deinit();
+        self.hosted_agent.worker.deinit();
+        self.hosted_agent.change_tracker.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.agent().change_tracker.deinit(self.alloc);
@@ -2401,6 +2411,13 @@ const FakeApp = struct {
         self.pacer.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
         self.last_notice_topic.deinit(self.alloc);
+    }
+
+    /// The hosted agent, as `role`, once the app is in place.
+    fn hosted(self: *FakeApp, role: agents.Role) *FakeAgent {
+        self.hosted_agent.app = self;
+        self.hosted_agent.role = role;
+        return &self.hosted_agent;
     }
 
     pub fn modelCompletions(self: *FakeApp, _: []const u8, out: *[32][]const u8) usize {
@@ -3573,10 +3590,10 @@ test "a worker's model picker that runs out of memory gives back the draft it se
             defer app.deinit();
             app.model_completion_values = &completions;
             try app.selected_model.appendSlice(alloc, current_model);
-            if (subagent) app.agent().role = .subagent;
+            const asker = if (subagent) app.hosted(.subagent) else (&app).agent();
             try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
             once.fail_index = once.index + fail_index;
-            const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+            const deps = Bindings(FakeApp).workerEventHandlers(asker);
 
             const result = deps.open_model_picker(deps.ctx);
             if (result) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
@@ -3593,7 +3610,7 @@ test "a worker's model picker that runs out of memory gives back the draft it se
             }
             if (!once.induced) {
                 try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
-                try std.testing.expect(app.model_choice_target == if (subagent) app.agent() else null);
+                try std.testing.expect(app.model_choice_target == if (subagent) asker else null);
                 break;
             }
         }
@@ -3632,18 +3649,48 @@ test "worker bridge model picker callback over a Ctrl+P picker serves a subagent
     defer app.deinit();
     app.model_completion_values = &completions;
     try app.selected_model.appendSlice(app.alloc, current_model);
-    app.agent().role = .subagent;
+    const subagent = app.hosted(.subagent);
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
     app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
     try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
-    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+    const deps = Bindings(FakeApp).workerEventHandlers(subagent);
 
     try deps.open_model_picker(deps.ctx);
 
-    try std.testing.expect(app.model_choice_target == app.agent());
+    try std.testing.expect(app.model_choice_target == subagent);
     try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+}
+
+test "worker bridge model picker callback serves a later instance's worker, over a Ctrl+P picker too" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    for ([_]bool{ false, true }) |over_ctrl_p| {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        app.model_completion_values = &completions;
+        try app.selected_model.appendSlice(app.alloc, current_model);
+        // A later instance, not on screen, keeps its own model; the first
+        // instance's Ctrl+P picker serves only the agent on screen.
+        const later = app.hosted(.instance);
+        try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
+        if (over_ctrl_p) {
+            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+            try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
+        }
+        const deps = Bindings(FakeApp).workerEventHandlers(later);
+
+        try deps.open_model_picker(deps.ctx);
+
+        try std.testing.expect(app.model_choice_target == later);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+        try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+    }
 }
 
 test "worker bridge model picker callback stays out of a card's model picker" {
