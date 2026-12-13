@@ -3522,7 +3522,8 @@ test "a break keeps a control byte after the zero-width characters it drops" {
 
 /// Fails when a row of `wrapped` puts a zero-width character on a blank
 /// before its text, such as the gutter, since tmux joins it to that blank.
-fn expectNoMarkOnRowBlanks(wrapped: []const u8, cols: u16) !void {
+/// The Markdown rows' tests use it too.
+pub fn expectNoMarkOnRowBlanks(wrapped: []const u8, cols: u16) !void {
     const vt_emulator = @import("../../core/terminal/engine.zig");
     var rows = std.mem.splitScalar(u8, wrapped, '\n');
     while (rows.next()) |row| {
@@ -4191,6 +4192,43 @@ test "a mark that only tabs come before at a line's text start goes with them" {
     const tab = try wrapTranscriptAssistantTextInterruptible(alloc, "\tabc", 12, null);
     defer alloc.free(tab);
     try std.testing.expectEqualStrings("        abc", tab);
+}
+
+// From #5857's deep review (FXC-4188): when a line's marker wraps, the wrap
+// finds the blanks and marks that start its text where that text starts
+// (FXC-4053). There the rule above drops a mark that only tabs come before,
+// such as in `\t\u0301abc`. Without it, as in #5857's own tree, the mark drew
+// on the gutter or on the tab's blank cells and took a row of its own.
+test "a mark that only tabs come before at a wrapped marker's text start goes with them" {
+    const alloc = std.testing.allocator;
+    const rail = "\x1b[2m\u{2502} \x1b[22m";
+    for ([_][]const u8{
+        rail ++ rail,
+        rail,
+        "\x1b[2m\u{2022} \x1b[22m",
+        // A footnote's continuation indent.
+        "\x1b[2m    \x1b[22m",
+    }) |marker| for ([_][]const u8{ "\u{301}", "\u{200b}" }) |mark| {
+        const text = try std.mem.concat(alloc, u8, &.{ marker, "\t", mark, "abc" });
+        defer alloc.free(text);
+        const without = try std.mem.concat(alloc, u8, &.{ marker, "abc" });
+        defer alloc.free(without);
+        for (1..9) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
+            const closed = try wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+            defer alloc.free(closed);
+            errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(closed)});
+            try expectNoMarkOnRowBlanks(closed, cols);
+            const want = try wrapTranscriptAssistantTextInterruptible(alloc, without, cols, null);
+            defer alloc.free(want);
+            try std.testing.expect(std.mem.count(u8, closed, "\n") <= std.mem.count(u8, want, "\n"));
+            const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .open);
+            defer alloc.free(open.bytes);
+            errdefer std.debug.print("open rows {f}\n", .{std.zig.fmtString(open.bytes)});
+            try expectNoMarkOnRowBlanks(open.bytes, cols);
+        }
+    };
 }
 
 // From #5687's gate (FXC-4024): no test removed the escape step of the scan
