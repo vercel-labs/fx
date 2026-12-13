@@ -2659,6 +2659,26 @@ test "run command activity projects line boundaries without changing other bytes
     }
 }
 
+// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
+// wide characters, and the label was cut inside a character with no "...".
+test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
+    const alloc = std.testing.allocator;
+    const wide = "\u{754c}";
+    const emoji = "\u{1f600}";
+    const Case = struct { query: []const u8, label: []const u8 };
+    inline for ([_]Case{
+        .{ .query = text_utils.repeat(wide, 61), .label = text_utils.repeat(wide, 52) ++ "..." },
+        .{ .query = text_utils.repeat(emoji, 61), .label = text_utils.repeat(emoji, 39) ++ "..." },
+    }) |case| {
+        const searching = try formatWebSearchProgressPlain(alloc, .{ .query_started = case.query });
+        defer alloc.free(searching);
+        try std.testing.expectEqualStrings("Searching " ++ case.label, searching);
+        const found = try formatWebSearchProgressPlain(alloc, .{ .results_received = .{ .query = case.query, .result_count = 2 } });
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings("Found 2 results for " ++ case.label, found);
+    }
+}
+
 test "run command detail uses the caller bound without changing activity labels" {
     const alloc = std.testing.allocator;
     const command = "printf " ++ text_utils.repeat("alpha-beta-gamma-delta-", 8);
