@@ -98,6 +98,7 @@ const input_full_transcript_runtime = @import("input_full_transcript_runtime.zig
 const input_selection_runtime = @import("input_selection_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 test {
     _ = file_picker_path;
@@ -344,9 +345,10 @@ pub fn Runtime(comptime App: type) type {
             // Test apps supply a fake reader so tests never read the real clipboard.
             if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
             if (comptime @hasDecl(App, "clipboard")) {
-                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn});
-                defer known.end();
-                return app.clipboard().readText(app.alloc);
+                const clipboard = app.clipboard();
+                const known = if (clipboard.starts_child) input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn}) else null;
+                defer if (known) |scope| scope.end();
+                return clipboard.readText(app.alloc);
             }
             return null;
         }
@@ -392,18 +394,18 @@ pub fn Runtime(comptime App: type) type {
         fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
             const maybe_text = readClipboardText(app) catch |err| {
                 debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .@"error",
                     .body = clipboardReadFailureBody(err),
-                }, true);
+                });
                 return false;
             };
             defer if (maybe_text) |owned| app.alloc.free(owned);
             const text: []const u8 = maybe_text orelse "";
             if (text.len == 0) {
                 debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
-                try app.writeDomainNotice(miss.notice(), true);
+                try status_note.showOn(app, miss.notice());
                 return false;
             }
             debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
@@ -843,11 +845,11 @@ pub fn Runtime(comptime App: type) type {
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
                 .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.no_text_notice,
-            }, true);
+            });
         }
 
         fn terminalInputWaiting(app: *App) bool {
@@ -1233,11 +1235,11 @@ pub fn Runtime(comptime App: type) type {
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             debug_trace.logf("images", "event=clipboard_read_dropped reason=key_field_takes_keys outcome={s}", .{@tagName(finished.outcome)});
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
                 .body = if (finished.outcome == .image) input_paste_runtime.key_field_image_notice else input_paste_runtime.key_field_paste_notice,
-            }, true);
+            });
         }
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
@@ -3705,11 +3707,11 @@ pub fn Runtime(comptime App: type) type {
             // gives the draft back.
             if (app.input_runtime.help_menu_draft != null) {
                 _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft");
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "help",
                     .tone = .warning,
                     .body = "nothing ran: help keeps your draft; run a command from help with an empty composer",
-                }, true);
+                });
                 app.shell.render_requests.request(.footer);
                 return true;
             }
@@ -16586,13 +16588,14 @@ test "app_input_runtime keeps a paste but not a same-epoch enter after it" {
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
 }
 
-test "app_input_runtime a cursor answer that waited behind a paste which filled the launch hold follows it with no notice" {
+test "app_input_runtime a cursor answer that waits behind a paste follows it with no notice, owed or not" {
     const alloc = std.testing.allocator;
     for ([_]bool{ true, false }) |owed| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         // The launch cursor wait stopped because a paste filled its hold, so the terminal's answer came right after the
-        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer.
+        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer, so fx drops the
+        // answers, but they are terminal reports, not input the person typed, so no note says input was ignored.
         const launch = &app.terminal_input_runtime.terminal_launch_cursor;
         launch.noteAsked(0);
         launch.giveUp(if (owed) .hold_full else .no_answer);
@@ -16601,7 +16604,7 @@ test "app_input_runtime a cursor answer that waited behind a paste which filled 
 
         try std.testing.expectEqualStrings("pasted", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-        try std.testing.expectEqual(@as(usize, if (owed) 0 else 1), app.notice_write_count);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
         try std.testing.expect(!launch.owed.any());
     }
 }
@@ -21680,7 +21683,7 @@ test "app_input_runtime submits one prompt carrying every image attached by repe
     try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
 
-    try app.input_runtime.insertionState().insertSlice(alloc, " describe both");
+    for (" describe both") |byte| try app.input_runtime.insertionState().insertByte(alloc, byte);
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.queue_accept_count);
@@ -23109,7 +23112,7 @@ test "app_input_runtime keeps a typed image lookalike literal beside a real imag
         image_path,
         FakeSubmitApp.input_byte_limit,
     );
-    try app.input_runtime.insertionState().insertSlice(alloc, " [Image #1]");
+    for (" [Image #1]") |byte| try app.input_runtime.insertionState().insertByte(alloc, byte);
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
@@ -23507,6 +23510,123 @@ test "app_input_runtime small paste replaces selection within the existing byte 
     try std.testing.expect(app.input_runtime.edit_state.selectionRange() == null);
     try std.testing.expect(try app.input_runtime.undoState().undo(alloc));
     try std.testing.expectEqualStrings("abcde", app.input_runtime.edit_state.input.items);
+}
+
+/// A draft that holds an image pasted at its end, with the space fx added
+/// after it, as `[Image #1] `.
+fn stageImageWithItsSeparator(app: *FakeSubmitApp) !void {
+    try appendOwnedPendingImage(app, 1, "/tmp/image-1.png");
+    app.next_image_id_counter = 2;
+    try app.input_runtime.textReplacementState().replace(app.alloc, "[Image #1] ");
+    try app.input_runtime.entities.image_tokens.append(app.alloc, .{
+        .id = 1,
+        .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len },
+        .owns_trailing_separator = true,
+    });
+    app.input_runtime.historyBoundary(app.alloc);
+}
+
+fn expectValidImageTokens(app: *FakeSubmitApp, count: usize) !void {
+    try std.testing.expectEqual(count, app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(count, app.agent().pending_images.items.len);
+    for (app.input_runtime.entities.image_tokens.items) |token| {
+        try std.testing.expect(app.input_runtime.entities.isValidImageToken(app.input_runtime.edit_state.input.items, token));
+    }
+}
+
+test "app_input_runtime an image path pasted with a leading space after a pasted image keeps both images" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "second.png");
+    const path = try realTmpPath(alloc, &tmp, "second.png");
+    defer alloc.free(path);
+
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    try app.input_runtime.paste.buffer.append(alloc, ' ');
+    try app.input_runtime.paste.buffer.appendSlice(alloc, path);
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), FakeSubmitApp.input_byte_limit);
+
+    try std.testing.expectEqualStrings("[Image #1] [Image #2] ", app.input_runtime.edit_state.input.items);
+    try expectValidImageTokens(&app, 2);
+}
+
+test "app_input_runtime a paste that starts with a space after a pasted image needs room only for the rest" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    try app.input_runtime.paste.buffer.appendSlice(alloc, " hello");
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), "[Image #1] hello".len);
+
+    try std.testing.expectEqualStrings("[Image #1] hello", app.input_runtime.edit_state.input.items);
+    try expectValidImageTokens(&app, 1);
+}
+
+test "app_input_runtime after an undone paste that started with a space, a typed space is still the image's" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    try app.input_runtime.paste.buffer.appendSlice(alloc, " pasted");
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), FakeSubmitApp.input_byte_limit);
+    try std.testing.expectEqualStrings("[Image #1] pasted", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try app.input_runtime.undoState().undo(alloc));
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+
+    try app.input_runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime an image path one byte longer than the room after an image is refused, as anywhere else" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "second.png");
+    const path = try realTmpPath(alloc, &tmp, "second.png");
+    defer alloc.free(path);
+
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    // The capture holds one byte more than the room after an image's own
+    // separator, for a leading space; this path has none.
+    try app.input_runtime.paste.buffer.appendSlice(alloc, path);
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), "[Image #1] ".len + path.len - 1);
+
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try expectValidImageTokens(&app, 1);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.paste.buffer.items.len);
+    try std.testing.expectEqualStrings("input", app.notice_topic.items);
+}
+
+test "app_input_runtime a bracketed paste that starts with a space after an image fits at the exact limit, and one byte past it does not" {
+    const alloc = std.testing.allocator;
+    const limit = "[Image #1] hello".len;
+    for ([_]struct { paste: []const u8, after: []const u8 }{
+        .{ .paste = " hello", .after = "[Image #1] hello" },
+        .{ .paste = " hello!", .after = "[Image #1] " },
+    }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try stageRoutingImageDraft(&app, "[Image #1] ");
+        app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator = true;
+        _ = app.input_runtime.edit_state.setCursor("[Image #1] ".len);
+        const bracketed = try std.mem.concat(alloc, u8, &.{ "\x1b[200~", case.paste, "\x1b[201~" });
+        defer alloc.free(bracketed);
+
+        try feedRoutingBytesWithLimit(&app, bracketed, limit);
+
+        try std.testing.expectEqualStrings(case.after, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    }
 }
 
 test "app_input_runtime bracketed composer paste normalizes CRLF once" {

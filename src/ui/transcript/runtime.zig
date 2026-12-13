@@ -264,6 +264,10 @@ const CommittedTranscriptAnchor = struct {
     retention_identity: source_preparation.RetentionIdentity = .{},
     cursor_row: u16,
     cursor_col: u16,
+    /// The cursor stands at the end of the last row's text and that row's
+    /// line end, which the flow holds, is still owed
+    /// (`ViewportCursorResult.line_end_owed`).
+    cursor_line_end_owed: bool = false,
     occupied_last_row: u16,
     occupied_last_row_blank: bool,
     layout_id: u64,
@@ -1115,6 +1119,7 @@ pub const TranscriptTransition = struct {
     materialized_without_append: MaterializedEndpoint,
     cursor_row: u16,
     cursor_col: u16,
+    cursor_line_end_owed: bool = false,
     replaceable_last_line: bool,
     replaceable_start: usize,
     replaceable_row: u16,
@@ -11890,6 +11895,7 @@ pub const TranscriptRuntime = struct {
         total_visual_rows: u32,
         cursor_row: u16,
         cursor_col: u16,
+        cursor_line_end_owed: bool = false,
         measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin,
         // The debt flags have no default, as on the transition it becomes.
         normal_buffer_recovery_pending: bool,
@@ -11913,6 +11919,7 @@ pub const TranscriptRuntime = struct {
                 .total_visual_rows = prepared.sourceTotalVisualRows(),
                 .cursor_row = prepared.cursor.cursor_row,
                 .cursor_col = prepared.cursor.cursor_col,
+                .cursor_line_end_owed = prepared.cursor.line_end_owed,
                 .measured_history_origin = prepared.measured_history_origin,
                 // A new target owes nothing until the resolver finds a debt.
                 .normal_buffer_recovery_pending = false,
@@ -11933,6 +11940,7 @@ pub const TranscriptRuntime = struct {
             self.total_visual_rows = anchor.total_visual_rows;
             self.cursor_row = anchor.cursor_row;
             self.cursor_col = anchor.cursor_col;
+            self.cursor_line_end_owed = anchor.cursor_line_end_owed;
         }
 
         fn usePreparedProjection(
@@ -11942,6 +11950,7 @@ pub const TranscriptRuntime = struct {
             self.selection = prepared.selection;
             self.cursor_row = prepared.cursor.cursor_row;
             self.cursor_col = prepared.cursor.cursor_col;
+            self.cursor_line_end_owed = prepared.cursor.line_end_owed;
         }
 
         fn stagePreparedProjection(
@@ -13084,6 +13093,16 @@ pub const TranscriptRuntime = struct {
         return try screen_proof.expectedGrid(alloc, self.layout.cols, proof_wire.expected(self.frame_presentation));
     }
 
+    /// Where in its flow the stable anchor's cursor stands: the flow's end,
+    /// or the line feed before it when the cursor still owes that line end
+    /// (`cursor_line_end_owed`). Null when an owed line end has no line feed
+    /// in the flow to start before, such as a folded last row.
+    fn anchorCursorFlowOffset(anchor: CommittedTranscriptAnchor) ?usize {
+        if (!anchor.cursor_line_end_owed) return anchor.flow.len;
+        if (anchor.flow.len == 0 or anchor.flow[anchor.flow.len - 1] != '\n') return null;
+        return anchor.flow.len - 1;
+    }
+
     fn resolveTransitionAppendBase(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
@@ -13140,8 +13159,11 @@ pub const TranscriptRuntime = struct {
                         target_flow.len >= anchor.flow.len and
                         std.mem.startsWith(u8, target_flow, anchor.flow))
                     {
+                        // The append starts where the cursor stands in the
+                        // flow: before a line end the cursor still owes.
+                        const flow_len = anchorCursorFlowOffset(anchor) orelse return null;
                         return .{
-                            .flow_len = anchor.flow.len,
+                            .flow_len = flow_len,
                             .visual_offset = committedProjectionVisualOffset(anchor),
                             .visual_rows = projectionVisualRowsInArea(
                                 anchor.total_visual_rows,
@@ -13744,7 +13766,7 @@ pub const TranscriptRuntime = struct {
                 target_flow,
                 prepared.sourceVisibleLines(),
                 prepared.sourceVisualRows(),
-                prepared.transcript_ends_with_newline,
+                prepared.cursor.last_row_ended,
                 target_layout.terminal_rows -| target.selection.last_visible_row,
                 target_layout.terminal_rows,
             );
@@ -13973,6 +13995,7 @@ pub const TranscriptRuntime = struct {
             ),
             .cursor_row = target.cursor_row,
             .cursor_col = target.cursor_col,
+            .cursor_line_end_owed = target.cursor_line_end_owed,
             .replaceable_last_line = transition_replaceable_last_line,
             .replaceable_start = transition_replaceable_start,
             .replaceable_row = prepared.cursor.replaceable_row,
@@ -14134,6 +14157,7 @@ pub const TranscriptRuntime = struct {
                 .retention_identity = transition.retention_identity,
                 .cursor_row = transition.cursor_row,
                 .cursor_col = transition.cursor_col,
+                .cursor_line_end_owed = transition.cursor_line_end_owed,
                 .occupied_last_row = transition.selection.last_visible_row,
                 .occupied_last_row_blank = transition.selection.last_visible_row_blank,
                 .layout_id = transition.target_layout.layout_id,
@@ -18650,6 +18674,19 @@ fn expectResetGetsNoAppendBase(runtime: *TranscriptRuntime, alloc: Allocator) !v
     }
 }
 
+test "an append from a stable anchor starts where its cursor stands in the flow" {
+    var anchor: CommittedTranscriptAnchor = undefined;
+    anchor.flow = @constCast("row 5\n\nrow 6\n");
+    anchor.cursor_line_end_owed = false;
+    try std.testing.expectEqual(@as(?usize, anchor.flow.len), TranscriptRuntime.anchorCursorFlowOffset(anchor));
+    // The cursor stays at the end of `row 6`: the line feed after it is owed.
+    anchor.cursor_line_end_owed = true;
+    try std.testing.expectEqual(@as(?usize, anchor.flow.len - 1), TranscriptRuntime.anchorCursorFlowOffset(anchor));
+    // A folded last row with no line feed in the flow has none to start before.
+    anchor.flow = @constCast("row 5\n\nfolded");
+    try std.testing.expectEqual(@as(?usize, null), TranscriptRuntime.anchorCursorFlowOffset(anchor));
+}
+
 test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
     // The anchor's publication defers its invalidation, so the anchor stays
     // and owes its history.
@@ -18906,10 +18943,12 @@ fn recoveringAppendBaseForShown(shown: []const u8) !?TranscriptRuntime.Transitio
 }
 
 /// The text of the screen row an append base starts on, as the shadow holds
-/// it, and the text of the first row the append writes there.
+/// it, the text of the first row the append writes there, and whether the
+/// shadow row's cells, style included, are the cells that row writes.
 const RewrittenRowForTest = struct {
     shown: std.ArrayList(u8) = .empty,
     written: []const u8 = "",
+    same_cells: bool = false,
 
     fn deinit(self: *RewrittenRowForTest) void {
         self.shown.deinit(std.testing.allocator);
@@ -18925,7 +18964,7 @@ fn recoveringAppendBaseForShownWith(
     const alloc = std.testing.allocator;
     const committed_flow =
         "recover-row-01\nrecover-row-02\nrecover-row-03\nrecover-row-04\n" ++
-        "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08\n";
+        recovering_rows_5_to_8 ++ "\n";
     const target_flow = committed_flow ++
         "recover-row-09\nrecover-row-10\nrecover-row-11\nrecover-row-12\n";
     const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = 4 };
@@ -19021,13 +19060,24 @@ fn recoveringAppendBaseForShownWith(
         const shadow = runtime.shadow_vt orelse return error.TestExpectedShadowVt;
         try shadow.rowTextTrimmed(resolved.cursor_row, &row.shown);
         const rest = source.bytes[resolved.flow_len..];
-        row.written = try alloc.dupe(u8, rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len]);
+        const first_row = rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len];
+        var written = try vt_emulator.Grid.init(alloc, shadow.cols, 1);
+        defer written.deinit();
+        try written.feed(first_row);
+        row.same_cells = vt_emulator.Grid.rowsMatchAt(shadow.*, resolved.cursor_row, written, 1);
+        var written_text: std.ArrayList(u8) = .empty;
+        defer written_text.deinit(alloc);
+        try written.rowTextTrimmed(1, &written_text);
+        row.written = try written_text.toOwnedSlice(alloc);
     };
     return base;
 }
 
 const recovering_rows_1_to_4 =
     "recover-row-01\nrecover-row-02\nrecover-row-03\nrecover-row-04\n";
+/// Row 8 is bold, so a row compare sees its style.
+const recovering_rows_5_to_8 =
+    "recover-row-05\nrecover-row-06\nrecover-row-07\n\x1b[1mrecover-row-08\x1b[22m";
 
 test "a recovery whose proven rows reach the screen's last row starts its append at that row" {
     // With no footer the area's last row is the screen's: the row under the
@@ -19036,7 +19086,7 @@ test "a recovery whose proven rows reach the screen's last row starts its append
     var rewritten: RewrittenRowForTest = .{};
     defer rewritten.deinit();
     const resumed = (try recoveringAppendBaseForShownWith(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8,
         .none,
         &rewritten,
     )) orelse return error.TestExpectedRecoveringAppendBase;
@@ -19048,17 +19098,18 @@ test "a recovery whose proven rows reach the screen's last row starts its append
     // The append writes the last row again with the cells it holds.
     try std.testing.expectEqualStrings("recover-row-08", rewritten.shown.items);
     try std.testing.expectEqualStrings(rewritten.shown.items, rewritten.written);
+    try std.testing.expect(rewritten.same_cells);
 }
 
 test "a recovery appends under the rows the shadow proves from its progress" {
     // The area shows rows 5 to 8, the receipt's progress: the append starts
     // under them.
     const resumed = (try recoveringAppendBaseForShown(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8,
     )) orelse return error.TestExpectedRecoveringAppendBase;
     try std.testing.expectEqual(@as(u32, 4), resumed.visual_offset);
     try std.testing.expectEqual(@as(u16, 4), resumed.visual_rows);
-    try std.testing.expectEqual(@as(usize, 2 * recovering_rows_1_to_4.len), resumed.flow_len);
+    try std.testing.expectEqual(recovering_rows_1_to_4.len + recovering_rows_5_to_8.len + 1, resumed.flow_len);
     try std.testing.expectEqual(@as(u16, 5), resumed.cursor_row);
     try std.testing.expect(resumed.history_replay == null);
 }
@@ -19079,7 +19130,7 @@ test "a recovery whose area shows other rows than its progress appends every row
     // One row before the progress, then one row after it.
     try expectRecoveryAppendsFromAreaTop(recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07");
     try expectRecoveryAppendsFromAreaTop(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08\nrecover-row-09",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8 ++ "\nrecover-row-09",
     );
 }
 

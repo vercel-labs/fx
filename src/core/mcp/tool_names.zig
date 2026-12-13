@@ -46,13 +46,6 @@ pub const Registry = struct {
     /// The identities refused a name (`error.McpToolNameTaken`) that the
     /// person was told about, owned, so each is told once.
     told: collections.StringArrayMap(void) = .empty,
-    /// The current aliases of the tools on the lists the catalog has loaded
-    /// now (`setLive`), each with the server that owns it. Both are borrowed
-    /// from `aliases` and `by_identity`, whose keys stay until the registry is
-    /// destroyed. A name kept only as a reservation, a tool's name from before
-    /// the servers changed, or a name whose tool's list failed, needs a login,
-    /// or is held is not in it.
-    live: collections.StringArrayMap([]const u8) = .empty,
 
     const Owner = struct {
         /// Borrowed from the key of `by_identity`.
@@ -74,43 +67,6 @@ pub const Registry = struct {
         self.servers.deinit(self.alloc);
         for (self.told.keys()) |identity| self.alloc.free(identity);
         self.told.deinit(self.alloc);
-        self.live.deinit(self.alloc);
-    }
-
-    /// The server whose tool has `alias` as its current alias on a list the
-    /// catalog has loaded now (`live`), or null: one hash lookup, whatever the
-    /// number of tools. Borrowed until the registry is destroyed. A plain
-    /// alias kept only as a reservation after the servers changed, as when
-    /// `docs` had `mcp_docs_prod_delete_2` before `docs_prod` joined, is not
-    /// live. A live alias can still read like an older fx's name of another
-    /// server's tool, as a 64-byte alias of server A's tool `2` reads like the
-    /// numbered name of a tool of server A with one more letter, which is no
-    /// overlap. So a caller compares the owner with the server it asks for.
-    pub fn liveOwner(self: *Registry, alias: []const u8) ?[]const u8 {
-        const io = @import("../shared/io.zig").getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.live.get(alias);
-    }
-
-    /// Makes `now`, the aliases of the tools on the lists the catalog has
-    /// loaded, the live ones (`liveOwner`). A name that is not a tool's
-    /// current alias is left out. Built once per change of the catalog's
-    /// lists, never per lookup. Out of memory leaves no alias live, so every
-    /// name reads as no listed tool's, as before fx asked.
-    pub fn setLive(self: *Registry, now: []const []const u8) Allocator.Error!void {
-        const io = @import("../shared/io.zig").getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.live.clearRetainingCapacity();
-        errdefer self.live.clearRetainingCapacity();
-        try self.live.ensureTotalCapacity(self.alloc, now.len);
-        for (now) |alias| {
-            const entry = self.aliases.getEntry(alias) orelse continue;
-            const current = self.by_identity.get(entry.value_ptr.identity) orelse continue;
-            if (!std.mem.eql(u8, current, alias)) continue;
-            self.live.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.server);
-        }
     }
 
     /// Borrows the server identity until the registry is destroyed.
@@ -212,26 +168,6 @@ pub const Registry = struct {
     }
 };
 
-/// The server of an MCP tool's identity, `{server byte length}:{server}{tool}`
-/// (`hashedAliasOf`, `Registry.name`), borrowed from `identity`; null when
-/// `identity` is empty or not of that shape.
-pub fn serverOfIdentity(identity: []const u8) ?[]const u8 {
-    const colon = std.mem.findScalar(u8, identity, ':') orelse return null;
-    const len = std.fmt.parseInt(usize, identity[0..colon], 10) catch return null;
-    const rest = identity[colon + 1 ..];
-    if (len > rest.len) return null;
-    return rest[0..len];
-}
-
-test "an identity names its server, and a malformed one names none" {
-    try std.testing.expectEqualStrings("fixture", serverOfIdentity("7:fixturex").?);
-    try std.testing.expectEqualStrings("a:b", serverOfIdentity("3:a:btool").?);
-    try std.testing.expectEqualStrings("", serverOfIdentity("0:tool").?);
-    for ([_][]const u8{ "", "fixture", "x:fixture", "9:short", "-1:a" }) |identity| {
-        try std.testing.expect(serverOfIdentity(identity) == null);
-    }
-}
-
 /// Whether `name` is `permissionNameOf(server, tool)`, without allocating.
 pub fn permissionNameIs(name: []const u8, server: []const u8, tool: []const u8) bool {
     const server_segment = if (server.len == 0) "server" else server;
@@ -277,7 +213,9 @@ pub fn serversOverlap(left: []const u8, right: []const u8) bool {
     return short.len == long.len or segmentByte(long[short.len]) == '_';
 }
 
-fn segmentByte(byte: u8) u8 {
+/// The byte a permission name writes for `byte` of a server's or a tool's
+/// name (`permissionNameOf`).
+pub fn segmentByte(byte: u8) u8 {
     return if (isIdentifierByte(byte)) byte else '_';
 }
 
@@ -471,104 +409,6 @@ pub fn olderFxAliasOf(name: []const u8, permission_name: []const u8) bool {
     const kept = olderNumberedStart(name) orelse return false;
     const room = max_alias_bytes - (name.len - kept);
     return std.mem.eql(u8, name[0..kept], permission_name[0..@min(permission_name.len, room)]);
-}
-
-test "a registry answers whether a name is a live alias among 20,000 numbered tools, and never for a name only reserved" {
-    const alloc = std.testing.allocator;
-    var registry = Registry.init(alloc);
-    defer registry.deinit();
-    try registry.setServers(&.{"fixture"});
-    const count = 20_000;
-    var given: std.ArrayList([]u8) = .empty;
-    defer {
-        for (given.items) |alias| alloc.free(alias);
-        given.deinit(alloc);
-    }
-    var buf: [32]u8 = undefined;
-    for (0..count) |index| {
-        const tool = try std.mem.print(&buf, "t{d}_2", .{index});
-        try given.append(alloc, try registry.name(alloc, .{}, "fixture", tool));
-    }
-    // Given out, but no list holds them yet.
-    try std.testing.expect(registry.liveOwner("mcp_fixture_t0_2") == null);
-    try registry.setLive(given.items);
-    try std.testing.expect(registry.liveOwner("mcp_fixture_t0_2") != null);
-    try std.testing.expect(registry.liveOwner("mcp_fixture_t19999_2") != null);
-    try std.testing.expect(registry.liveOwner("mcp_fixture_t20000_2") == null);
-    try std.testing.expect(registry.liveOwner("mcp_fixture_t0") == null);
-    // The list went away, as when it failed or needs a login.
-    try registry.setLive(&.{});
-    try std.testing.expect(registry.liveOwner("mcp_fixture_t0_2") == null);
-}
-
-test "a plain alias a server held before an overlapping server joined is not live, so it never stands for that server's tool" {
-    const alloc = std.testing.allocator;
-    var registry = Registry.init(alloc);
-    defer registry.deinit();
-    // docs alone: its `prod_delete_2` keeps the plain alias, the name an older fx gave docs_prod's `delete`.
-    try registry.setServers(&.{"docs"});
-    const plain = try registry.name(alloc, .{}, "docs", "prod_delete_2");
-    defer alloc.free(plain);
-    try std.testing.expectEqualStrings("mcp_docs_prod_delete_2", plain);
-    try registry.setLive(&.{plain});
-    try std.testing.expect(registry.liveOwner(plain) != null);
-    // docs_prod joins: docs' tools get hashed aliases, and the catalog loads both lists again.
-    try registry.setServers(&.{ "docs", "docs_prod" });
-    const hashed = try registry.name(alloc, .{}, "docs", "prod_delete_2");
-    defer alloc.free(hashed);
-    try std.testing.expect(isHashedAlias(hashed));
-    const delete = try registry.name(alloc, .{}, "docs_prod", "delete");
-    defer alloc.free(delete);
-    // Even a stale list that still names the plain alias does not make it live: it is no tool's current alias.
-    try registry.setLive(&.{ hashed, delete, plain });
-    try std.testing.expect(registry.liveOwner(plain) == null);
-    try std.testing.expect(registry.liveOwner(hashed) != null);
-    try std.testing.expect(registry.liveOwner(delete) != null);
-}
-
-test "a live alias names its own server, so a numbered name that reads like another server's tool is told apart (#127)" {
-    const alloc = std.testing.allocator;
-    // A is 58 bytes and B is A with one more letter. They do not overlap, so both keep plain aliases.
-    const a = "a" ++ @as([57]u8, @splat('s'));
-    const b = a ++ "x";
-    try std.testing.expect(!serversOverlap(a, b));
-    var registry = Registry.init(alloc);
-    defer registry.deinit();
-    try registry.setServers(&.{ a, b });
-    // A's tool `2` keeps the 64-byte plain alias `mcp_<A>_2`, which is also the numbered name an older fx gave
-    // B's tool `t`: the room for `_2` cut B's name inside its server segment.
-    const decoy = try registry.name(alloc, .{}, a, "2");
-    defer alloc.free(decoy);
-    try std.testing.expectEqualStrings("mcp_" ++ a ++ "_2", decoy);
-    const victim = try permissionNameOf(alloc, b, "t");
-    defer alloc.free(victim);
-    try std.testing.expect(olderFxAliasOf(decoy, victim));
-    try registry.setLive(&.{decoy});
-    // The alias is live, and its owner is A, not B, so a caller asking for B's tool sees another server's name.
-    try std.testing.expectEqualStrings(a, registry.liveOwner(decoy).?);
-    try std.testing.expect(!std.mem.eql(u8, registry.liveOwner(decoy).?, b));
-}
-
-test "a cut name of a server of 60 bytes or more can be the live alias of no other server's tool" {
-    const alloc = std.testing.allocator;
-    // `mcp_` and the first 60 bytes of a longer server's name is the name an older fx cut its tool's name to.
-    // For another server's tool to have it as its alias, that server's name and `_` must start the longer one,
-    // which is an overlap, so that tool's alias is hashed and the cut name is no live alias.
-    const short = @as([58]u8, @splat('a'));
-    const long = short ++ "_zbc";
-    try std.testing.expect(serversOverlap(&short, long));
-    var registry = Registry.init(alloc);
-    defer registry.deinit();
-    try registry.setServers(&.{ &short, long });
-    const tool = try registry.name(alloc, .{}, &short, "z");
-    defer alloc.free(tool);
-    try std.testing.expect(isHashedAlias(tool));
-    try registry.setLive(&.{tool});
-    const victim = try permissionNameOf(alloc, long, "t");
-    defer alloc.free(victim);
-    const cut = victim[0..max_alias_bytes];
-    try std.testing.expect(olderFxAliasOf(cut, victim));
-    try std.testing.expect(registry.liveOwner(cut) == null);
 }
 
 test "a name an older fx cut or numbered fits only the tools it could have named" {

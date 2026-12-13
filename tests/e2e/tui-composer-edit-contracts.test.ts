@@ -28,7 +28,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
-import { bunSpawnFx } from "./fx-spawn";
+import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { writtenBytes } from "./tape-writes";
 
 const HAS_TMUX = tmuxAvailable();
@@ -1721,6 +1721,25 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a second image path pasted with a leading space after an image keeps both images",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, ` ${fixtureImagePath!}`);
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] [Image 2]"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] [Image #2] ");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "Alt+D keeps the space and the registered image after the word",
   async () => {
     const active = await startFx(true);
@@ -1818,12 +1837,17 @@ function writeToFx(bytes: string): void {
   ptyFx!.terminal!.write(bytes);
 }
 
-// tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, so these
-// tests are the terminal themselves: they run fx on its own pty and answer the
-// way Ghostty 1.4 and kitty answer over SSH.
+// tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, and tmux
+// 3.7 and later answer its mode query (DECRQM 5522) themselves with "not
+// recognized". So these tests are the terminal themselves: they run fx on its
+// own pty and answer the way Ghostty 1.4 and kitty answer over SSH.
 // A test that sets `answer` gets every gateway request; the others get one
-// final reply.
-async function startFxOnPty(answer?: (body: string) => Response | Promise<Response>): Promise<void> {
+// final reply. With `stderrToFile`, fx's stderr goes to `stderrPath`, not to
+// the pty.
+async function startFxOnPty(
+  answer?: (body: string) => Response | Promise<Response>,
+  spawn: { stderrToFile?: boolean } = {},
+): Promise<void> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-clipboard-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1844,7 +1868,16 @@ async function startFxOnPty(answer?: (body: string) => Response | Promise<Respon
     : startFakeGateway([fakeGatewayFinalText("clipboard image received")], options);
 
   ptyOutput = "";
-  ptyFx = bunSpawnFx([], {
+  let args: string[] = [];
+  let bin: string | undefined;
+  if (spawn.stderrToFile) {
+    stderrPath = join(root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    args = ["-c", 'exec "$0" 2>"$1"', FX_BIN, stderrPath];
+    bin = "/bin/sh";
+  }
+  ptyFx = bunSpawnFx(args, {
+    bin,
     cwd: workspace,
     env: fxChildEnv({
       HOME: home,
@@ -1971,47 +2004,93 @@ function hexBytes(text: string): string[] {
   return [...Buffer.from(text, "latin1")].map((byte) => byte.toString(16).padStart(2, "0"));
 }
 
-// fx sends its OSC 5522 request into tmux, which keeps it, so the test types
-// the terminal's reply into the pane as Ghostty and kitty send it over SSH.
-tmuxTest(
+// The text fx wrote to its pty from `from` on, decoded as UTF-8, without
+// escape sequences.
+function ptyText(from = 0): string {
+  return visibleText(Buffer.from(ptyOutput.slice(from), "latin1").toString("utf8"));
+}
+
+// The screen fx's pty output draws now, rebuilt on fx's own terminal engine
+// through `fx replay`, one row per string with trailing blanks removed.
+function ptyScreen(): string[] {
+  // A tape header (src/core/workspace/record_tape.zig buildHeader) and one
+  // stdout frame holding every byte.
+  const bytes = Buffer.from(ptyOutput, "latin1");
+  const header = Buffer.alloc(18);
+  header.write("FXTP\x01", 0, "binary");
+  header.writeUInt16LE(112, 5);
+  header.writeUInt16LE(32, 7);
+  header.writeBigInt64LE(0n, 9);
+  header.writeUInt8(0, 17);
+  const frame = Buffer.alloc(9);
+  frame.writeInt32LE(0, 0);
+  frame.writeUInt8(1, 4);
+  frame.writeUInt32LE(bytes.length, 5);
+  const tapePath = join(root!, "pty.fxtape");
+  const gridPath = join(root!, "pty.grid.txt");
+  writeFileSync(tapePath, Buffer.concat([header, frame, bytes]));
+  const replay = bunSpawnFxSync(["replay", tapePath, "--golden", gridPath], {
+    env: fxChildEnv({ HOME: join(root!, "home"), FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (replay.exitCode !== 0) throw new Error(`fx replay failed: ${replay.stderr.toString()}`);
+  return readFileSync(gridPath, "utf8").split("\n")
+    .filter((line) => line.startsWith("|") && line.endsWith("|"))
+    .map((line) => line.slice(1, -1).trimEnd());
+}
+
+test(
   "Ctrl+V over SSH: an image the terminal sends after a /provider key field opened stays out of the key line, and the key stays masked",
   async () => {
-    const active = await startFx(true, 1, false, undefined, undefined, {
-      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
-    });
-    await active.sendKeys("C-v");
-    await active.sendHexBytes(hexBytes("\x1b[?5522;2$y"));
+    await startFxOnPty(undefined, { stderrToFile: true });
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
 
-    await active.sendLiteralText("/provider vercel api-key ");
-    await active.waitForPane((pane) => pane.includes("new · paste a key"), TIMEOUT);
-    await active.sendKeys("Down");
-    await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("Paste or type a key") && pane.includes("enter saves"), TIMEOUT);
-    await active.sendLiteralText("zq7kx");
-    await active.waitForPane((pane) => pane.includes("\u2022".repeat(5)), TIMEOUT);
-
-    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=OK\x1b\\"));
-    await active.sendHexBytes(hexBytes(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`));
-    await active.sendHexBytes(hexBytes("\x1b]5522;type=read:status=DONE\x1b\\"));
-    const answered = await active.waitForPane(
-      (pane) => pane.includes(KEY_FIELD_IMAGE_NOTICE) || pane.includes("[Image"),
-      TIMEOUT,
+    writeToFx("/provider vercel api-key ");
+    await waitForOutput(() => ptyText().includes("new · paste a key"), "the key menu");
+    writeToFx("\x1b[B");
+    writeToFx("\r");
+    await waitForOutput(
+      () => ptyText().includes("Paste or type a key") && ptyText().includes("enter saves"),
+      "the key field",
     );
-    expect(answered).toContain(KEY_FIELD_IMAGE_NOTICE);
+    const beforeKey = ptyOutput.length;
+    writeToFx("zq7kx");
+    await waitForOutput(() => ptyText(beforeKey).includes("\u2022".repeat(5)), "the masked key");
+
+    const beforeReply = ptyOutput.length;
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+    writeToFx(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`);
+    writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(
+      () => ptyText(beforeReply).includes(KEY_FIELD_IMAGE_NOTICE) || ptyText(beforeReply).includes("[Image"),
+      "the reply's outcome",
+    );
+    expect(ptyText(beforeReply)).toContain(KEY_FIELD_IMAGE_NOTICE);
+    expect(ptyScreen().join("\n")).toContain(KEY_FIELD_IMAGE_NOTICE);
 
     // Keys typed after the reply still go to the masked field.
-    await active.sendLiteralText("wv");
-    const typed = await active.waitForPane((pane) => pane.includes("\u2022".repeat(7)), TIMEOUT);
-    expect(typed).toMatch(/^┃ \/provider vercel api-key\s*$/m);
-    expect(typed).toContain("enter saves");
-    expect(typed).not.toContain("[Image");
-    expect(typed).not.toContain("zq7kx");
+    const beforeTyped = ptyOutput.length;
+    writeToFx("wv");
+    await waitForOutput(() => ptyText(beforeTyped).includes("\u2022".repeat(7)), "the longer masked key");
+    const typed = ptyScreen();
+    expect(typed).toContain("┃ /provider vercel api-key");
+    expect(typed.join("\n")).toContain("enter saves");
+    expect(typed.join("\n")).not.toContain("[Image");
+    expect(typed.join("\n")).not.toContain("zq7kx");
 
-    await active.sendKeys("Escape");
-    const closed = await active.waitForPane((pane) => !pane.includes("enter saves"), TIMEOUT);
+    // Escape, as a terminal sends it with the kitty keyboard protocol on.
+    writeToFx("\x1b[27u");
+    await waitForOutput(() => !ptyScreen().join("\n").includes("enter saves"), "the key field to close");
+    const closed = ptyScreen().join("\n");
     expect(closed).not.toContain("[Image");
     expect(closed).not.toContain("zq7kxwv");
+    // No frame fx drew showed the key or an image badge.
+    expect(ptyText()).not.toContain("zq7kx");
+    expect(ptyText()).not.toContain("[Image");
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
+    expect(ptyFx!.exitCode).toBeNull();
   },
   TIMEOUT,
 );

@@ -19,9 +19,15 @@
 //! The sessions that watch a cancel own it (`RULES.md` R3.9): it runs from
 //! the first `start` while one of them is open, and the end of the last one
 //! asks it to stop (`release`) and never waits for it, since that end runs on
-//! the input loop for `/new`, a resume, or a switch (R2.1). Every stopped task
-//! stays in `tasks` until the host's end awaits it (`stopAndAwait`), so an
-//! embedded libfx host that destroys its engine keeps no marker. A stopped
+//! the input loop for `/new`, a resume, or a switch (R2.1). The marker is the
+//! process's, shared by every host in it, such as the libfx engines of one
+//! Node process. A host's end (`stopAndAwait`) stops and awaits it only once
+//! no session in the process watches a cancel: while one does, the marker
+//! runs on and marks for it. So the end of the last host awaits every marker
+//! task, and an embedded libfx host that destroys its last engine keeps no
+//! marker. A stopped task that an earlier host's end left ends at its next
+//! look and frees itself on the process's `Io`, and that last end awaits it
+//! too. A stopped
 //! task can still finish a scan after the next session started its own
 //! marker, but a session leaves the registry of open turns before its end
 //! stops the marker, and a scan holds the registry's lock for its whole run,
@@ -73,6 +79,17 @@ const Signal = struct {
             error.Canceled => {},
         };
     }
+
+    /// Test-only: whether the count moved past `last` before `deadline_ms` on
+    /// the awake clock.
+    fn waitPast(signal: *Signal, last: u32, deadline_ms: i64) bool {
+        while (signal.seen() == last) {
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return false;
+            signal.wait(last, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
+        }
+        return true;
+    }
 };
 
 /// Raised by each wake and by the stop: the marker's wait.
@@ -118,7 +135,7 @@ pub fn start(scan: Scan) bool {
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
     if (marker_runs) return true;
-    const mine = generation.fetchAdd(1, .seq_cst) + 1;
+    const mine = generation.fetchAdd(1, .seq_cst) +% 1;
     // The task scans for each wake after this count, even one that comes
     // before it begins.
     tasks.concurrent(io, markerMain, .{ scan, wakes.seen(), mine }) catch |err| {
@@ -165,15 +182,25 @@ fn stopLocked() void {
     scanned.raise();
 }
 
-/// For the host's end, once its sessions ended: stops the marker if one still
-/// runs and awaits every marker task, each of which ends after the scan it is
-/// in, if any. Never call it on the input loop.
+/// For a host's end, once its own sessions ended. While a session of another
+/// host in the process still watches a cancel, it returns at once and the
+/// marker runs on for that session. Otherwise it stops the marker if one
+/// still runs and awaits every marker task, each of which ends after the scan
+/// it is in, if any. Never call it on the input loop.
 pub fn stopAndAwait() void {
     if (comptime !supported) return;
     const io = io_mod.getIo();
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
+    if (holders > 0) return;
+    stopAndAwaitLocked(io);
+}
+
+/// Under `start_mutex`, which keeps a second await and a new task out of
+/// `tasks` while this one waits.
+fn stopAndAwaitLocked(io: std.Io) void {
     stopLocked();
+    if (builtin.is_test) awaits_begun.raise();
     tasks.await(io) catch |err| switch (err) {
         // Every task has run once the await returns, canceled or not.
         error.Canceled => {},
@@ -249,15 +276,18 @@ fn markerMain(scan: Scan, taken_at_start: u32, mine: u32) void {
 /// Call it after the test's own sessions ended.
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
-    stopAndAwait();
+    if (comptime !supported) return;
     const io = io_mod.getIo();
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
     holders = 0;
+    stopAndAwaitLocked(io);
 }
 
 /// Test-only: the marker tasks running now.
 var markers_running: std.atomic.Value(u32) = .init(0);
+/// Test-only: raised each time a host's end begins to await the marker tasks.
+var awaits_begun: Signal = .{};
 
 /// Test-only: the marker tasks running now, stopped or not.
 pub fn markersRunningForTest() u32 {
@@ -265,19 +295,35 @@ pub fn markersRunningForTest() u32 {
     return markers_running.load(.seq_cst);
 }
 
-/// Test-only: leaves a stopped marker task that stays inside a scan for
-/// `hold_ms`, as the end of the last watching session leaves one whose scan
-/// waits on the disk.
-pub fn leaveStoppedMarkerForTest(hold_ms: i64) void {
+/// Test-only: leaves a stopped marker task that stays inside a scan until
+/// `letGoOnceAwaitedForTest` lets it go, as the end of the last watching
+/// session leaves one whose scan waits on the disk. Returns the awaits begun
+/// so far, for `letGoOnceAwaitedForTest`.
+pub fn leaveStoppedMarkerForTest() u32 {
     if (comptime !builtin.is_test) @compileError("leaveStoppedMarkerForTest is test-only");
     HeldScan.reset();
-    HeldScan.hold_ms = hold_ms;
+    HeldScan.hold_ms = held_cap_ms;
     hold();
     std.debug.assert(start(HeldScan.scan));
     wake();
     HeldScan.waitInside();
     release();
+    return awaits_begun.seen();
 }
+
+/// Test-only: once a host's end began to await the marker tasks after
+/// `awaits_seen`, lets the scan `leaveStoppedMarkerForTest` held go, and
+/// returns true. Gives up after `held_cap_ms`, when no end awaits, lets the
+/// scan go anyway, and returns false.
+pub fn letGoOnceAwaitedForTest(awaits_seen: u32) bool {
+    if (comptime !builtin.is_test) @compileError("letGoOnceAwaitedForTest is test-only");
+    defer HeldScan.letGo();
+    return awaits_begun.waitPast(awaits_seen, io_mod.awakeMilliTimestamp() + held_cap_ms);
+}
+
+/// Test-only: how long a held scan waits at most for its test to let it go,
+/// so a test that fails does not hang.
+const held_cap_ms: i64 = 10_000;
 
 /// Test-only: the scans the marker finished.
 pub fn scansDoneForTest() u64 {
@@ -562,4 +608,70 @@ test "a marker that starts while a stopped one still scans answers the next clos
     // The stopped marker ends at its next look, though a marker started after its stop; the new one runs on.
     try std.testing.expect(markersFallTo(1, io_mod.awakeMilliTimestamp() + 10_000));
     try std.testing.expect(running.load(.seq_cst));
+}
+
+/// Whether the marker finishes a scan past `done_before` scans before `deadline_ms` on the awake clock.
+fn markerScansPast(done_before: u64, deadline_ms: i64) bool {
+    while (true) {
+        const last = scanned.seen();
+        if (scans_done.load(.seq_cst) > done_before) return true;
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return false;
+        scanned.wait(last, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
+    }
+}
+
+test "a host's end while another host's session watches a cancel keeps the marker running and marking, and the last host's end awaits it" {
+    resetForTest();
+    defer resetForTest();
+    TestScan.left.store(0, .seq_cst);
+    // A session of host A and one of host B, such as two libfx engines in one Node process, watch a cancel.
+    hold();
+    hold();
+    try std.testing.expect(start(TestScan.scan));
+
+    // Host A ends: its session first, then the host.
+    release();
+    stopAndAwait();
+    try std.testing.expect(running.load(.seq_cst));
+    // A cancel in B's session still gets a scan on the marker's own thread.
+    const done_before = scans_done.load(.seq_cst);
+    wake();
+    try std.testing.expect(markerScansPast(done_before, io_mod.awakeMilliTimestamp() + 10_000));
+
+    // Host B ends: its session, then the host, which stops the marker and awaits it.
+    release();
+    stopAndAwait();
+    try std.testing.expect(!running.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
+}
+
+test "a stopped marker task that a host's end leaves while another host's session watches a cancel is awaited by the last host's end" {
+    resetForTest();
+    defer resetForTest();
+    defer HeldScan.letGo();
+    const io = io_mod.getIo();
+    // The end of a session left a stopped task whose scan waits on the disk.
+    const awaits_seen = leaveStoppedMarkerForTest();
+    // Host B's session watches a cancel, with a marker of its own.
+    hold();
+    try std.testing.expect(start(HeldScan.scan));
+
+    // Host A ends while B's session watches: it neither stops B's marker nor waits for the held scan.
+    stopAndAwait();
+    try std.testing.expect(running.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), HeldScan.inside.load(.seq_cst));
+    // B's marker still scans for a cancel, while the stopped task's scan is held.
+    const done_before = scans_done.load(.seq_cst);
+    wake();
+    try std.testing.expect(markerScansPast(done_before, io_mod.awakeMilliTimestamp() + 10_000));
+    try std.testing.expectEqual(@as(u32, 1), HeldScan.inside.load(.seq_cst));
+
+    // Host B ends. The held scan goes only once that end awaits, so the end awaited the task A's end left.
+    var letter = try io.concurrent(letGoOnceAwaitedForTest, .{awaits_seen});
+    release();
+    stopAndAwait();
+    try std.testing.expect(letter.await(io));
+    try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
+    try std.testing.expect(!running.load(.seq_cst));
 }
