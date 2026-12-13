@@ -1423,17 +1423,20 @@ pub fn Runtime(comptime App: type) type {
                     .request = WaitingAnswers.request,
                 }) catch |err| {
                     const reason = if (err == error.AnswerCountMismatch) "answer_count_mismatch" else "submit_failed";
-                    writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, reason);
-                    keepRejected(dirs, name, reason);
+                    refuseResumedAnswer(app, dirs, cmd, name, reason);
                     return null;
                 };
                 defer app.alloc.free(output);
+                // From here the command is seen, so a later poll would take
+                // it for a replay: every failure acks it now (RULES.md R3.8).
                 const answered = answeredResult(app, agent, arena, open, output) catch |err| {
-                    debug_trace.logf("control", "resumed_answer_kept id={s} err={s}", .{ cmd.id, @errorName(err) });
+                    debug_trace.logf("control", "resumed_answer_unsaved id={s} err={s}", .{ cmd.id, @errorName(err) });
+                    refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
                     return null;
                 };
                 const taken = dupeResumedAnswer(app.alloc, name, cmd.id) catch {
                     types.freePersistedToolResult(app.alloc, answered);
+                    refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
                     return null;
                 };
                 types.freePersistedToolResult(app.alloc, open.result.*);
@@ -1442,6 +1445,14 @@ pub fn Runtime(comptime App: type) type {
                 return taken;
             }
             return null;
+        }
+
+        /// Acks a waiting answer `takeResumedAnswer` could not apply as
+        /// rejected and keeps its file in rejected/, so the controller learns
+        /// of it and the open question is asked again.
+        fn refuseResumedAnswer(app: *App, dirs: SessionDirs, cmd: Command, name: []const u8, reason: []const u8) void {
+            writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, reason);
+            keepRejected(dirs, name, reason);
         }
 
         /// The result `output`, the answer that waited for `open`, gives, as
