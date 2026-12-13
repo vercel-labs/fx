@@ -920,8 +920,78 @@ describe("modern MCP stdio compatibility", () => {
       expect(cut).not.toContain("InvalidContent");
       expect(cut).not.toContain("<tool_result_handle>");
       expect(cut).toContain("[mcp tool result truncated for fixture/");
-      expect(cut.length).toBeLessThanOrEqual(64 * 1024);
+      expect(cut).toContain("SBXF2_TAIL:hello");
+      expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(16 * 1024);
     }, 45_000);
+
+    test("fx ask --no-save matches saved MCP 16 KiB head+tail views for 40 KiB and 100 KiB results", async () => {
+      for (const padBytes of [40 * 1024, 100 * 1024]) {
+        const makeSizedRoot = (label: string) => {
+          const root = createRoot(label, MODERN_FIXTURE);
+          const profilePath = join(root.home, ".fx", "mcp.json");
+          const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+          profile.mcp.fixture.environment.FX_MCP_RESULT_PAD_BYTES = String(padBytes);
+          profile.mcp.fixture.environment.FX_MCP_RESULT_TEXT = "SBXF2_TAIL";
+          writeFileSync(profilePath, JSON.stringify(profile));
+          return root;
+        };
+
+        const savedRoot = makeSizedRoot(`mcp-parity-saved-${padBytes}`);
+        let savedOut = "";
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+          fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+          (body: string) => {
+            savedOut = toolResultText(body, "call_mcp");
+            return fakeGatewayFinalText("SAVED_OK");
+          },
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const savedRun = await runFx(["ask", "--json", "--auto", "Read the result."], {
+          cwd: savedRoot.workspace,
+          env: fixtureEnv(savedRoot, gateway),
+          timeoutMs: 30_000,
+        });
+        gateway.stop();
+        expect(savedRun.code).toBe(0);
+
+        const unsavedRoot = makeSizedRoot(`mcp-parity-unsaved-${padBytes}`);
+        let unsavedOut = "";
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+          fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+          (body: string) => {
+            unsavedOut = toolResultText(body, "call_mcp");
+            return fakeGatewayFinalText("UNSAVED_OK");
+          },
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const unsavedRun = await runFx(["ask", "--json", "--auto", "--no-save", "Read the result."], {
+          cwd: unsavedRoot.workspace,
+          env: fixtureEnv(unsavedRoot, gateway),
+          timeoutMs: 30_000,
+        });
+        gateway.stop();
+        expect(unsavedRun.code).toBe(0);
+
+        expect(Buffer.byteLength(savedOut)).toBeLessThanOrEqual(16 * 1024);
+        expect(Buffer.byteLength(unsavedOut)).toBeLessThanOrEqual(16 * 1024);
+        expect(savedOut).toContain("<tool_result_preview handle=");
+        expect(savedOut).toContain("<tool_result_handle>");
+        expect(unsavedOut).not.toContain("<tool_result_handle>");
+        expect(unsavedOut).toContain("[mcp tool result truncated for fixture/");
+
+        const parsedUnsaved = JSON.parse(unsavedOut);
+        expect(parsedUnsaved.result.truncated).toBe(true);
+        expect(parsedUnsaved.result.cap_bytes).toBe(16 * 1024);
+        const unsavedInner: string = parsedUnsaved.result.content[0].text;
+        const markerIndex = unsavedInner.indexOf("\n... [mcp tool result truncated for fixture/");
+        expect(markerIndex).toBeGreaterThan(1024);
+        expect(unsavedInner).toContain("SBXF2_TAIL:hello");
+        expect(savedOut).toContain("SBXF2_TAIL:hello");
+        // Both views start from the same result text head and end with the same tail text.
+        expect(savedOut).toContain(unsavedInner.slice(0, 256));
+        expect(savedOut).toContain(unsavedInner.slice(-256));
+      }
+    }, 60_000);
   });
 
   test(
@@ -3930,6 +4000,48 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       }
     },
     120_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a 20 KiB zod invalid-params refusal with --no-save still reports the exact cause",
+    async () => {
+      const issue = {
+        code: "invalid_type",
+        expected: "number",
+        received: "string",
+        path: ["limit"],
+        message: `${"z".repeat(20 * 1024)}ZOD_TAIL_END`,
+      };
+      const root = createRoot("nosave-20k-zod-cause", LEGACY_FIXTURE, {
+        mode: "invalid_params",
+        legacyVersion: "2025-06-18",
+        protocolErrorMessage: `Invalid arguments: ${JSON.stringify([issue])}`,
+      });
+      const activeGateway = startToolGateway("No-save 20 KiB refusal complete.");
+      gateway = activeGateway;
+      const stderrPath = join(root.root, "stderr.log");
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 32,
+        stderrPath,
+        remainOnExit: true,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the MCP fixture with a typed argument.")}`,
+        env: fixtureEnv(root, activeGateway),
+      });
+      await tui.waitForText("No-save 20 KiB refusal complete.", 25_000);
+      const screen = await tui.captureFullScrollback();
+      const body = activeGateway.requests.at(-1)?.body ?? "";
+      const sentToModel = toolResultText(body, "call_mcp", "error-text");
+      expect(Buffer.byteLength(sentToModel)).toBeLessThanOrEqual(16 * 1024);
+      expect(sentToModel).toContain("ZOD_TAIL_END");
+      expect(screen).toContain(
+        `Couldn't use ${TOOL_ROW} · arguments rejected: limit is a string, the schema wants a number`,
+      );
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
+    },
+    45_000,
   );
 
   test.skipIf(!tmuxAvailable())(

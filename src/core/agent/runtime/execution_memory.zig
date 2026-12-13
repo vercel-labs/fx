@@ -1157,11 +1157,6 @@ pub fn prepareCapturedToolModelOutput(
     }
     const model_output_budget = if (required_command_replay)
         effective_cap -| command_replay_store.model_handle_notice_reserve_bytes
-    else if (types.isMcpToolName(tool_call.name))
-        // Unsaved MCP results are already JSON-enveloped and capped once by
-        // `mcp/tool_result.extract`; avoid cutting that JSON envelope a second
-        // time until PR 4 moves unsaved MCP capping to 16 KiB head+tail.
-        max_tool_result_bytes
     else
         effective_cap;
     const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(

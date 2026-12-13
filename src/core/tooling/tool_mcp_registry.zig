@@ -3,6 +3,7 @@ const core_types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const result_store = @import("../session/result_store.zig");
+const tool_result_limits = @import("tool_result_limits.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -106,10 +107,10 @@ fn call(
 
 /// How large an MCP result may come back. Where fx keeps results behind a
 /// handle, that store keeps it whole and the model sees a preview; only
-/// without one is it cut to the model's limit here.
+/// without one is it cut to the unsized external model cap here.
 fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
     if (ctx.session_child_capability != null or ctx.tool_result_dir != null) return result_store.stored_text_max_bytes;
-    return ctx.max_tool_result_bytes;
+    return tool_result_limits.effectiveInlineCap(ctx.max_tool_result_bytes, .unsized_external);
 }
 
 /// What a call of an MCP tool fx can't run says. A toolbox run (`carried_by`
@@ -438,6 +439,28 @@ test "a model's MCP call asks for the model's view of the result" {
     }, .{ .tools = tools[0..] }, .{ .id = "view-test", .name = "mcp_fs_read", .arguments_json = "{}" });
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(tool_mcp_runtime.ResultView.model, seen);
+}
+
+test "an unsaved MCP call caps its model view at 16 KiB even when max_tool_result_bytes is 64 KiB" {
+    var seen: usize = 0;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{ .context = @ptrCast(&seen), .call_tool = callRecordingBytes };
+    const tool = switch (resolve(&advertised, runtime, "mcp_fs_read")) {
+        .registered => |registered| registered,
+        else => return error.TestUnexpectedResult,
+    };
+    const tools = [_]tool_dispatch.Tool{tool};
+    const registry = tool_dispatch.Registry{ .tools = tools[0..] };
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = std.testing.allocator,
+        .tool_call_name = "mcp_fs_read",
+        .mcp_ctx = @ptrCast(&seen),
+        .mcp_call_tool = callRecordingBytes,
+        .max_tool_result_bytes = 64 * 1024,
+        .tool_result_dir = null,
+    }, registry, .{ .id = "cap-16k", .name = "mcp_fs_read", .arguments_json = "{}" });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), seen);
 }
 
 fn callRecordingView(
