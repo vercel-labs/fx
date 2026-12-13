@@ -116,16 +116,18 @@
 //! `@"open"` decoded, and, at its `@field` token, each name an @field call
 //! can give, as `fields` reads them. OBJECT is each name of what the name
 //! is a field of: `a` for `b` in `a.b`, and for `@field(x, "b")` each name
-//! `x` ends in, a plain name, a field's name, or an @field call's names;
-//! none for any other name. `fn_spans` holds each function, a member's too,
-//! by START: its bytes from START to END, the byte after its last token,
-//! the line and the name of its name, and whether a test holds it (1 or 0).
-//! `bindings` holds each `const` or `var` with a value, by START: its name,
-//! its value's bytes and KIND, both read through parentheses, `comptime`,
-//! and `@as(T, x)`, which gives `x`: its node's tag such as `field_access`
-//! or, for a builtin call, the builtin's name such as `@field`; whether the
-//! value as written is in parentheses or `comptime` (1 or 0); and whether a
-//! test holds it. A test here is any `test` block, a member's too.
+//! `x` ends in, a plain name, a field's name, or an @field call's names,
+//! read through parentheses, `comptime`, and each side of an `if`,
+//! `orelse`, or `catch`, each name once; none for any other name.
+//! `fn_spans` holds each function, a member's too, by START: its bytes from
+//! START to END, the byte after its last token, the line and the name of
+//! its name, and whether a test holds it (1 or 0). `bindings` holds each
+//! `const` or `var` with a value, by START: its name, its value's bytes and
+//! KIND, both read through parentheses, `comptime`, and `@as(T, x)`, which
+//! gives `x`: its node's tag such as `field_access` or, for a builtin call,
+//! the builtin's name such as `@field`; whether parentheses or `comptime`
+//! wrap the value anywhere on the way to it, also inside `@as` (1 or 0); and
+//! whether a test holds it. A test here is any `test` block, a member's too.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
