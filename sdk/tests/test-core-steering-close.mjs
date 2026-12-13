@@ -523,6 +523,56 @@ console.log("core steering withdraw after close passed: a steer withdrawn after 
   }
 }
 
+// The core exits while a follow-up waits for the turn ahead of it. No turn
+// starts once the core exited, so the follow-up and its acceptance fail with
+// the exit's error instead of waiting forever, also after close().
+for (const journaled of [false, true]) {
+  const label = `a follow-up queued at the core's exit ${journaled ? "with" : "without"} a journal`;
+  modelRequests.length = 0;
+  let dying;
+  let agent;
+  let later = null;
+  agent = await createFxEngine({
+    apiKey: "steering-close-key",
+    model: "steering/model",
+    fetch,
+    ...(journaled ? { persistence: memoryJournal() } : {}),
+    runtimeFactory: async (options) => (dying = await wasmRuntimeFactory(wasm)(options)),
+    tools: [{
+      name: "work",
+      description: "Queue a follow-up, then the core exits",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        later = agent.followUp("LATER_FOLLOW_UP");
+        later.catch(() => {});
+        later.accepted.catch(() => {});
+        dying.markExited(1);
+        return "WORK_DONE";
+      },
+    }],
+  });
+  try {
+    const turn = agent.prompt("do the work");
+    const drain = (async () => { try { for await (const _event of turn) {} } catch {} })();
+    const ended = await withTimeout(turn.result.then(() => "ended", (error) => error), `the turn (${label})`);
+    await drain;
+    assert.match(String(ended?.message), /fx-core exited with code 1/, `the turn fails with the exit's error (${label})`);
+    await withTimeout(agent.close().catch(() => {}), `close (${label})`);
+    await withTimeout(
+      assert.rejects(later, /fx-core exited with code 1/, `the queued follow-up fails with the exit's error (${label})`),
+      `the queued follow-up (${label})`,
+    );
+    await withTimeout(
+      assert.rejects(later.accepted, /fx-core exited with code 1/, `the follow-up's acceptance fails with the exit's error (${label})`),
+      `the follow-up's acceptance (${label})`,
+    );
+    assert.equal(modelRequests.length, 1, `no request follows the exit (${label})`);
+  } finally {
+    await withTimeout(agent.close().catch(() => {}), `close again (${label})`);
+  }
+}
+console.log("core steering follow-up at an exit passed: a follow-up queued when the core exited failed with the exit's error, with or without a journal");
+
 // abort() while no prompt runs, then a prompt and a steer at once, before the
 // engine sees the exit: the aborted runtime opens no steering for that
 // prompt, so the steer is refused instead of taken in and lost, and a handoff
