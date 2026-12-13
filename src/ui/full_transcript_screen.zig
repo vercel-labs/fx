@@ -5418,11 +5418,7 @@ const PagedLiteralCommandRecord = struct {
                     // at once. Its bytes still count as work (R2.1).
                     const run_end = std.mem.findNonePos(u8, text, offset, "\t") orelse text.len;
                     try build_checkpoint.consume(self.walker.build_checkpoint, run_end - offset);
-                    try self.row_tabs.append(alloc, .{
-                        .start = self.row.items.len,
-                        .len = 0,
-                        .count = @min(run_end - offset, self.tabRunLimit()),
-                    });
+                    try self.keepTabRun(alloc, run_end - offset);
                     offset = run_end;
                     continue;
                 }
@@ -5576,6 +5572,23 @@ const PagedLiteralCommandRecord = struct {
     /// column: each tab moves at least to the next stop of eight.
     fn tabRunLimit(self: *const PagedLiteralCommandRecord) usize {
         return @as(usize, self.walker.cols) / 8 + 2;
+    }
+
+    /// Keeps `count` tabs at the row's last column, which draw no space. The
+    /// command decoder hands the text on one codepoint at a time, so a run
+    /// comes one tab at a time: each piece joins the run that ends where it
+    /// starts, and the run keeps at most `tabRunLimit` tabs in all, so a long
+    /// run holds one entry, not one for each tab.
+    fn keepTabRun(self: *PagedLiteralCommandRecord, alloc: Allocator, count: usize) !void {
+        const limit = self.tabRunLimit();
+        if (self.row_tabs.items.len > 0) {
+            const last = &self.row_tabs.items[self.row_tabs.items.len - 1];
+            if (last.len == 0 and last.start == self.row.items.len) {
+                last.count = @min(last.count +| count, limit);
+                return;
+            }
+        }
+        try self.row_tabs.append(alloc, .{ .start = self.row.items.len, .len = 0, .count = @min(count, limit) });
     }
 
     fn appendVisibleUnit(
@@ -6056,6 +6069,53 @@ test "a paged command record draws tabs among escapes as the shared wrap draws t
             defer alloc.free(actual);
             try std.testing.expectEqualStrings(expected, actual);
         }
+    }
+}
+
+// The command decoder hands a record its text one codepoint at a time, so
+// past the exact limit a run of tabs at the row's last column came one tab
+// at a time, and the row kept an entry for each tab: a long line of tabs
+// held memory in proportion to its length, though it draws one row.
+test "a paged command record keeps one entry for a long run of tabs past the row's end that comes one tab at a time" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "abc");
+    try text.appendNTimes(alloc, '\t', 1024 * 1024);
+    const Forward = struct {
+        alloc: Allocator,
+        projector: *PagedLiteralCommandRecord,
+
+        pub fn appendText(self: *@This(), bytes: []const u8) !void {
+            try self.projector.append(self.alloc, bytes);
+        }
+
+        pub fn finishLine(_: *@This()) !void {}
+
+        pub fn replaceLine(_: *@This()) !void {}
+    };
+    for ([_]u16{ 1, 10, 80 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = test_plain_styles };
+        defer projector.deinit(alloc);
+        errdefer std.debug.print("{d} tab entries in the row\n", .{projector.row_tabs.items.len});
+        var sink = Forward{ .alloc = alloc, .projector = &projector };
+        // One byte at a time, as `StreamProjectionReader.projectNext` reads it.
+        var decoder: command_output_content.Decoder = .{};
+        for (text.items) |byte| try decoder.append(&.{byte}, &sink);
+        // The tabs that draw spaces to the row's last column, and one run there.
+        try std.testing.expect(projector.row_tabs.items.len <= projector.tabRunLimit());
+        for (projector.row_tabs.items) |tab| try std.testing.expect(tab.count <= projector.tabRunLimit());
+        try decoder.finish(&sink);
+        try projector.finish(alloc);
+        // It draws what the shared wrap draws.
+        const actual = try walker.toOwnedSlice();
+        defer alloc.free(actual);
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }
 
