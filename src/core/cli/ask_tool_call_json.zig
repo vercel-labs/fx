@@ -671,8 +671,17 @@ fn innerQuotedEnd(text: []const u8, start: usize) usize {
 /// `\n` escape. One inside a string that a wrong quote pairing left open
 /// is read as text, so a mistake masks more, never less. A collection that
 /// never closes, or holds a string that never closes, runs to the text's
-/// end, so no line is read twice.
+/// end, so no line is read twice. A single-quoted string's backslash reads
+/// as a byte in YAML and TOML and as an escape in Python and JavaScript, so
+/// the collection is read whole once each way and masked to the later end;
+/// the two readings never mix inside one read.
 fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
+    const as_byte = bracketedRead(text, at, .byte);
+    const as_escape = bracketedRead(text, at, .escapes);
+    return .{ .start = at, .end = @max(as_byte.end, as_escape.end) };
+}
+
+fn bracketedRead(text: []const u8, at: usize, backslash: Backslash) FieldValue {
     var depth: usize = 0;
     var end = at;
     var in_json_string = false;
@@ -680,7 +689,10 @@ fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
         const quote_len = quoteLenAt(text, end);
         if (quote_len > 0) {
             if (quote_len == 2) in_json_string = true;
-            const close = quotedEnd(text, end + quote_len, text[end .. end + quote_len], .at_any_quote);
+            const close = switch (quote_len) {
+                2 => quotedEnd(text, end + 2, text[end .. end + 2], .at_any_quote),
+                else => quotedEndRead(text, end + 1, text[end], .at_any_quote, if (text[end] == '"') .escapes else backslash),
+            };
             if (!close.closed) break;
             end = @min(text.len, close.end + quote_len);
             continue;
@@ -1076,7 +1088,6 @@ test "maskSecretFields hides a single-quoted secret whole when a backslash escap
     const cases = [_][]const u8{
         "client_secret = 'abc\\', opaque-x'\nname = 'demo'\n",
         "    \"api_key\": 'it\\'s, opaque-y',\n    \"name\": 'demo',\n",
-        "secrets = ['a\\', opaque-z', 'b']\nname = 'demo'\n",
     };
     for (cases) |text| {
         const masked = try maskSecretFields(alloc, text);
@@ -1087,6 +1098,34 @@ test "maskSecretFields hides a single-quoted secret whole when a backslash escap
         };
         try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
     }
+    // Read with the backslash as a byte, this array never closes, so the
+    // mask runs to the text's end: more is masked, nothing leaks.
+    const array = try maskSecretFields(alloc, "secrets = ['a\\', opaque-z', 'b']\nname = 'demo'\n");
+    defer alloc.free(array);
+    try std.testing.expect(std.mem.find(u8, array, "opaque") == null);
+}
+
+test "maskSecretFields hides a whole secret collection whose element ends in a backslash, for either reading of it" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "secrets: ['C:\\', 'x], y', opaque-a]\nname: demo\n",
+        "api_tokens = ['a\\', 'b], c', 'opaque-b']\nname = 'demo'\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{masked});
+            return err;
+        };
+        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
+    }
+    const bound = (try boundArguments(alloc, "{\"content\":\"secrets: ['C:\\\\', 'x], y', opaque-c]\\nname: demo\\n\"}")).?;
+    defer alloc.free(bound);
+    std.testing.expect(std.mem.find(u8, bound, "opaque") == null) catch |err| {
+        std.debug.print("leaked: {s}\n", .{bound});
+        return err;
+    };
 }
 
 test "boundArguments hides a single-quoted secret with an escaped apostrophe in an argument string" {
@@ -1305,6 +1344,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"secrets\": {\"c\": {\"a\": \"b\"}, \"o\": \"x\"}, \"n\": 1}",
             "secrets: [ # it's\n  'a]b',\n  c\n]\nn: 1\n",
             "client_secret = 'a\\', b'\nn = 'c'\n",
+            "secrets: ['C:\\', 'x], y', z]\nn: 1\n",
             "client_secret = \"\"\"a\"\\nb\"\"\"\nn = 1\n",
             "{\"o\":\"api_key = 'a'\\nclient_secret = ',b'\\n\",\"t\":[{\"token\":7}]}",
             "{\"o\":\"{\\\"secrets\\\":{\\\"a\\\":\\\"b\\\"}}\"}",
