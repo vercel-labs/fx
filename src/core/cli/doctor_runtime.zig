@@ -934,6 +934,7 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
         .candidate => switch (diagnostic.cause) {
             .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
             .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
+            .link_not_followed => .{ "was skipped: it is a link, and fx follows no links in this folder", "move the skill folder here, or link it from ~/.agents/skills instead" },
             .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
             .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
         },
@@ -1893,7 +1894,7 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     defer releaseChecks(alloc, &checks);
     var count: usize = 0;
     for ([_]skill_runtime.SkillDiagnosticScope{ .root, .candidate }) |scope| {
-        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .unreadable, .oversized };
+        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .link_not_followed, .unreadable, .oversized };
         for (causes) |cause| {
             // A mod's skill names its mod, so the place is a second allocation before the detail.
             const places = [_]struct { []const u8, skill_runtime.SkillSource }{
@@ -1908,8 +1909,9 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     }
     try std.testing.expectEqual(count, checks.items.len);
     try std.testing.expectEqualStrings("fix access to that folder", checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[8].fix.?);
-    try std.testing.expectEqualStrings("shorten its name and description", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[10].fix.?);
+    try std.testing.expectEqualStrings("move the skill folder here, or link it from ~/.agents/skills instead", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("shorten its name and description", checks.items[18].fix.?);
     try std.testing.expectEqualStrings("mod glm: /h/.fx/mods/.store/glm-0123456789abcdef/skills/bad could not be read, so some skills may be missing", checks.items[1].detail);
 }
 

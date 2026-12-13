@@ -42,7 +42,7 @@ SIZES_FILE = "$RUNNER_TEMP/package-sizes.json"
 
 def permissions_block(job: str) -> str:
     """The lines under the job's `permissions:` key, or an empty string."""
-    found = re.search(r"(?m)^    permissions:[ \t]*(?:#.*)?\n((?:      .*\n|[ \t]*#.*\n)*)", job)
+    found = re.search(r"(?m)^    permissions:(?:[ \t]+(?:#.*)?)?\n((?:      .*\n|[ \t]*#.*\n)*)", job)
     return "" if found is None else found.group(1)
 
 
@@ -127,6 +127,17 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(line):
                 broken = self.ci.replace(job, comment_out(job, line))
                 self.assertNotEqual([], problems(broken, self.dev_release))
+
+    def test_a_permissions_header_with_a_glued_hash_has_no_block(self) -> None:
+        # The deep review of #6161: `permissions:#note` read its lines as the
+        # job's permissions, but YAML reads no such key there.
+        job = workflow_job(self.ci, JOB)
+        self.assertIn("    permissions:\n", job)
+        broken = self.ci.replace(job, job.replace("    permissions:\n", "    permissions:#note\n", 1))
+        self.assertEqual("", permissions_block(workflow_job(broken, JOB)))
+        self.assertNotEqual([], problems(broken, self.dev_release))
+        spaced = self.ci.replace(job, job.replace("    permissions:\n", "    permissions: # note\n", 1))
+        self.assertEqual([], problems(spaced, self.dev_release))
 
     def test_a_deeper_copy_of_a_step_line_does_not_stand_for_a_renamed_step(self) -> None:
         # The deep review of #5976: with the real step renamed, a deeper copy

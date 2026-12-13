@@ -29,6 +29,7 @@ const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -5519,16 +5520,32 @@ fn readAskMcpAnswers(
             try ctx.writeStderr("Enter a value: ");
         }
         ctx.dispatchAttentionRequired(.question);
-        const line = try readAskTerminalLine(
+        // A choice, such as yes or no, a confirm step, or opening a URL, is
+        // never made by a paste alone; a free-text answer takes pasted text.
+        const choice = entry.options.len > 0;
+        const paste_mode = choice and beginDecisionPasteMode();
+        const line = readAskTerminalLine(
             ctx,
             alloc,
             deadline_ms,
             lifecycle_cancel_flag,
-        ) orelse {
+        ) catch |err| {
+            if (paste_mode) ask_presentation.endPasteMode();
+            return err;
+        } orelse {
+            if (paste_mode) ask_presentation.endPasteMode();
             if (askAwakeMillis() >= deadline_ms) return error.McpInputTimedOut;
             return false;
         };
+        if (paste_mode) ask_presentation.endPasteMode();
         defer alloc.free(line);
+        if (choice and cameInPaste(line)) {
+            // The question ends with no answer, as when input ends: nothing
+            // is chosen. Never its bytes: they may be a secret someone pasted.
+            debug_trace.logf("cli_ask", "choice line came in a paste: bytes={d} answers nothing", .{line.len});
+            dropRestOfPaste();
+            return false;
+        }
         answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
         answered.* += 1;
     }
@@ -6391,13 +6408,87 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
+    const paste_mode = beginDecisionPasteMode();
+    defer if (paste_mode) ask_presentation.endPasteMode();
     var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
         return err;
     };
     if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (line) |answer| if (cameInPaste(answer)) {
+        // A paste never approves by itself: the line counts as the default
+        // "N". Never its bytes: they may be a secret someone pasted.
+        debug_trace.logf("cli_ask", "approval line came in a paste: bytes={d} counts as no", .{answer.len});
+        dropRestOfPaste();
+        return "";
+    };
     return line;
+}
+
+/// The longest wait for the rest of a paste after a pasted line.
+const rest_of_paste_limit_ms: i64 = 2000;
+/// How long the input must stay quiet for the rest of a paste to be over.
+const rest_of_paste_quiet_ms: i64 = 150;
+
+/// After a pasted line, drops the rest of that paste, which can hold a bare
+/// "y" line, so it decides no later prompt: what waits now, then what comes
+/// until the input is quiet, for at most `rest_of_paste_limit_ms`. A Ctrl+C
+/// ends the wait. Never its bytes in the trace.
+fn dropRestOfPaste() void {
+    if (comptime host_target.is_wasm) return;
+    const fd = std.posix.STDIN_FILENO;
+    const started = io_mod.milliTimestamp();
+    var quiet_since = started;
+    var drops: usize = 1;
+    io_mod.dropUnreadInput(fd);
+    while (true) {
+        const now = io_mod.milliTimestamp();
+        if (now - quiet_since >= rest_of_paste_quiet_ms or now - started >= rest_of_paste_limit_ms) break;
+        if (ctrlCRequested()) break;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const polled = poll_once.pollOnce(&fds, 25) catch break;
+        if (polled != .ready) continue;
+        // The next read reports a terminal that hung up.
+        if (fds[0].revents & std.posix.POLL.IN == 0) break;
+        io_mod.dropUnreadInput(fd);
+        drops += 1;
+        quiet_since = io_mod.milliTimestamp();
+    }
+    // A line the paste left unfinished never wakes the poll.
+    io_mod.dropUnreadInput(fd);
+    debug_trace.logf("cli_ask", "rest of a paste dropped: drops={d} ms={d}", .{ drops, io_mod.milliTimestamp() - started });
+}
+
+/// Whether fx ask's Ctrl+C came (`headless_interrupt`).
+fn ctrlCRequested() bool {
+    if (comptime !supports_headless_interrupt) return false;
+    return headless_interrupt.cancel_requested.load(.seq_cst);
+}
+
+/// Turns bracketed paste mode on while the approval prompt or an MCP
+/// question's choice waits for its line, so a paste comes between markers
+/// and never decides by itself (`cameInPaste`); a key typed by the person is
+/// needed (vercel-labs/fx/141). The mode goes to the terminal on stderr,
+/// where the prompt is, or on stdout. Returns whether it turned the mode on.
+fn beginDecisionPasteMode() bool {
+    if (comptime host_target.is_wasm) return false;
+    if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return false;
+    const terminal: std.posix.fd_t = if (std.Io.File.stderr().isTty(io_mod.getIo()) catch false)
+        std.posix.STDERR_FILENO
+    else if (std.Io.File.stdout().isTty(io_mod.getIo()) catch false)
+        std.posix.STDOUT_FILENO
+    else
+        return false;
+    ask_presentation.beginPasteMode(terminal);
+    return true;
+}
+
+/// Whether a line came in a bracketed paste: it holds a paste's start or
+/// end marker. A decision reads one line, so a paste that starts while it
+/// waits shows its start marker in that line.
+fn cameInPaste(line: []const u8) bool {
+    return std.mem.find(u8, line, "\x1b[200~") != null or std.mem.find(u8, line, "\x1b[201~") != null;
 }
 
 const ApprovalReadEvent = union(enum) {

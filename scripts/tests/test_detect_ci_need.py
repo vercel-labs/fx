@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -12,22 +13,119 @@ from scripts.tests.workflow_text import workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-ci-need.sh"
-CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 GATED_STEP = re.compile(r"needs\.ci-need\.outputs\.([a-z_]+) == 'true'")
-RUN_FILE = re.compile(r"(?:^|[\s\"'=])(?:\./)?((?:scripts|sdk|tests)/[\w./-]+\.(?:sh|py|ts|mjs))")
+CHECK_OUTPUTS = frozenset({"acp", "libfx", "managed_execution", "mcp", "subagent", "transcript_window"})
+# A path a step or a shell script names: from the repository root, or from the
+# script's folder with ./ or ../. It may be a file, a folder, or a glob.
+PATH_TOKEN = re.compile(r"""(?:^|[\s"'=(])((?:\.\.?/|(?:scripts|sdk|tests)/)[\w./*-]*[\w*])""")
+SCRIPT_BESIDE = re.compile(r"""\$\(dirname\b[^)]*\)/([\w.-]+\.sh)""")
+BUN_RUN = re.compile(r"""\bbun\s+run\s+([\w:-]+)""")
+# Only relative specifiers: a package such as bun:test or node:fs is not a
+# file of this repository.
+RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"']+)["']""")
+# tests/tla/drivers/lib/context.ts loads these from tests/e2e/ by name.
+E2E_MODULE = re.compile(r"""\btargetModule\(\s*["']([^"']+)["']\s*\)""")
+E2E_HELPERS = re.compile(r"""\btargetHelpers\(\s*\)""")
+IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
+LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
 
 
-def files_each_gated_job_runs() -> dict[str, set[str]]:
-    """Map each ci-need output to the files of this repository that the jobs
-    it gates name in their steps, comment lines left out."""
-    runs: dict[str, set[str]] = {}
-    for body in workflow_jobs(CI_WORKFLOW.read_text(encoding="utf-8")).values():
+def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
+    """`candidate`'s path relative to `root` when it is a file inside it."""
+    try:
+        relative = candidate.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return str(relative) if candidate.is_file() else None
+
+
+def files_a_path_names(root: pathlib.Path, base: pathlib.Path, token: str) -> set[str]:
+    """The files of the repository at `root` that `token`, read from `base`,
+    names: the file itself, every loadable file under a folder, or the files
+    a glob matches."""
+    try:
+        target = (base / token).resolve()
+        target.relative_to(root.resolve())
+    except ValueError:
+        return set()
+    if "*" in token:
+        matches = [path for path in base.glob(token) if path.is_file()]
+    elif target.is_dir():
+        matches = [path for path in target.rglob("*") if path.suffix in LOADABLE_SUFFIXES and path.is_file()]
+    else:
+        matches = [target]
+    return {found for path in matches if (found := repository_file(root, path))}
+
+
+def files_shell_text_names(root: pathlib.Path, folder: pathlib.Path, text: str) -> set[str]:
+    """The files that shell `text` run from `folder` names: paths from the
+    repository root or from `folder`, scripts beside it through
+    `$(dirname "$0")`, and the `package.json` scripts it starts with
+    `bun run`."""
+    named: set[str] = set()
+    for token in PATH_TOKEN.findall(text):
+        base = folder if token.startswith(".") else root
+        named |= files_a_path_names(root, base, token)
+    for name in SCRIPT_BESIDE.findall(text):
+        if found := repository_file(root, folder / name):
+            named.add(found)
+    package = folder / "package.json"
+    if package.is_file():
+        scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
+        for name in BUN_RUN.findall(text):
+            if name in scripts:
+                named |= files_shell_text_names(root, folder, scripts[name])
+    return named
+
+
+def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
+    """The files of the repository at `root` that `path` loads itself: a TS
+    or JS file's relative imports and the tests/e2e/ helpers it loads by name,
+    and what a shell script names (`files_shell_text_names`). Comment lines
+    are left out."""
+    source = root / path
+    lines = [line for line in source.read_text(encoding="utf-8", errors="replace").splitlines()
+             if not line.lstrip().startswith(("#", "//", "*"))]
+    text = "\n".join(lines)
+    loaded: set[str] = set()
+    if path.endswith(IMPORT_SUFFIXES[1:]):
+        for specifier in RELATIVE_IMPORT.findall(text):
+            for suffix in IMPORT_SUFFIXES:
+                found = repository_file(root, source.parent / f"{specifier}{suffix}")
+                if found:
+                    loaded.add(found)
+                    break
+        e2e = root / "tests" / "e2e"
+        names = E2E_MODULE.findall(text) + (["tmux-helpers.ts"] if E2E_HELPERS.search(text) else [])
+        loaded |= {found for name in names if (found := repository_file(root, e2e / name))}
+    if path.endswith(".sh"):
+        loaded |= files_shell_text_names(root, source.parent, text)
+    return loaded
+
+
+def files_and_what_they_load(root: pathlib.Path, named: set[str]) -> set[str]:
+    """`named` and every file they load, and those load, in turn."""
+    found = set(named)
+    waiting = sorted(named)
+    while waiting:
+        for loaded in files_one_file_loads(root, waiting.pop()):
+            if loaded not in found:
+                found.add(loaded)
+                waiting.append(loaded)
+    return found
+
+
+def files_each_gated_job_runs(root: pathlib.Path = REPO_ROOT) -> dict[str, set[str]]:
+    """Map each ci-need output to the files of the repository at `root` that
+    the jobs it gates run: the files and folders their steps name, comment
+    lines left out, and every file those load (`files_one_file_loads`)."""
+    named: dict[str, set[str]] = {}
+    workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    for body in workflow_jobs(workflow).values():
         text = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
         for output in set(GATED_STEP.findall(text)):
-            for path in RUN_FILE.findall(text):
-                if (REPO_ROOT / path).is_file():
-                    runs.setdefault(output, set()).add(path)
-    return runs
+            named.setdefault(output, set()).update(files_shell_text_names(root, root, text))
+    return {output: files_and_what_they_load(root, paths) for output, paths in named.items()}
 
 
 class DetectCiNeedTests(unittest.TestCase):
@@ -198,6 +296,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_mcp_rules_helpers_need_only_the_mcp_check(self) -> None:
         self.commit_each((
             "tests/e2e/mcp-rules-paths.ts",
+            "tests/e2e/fx-spawn.ts",
             "tests/e2e/conditional-guidance-oracle.ts",
         ), libfx=False, mcp=True)
 
@@ -299,7 +398,7 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_every_file_a_gated_job_runs_starts_its_check(self) -> None:
         runs = files_each_gated_job_runs()
-        self.assertIn("tests/tla/subagent/check.sh", runs.get("subagent", set()))
+        self.assertEqual(CHECK_OUTPUTS, set(runs))
         for output, paths in sorted(runs.items()):
             for path in sorted(paths):
                 with self.subTest(output=output, path=path):
@@ -309,6 +408,102 @@ class DetectCiNeedTests(unittest.TestCase):
                     code, outputs, text = self.detect(base="HEAD~1")
                     self.assertEqual(0, code, text)
                     self.assertEqual("true", outputs[output], text)
+
+    def test_gated_job_files_are_read_from_steps_and_followed_through_what_they_load(self) -> None:
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.subagent == 'true'
+        run: |
+          # tests/tla/commented/check.sh
+          tests/tla/a/check.sh
+          bun test ./tests/tla/drivers/a/x.test.ts
+          file=./tests/tla/drivers/a/y.test.ts
+          tests/tla/missing/check.sh
+  ungated:
+    steps:
+      - run: tests/tla/b/check.sh
+""")
+        self.write("tests/tla/commented/check.sh", "true\n")
+        self.write("tests/tla/a/check.sh", 'exec "$(dirname -- "$0")/beside.sh"\n# "$(dirname "$0")/commented.sh"\n')
+        self.write("tests/tla/a/beside.sh", "true\n")
+        self.write("tests/tla/a/commented.sh", "true\n")
+        self.write("tests/tla/b/check.sh", "true\n")
+        self.write("tests/tla/drivers/a/x.test.ts", "\n".join((
+            'import { expect } from "bun:test";',
+            'import { wait } from "../../../e2e/fixtures/helper";',
+            'import { far } from "../../../../../outside";',
+            '// import { old } from "./commented";',
+            "",
+        )))
+        self.write("tests/tla/drivers/a/y.test.ts", 'const helper = await import("./z.mjs");\n')
+        self.write("tests/tla/drivers/a/z.mjs", "export {};\n")
+        self.write("tests/tla/drivers/a/commented.ts", "export {};\n")
+        self.write("tests/e2e/fixtures/helper.ts", "export const wait = 1;\n")
+        (self.root.parent / "outside.ts").write_text("export const far = 1;\n", encoding="utf-8")
+        self.addCleanup((self.root.parent / "outside.ts").unlink)
+
+        self.assertEqual(
+            {"subagent": {
+                "tests/tla/a/check.sh",
+                "tests/tla/a/beside.sh",
+                "tests/tla/drivers/a/x.test.ts",
+                "tests/tla/drivers/a/y.test.ts",
+                "tests/tla/drivers/a/z.mjs",
+                "tests/e2e/fixtures/helper.ts",
+            }},
+            files_each_gated_job_runs(self.root),
+        )
+
+    def test_gated_job_folders_globs_named_helpers_and_package_scripts_are_followed(self) -> None:
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.mcp == 'true'
+        run: |
+          dir=./tests/tla/drivers/m
+          tests/tla/m/check.sh
+""")
+        self.write("tests/tla/drivers/m/one.test.ts", "\n".join((
+            'const { spawn } = await targetModule("rules-paths.ts");',
+            "const helpers = await targetHelpers();",
+            "",
+        )))
+        self.write("tests/tla/drivers/m/notes.md", "not loaded\n")
+        self.write("tests/e2e/rules-paths.ts", 'import { bunSpawnFx } from "./fx-spawn";\n')
+        self.write("tests/e2e/fx-spawn.ts", "export const bunSpawnFx = 1;\n")
+        self.write("tests/e2e/tmux-helpers.ts", "export {};\n")
+        self.write("tests/tla/m/check.sh", "\n".join((
+            'for driver in ../drivers/m2/*/driver.ts; do bun "$driver"; done',
+            "bun tests/tla/drivers/root.mjs",
+            "bun run verify",
+            "",
+        )))
+        self.write("tests/tla/m/package.json", '{"scripts": {"verify": "bun ../drivers/m3/verify.ts"}}\n')
+        self.write("tests/tla/drivers/m2/a/driver.ts", "export {};\n")
+        self.write("tests/tla/drivers/m2/a/other.ts", "export {};\n")
+        self.write("tests/tla/drivers/root.mjs", "export {};\n")
+        self.write("tests/tla/drivers/m3/verify.ts", "export {};\n")
+
+        self.assertEqual(
+            {"mcp": {
+                "tests/tla/m/check.sh",
+                "tests/tla/drivers/m/one.test.ts",
+                "tests/e2e/rules-paths.ts",
+                "tests/e2e/fx-spawn.ts",
+                "tests/e2e/tmux-helpers.ts",
+                "tests/tla/drivers/m2/a/driver.ts",
+                "tests/tla/drivers/root.mjs",
+                "tests/tla/drivers/m3/verify.ts",
+            }},
+            files_each_gated_job_runs(self.root),
+        )
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
         self.commit_each((
@@ -406,7 +601,11 @@ class DetectCiNeedTests(unittest.TestCase):
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
             "scripts/download-tla2tools.sh",
+            "scripts/download-verified.sh",
         ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
+
+    def test_a_helper_only_the_subagent_drivers_load_needs_only_that_check(self) -> None:
+        self.commit_each(("tests/e2e/fixtures/shared-helpers.ts",), libfx=False, mcp=False, subagent=True)
 
     def test_mcp_driver_folders_do_not_need_the_libfx_check(self) -> None:
         self.write("tests/tla/drivers/mcp/scenarios/u01-wire.mjs", "export {};\n")

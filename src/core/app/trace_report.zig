@@ -332,8 +332,8 @@
 //!   a `skill` per skill fx found: `name` (masked), `source`; then a
 //!   `skill_problem` per skill or skills folder fx could not load: `scope`
 //!   (`candidate` or `root`), `path` (masked), `source`, `cause`
-//!   (`invalid_metadata`, `linked_candidate_unavailable`, `unreadable`, or
-//!   `oversized`), and for invalid metadata `metadata`, what is wrong with it.
+//!   (`invalid_metadata`, `linked_candidate_unavailable`, `link_not_followed`,
+//!   `unreadable`, or `oversized`), and for invalid metadata `metadata`, what is wrong with it.
 //!   Every git line, setting key and value, skill name, and path is cut to
 //!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when

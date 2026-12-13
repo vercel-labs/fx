@@ -37,7 +37,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
 
@@ -800,10 +800,6 @@ function selectedSkillName(escapes: string): string | null {
   return row?.match(/skill-\d+/)?.[0] ?? null;
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-}
-
 function submittedSkillRows(escapes: string): string[] {
   return escapes.split("\n").filter((line) =>
     /┃ managed-menu please/.test(stripAnsi(line))
@@ -813,6 +809,12 @@ function submittedSkillRows(escapes: string): string[] {
 function gridFromAnsiCapture(capture: string): string[] {
   return capture.replace(/\n$/, "").split("\n").map(stripAnsi);
 }
+
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("gridFromAnsiCapture leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(gridFromAnsiCapture(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n`)).toEqual(["pa01pa02pa03pa04"]);
+});
 
 function lastRowMatching(grid: string[], predicate: (line: string) => boolean): number {
   for (let index = grid.length - 1; index >= 0; index -= 1) {
@@ -1628,11 +1630,17 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await s.captureFullScrollback()).not.toContain('""quoted');
       expect(await s.paneTitle()).toBe("quoted title");
 
-      // Quotes with nothing inside are no title: Enter uses the /rename the
-      // open menu shows, which finds no message to name, and the title stays.
+      // Quotes with nothing inside are an empty title, not text to replace.
       await s.sendText('/rename ""');
-      await s.waitForText("nothing to name yet: send a message first", 5_000);
+      await s.waitForText("usage: /rename [title]", 5_000);
       expect(await s.paneTitle()).toBe("quoted title");
+
+      // Every word of this title matches /rename in the open menu; Enter
+      // still sends the title, not the bare command.
+      await s.sendText("/rename name");
+      await s.waitForText('renamed to "name"', 5_000);
+      expect(await s.paneTitle()).toBe("name");
+      expect(await s.capturePane()).not.toContain("nothing to name yet");
 
       await s.sendText(`/rename ${"x".repeat(241)}`);
       await s.waitForText("title is too long (at most 240 bytes)", 5_000);

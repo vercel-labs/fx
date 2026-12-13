@@ -3307,10 +3307,10 @@ pub fn prepareResetReplayDocument(
     transcript_bytes: []const u8,
     visible_lines: []const VisibleTranscriptLine,
     line_visual_rows: []const u16,
-    transcript_ends_with_newline: bool,
+    last_row_ended: bool,
     rows_below_last_row: u16,
 ) ![]u8 {
-    const document = try prepareResetReplayDocumentWithSkip(self, alloc, transcript_bytes, visible_lines, line_visual_rows, transcript_ends_with_newline, rows_below_last_row, null);
+    const document = try prepareResetReplayDocumentWithSkip(self, alloc, transcript_bytes, visible_lines, line_visual_rows, last_row_ended, rows_below_last_row, null);
     return document.bytes;
 }
 

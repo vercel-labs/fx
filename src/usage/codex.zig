@@ -10,6 +10,7 @@ const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -339,9 +340,20 @@ pub const ParseError = error{ InvalidResponse, OutOfMemory };
 /// every string, so `body` may be freed right after.
 pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
     if (body.len > max_body_bytes) return error.InvalidResponse;
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const usage = try usageIn(scratch.allocator(), body, now_ms);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const kept = try usage.clone(arena.allocator());
+    return .{ .arena = arena, .usage = kept };
+}
+
+/// The usage in a `wham/usage` body. Every string points into `alloc`, a
+/// scratch arena that gives its blocks back wiped: the answer can quote the
+/// bearer the request sent, and the parse copies every string.
+fn usageIn(alloc: Allocator, body: []const u8, now_ms: i64) ParseError!Usage {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -393,7 +405,7 @@ pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
         .spend_limit_reached = spend_limit_reached,
     };
     if (!usage.valid()) return error.InvalidResponse;
-    return .{ .arena = arena, .usage = usage };
+    return usage;
 }
 
 /// A `RateLimitStatusDetails` object, or null when absent.
@@ -441,9 +453,19 @@ pub const ProfileOwned = struct {
 /// every string, so `body` may be freed right after.
 pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     if (body.len > max_profile_bytes) return error.InvalidResponse;
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const profile = try profileIn(scratch.allocator(), body);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const kept = try profile.clone(arena.allocator());
+    return .{ .arena = arena, .profile = kept };
+}
+
+/// The profile in a `wham/profiles/me` body, with its strings in `alloc`, a
+/// scratch arena that gives its blocks back wiped, as for `usageIn`.
+fn profileIn(alloc: Allocator, body: []const u8) ParseError!Profile {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -496,7 +518,7 @@ pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     };
 
     if (!profile.valid()) return error.InvalidResponse;
-    return .{ .arena = arena, .profile = profile };
+    return profile;
 }
 
 /// A breakdown and the arena that owns its strings.
@@ -513,9 +535,19 @@ pub const BreakdownOwned = struct {
 /// Caller owns the result, which copies every string.
 pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwned {
     if (body.len > max_profile_bytes) return error.InvalidResponse;
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const breakdown = try breakdownIn(scratch.allocator(), body);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const kept = try breakdown.clone(arena.allocator());
+    return .{ .arena = arena, .breakdown = kept };
+}
+
+/// The breakdown in a `daily-token-usage-breakdown` body, with its strings in
+/// `alloc`, a scratch arena that gives its blocks back wiped, as for `usageIn`.
+fn breakdownIn(alloc: Allocator, body: []const u8) ParseError!Breakdown {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -572,7 +604,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
     }.lessThan);
     const breakdown: Breakdown = .{ .days = days.items[days.items.len -| max_days..] };
     if (!breakdown.valid()) return error.InvalidResponse;
-    return .{ .arena = arena, .breakdown = breakdown };
+    return breakdown;
 }
 
 /// The profile grows with daily buckets; a year is about 20 KB.

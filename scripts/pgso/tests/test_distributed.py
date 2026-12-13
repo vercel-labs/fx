@@ -46,7 +46,7 @@ from scripts.pgso.model import BuildIdentity, PgsoError
 from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
 from scripts.tests.sigterm import default_sigterm
-from scripts.tests.workflow_text import has_line, run_script, step_index, step_or_empty, step_start, workflow_job, workflow_step
+from scripts.tests.workflow_text import has_line, run_script, step_end, step_index, step_or_empty, step_start, workflow_job, workflow_step
 
 
 class RetriedArtifactTests(unittest.TestCase):
@@ -158,7 +158,56 @@ def scenario(name: str, timeout_seconds: float) -> Scenario:
 
 
 def _job(workflow: str, job: str) -> str:
-    return re.split(r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+    """The text of job `job`, read only inside the `jobs:` block and up to
+    the next job header, so a comment at the job header's indent does not cut
+    it short before a line a check looks for."""
+    return workflow_job(workflow, job)
+
+
+# An upload step's `uses:` line, of a named step or an unnamed one.
+UPLOAD_USES = re.compile(r"(?m)^(?:      - |        )uses: actions/upload-artifact@")
+
+
+def upload_steps(job: str) -> list[str]:
+    """The text of each of the job's upload steps, from its whole `uses:` line
+    to the step's end, the job's last line too when it has no newline. A
+    comment or a deeper copy of the line is not a step."""
+    steps = []
+    for found in UPLOAD_USES.finditer(job):
+        line_end = job.find("\n", found.start())
+        body = len(job) if line_end == -1 else line_end + 1
+        steps.append(job[found.start() : step_end(job, body)])
+    return steps
+
+
+def first_upload_step(job: str) -> str:
+    """The text of the job's first upload step, from its whole `uses:` line
+    to the step's end. A step that no longer uploads raises instead of
+    reading its `with:` block as an upload's."""
+    steps = upload_steps(job)
+    if not steps:
+        raise ValueError("no upload-artifact step")
+    return steps[0]
+
+
+ATTEMPT_NAME = re.compile(r"(?m)^          name: .+-attempt-\$\{\{ github\.run_attempt \}\}$")
+
+
+def upload_attempt_problems(job: str) -> list[str]:
+    """Every upload step of `job` that could overwrite another run attempt's
+    artifact: one whose name does not end in the run attempt, or that does not
+    set `overwrite: true` as a whole line at its `with:` key indent. A job
+    with no upload step is a problem too."""
+    steps = upload_steps(job)
+    if not steps:
+        return ["no upload-artifact step"]
+    found = []
+    for index, step in enumerate(steps, 1):
+        if ATTEMPT_NAME.search(step) is None:
+            found.append(f"upload {index}: the name does not end in the run attempt")
+        if not has_line(step, "overwrite: true", "          "):
+            found.append(f"upload {index}: no overwrite: true")
+    return found
 
 
 COLLECT_STEP = "      - name: Collect fx crash reports\n"
@@ -221,17 +270,12 @@ class WorkflowContractTests(unittest.TestCase):
             workflow = (self.workflows / name).read_text()
             for job in (*jobs, *extra):
                 with self.subTest(workflow=name, job=job):
-                    upload = _job(workflow, job).split("uses: actions/upload-artifact@", 1)[1]
-                    self.assertRegex(
-                        upload,
-                        r"(?m)^          name: .+-attempt-\$\{\{ github\.run_attempt \}\}$",
-                    )
-                    self.assertIn("          overwrite: true\n", upload)
+                    self.assertEqual([], upload_attempt_problems(_job(workflow, job)))
 
     def test_training_shards_upload_startup_profiles_on_all_platforms(self) -> None:
         for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             workflow = (self.workflows / name).read_text()
-            upload = _job(workflow, "train").split("uses: actions/upload-artifact@", 1)[1]
+            upload = first_upload_step(_job(workflow, "train"))
             with self.subTest(workflow=name):
                 self.assertIn(
                     "${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profiles/startup\n",
@@ -375,6 +419,70 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(arm64, expected)
             expected = expected.replace(arm64, x86_64)
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
+
+    def test_a_comment_at_the_job_indent_does_not_end_the_job(self) -> None:
+        # The deep review of #6122: _job ended a job at any line at two
+        # spaces, a comment too, so a check that a job does not name
+        # something missed it below such a comment.
+        workflow = (
+            "on: push\n"
+            "jobs:\n"
+            "  behavior:\n"
+            "    runs-on: ubuntu-latest\n"
+            "  # The steps below run the scenarios.\n"
+            "    steps:\n"
+            "      - uses: ./.github/actions/setup-pgso\n"
+            "        with:\n"
+            '          llvm: "true"\n'
+            "  measure:\n"
+            "    runs-on: ubuntu-latest\n"
+        )
+        self.assertIn('          llvm: "true"', _job(workflow, "behavior"))
+        self.assertNotIn("measure", _job(workflow, "behavior"))
+
+    def test_a_step_that_no_longer_uploads_is_not_the_upload(self) -> None:
+        # The `uses:` line is commented out, and only its `with:` block is
+        # left; the whole job reads the next upload's step, if any.
+        job = (
+            "    steps:\n"
+            "      - name: Upload training evidence\n"
+            "        # uses: actions/upload-artifact@v4\n"
+            "        with:\n"
+            "          name: training-attempt-${{ github.run_attempt }}\n"
+            "          overwrite: true\n"
+        )
+        with self.assertRaisesRegex(ValueError, "no upload-artifact step"):
+            first_upload_step(job)
+        real = job.replace("        # uses:", "        uses:")
+        self.assertIn("          overwrite: true\n", first_upload_step(real))
+        self.assertTrue(first_upload_step(real).startswith("        uses: actions/upload-artifact@v4\n"))
+
+    def test_an_upload_on_the_last_line_without_a_newline_is_read(self) -> None:
+        # The deep review of #6161: a job whose last line was the `uses:` line
+        # raised `substring not found`.
+        job = "    steps:\n      - uses: actions/upload-artifact@v4"
+        self.assertEqual("      - uses: actions/upload-artifact@v4", first_upload_step(job))
+        self.assertEqual(["upload 1: the name does not end in the run attempt", "upload 1: no overwrite: true"], upload_attempt_problems(job))
+
+    def test_every_upload_step_scopes_overwrite_to_the_run_attempt(self) -> None:
+        # The deep review of #6161: only the first upload step was checked, so
+        # measure's second one could overwrite another attempt's artifact.
+        workflow = (pathlib.Path(__file__).resolve().parents[3] / ".github/workflows/pgso-macos-arm64.yml").read_text()
+        measure = _job(workflow, "measure")
+        self.assertEqual(2, len(upload_steps(measure)))
+        second = upload_steps(measure)[1]
+        for broken_step, problem in (
+            (second.replace("          overwrite: true\n", "", 1), "upload 2: no overwrite: true"),
+            (second.replace("          overwrite: true\n", "#          overwrite: true\n", 1), "upload 2: no overwrite: true"),
+            (
+                second.replace("          overwrite: true\n", "", 1).replace("          path: |\n", "          path: |\n            overwrite: true\n", 1),
+                "upload 2: no overwrite: true",
+            ),
+            (second.replace("-attempt-${{ github.run_attempt }}\n", "\n", 1), "upload 2: the name does not end in the run attempt"),
+        ):
+            with self.subTest(problem=problem, step=broken_step):
+                self.assertNotEqual(second, broken_step)
+                self.assertEqual([problem], upload_attempt_problems(measure.replace(second, broken_step, 1)))
 
     def test_a_setup_step_is_read_only_from_its_own_whole_lines(self) -> None:
         action = (pathlib.Path(__file__).resolve().parents[3] / ".github/actions/setup-pgso/action.yml").read_text()
@@ -953,7 +1061,7 @@ class BehaviorControlCheckTests(unittest.TestCase):
         workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
         for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             behavior = _job((workflows / name).read_text(), "behavior")
-            upload = behavior.split("uses: actions/upload-artifact@", 1)[1]
+            upload = first_upload_step(behavior)
             with self.subTest(workflow=name):
                 self.assertIn('"$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"', behavior)
                 for folder in ("logs", "traces"):

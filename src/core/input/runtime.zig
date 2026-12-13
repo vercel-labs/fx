@@ -70,6 +70,8 @@ pub const Runtime = struct {
     workspace_menu: workspace_menu.State = .{},
     composer_history: composer_history.State = .{},
     paste: paste_framing.State = .{},
+    /// What a stalled paste still sends, which fx drops (`paste_framing.LateRest`).
+    late_paste: paste_framing.LateRest = .{},
     entities: registered_entities.State = .{},
     text_scalar: text_scalar.State = .{},
     gestures: gesture_state.State = .{},

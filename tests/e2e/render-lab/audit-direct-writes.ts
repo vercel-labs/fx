@@ -199,6 +199,15 @@ type Container = {
   provenance: StdioProvenance;
 };
 
+/**
+ * A brace outside a function that opens no type, such as `blk: {` or
+ * `comptime {`. A block's names are visible only below their declaration, as
+ * a function's are, so a walk records them as it reads them.
+ */
+type Block = {
+  provenance: StdioProvenance;
+};
+
 /** A stretch of a line, up to the next part, and what is open over it. */
 type Part = {
   from: number;
@@ -206,6 +215,10 @@ type Part = {
   stack: Frame[];
   /** The containers open over it whose stdio names it can see, the file first. */
   containers: Container[];
+  /** The blocks open over it, the innermost last. */
+  blocks: Block[];
+  /** The block whose own declarations it holds, or null when its innermost brace is not a block's. */
+  block: Block | null;
   /** In a walk that collects names: the container whose own declarations it holds, or null in a body or a block. */
   declaresIn: Container | null;
 };
@@ -231,14 +244,16 @@ function hasNames(provenance: StdioProvenance): boolean {
  * parentheses and braces of a method in its types. The words of `pub fn name`
  * change no signature, so a new one reads them too. A body ends at the brace
  * that closes it, and a prototype at its `;`. A container opens at a type's
- * brace, whose header can span lines, and a test block in a signature's type
- * is skipped too.
+ * brace, whose header can span lines and holds no test code, and a block at
+ * any other brace outside a function. A test block in a signature's type is
+ * skipped too.
  *
  * A part ends where the innermost function changes, where a container whose
- * names it can see opens or closes, and, in a walk that `collect`s names,
- * where the container it declares in changes. `seeds` holds the names each
- * container declares, by its key. A part with no text and a part of test code
- * are not visited, and a visit must not keep its part.
+ * names it can see opens or closes, where a block opens or closes or its
+ * innermost brace stops or starts being a block's, and, in a walk that
+ * `collect`s names, where the container it declares in changes. `seeds` holds
+ * the names each container declares, by its key. A part with no text and a
+ * part of test code are not visited, and a visit must not keep its part.
  */
 function walkLines(
   lines: string[],
@@ -251,33 +266,54 @@ function walkLines(
   const container = (key: string): Container => ({ key, provenance: seeds.get(key) ?? emptyProvenance() });
   const file = container("file");
   let depth = 0;
-  /** For each open brace, the container it opens, or null for a body or a block; kept only when `tracking`. */
-  const braces: Array<Container | null> = [];
-  // `frames` and `containers` get a new array at each change, so a part keeps its own.
+  /**
+   * For each open brace, the container or block it opens, or null for a
+   * function's brace or a test's; kept only when `tracking`.
+   */
+  const braces: Array<Container | Block | null> = [];
+  // `frames`, `containers` and `blocks` get a new array at each change, so a part keeps its own.
   let containers: Container[] = [file];
+  let blocks: Block[] = [];
   let frames: Frame[] = [];
   /** Whether a frame's signature is still open. */
   let reading = false;
-  const declaresIn = (): Container | null => (!collect ? null : braces.length === 0 ? file : braces.at(-1) ?? null);
+  /** Whether the innermost frame is a test block, whose code the audit skips. */
+  const inTest = (): boolean => frames.at(-1)?.test === true;
+  const declaresIn = (): Container | null => {
+    if (!collect) return null;
+    if (braces.length === 0) return file;
+    const open = braces.at(-1);
+    return open && "key" in open ? open : null;
+  };
+  const blockIn = (): Block | null => {
+    const open = braces.at(-1);
+    return open && !("key" in open) ? open : null;
+  };
   /** A line's parts once one changes, and the part being read. */
   let parts: Part[] | null = null;
-  let current: Part = { from: 0, stack: frames, containers, declaresIn: null };
+  let current: Part = { from: 0, stack: frames, containers, blocks, block: null, declaresIn: null };
   const mark = (from: number): void => {
     const declares = declaresIn();
-    if (current.stack.at(-1) === frames.at(-1) && current.containers === containers && current.declaresIn === declares) {
+    const block = blockIn();
+    if (
+      current.stack.at(-1) === frames.at(-1) && current.containers === containers && current.blocks === blocks &&
+      current.block === block && current.declaresIn === declares
+    ) {
       return;
     }
     if (current.from === from) {
       current.stack = frames;
       current.containers = containers;
+      current.blocks = blocks;
+      current.block = block;
       current.declaresIn = declares;
       return;
     }
     parts ??= [current];
-    current = { from, stack: frames, containers, declaresIn: declares };
+    current = { from, stack: frames, containers, blocks, block, declaresIn: declares };
     parts.push(current);
   };
-  const whole: Part = { from: 0, stack: frames, containers, declaresIn: null };
+  const whole: Part = { from: 0, stack: frames, containers, blocks, block: null, declaresIn: null };
   // When `tracking`: the code since the last brace or `;` outside parentheses,
   // so a type's header can span lines, such as `packed struct(`, `u32` and
   // `) {`, and how deep its parentheses are.
@@ -317,6 +353,8 @@ function walkLines(
       if (tracking) readHeader(`${code} `, 0, code.length + 1);
       whole.stack = frames;
       whole.containers = containers;
+      whole.blocks = blocks;
+      whole.block = blockIn();
       whole.declaresIn = declaresIn();
       visit(index, code, whole);
       continue;
@@ -325,7 +363,7 @@ function walkLines(
       ? [...code.matchAll(testStarts)].map((match) => (match.index ?? 0) + match[0].length - 1)
       : [];
     parts = null;
-    current = { from: 0, stack: frames, containers, declaresIn: declaresIn() };
+    current = { from: 0, stack: frames, containers, blocks, block: blockIn(), declaresIn: declaresIn() };
     let nextStart = 0;
     let nextTest = 0;
     let headerFrom = 0;
@@ -352,6 +390,12 @@ function walkLines(
       if (nextTest < testBraces.length && column === testBraces[nextTest]) {
         nextTest += 1;
         if (frames.at(-1)?.test !== true) {
+          // A test's code is no part of a type's header, so the header reads
+          // up to the test's brace, then on after the brace that closes it.
+          if (tracking) {
+            readHeader(code, headerFrom, column);
+            headerFrom = column;
+          }
           frames = [...frames, { name: "<test>", signature: null, depth, provenance: emptyProvenance(), test: true }];
           mark(column);
         }
@@ -378,23 +422,35 @@ function walkLines(
       if (character === openBrace) {
         depth += 1;
         if (tracking) {
-          readHeader(code, headerFrom, column);
-          const opened = !opensBody && opensType(header) ? container(`${index}:${column}`) : null;
-          braceInHeader("{");
+          // A test's braces open nothing that a part can see: its code is not visited.
+          let opened: Container | Block | null = null;
+          if (!inTest()) {
+            readHeader(code, headerFrom, column);
+            if (!opensBody && opensType(header)) opened = container(`${index}:${column}`);
+            else if (frames.length === 0) opened = { provenance: emptyProvenance() };
+            braceInHeader("{");
+          }
           headerFrom = column + 1;
           braces.push(opened);
-          // A container with no names changes nothing that a part can see.
-          if (opened && (collect || hasNames(opened.provenance))) containers = [...containers, opened];
+          if (opened && "key" in opened) {
+            // A container with no names changes nothing that a part can see.
+            if (collect || hasNames(opened.provenance)) containers = [...containers, opened];
+          } else if (opened) {
+            blocks = [...blocks, opened];
+          }
           mark(column + 1);
         }
       } else if (character === closeBrace) {
         depth -= 1;
         if (tracking) {
-          readHeader(code, headerFrom, column);
-          braceInHeader("}");
+          if (!inTest()) {
+            readHeader(code, headerFrom, column);
+            braceInHeader("}");
+          }
           headerFrom = column + 1;
           const closed = braces.pop();
           if (closed && containers.at(-1) === closed) containers = containers.slice(0, -1);
+          else if (closed && blocks.at(-1) === closed) blocks = blocks.slice(0, -1);
         }
         if (closesBody(frames, depth)) {
           frames = frames.filter((frame) => frame.signature !== null || depth > frame.depth);
@@ -402,7 +458,7 @@ function walkLines(
         mark(column + 1);
       }
     }
-    if (tracking) readHeader(`${code} `, headerFrom, code.length + 1);
+    if (tracking && !inTest()) readHeader(`${code} `, headerFrom, code.length + 1);
     if (reading) {
       for (let at = 0; at < frames.length; at += 1) {
         const signature = frames[at]!.signature;
@@ -602,14 +658,19 @@ type PartScope = { functionName: string; visible: VisibleStdio; aliasedAcquisiti
 function readPart(code: string, part: Part): PartScope {
   const frame = part.stack.at(-1);
   // A part of a signature belongs to its function, never to the top level.
-  // A local struct's method can use a comptime name of any function around it.
-  // A name declared outside a function is its container's, which
-  // `containerStdio` keeps for that container alone.
+  // A local struct's method can use a comptime name of any function or block
+  // around it. A name declared outside a function and a block is its
+  // container's, which `containerStdio` keeps for that container alone.
   const scopes: StdioProvenance[] = [];
   for (const container of part.containers) if (hasNames(container.provenance)) scopes.push(container.provenance);
+  for (const open of part.blocks) scopes.push(open.provenance);
   for (const open of part.stack) scopes.push(open.provenance);
   const visible = visibleStdio(scopes);
-  const aliasedAcquisition = recordStdioProvenance(code, frame?.provenance ?? emptyProvenance(), visible);
+  const aliasedAcquisition = recordStdioProvenance(
+    code,
+    frame?.provenance ?? part.block?.provenance ?? emptyProvenance(),
+    visible,
+  );
   return { functionName: frame?.name ?? "<top-level>", visible, aliasedAcquisition };
 }
 

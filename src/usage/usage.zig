@@ -247,8 +247,7 @@ const Session = struct {
     account_id: ?[]u8 = null,
 
     fn deinit(self: *Session, gpa: Allocator) void {
-        std.crypto.secureZero(u8, self.bearer);
-        gpa.free(self.bearer);
+        secret.zeroAndFree(gpa, self.bearer);
         if (self.team) |t| gpa.free(t);
         gpa.free(self.label);
         if (self.account_id) |a| gpa.free(a);
@@ -546,24 +545,23 @@ pub const Dashboard = struct {
             if (std.mem.eql(u8, &s.identity, &identity)) {
                 // Same person; take the fresher token.
                 const bearer = self.gpa.dupe(u8, c.bearer) catch return;
-                std.crypto.secureZero(u8, s.bearer);
-                self.gpa.free(s.bearer);
+                secret.zeroAndFree(self.gpa, s.bearer);
                 s.bearer = bearer;
                 return;
             }
         }
         const bearer = self.gpa.dupe(u8, c.bearer) catch return self.dropSessionLocked(.no_gateway_sign_in);
         const team_copy: ?[]u8 = if (c.team) |t| (self.gpa.dupe(u8, t) catch {
-            self.gpa.free(bearer);
+            secret.zeroAndFree(self.gpa, bearer);
             return self.dropSessionLocked(.no_gateway_sign_in);
         }) else null;
         const label = self.gpa.dupe(u8, c.label) catch {
-            self.gpa.free(bearer);
+            secret.zeroAndFree(self.gpa, bearer);
             if (team_copy) |t| self.gpa.free(t);
             return self.dropSessionLocked(.no_gateway_sign_in);
         };
         const account_copy: ?[]u8 = if (c.account_id) |a| (self.gpa.dupe(u8, a) catch {
-            self.gpa.free(bearer);
+            secret.zeroAndFree(self.gpa, bearer);
             if (team_copy) |t| self.gpa.free(t);
             self.gpa.free(label);
             return self.dropSessionLocked(.no_gateway_sign_in);
@@ -783,8 +781,7 @@ pub const Dashboard = struct {
         const s = if (self.session) |*session| session else return;
         if (!std.mem.eql(u8, s.bearer, rejected)) return;
         const bearer = self.gpa.dupe(u8, job.bearer) catch return;
-        std.crypto.secureZero(u8, s.bearer);
-        self.gpa.free(s.bearer);
+        secret.zeroAndFree(self.gpa, s.bearer);
         s.bearer = bearer;
     }
 };
@@ -814,7 +811,7 @@ const Job = struct {
 
     fn init(gpa: Allocator, s: Session, plan: policy.Plan, now: i64) !Job {
         const bearer = try gpa.dupe(u8, s.bearer);
-        errdefer gpa.free(bearer);
+        errdefer secret.zeroAndFree(gpa, bearer);
         const team = if (s.team) |t| try gpa.dupe(u8, t) else null;
         errdefer if (team) |t| gpa.free(t);
         return .{
@@ -829,12 +826,8 @@ const Job = struct {
     }
 
     fn deinit(self: *Job, gpa: Allocator) void {
-        std.crypto.secureZero(u8, self.bearer);
-        gpa.free(self.bearer);
-        if (self.rejected) |r| {
-            std.crypto.secureZero(u8, r);
-            gpa.free(r);
-        }
+        secret.zeroAndFree(gpa, self.bearer);
+        if (self.rejected) |r| secret.zeroAndFree(gpa, r);
         if (self.team) |t| gpa.free(t);
         if (self.account_id) |a| gpa.free(a);
     }
@@ -1198,6 +1191,109 @@ test "a 200 usage answer that quotes the key is wiped before it is freed, by eve
             .budget => if (fetchBudget(&run)) |_| false else |_| true,
         };
         try testing.expect(stopped and run.stop == .failed and run.stop.failed == .bad_response);
+        try scan.expectWiped();
+    }
+}
+
+test "FXC-4281: every /usage parse gives back wiped every block that held a quoted secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall
+    // builds. Escaped, the secret is only in the copies each parse decodes.
+    const Part = enum { rows, budget, codex, profile, breakdown, grok, grok_settings };
+    for (std.enums.values(Part)) |part| {
+        errdefer std.debug.print("failed part: {s}\n", .{@tagName(part)});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const a = scan.allocator();
+        switch (part) {
+            .rows => {
+                var rows = try report.parseModelRows(a,
+                    \\{"note":"refused SECRET\u005fMARK","results":[{"model":"openai/gpt-5","request_count":2,"total_cost":1.5}]}
+                );
+                defer rows.deinit();
+                try testing.expectEqualStrings("openai/gpt-5", rows.models[0].model);
+            },
+            .budget => {
+                const budget = try report.parseBudget(a,
+                    \\{"note":"refused SECRET\u005fMARK","users":[{"budget":{"refreshPeriod":"monthly","limitAmount":10,"currentSpend":1}}]}
+                ) orelse return error.TestExpectedBudget;
+                try testing.expectEqual(@as(f64, 10), budget.limit);
+            },
+            .codex => {
+                var owned = try codex.parse(a,
+                    \\{"note":"refused SECRET\u005fMARK","plan_type":"plus"}
+                , 0);
+                defer owned.deinit();
+                try testing.expectEqualStrings("plus", owned.usage.plan);
+            },
+            .profile => {
+                var owned = try codex.parseProfile(a,
+                    \\{"note":"refused SECRET\u005fMARK","stats":{"lifetime_tokens":5},"profile":{"display_name":"Ada"}}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("Ada", owned.profile.name orelse "");
+            },
+            .breakdown => {
+                var owned = try codex.parseBreakdown(a,
+                    \\{"note":"refused SECRET\u005fMARK","data":[{"date":"2026-10-11","models":[{"model":"gpt-5","credits":3}]}]}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("gpt-5", owned.breakdown.days[0].models[0].model);
+            },
+            .grok => {
+                var owned = try grok.parseBilling(a,
+                    \\{"note":"refused SECRET\u005fMARK","config":{"creditUsagePercent":12,"productUsage":[{"product":"PRODUCT_GROK_BUILD","usagePercent":5}]}}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("grok build", owned.usage.products[0].name);
+            },
+            .grok_settings => {
+                var owned = try grok.parseSettings(a,
+                    \\{"note":"refused SECRET\u005fMARK","subscription_tier":"SuperGrok"}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("SuperGrok", owned.settings.plan orelse "");
+            },
+        }
+        try scan.expectWiped();
+    }
+}
+
+test "FXC-4281: a sign-in or a fetch whose copy fails part way gives back its bearer wiped" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-4281";
+    const Offline = struct {
+        fn fetch(_: ?*anyopaque, _: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return error.Unavailable;
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    // The bearer is the first copy; each later index fails a copy after it.
+    for ([_]usize{ 1, 2, 3 }) |fail_index| {
+        errdefer std.debug.print("failed sign-in copy: {d}\n", .{fail_index});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+        var failing = std.testing.FailingAllocator.init(scan.allocator(), .{ .fail_index = fail_index });
+        var dashboard = Dashboard.init(failing.allocator(), .{ .fetch_fn = Offline.fetch, .now_fn = Offline.now, .io_fn = Offline.io, .home = "" });
+        defer dashboard.deinit();
+        dashboard.installCredentialLocked(.{ .scope = .codex, .bearer = canary, .team = "team_1", .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)" });
+        try testing.expect(dashboard.session == null);
+        try scan.expectWiped();
+    }
+    var bearer = canary.*;
+    var team = "team_1".*;
+    var label = "codex (ChatGPT)".*;
+    var account = "acct_9".*;
+    const session: Session = .{ .identity = cache.identityOf(.codex, "acct_9", "team_1"), .scope = .codex, .bearer = &bearer, .team = &team, .label = &label, .account_id = &account };
+    for ([_]usize{ 1, 2 }) |fail_index| {
+        errdefer std.debug.print("failed fetch copy: {d}\n", .{fail_index});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+        var failing = std.testing.FailingAllocator.init(scan.allocator(), .{ .fail_index = fail_index });
+        try testing.expectError(error.OutOfMemory, Job.init(failing.allocator(), session, .{ .day = 20737, .finished = false, .budget = true }, 0));
         try scan.expectWiped();
     }
 }

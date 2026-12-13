@@ -1456,6 +1456,15 @@ class UnitTestTimeoutTests(unittest.TestCase):
         self.assertEqual(1, len(found))
         self.assertIn("zig build test-other", found[0])
 
+    def test_the_real_tsan_yml_runs_both_steps_and_fails_without_a_shard_timeout(self) -> None:
+        text = shards.TSAN_YML.read_text(encoding="utf-8")
+        tsan = shards._without_comments(text, shards._YAML_COMMENT)
+        self.assertEqual(['"$step"', "test-other"], sorted(step for step, _ in shards.unit_test_commands(tsan)))
+        line = next(line for line in text.splitlines() if 'zig build "$step"' in line and "--test-timeout" in line)
+        found = shards.timeout_problems({"tsan.yml": text.replace(line, line.replace(" --test-timeout 300s", ""))})
+        self.assertEqual(1, len(found))
+        self.assertIn('zig build "$step"', found[0])
+
     def test_a_shard_command_without_a_timeout_fails(self) -> None:
         found = shards.timeout_problems({"ci.yml": self.OTHER + self.SHARDS.replace(" --test-timeout 300s", "")})
         self.assertEqual(1, len(found))

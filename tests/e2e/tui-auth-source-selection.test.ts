@@ -28,6 +28,7 @@ import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
@@ -2519,6 +2520,94 @@ for (const scenario of [
     }
   }, TIMEOUT * 2);
 }
+
+const GATEWAY_NO_CREDIT_BODY = JSON.stringify({
+  error: {
+    message: "AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.",
+    type: "insufficient_funds",
+  },
+});
+
+/// Starts fx on the Gateway with a saved Codex login, whose requests the
+/// Gateway answers with `failures`, one each.
+async function startWaitingForProviderSwitch(prefix: string, failures: Array<() => Response>): Promise<void> {
+  home = mkdtempSync(join(tmpdir(), prefix));
+  stderrPath = join(home, "stderr.log");
+  gateway = startFakeGateway(failures);
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededChatGptLogin(home);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+    provider: "gateway",
+    models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+  }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined });
+  await session.waitForComposer(TIMEOUT);
+}
+
+/// Picks Codex in the open provider picker, then checks that the waiting
+/// request ended with `prompt` back in the composer, and that Enter sends it
+/// to Codex alone, after the `gatewayRequests` the wait came from.
+async function switchToCodexAndSendAgain(prompt: string, gatewayRequests = 1): Promise<void> {
+  await session!.waitForPane(
+    (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+    TIMEOUT,
+  );
+  await session!.sendLiteral("codex");
+  await session!.waitForText("/provider codex", TIMEOUT);
+  await session!.sendKeys("Enter");
+  await session!.waitForText("Switched to Codex subscription", TIMEOUT);
+  await session!.waitForPane((pane) => composerContains(pane, prompt), TIMEOUT);
+  await session!.sendKeys("Enter");
+  await session!.waitForText("CHATGPT_DIRECT_RESPONSE", TIMEOUT);
+  const scrollback = await session!.captureFullScrollback();
+  expect(scrollback).not.toContain("Provider switching is unavailable");
+  expect(gateway!.requests).toHaveLength(gatewayRequests);
+  const codexRequests = chatgptOauth!.requests.filter((request) => request.path === "/chatgpt/responses");
+  expect(codexRequests).toHaveLength(1);
+  expect(JSON.stringify(codexRequests[0]!.body)).toContain(prompt);
+  expect(JSON.parse(readFileSync(join(home!, ".fx", "settings.json"), "utf8")).provider).toBe("codex");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}
+
+tmuxTest("an AI Gateway 402 out of credits offers a provider switch that sends the prompt again on the new provider", async () => {
+  await startWaitingForProviderSwitch("fx-provider-no-credit-", [() => new Response(GATEWAY_NO_CREDIT_BODY, {
+    status: 402,
+    headers: { "content-type": "application/json" },
+  })]);
+  const prompt = "Answer on whichever provider has credit.";
+  await session!.sendText(prompt);
+  const pane = await session!.waitForText("Out of credits. What should fx do?", TIMEOUT);
+  expect(pane).toContain("Switch provider");
+  expect(await session!.captureFullScrollback()).toContain("AI Gateway requires a positive credit balance");
+  // The third choice: retry, another model, another provider, cancel.
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Enter");
+  await switchToCodexAndSendAgain(prompt);
+}, TIMEOUT * 2);
+
+tmuxTest("/provider switches while a refused request waits, without Esc, and the prompt comes back", async () => {
+  await startWaitingForProviderSwitch("fx-provider-refused-wait-", [() => new Response(
+    JSON.stringify({ error: { message: "unsupported parameter", type: "invalid_request_error" } }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  )]);
+  const prompt = "Answer after the provider changes.";
+  await session!.sendText(prompt);
+  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.sendText("/provider");
+  await switchToCodexAndSendAgain(prompt);
+}, TIMEOUT * 2);
+
+tmuxTest("/provider during a content-filter wait puts the prompt back and sends it on the new provider", async () => {
+  // The first block and its three resends, then the wait for the person.
+  const blocked = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+  await startWaitingForProviderSwitch("fx-provider-filter-wait-", Array.from({ length: 4 }, () => blocked));
+  const prompt = "Answer after the filter blocks it.";
+  await session!.sendText(prompt);
+  await session!.waitForText("rephrase", TIMEOUT);
+  await session!.sendText("/provider");
+  await switchToCodexAndSendAgain(prompt, 4);
+}, TIMEOUT * 2);
 
 tmuxTest(
   "unavailable configured credentials remain recoverable in TUI ask and ACP",
@@ -6333,10 +6422,14 @@ tmuxTest(
 // its own Codex login, not the fork's, so the turn sends the new token in its
 // own session whether the fork's switch to Codex fails on a model list that
 // answers 503 or applies after a delayed answer, and nothing needs the person
-// again.
-for (const mode of ["503", "200-delayed"] as const) {
+// again. The same holds when the fork runs on an fx login with no Gateway key
+// and signs out of it before the Codex sign-in, which leaves no selected
+// credential at all.
+for (const fork of ["gateway-key", "fx-login-signed-out"] as const) for (const mode of ["503", "200-delayed"] as const) {
   tmuxTest(
-    `a Codex sign-in after the Gateway fork sent a turn sends the hidden Codex turn again with the new token (models ${mode})`,
+    fork === "gateway-key"
+      ? `a Codex sign-in after the Gateway fork sent a turn sends the hidden Codex turn again with the new token (models ${mode})`
+      : `a Codex sign-in after the Gateway fork signed out of its fx login sends the hidden Codex turn again with the new token (models ${mode})`,
     async () => {
       home = mkdtempSync(join(tmpdir(), "fx-tui-fork-gateway-turn-codex-sign-in-"));
       stderrPath = join(home, "stderr.log");
@@ -6413,13 +6506,23 @@ for (const mode of ["503", "200-delayed"] as const) {
         },
       });
       writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+      const fxLogin = fork === "fx-login-signed-out";
+      if (fxLogin) {
+        oauth = startFakeOAuth("unused-token");
+        writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_fixture");
+      }
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        JSON.stringify({ provider: "gateway", models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }) + "\n",
+        JSON.stringify({
+          provider: "gateway",
+          ...(fxLogin ? { credential_source: "fx_login" } : {}),
+          models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+        }) + "\n",
         { mode: 0o600 },
       );
-      session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      session = await startFx(home, stderrPath, gateway, fxLogin ? oauth!.issuerUrl : undefined, tracePath, {
         ...chatgptOauth.env,
+        ...(fxLogin ? { AI_GATEWAY_API_KEY: undefined } : {}),
         FX_MODEL: undefined,
         FX_TRACE_SCOPES: "input,auth,host,recovery,provider,gateway",
       });
@@ -6455,6 +6558,13 @@ for (const mode of ["503", "200-delayed"] as const) {
       await session.sendText("ROTATED_FORK_TURN");
       await session.waitForText("ROTATED_FORK_TURN_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
+      if (fxLogin) {
+        // No Gateway key stands behind the fx login, so the sign-out leaves
+        // no selected credential.
+        await session.sendText("/logout vercel");
+        await session.waitForText("Signed out of fx.", TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+      }
 
       signedIn = true;
       await session.sendText("/login");
@@ -8052,6 +8162,75 @@ tmuxTest(
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
+);
+
+tmuxTest(
+  "the API key check reads a model list past the credits cap up to the catalog's 16 MiB and refuses a larger one",
+  async () => {
+    // The key check reads the whole catalog at FX_GATEWAY_BASE_URL's
+    // /coding-agent/v1/models, so it keeps the catalog reader's 16 MiB cap,
+    // not the 1 MiB of a credits answer.
+    const mib = 1024 * 1024;
+    const key = "fxsentinel-key-check-cap";
+    let size = 0;
+    const keyChecks: Array<string | null> = [];
+    const keyServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname !== "/coding-agent/v1/models") return new Response("{}", { status: 404 });
+        keyChecks.push(request.headers.get("authorization"));
+        const head = '{"object":"list","data":[],"pad":"';
+        const tail = '"}';
+        return new Response(head + "x".repeat(size - head.length - tail.length) + tail, {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    try {
+      for (const [bytes, notice] of [
+        [2 * mib, "Saved the API key to profile file and made it active"],
+        [17 * mib, "Could not verify that API key with AI Gateway. Nothing was stored."],
+      ] as const) {
+        size = bytes;
+        home = mkdtempSync(join(tmpdir(), "fx-tui-key-check-cap-"));
+        stderrPath = join(home, "stderr.log");
+        writeFileSync(stderrPath, "");
+        const tracePath = join(home, "trace.log");
+        gateway = startFakeGateway([]);
+        session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+          FX_GATEWAY_BASE_URL: `http://127.0.0.1:${keyServer.port}`,
+        });
+        await session.waitForComposer(TIMEOUT);
+        const checksBefore = keyChecks.length;
+
+        await session.sendText("/provider vercel api-key new");
+        await session.waitForText("Paste or type a key", TIMEOUT);
+        await session.sendLiteralText(key);
+        await session.sendKeys("Enter");
+        await session.waitForText(notice, TIMEOUT);
+
+        expect(keyChecks.slice(checksBefore)).toEqual([`Bearer ${key}`]);
+        if (bytes > 16 * mib) {
+          expect(readFileSync(tracePath, "utf8")).toContain("api key validation failed err=GatewayJsonResponseTooLarge");
+          expect(existsSync(join(home, ".fx", "api-key"))).toBe(false);
+        } else {
+          expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(key);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session.kill();
+        session = null;
+        gateway.stop();
+        gateway = null;
+        rmSync(home, { recursive: true, force: true });
+        home = null;
+      }
+    } finally {
+      keyServer.stop(true);
+    }
+  },
+  90_000,
 );
 
 /** A model-list request that waits, once armed, until the test releases it. */

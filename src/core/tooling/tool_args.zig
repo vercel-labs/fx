@@ -121,6 +121,15 @@ pub fn monitorStartCommandText(command: []const u8) ?[]const u8 {
     return command;
 }
 
+/// Whether a shell call runs a command, as the shell reads its `action`: a
+/// call with no action is a run, and an action that is not the string "run",
+/// such as JSON null or a number, is refused before anything runs
+/// (src/tools/shell/shell.zig inferAction).
+pub fn shellActionIsRun(args: std.json.ObjectMap) bool {
+    const action = args.get("action") orelse return true;
+    return action == .string and std.mem.eql(u8, action.string, "run");
+}
+
 /// The input a shell `interact` call sends, as the shell reads it: none for
 /// no `chars`, an empty one, or a null placeholder, which the shell drops
 /// before it runs (src/tools/shell/shell.zig elideKnownNullFields). Borrows
@@ -302,6 +311,23 @@ test "a monitor start's command and a shell interact's chars read as their tools
     try std.testing.expectEqual(@as(?[]const u8, null), shellInteractChars(trimmed));
     const send = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\"y\\n\"}");
     try std.testing.expectEqualStrings("y\n", shellInteractChars(send).?);
+}
+
+test "a shell call runs a command only with no action or the action run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { json: []const u8, runs: bool };
+    for ([_]Case{
+        .{ .json = "{\"command\":\"ls\"}", .runs = true },
+        .{ .json = "{\"action\":\"run\",\"command\":\"ls\"}", .runs = true },
+        .{ .json = "{\"action\":\"stop\",\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"action\":null,\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"action\":7,\"command\":\"ls\"}", .runs = false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.json});
+        try std.testing.expectEqual(case.runs, shellActionIsRun(try parseToolArgsObject(arena, case.json)));
+    }
 }
 
 test "only an empty string or false counts as an empty argument value" {
