@@ -2408,6 +2408,56 @@ test "a full transcript page prepared while the transcript is closed needs no fr
     try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
 }
 
+// FXC-4420: a resize while Ctrl+O waited for its page kept the open on the
+// old width. A page of that width is not the screen's, so it was dropped and
+// built again at the same width, and Ctrl+O never opened.
+test "a Ctrl+O open that waits for its page follows a resize and opens at the new width" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    for (0..3) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+    try std.testing.expect(!runtime.requestFullTranscriptOpen());
+    const old_width = runtime.desiredFullTranscriptPageRequest();
+
+    // The page for the old width finishes after the resize.
+    const task = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    task.* = .{
+        .source = .{
+            .request = old_width,
+            .range = full_transcript_page.sourceRange(old_width, runtime.notebook.entries.items.len),
+            .styles = .{},
+        },
+        .projection = .{ .styles = .{}, .measured_total_rows = 3 },
+        .prepared_window = .{
+            .source = try source_preparation.prepareIndexedFullTranscriptWindowSourceInterruptible(
+                std.heap.c_allocator,
+                try std.heap.c_allocator.dupe(u8, "row\nrow\nrow\n"),
+                old_width.cols,
+                null,
+            ),
+            .start_row = 0,
+        },
+    };
+    task.done.store(true, .release);
+    runtime.full_transcript_page_load.task = task;
+    runtime.layout.cols = 6;
+    _ = try runtime.pollFullTranscriptPageLoad();
+    try std.testing.expect(!runtime.takeReadyFullTranscriptOpen());
+
+    // The next page is the screen's at its new width, and it opens Ctrl+O.
+    try runtime.prewarmFullTranscriptPage(null, null);
+    const next = runtime.full_transcript_page_load.task orelse return error.TestExpectedPageBuild;
+    try std.testing.expectEqual(@as(u16, 6), next.source.request.cols);
+    if (next.future) |*future| {
+        future.await(io_mod.getIo());
+        next.future = null;
+    }
+    _ = try runtime.pollFullTranscriptPageLoad();
+    try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+}
+
 test "opening the full transcript leaves compact command projection unchanged" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = .{
@@ -15586,6 +15636,14 @@ pub const TranscriptRuntime = struct {
             }
             self.discardInstalledFullTranscriptPage();
         }
+        // A pending open waits for the page of the screen it will show. A
+        // resize or a new anchor meanwhile changes that screen, and a page of
+        // the old one never installs (`pollFullTranscriptPageLoad`), so the
+        // open asks for the new one, as a Ctrl+O pressed now would (FXC-4420).
+        if (self.full_transcript_open_request) |pending| {
+            const desired = self.desiredFullTranscriptPageRequest();
+            if (!full_transcript_page.sameSurface(pending, desired)) self.full_transcript_open_request = desired;
+        }
         const request = self.full_transcript_open_request orelse
             self.desiredFullTranscriptPageRequest();
         if (self.full_transcript_failed_request) |failed| {
@@ -16742,7 +16800,7 @@ fn resolveRecoveryMaterializedEndpoint(
         planned.flow_len = null;
         return planned;
     }
-    if (band_replay) if (result.cut) |cut| if (cut.phase == .document_clear) {
+    if (band_replay) if (result.cut) |cut| if (cut == .document_clear) {
         // The bytes stopped in the band clear before the replay's rows: no
         // row of the frame reached the terminal, and the clear may have
         // erased rows of the frame before, so the end the frame started from
@@ -20420,4 +20478,77 @@ test "hiding an entry inline hides only the entry with that id" {
     try std.testing.expect(!runtime.notebook.entries.items[0].raw_bytes.inline_hidden);
     try std.testing.expect(runtime.notebook.entries.items[1].raw_bytes.inline_hidden);
     try std.testing.expect(!runtime.hideEntryInline(second + first + 100));
+}
+
+fn testCommandOutputRuntime() TranscriptRuntime {
+    return .{ .layout = .{ .rows = 24, .cols = 72, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+}
+
+const test_command_output_styles: Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+
+/// Everything a command output write can change in `runtime`'s notebook,
+/// written out so two states compare as text. The caller owns the result.
+fn testCommandOutputState(runtime: *const TranscriptRuntime, alloc: Allocator) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writer.print("next={d} open={?d}\n", .{ runtime.notebook.next_entry_id, runtime.notebook.command_output_display.open_command_block });
+    for (runtime.notebook.entries.items) |entry| {
+        try writer.print("entry {d}", .{entry.id()});
+        if (entry == .raw_bytes) try writer.print(" {t} {s}", .{ entry.raw_bytes.class, entry.raw_bytes.bytes });
+        try writer.writeByte('\n');
+    }
+    for (runtime.notebook.command_output_blocks.items) |block| {
+        try writer.print("block total={d} retained={d} open={any} overflow={any}/{any}/{} at={?d} ids={any}\n", .{ block.total_lines, block.retained_text_bytes, block.open_line_indices, block.overflow_open_records, block.overflow_record_visible, block.retention_overflow, block.overflow_line_index, block.live_entry_ids.items });
+        for (block.decoders) |decoder| try writer.print("decoder {d} {} {t} {d}\n", .{ decoder.utf8_pending_len, decoder.pending_cr, decoder.escape_state, decoder.escape_len });
+        for (block.lines.items) |line| try writer.print("line {s} {} {} {?d}\n", .{ line.text, line.visible, line.terminated, line.entry_id });
+    }
+    return out.toOwnedSlice();
+}
+
+test "a decoded command output write copies nothing of the notebook before it" {
+    const alloc = testing_allocator.no_resize;
+    var counts: [2]usize = undefined;
+    for ([_]usize{ 10, 3_000 }, 0..) |earlier_entries, run| {
+        var runtime = testCommandOutputRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: Metrics = .{};
+        for (0..earlier_entries) |_| _ = try runtime.appendRawBytesEntryClassified(alloc, try alloc.dupe(u8, "earlier row"), .unknown_raw);
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "one\ntw", true);
+
+        var counting = std.testing.FailingAllocator.init(alloc, .{});
+        try runtime.writeCommandOutputChunk(counting.allocator(), &metrics, test_command_output_styles, .stdout, "o\nthree\nfo", true);
+        counts[run] = counting.allocations;
+    }
+    try std.testing.expectEqual(counts[0], counts[1]);
+}
+
+fn decodedWriteKeepsNotebookOnFailure(earlier: []const u8, write: []const u8) !void {
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = testCommandOutputRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: Metrics = .{};
+        if (earlier.len > 0) try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, earlier, true);
+        const before = try testCommandOutputState(&runtime, std.testing.allocator);
+        defer std.testing.allocator.free(before);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        runtime.writeCommandOutputChunk(failing.allocator(), &metrics, test_command_output_styles, .stdout, write, true) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            const after = try testCommandOutputState(&runtime, std.testing.allocator);
+            defer std.testing.allocator.free(after);
+            try std.testing.expectEqualStrings(before, after);
+            continue;
+        };
+        try std.testing.expect(!failing.has_induced_failure);
+        return;
+    }
+}
+
+test "a decoded command output write that fails an allocation leaves the notebook as it was" {
+    try decodedWriteKeepsNotebookOnFailure("", "one\ntw");
+    try decodedWriteKeepsNotebookOnFailure("one\ntw", "o\nthree\rTHREE\nfo");
+    try decodedWriteKeepsNotebookOnFailure("a\rb", "c\x1b[31md\n\xc3");
 }

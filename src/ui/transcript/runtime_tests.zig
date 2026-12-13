@@ -662,7 +662,7 @@ fn commitPreparedPartiallyForTest(
         .committed_cursor_row = cursor_row,
         .committed_cursor_col = cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 }
@@ -971,7 +971,7 @@ fn enterRendererDerivedSemanticRecovery(
         .committed_cursor_row = attempt_prepared.cursor.cursor_row,
         .committed_cursor_col = attempt_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(attempt_prepared.cursor.cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -1091,11 +1091,8 @@ fn testSelectionInArea(
 /// its document append (`terminal_diff.FrameCut`): the rows it scrolled
 /// moved up whole, and no row was written in part. Every partial write fx
 /// commits names a cut; only a shadow that failed to feed names none.
-fn scrollCutForTest(cursor_row: u16) render_engine.terminal_diff.FrameCut {
-    return .{
-        .cursor_row = cursor_row,
-        .phase = .after_document_append,
-    };
+fn scrollCutForTest() render_engine.terminal_diff.FrameCut {
+    return .after_document_append;
 }
 
 fn enterResizeReflowRecovery(
@@ -1180,7 +1177,7 @@ fn enterResizeReflowRecoveryWithAcceptedRows(
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = shadow_state,
-        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(2) else null,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest() else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     if (shadow_state == .committed) {
@@ -1273,7 +1270,7 @@ fn consumeRendererRecoveryAttempt(
         .committed_cursor_row = transition.cursor_row,
         .committed_cursor_col = transition.cursor_col,
         .shadow_state = shadow_state,
-        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(transition.cursor_row) else null,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest() else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     if (shadow_state == .committed) {
@@ -2307,7 +2304,7 @@ test "uncommitted stable-origin append retries from the materialized source endp
         .committed_cursor_row = stable_prepared.cursor.cursor_row,
         .committed_cursor_col = stable_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(stable_prepared.cursor.cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -2513,7 +2510,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(first_transition.cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -2564,7 +2561,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -2717,7 +2714,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4248,7 +4245,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(first_transition.cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4303,7 +4300,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -8737,6 +8734,27 @@ test "writeTranscriptClassified records raw entry class" {
 
     try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
+}
+
+test "a pinned line takes no replaceable line's place, so a later trailing replace leaves it as it is" {
+    // #6146's deep review: the pinned line kept the replaceable state of the
+    // line before it, so the next trailing replace, such as a status line's,
+    // overwrote Esc's "Cancelling…".
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    _ = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    const pinned = try runtime.appendPinnedLine(alloc, "PINNED_LINE\n", .turn_cancellation);
+    try std.testing.expect(!runtime.notebook.replaceable_last_line);
+    try std.testing.expect(!try runtime.replaceTrailingTranscriptLine(alloc, &metrics, "STATUS_TWO\n"));
+    try std.testing.expect(try runtime.settlePinnedLine(alloc, pinned, "SETTLED_LINE\n"));
+    try std.testing.expect(!try runtime.replaceTrailingTranscriptLine(alloc, &metrics, "STATUS_TWO\n"));
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_ONE") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "SETTLED_LINE") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
 }
 
 test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, wherever later lines put it (D108)" {

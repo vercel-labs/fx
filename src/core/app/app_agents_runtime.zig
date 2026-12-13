@@ -1283,6 +1283,34 @@ pub fn Runtime(comptime App: type) type {
             return child.hasUnapplied(&child.screen.pacer, .live);
         }
 
+        /// The address of the hidden agent whose drain this loop pass
+        /// guarantees (`app_worker_runtime.DrainPass`): a different one of
+        /// those with queued events each pass, or null when none has any.
+        pub fn guaranteedDrainKey(app: *App, pass_number: u64) ?usize {
+            const main_waits = mainHidden(app) and app.main_agent.worker.hasPendingEvents();
+            var waiting: usize = @intFromBool(main_waits);
+            for (app.child_agents.items) |child| {
+                if (child != app.agent_on_screen and child.agent.worker.hasPendingEvents()) waiting += 1;
+            }
+            var pick = app_worker_runtime.guaranteedDrainIndex(waiting, pass_number) orelse return null;
+            if (main_waits) {
+                if (pick == 0) return @intFromPtr(&app.main_agent);
+                pick -= 1;
+            }
+            for (app.child_agents.items) |child| {
+                if (child == app.agent_on_screen or !child.agent.worker.hasPendingEvents()) continue;
+                if (pick == 0) return @intFromPtr(&child.agent);
+                pick -= 1;
+            }
+            // Only this loop takes events, so the second scan meets every
+            // agent the first one counted and returns above.
+            return null;
+        }
+
+        fn mainHidden(app: *App) bool {
+            return firstOpen(app) and app.agent_on_screen != null;
+        }
+
         /// Handles the work of every hidden agent that has any, each in its
         /// own context, so it keeps working while another is on screen:
         /// main while a subagent is on screen, and every subagent but the one
@@ -3509,7 +3537,7 @@ pub fn Runtime(comptime App: type) type {
         /// turn waits for a sign-in, and keeps that sign-in open: it is the
         /// profile's, the person goes on with it on the fork's screen, and its
         /// completion continues the turn in its own session
-        /// (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`).
+        /// (`forkAtSelection` in `app_session_runtime.zig`).
         pub fn showKeepingSignIn(app: *App, target: *ChildAgent) !void {
             return showWith(app, target, .keep);
         }

@@ -693,6 +693,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_EFFORT",
   "FX_FAST",
   "FX_CONFIGURED_PROVIDERS",
+  "FX_GOOGLE_PLAN",
   // fx reads its test holds, fault injections, and timing overrides in release
   // builds, so a switch left in the outer shell would change every test's fx.
   // A test that sets one passes it explicitly.

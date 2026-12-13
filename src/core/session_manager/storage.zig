@@ -468,6 +468,13 @@ pub const Storage = struct {
         };
     }
 
+    /// Concurrent listings need independent directory offsets. Close with `closeDir`.
+    pub fn reopenDir(s: Storage, dir: Dir) Error!Dir {
+        try s.alive();
+        const handle = dir.handle.openDir(s.io, ".", .{ .iterate = true }) catch |err| return translate(err);
+        return .{ .handle = handle };
+    }
+
     /// Lists a folder opened by this Storage.
     pub fn list(s: Storage, dir: Dir) Listing {
         return .{ .io = s.io, .iterator = dir.handle.iterate() };

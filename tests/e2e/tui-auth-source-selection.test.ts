@@ -5623,6 +5623,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
 
@@ -5803,6 +5805,8 @@ async function openForkQuestionOverSignInWait(
   }
   await session.sendText("/fork");
   await session.waitForText("enter fork", TIMEOUT);
+  // Up from the row below the newest prompt to that prompt (D119).
+  await session.sendKeys("Up");
   await session.sendKeys("Enter");
   await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
   releaseChild();
@@ -6145,6 +6149,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6252,6 +6258,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6379,6 +6387,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6538,6 +6548,8 @@ for (const fork of ["gateway-key", "fx-login-signed-out"] as const) for (const m
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/fork");
       await session.waitForText("enter fork", TIMEOUT);
+      // Up from the row below the newest prompt to that prompt (D119).
+      await session.sendKeys("Up");
       await session.sendKeys("Enter");
       await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
       releaseChild();
@@ -6702,6 +6714,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     const forked = await session.waitForText("session forked", TIMEOUT);
     expect(forked).not.toContain("fx 2/2");

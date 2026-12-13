@@ -29,6 +29,7 @@ const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
+const google_oauth = @import("../core/auth/google_oauth.zig");
 const startup_credential_read = @import("../core/auth/startup_credential_read.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
 const model_provider = @import("../core/config/model_provider.zig");
@@ -113,6 +114,7 @@ const AcpMethod = enum {
     libfx_journal_images,
     mcp_message,
     fx_session_history,
+    fx_session_usage,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -142,6 +144,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
         if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
+        if (std.mem.eql(u8, method, "_fx/session/usage")) return .fx_session_usage;
         return .unknown;
     }
 
@@ -177,6 +180,7 @@ const AcpMethod = enum {
             .libfx_journal_open,
             .libfx_journal_images,
             .mcp_message,
+            .fx_session_usage,
             .unknown,
             => true,
         };
@@ -2253,6 +2257,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
         .fx_session_history => history_pages.handleHistory(state, alloc, msg),
+        .fx_session_usage => handleSessionUsage(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -2264,6 +2269,39 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
             .message = "Method not found",
         }),
     };
+}
+
+fn handleSessionUsage(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const report = state.cfg.google_usage orelse return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.method_not_found,
+        .message = "Method not found",
+    });
+    if (!try requireActiveSessionTarget(state, alloc, msg)) return;
+    const account = account: {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        const active = &state.active_session.?;
+        if (state.cfg.auth_mode != .local or active.provider != .google or active.credential_source != .google_subscription) break :account null;
+        break :account if (active.account_id) |id| try alloc.dupe(u8, id) else null;
+    } orelse return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_request,
+        .message = "Usage requires an active Google AI Ultra plan session.",
+    });
+    defer alloc.free(account);
+    var watch = inputWatch(state);
+    watch.start();
+    defer watch.stop();
+    const result = report(alloc, account, &watch.cancelled) catch |err| {
+        try stopWatchAfterWait(&watch);
+        if (err == error.Cancelled or err == error.OutOfMemory) return err;
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Google plan usage is unavailable. Check the session's Google sign-in.",
+        });
+    };
+    defer alloc.free(result);
+    try stopWatchAfterWait(&watch);
+    try state.writer.writeResponse(alloc, msg.id, result);
 }
 
 fn requestIdsEqual(lhs: jsonrpc.RequestId, rhs: jsonrpc.RequestId) bool {
@@ -4742,9 +4780,11 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .mcp_over_acp = false,
         .mcp_sse = false,
         .history_pages = session_sink.hostReadsHistoryPages(),
+        .session_usage = state.cfg.google_usage != null and state.cfg.auth_mode == .local,
         // A host that manages auth supplies the credential itself, so the
         // login fx runs in a terminal would change nothing for it.
         .terminal_auth = request.client_terminal_auth and state.cfg.auth_mode != .host_managed,
+        .google_login = googleLoginMethods(state, request.client_terminal_auth),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -4768,6 +4808,26 @@ pub fn signInRequiredError(err: anyerror, provider: model_provider.ProviderId) ?
     return .{ .code = ErrorCode.authentication_required, .message = message };
 }
 
+fn localGoogleTerminalAuth(state: *const ServerState) bool {
+    return state.provider == .google and
+        state.cfg.auth_mode == .local and
+        !state.cfg.minimalKernel() and
+        !host_target.is_wasm;
+}
+
+fn googleLoginMethods(state: *const ServerState, client_terminal_auth: bool) acp_types.GoogleLoginMethods {
+    if (!client_terminal_auth or !localGoogleTerminalAuth(state)) return .none;
+    return if (google_oauth.clientConfigured()) .plan_and_key else .key_only;
+}
+
+fn acceptedAuthMethod(state: *const ServerState, method_id: []const u8) bool {
+    if (localGoogleTerminalAuth(state)) {
+        if (std.mem.eql(u8, method_id, acp_types.google_api_key_auth_method_id)) return true;
+        return google_oauth.clientConfigured() and std.mem.eql(u8, method_id, acp_types.google_plan_auth_method_id);
+    }
+    return std.mem.eql(u8, method_id, acp_types.terminal_auth_method_id);
+}
+
 /// `authenticate` for the terminal method fx advertises. ACP v1 clients run
 /// the method's args in a terminal and reconnect instead of calling this, so
 /// the answer takes a sign-in saved since `initialize`, for a client that
@@ -4781,7 +4841,7 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
         }),
     };
     defer alloc.free(method_id);
-    if (!std.mem.eql(u8, method_id, acp_types.terminal_auth_method_id)) {
+    if (!acceptedAuthMethod(state, method_id)) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "Unknown authentication method",
@@ -5833,16 +5893,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             if (session.provider != .gateway) {
                 if (session.provider != .configured) {
                     try refreshModelCatalog(state);
-                    var model_available = false;
-                    if (state.capability_resolver.catalogEntries()) |entries| {
-                        for (entries) |entry| {
-                            if (std.mem.eql(u8, entry.id, value)) {
-                                model_available = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!model_available) {
+                    if (state.capability_resolver.listedModelId(value) == null) {
                         return state.writer.writeError(alloc, msg.id, .{
                             .code = ErrorCode.invalid_params,
                             .message = "Model is not available for the active provider",
@@ -6004,11 +6055,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             else
                 catalog.items[0].id;
             if (target != .configured) if (saved_model) |saved| {
-                for (catalog.items) |entry| {
-                    if (std.mem.eql(u8, entry.id, saved)) {
-                        selected_model = entry.id;
-                        break;
-                    }
+                if (model_catalog.findEntry(catalog.items, saved) != null) {
+                    selected_model = saved;
                 }
             };
             // A subagent's turn copies the session's model route under this lock when it starts,
@@ -7266,7 +7314,7 @@ const HeldKeychainFixture = struct {
         const alloc = std.testing.allocator;
         try self.home.install(alloc);
         errdefer self.home.deinit();
-        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
         self.keychain.install();
         self.replies = .empty;
         self.input = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -7572,7 +7620,7 @@ test "with no request after initialize, the ACP request loop takes the fx login 
     var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
     defer oauth_session.FakeOAuthKeychain.uninstall();
@@ -7690,7 +7738,7 @@ test "an fx login the Keychain holds but does not hand over fails the first prom
     try fixture.init();
     defer fixture.deinit();
     fixture.state.cfg.model_override = "test-model";
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     fixture.keychain.fail_load = error.KeychainReadFailed;
 
     // What a read made before the reply gives, as `initialize` did.
@@ -7776,13 +7824,45 @@ test "ACP authenticate takes the sign-in saved since initialize" {
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
 
     try fixture.request(initialize_line);
     try fixture.expectResultReply(1);
     try fixture.request(authenticate_line_3);
     try fixture.expectResultReply(3);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+}
+
+test "ACP local Google without OAuth client advertises key-only method and authenticate accepts only it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    if (fixture.keychain.value) |value| secret.zeroAndFree(std.testing.allocator, value);
+    fixture.keychain.value = null;
+    fixture.state.cfg.provider_set.google.model_catalog = .{ .context = null, .fetch_fn = HeldKeychainFixture.FailingCatalog.fetch };
+    fixture.state.cfg.provider_override = .google;
+    fixture.state.cfg.model_override = "gemini-4-hydrogen";
+
+    try fixture.request(terminal_auth_initialize_line);
+    try fixture.expectResultReply(1);
+    {
+        const parsed = try fixture.reply(1);
+        defer parsed.deinit();
+        const methods = parsed.value.object.get("result").?.object.get("authMethods").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), methods.len);
+        try std.testing.expectEqualStrings(acp_types.google_api_key_auth_method_id, methods[0].object.get("id").?.string);
+        try std.testing.expectEqualStrings("terminal", methods[0].object.get("type").?.string);
+    }
+
+    try fixture.request(new_session_line_2);
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.google));
+    try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"authenticate\",\"params\":{\"methodId\":\"google-api-key\"}}");
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.google));
+    try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"authenticate\",\"params\":{\"methodId\":\"google\"}}");
+    try fixture.expectErrorReply(4, ErrorCode.invalid_params, "Unknown authentication method");
+    try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"authenticate\",\"params\":{\"methodId\":\"terminal-login\"}}");
+    try fixture.expectErrorReply(5, ErrorCode.invalid_params, "Unknown authentication method");
 }
 
 test "a launch Keychain read that finds no fx login answers the prompt with auth_required and the login hint" {
@@ -7814,7 +7894,7 @@ test "an fx login that initialize reads from the Keychain for --fast starts the 
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     // `--fast` makes the reply wait for the read (`settleStartupCredential`).
     fixture.state.cfg.fast_override = true;
 
@@ -7830,7 +7910,7 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     // A login with no team sends no request, so it is no sign-in.
     if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
     fixture.keychain.value = try alloc.dupe(u8, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
@@ -7860,7 +7940,7 @@ test "authenticate while the launch Keychain read still runs takes the login and
     try std.testing.expect(fixture.state.token_pass_run == null);
     // The read `initialize` started stays held; the login `authenticate`
     // reads is answered at once.
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     try fixture.request(authenticate_line_3);
     try fixture.expectResultReply(3);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);

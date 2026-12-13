@@ -24,8 +24,8 @@ JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):(?:[ \t]+(?:#.*)?)?(?:\n|\Z)", re.
 # comment after whitespace. A `#` glued to the colon is part of the key.
 JOB_HEADER_LINE = re.compile(r"  [A-Za-z0-9_-]+:(?:[ \t]+(?:#.*)?)?")
 # A whole trigger header line in `on:`: a plain name at two spaces, maybe
-# `{}`, and maybe a comment after whitespace.
-TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+\{\})?(?:[ \t]+(?:#.*)?)?")
+# `{}` (group 2), and maybe a comment after whitespace.
+TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+(\{\}))?(?:[ \t]+(?:#.*)?)?")
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:

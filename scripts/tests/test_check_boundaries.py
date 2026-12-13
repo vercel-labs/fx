@@ -3859,7 +3859,7 @@ class PlainRulePathTests(unittest.TestCase):
         tree = check_boundaries.Tree(ROOT)
         scan = self.scan_rule()
         front = next(rule for rule in check_boundaries.RULES["recovery"] if isinstance(rule, check_boundaries.FrontDoor))
-        for written in ("src/core/recovery/", "./src/core/recovery", "src/core//recovery", "src/core/x/../recovery"):
+        for written in ("src/core/recovery/", "./src/core/recovery", "src/core//recovery", "src/core/agents/../recovery"):
             cases = {
                 "Scan.allowed": (check_boundaries.scan, dataclasses.replace(scan, allowed=(written,))),
                 "Scan.sources": (check_boundaries.scan, dataclasses.replace(scan, sources=written)),
@@ -3867,12 +3867,117 @@ class PlainRulePathTests(unittest.TestCase):
             }
             for where, (run, rule) in cases.items():
                 with self.subTest(written=written, where=where):
-                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule"):
+                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule but no path matches it as written: write src/core/recovery$"):
                         run(tree, rule)
 
-    def test_the_same_file_written_plainly_is_accepted(self) -> None:
+    def test_the_same_folder_written_plainly_is_accepted(self) -> None:
         tree = check_boundaries.Tree(ROOT)
         check_boundaries.scan(tree, dataclasses.replace(self.scan_rule(), allowed=("src/core/recovery",)))
+
+
+class PlainRulePathAllowTests(unittest.TestCase):
+    """A rule may name a path only when each part between its slashes is a
+    name other than `.` and `..`: the spelling git, import_path, and
+    real_path give each file. `.`, `..`, `../x`, `/x`, and `//x` are each
+    their own normal form, and each named a folder or a file that is there,
+    but no file of the tree matches them, so the rule guarded nothing
+    (#6170's review)."""
+
+    # Each form, for a list of folders or files and for a list of files.
+    place_forms = (".", "..", f"../{ROOT.name}/src/ui", str(ROOT / "src/ui"), "/" + str(ROOT / "src/ui"))
+    file_forms = (".", "..", f"../{ROOT.name}/src/main.zig", str(ROOT / "src/main.zig"), "/" + str(ROOT / "src/main.zig"))
+
+    # Each path field of each kind of rule: whether it holds files only, and
+    # the shape of its value: a path, a list of paths, or a list of tuples
+    # whose first item is the path, with this many items.
+    fields = {
+        check_boundaries.NoReach: (("folder", "place", 0), ("banned", "place", 1), ("step_banned", "place", 1)),
+        check_boundaries.FrontDoor: (("folder", "place", 0), ("door", "file", 0)),
+        check_boundaries.NameFrontDoor: (("module", "file", 0),),
+        check_boundaries.OwnImports: (("sources", "place", 0), ("paths", "file", 1)),
+        check_boundaries.Scan: (("sources", "place", 0), ("allowed", "place", 1), ("allowed_in", "file", 2)),
+        check_boundaries.DoorScan: (("sources", "place", 0), ("allowed", "place", 1), ("allowed_in", "file", 2), ("allowed_decls", "file", 2)),
+        check_boundaries.FieldSwitchScan: (("sources", "place", 0), ("allowed", "place", 1)),
+        check_boundaries.TargetPickScan: (("sources", "place", 0), ("picks_allowed_in", "file", 2)),
+        check_boundaries.StartDoor: (("sources", "place", 0), ("allowed", "file", 1), ("exceptions", "file", 3)),
+    }
+    scans = {
+        **RULE_SCANS,
+        check_boundaries.FrontDoor: check_boundaries.front_door,
+        check_boundaries.NameFrontDoor: check_boundaries.name_front_door,
+        check_boundaries.OwnImports: check_boundaries.own_imports,
+    }
+
+    def value(self, written: str, width: int) -> object:
+        if width == 0:
+            return written
+        if width == 1:
+            return (written,)
+        return ((written, *(["f"] * (width - 1))),)
+
+    def test_each_form_fails_in_each_path_field_of_each_kind_of_rule(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        rules = {}
+        for rules_of_name in check_boundaries.RULES.values():
+            for rule in rules_of_name:
+                rules.setdefault(type(rule), rule)
+        self.assertEqual(set(self.fields), set(rules) & set(self.fields))
+        checked = 0
+        for kind, fields in self.fields.items():
+            for field, holds, width in fields:
+                for written in self.place_forms if holds == "place" else self.file_forms:
+                    checked += 1
+                    rule = dataclasses.replace(rules[kind], **{field: self.value(written, width)})
+                    with self.subTest(f"{kind.__name__}.{field}", written=written):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule but no path matches it as written$"):
+                            self.scans[kind](tree, rule)
+        self.assertEqual(5 * 22, checked)
+
+    def test_a_hint_is_given_only_when_it_passes_the_rule(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        for written, hint in (
+            ("src/core/recovery/", ": write src/core/recovery"),
+            ("src/core/agents/../recovery", ": write src/core/recovery"),
+            ("./", ""),
+            ("src/core/../..", ""),
+            ("/" + str(ROOT / "src/ui") + "/", ""),
+        ):
+            with self.subTest(written=written):
+                with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule but no path matches it as written{re.escape(hint)}$"):
+                    tree.need(written, folder=True)
+
+    def test_an_empty_path_fails_and_is_shown_quoted(self) -> None:
+        with self.assertRaisesRegex(check_boundaries.CheckError, '^"" is named in a boundary rule but no path matches it as written$'):
+            check_boundaries.Tree(ROOT).need("", folder=True)
+
+
+class RulePathAsWrittenTests(unittest.TestCase):
+    """git reads a rule path as written, a rule path that leads through a
+    link fails the check, and so does one with a NUL byte (#6216's
+    test-review: each passed before and guarded nothing, or crashed)."""
+
+    def test_a_path_with_a_nul_byte_fails_the_check(self) -> None:
+        with self.assertRaisesRegex(check_boundaries.CheckError, "is named in a boundary rule but no path matches it as written$"):
+            check_boundaries.Tree(ROOT).need("src/ui\0x", folder=True)
+
+    def test_git_lists_a_folder_named_with_a_colon_as_written(self) -> None:
+        # git reads a pathspec that starts with `:` as magic, which listed
+        # no file here.
+        repo = Repo(self)
+        repo.write({":ui/a.zig": "", "a/c.zig": ""})
+        self.assertEqual([":ui/a.zig"], check_boundaries.Tree(repo.path).sources(":ui"))
+
+    def test_a_rule_path_that_leads_through_a_link_fails_the_check(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/core/agents/a.zig": ""})
+        os.symlink("src/core/agents", repo.path / "link_agents")
+        os.symlink("src/core/agents/a.zig", repo.path / "link_a.zig")
+        tree = check_boundaries.Tree(repo.path)
+        for written, folder, real in (("link_agents", True, "src/core/agents"), ("link_a.zig", False, "src/core/agents/a.zig")):
+            with self.subTest(written=written):
+                with self.assertRaisesRegex(check_boundaries.CheckError, f"^{written} is named in a boundary rule but leads through a link, so no path matches it as written: write {re.escape(real)}$"):
+                    tree.need(written, folder=folder)
+        tree.need("src/core/agents", folder=True)
 
 
 if __name__ == "__main__":

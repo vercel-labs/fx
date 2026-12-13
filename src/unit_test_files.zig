@@ -124,6 +124,7 @@ test {
     _ = @import("core/app/app_profile_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
+    _ = @import("core/app/app_theme_preview_runtime.zig");
     _ = @import("core/app/app_theme_runtime.zig");
     _ = @import("core/app/app_trace_job_runtime.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
@@ -882,6 +883,7 @@ test {
     _ = @import("ui/render_engine/frame_layout.zig");
     _ = @import("ui/render_engine/frame_retention.zig");
     _ = @import("ui/render_engine/frame_scroll_plan.zig");
+    _ = @import("ui/render_engine/frame_recolor.zig");
     _ = @import("ui/render_engine/frame_surface.zig");
     _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/paint_plan.zig");
@@ -936,6 +938,7 @@ test {
     _ = @import("ui/transcript/viewport_runtime.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/codex.zig");
+    _ = @import("usage/google.zig");
     _ = @import("usage/grok.zig");
     _ = @import("usage/policy.zig");
     _ = @import("usage/report.zig");

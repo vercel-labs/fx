@@ -14617,7 +14617,7 @@ fn expectReplayCutLeavesTopUnknown(accept: usize) !bool {
         h.shell.test_frame_sink = null;
         const frame_cut = h.last_frame.cut orelse continue;
         if (h.last_frame.document_append_clear_rows == null) continue;
-        switch (frame_cut.phase) {
+        switch (frame_cut) {
             .document_append, .after_document_append => {
                 try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
                 checked = true;
@@ -14700,7 +14700,7 @@ fn expectBlankTopReplayCutProvesShownRows(accept: usize) !bool {
         h.shell.test_frame_sink = null;
         const frame_cut = h.last_frame.cut orelse continue;
         if (h.last_frame.document_append_clear_rows == null) continue;
-        if (frame_cut.phase == .before_document_append or frame_cut.phase == .paint) continue;
+        if (frame_cut == .before_document_append or frame_cut == .paint) continue;
         if (!blank_before or !try fillRowBlank(&screen, top)) continue;
         try expectProvenRowsOnScreen(&h, &screen);
         checked = true;
@@ -14759,7 +14759,7 @@ const BandReplayKind = enum {
 /// The cases one kind's sweep ran: every cut, by the phase it fell in.
 const BandReplaySweep = struct {
     cuts: usize = 0,
-    phases: [std.enums.values(FrameCutPhase).len]usize = @splat(0),
+    phases: [std.enums.values(FrameCut).len]usize = @splat(0),
     /// What each cut that left fx recovering left in the area.
     areas: [std.enums.values(CutArea).len]usize = @splat(0),
 };
@@ -14950,7 +14950,7 @@ fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool, part: CutPart) !Band
         if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
         const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
         sweep.cuts += 1;
-        sweep.phases[@backingInt(frame_cut.phase)] += 1;
+        sweep.phases[@backingInt(frame_cut)] += 1;
         if (h.shell.transcriptCommitDiagnostic().state == .recovering) sweep.areas[@backingInt(try cutAreaAfter(&h))] += 1;
         try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
     }
@@ -14980,8 +14980,8 @@ fn expectBandReplaySweep(kind: BandReplayKind) !void {
     for ([_]bool{ false, true }) |shifted| {
         const sweep = try sweepBandReplayCuts(kind, shifted, .whole);
         errdefer std.debug.print("{t} shifted={}: {d} cuts, by phase {any}\n", .{ kind, shifted, sweep.cuts, sweep.phases });
-        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.paint)] > 0);
-        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.document_append)] > 0);
+        try std.testing.expect(sweep.phases[@backingInt(FrameCut.paint)] > 0);
+        try std.testing.expect(sweep.phases[@backingInt(FrameCut.document_append)] > 0);
     }
 }
 
@@ -15013,7 +15013,7 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
     const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
     const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expect(h.last_frame.document_append_clear_rows != null);
-    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expectEqual(FrameCut.paint, frame_cut);
     // The shadow proves the blank top row and no row under it.
     try std.testing.expectEqual(@as(u16, 1), try recoveryRunProven(&h));
     try std.testing.expect(try fillRowBlank(&screen, top));
@@ -15025,7 +15025,7 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
 /// longest band replay, so its sweep runs as four tests. The first half of
 /// its cuts reaches the document and the second half the paint, so together
 /// they check what `expectBandReplaySweep` checks for each other kind.
-fn expectResumedFillSliceSweep(shifted: bool, half: usize, phase: FrameCutPhase) !void {
+fn expectResumedFillSliceSweep(shifted: bool, half: usize, phase: FrameCut) !void {
     const sweep = try sweepBandReplayCuts(.catch_up_behind_view, shifted, .{ .index = half, .count = 2 });
     errdefer std.debug.print("catch_up_behind_view shifted={} half {d}: {d} cuts, by phase {any}\n", .{ shifted, half, sweep.cuts, sweep.phases });
     try std.testing.expect(sweep.phases[@backingInt(phase)] > 0);
@@ -15063,7 +15063,7 @@ test "a replay of rows owed at the view cut after any byte, then live rows, keep
     try expectBandReplaySweep(.catch_up_at_view);
 }
 
-const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
+const FrameCut = render_engine.terminal_diff.FrameCut;
 
 /// The shape of a rewrite that shrinks a six-row notice to two rows.
 const RewriteShrink = struct {
@@ -15129,7 +15129,7 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     // them, so the endpoint is the view's end, not the old notice's end.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 56);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expectEqual(FrameCut.paint, frame_cut);
     // The shadow proves the view's two rows, so the next append starts
     // under them.
     try std.testing.expectEqual(@as(u16, 2), try recoveryRunProven(&h));
@@ -15827,7 +15827,7 @@ fn deferredCutTop(
     area_top: u16,
 ) DeferredCutTop {
     const cut = frame.cut orelse return .whole;
-    if (cut.phase != .paint) return .before_paint;
+    if (cut != .paint) return .before_paint;
     if (frame.committed_scroll_rows != 0 or frame.unplanned_scroll_rows != 0) return .scrolled;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, painted.*, area_top)) return .top_row_painted;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, before.*, area_top)) return .top_row_unpainted;

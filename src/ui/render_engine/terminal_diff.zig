@@ -111,22 +111,44 @@ pub const FrameCommitInput = struct {
     keep_terminal_background: bool = false,
     sink: FrameSink,
     metrics: *Metrics,
+    /// The default text color and background of the theme the frame shows,
+    /// when it is not the active theme, as while the `/theme` list previews
+    /// one. Null takes the active theme's (`themeForeground`).
+    screen_colors: ?ScreenColors = null,
+
+    fn foreground(self: FrameCommitInput) ?u24 {
+        return if (self.screen_colors) |colors| colors.foreground else themeForeground();
+    }
+
+    /// The background the frame gives the terminal: the one it has while a
+    /// read of the terminal's own waits (`keep_terminal_background`), even
+    /// during a preview, else the shown theme's.
+    fn background(self: FrameCommitInput) ?u24 {
+        if (self.keep_terminal_background) return self.previous.default_background;
+        return if (self.screen_colors) |colors| colors.background else themeBackground();
+    }
 };
 
-/// Where a busy terminal stopped taking a frame: the row its cursor was on
-/// and the part of the frame its bytes stopped in. The shadow holds what it
+/// A theme's default text color and background, as 0xRRGGBB, or null for
+/// the terminal's own.
+pub const ScreenColors = struct {
+    foreground: ?u24,
+    background: ?u24,
+
+    /// `theme`'s, which a terminal without colors keeps as its own.
+    pub fn of(theme: shared_theme.Theme) ScreenColors {
+        return .{ .foreground = rgbValue(theme.foreground), .background = rgbValue(theme.background) };
+    }
+};
+
+/// Where a busy terminal stopped taking a frame: before its document
+/// append, in the append's leading move and clear (no document byte, so none
+/// of its rows, but a band clear may have erased rows), inside its document,
+/// in the scroll that moves the view after it, or in the paint. Every row the
+/// document wrote before the cut is whole. The shadow holds what the terminal
 /// took; which rows it holds as the frame meant them is the transcript's
 /// screen proof (`src/ui/transcript/screen_proof.zig`).
-pub const FrameCut = struct {
-    /// The row the terminal's cursor was on when its bytes stopped.
-    cursor_row: u16,
-    /// Which part of the frame the bytes stopped in: before its document
-    /// append, in the append's leading move and clear (no document byte, so
-    /// none of its rows, but a band clear may have erased rows), inside its
-    /// document, in the scroll that moves the view after it, or in the paint.
-    /// Every row the document wrote before the cut is whole.
-    phase: enum { before_document_append, document_clear, document_append, after_document_append, paint },
-};
+pub const FrameCut = enum { before_document_append, document_clear, document_append, after_document_append, paint };
 
 pub const TerminalMovementSegment = struct {
     start: usize = 0,
@@ -578,8 +600,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         !full_repaint and
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
-        themeForeground() == input.previous.default_foreground and
-        frameBackground(input) == input.previous.default_background)
+        input.foreground() == input.previous.default_foreground and
+        input.background() == input.previous.default_background)
     {
         debug_trace.logf(
             "frame_commit",
@@ -889,9 +911,9 @@ fn composeWireFrame(
         }
     }
 
-    const foreground = themeForeground();
+    const foreground = input.foreground();
     try writeThemeForeground(&wire_frame.writer, foreground, colorAfterReset(movement.reset, foreground, input.previous.default_foreground));
-    const background = frameBackground(input);
+    const background = input.background();
     try writeThemeBackground(&wire_frame.writer, background, colorAfterReset(movement.reset, background, input.previous.default_background));
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
@@ -913,26 +935,23 @@ fn colorAfterReset(reset: FrameReset, wanted: ?u24, recorded: ?u24) ?u24 {
 /// The default text color the active theme gives the terminal. A terminal
 /// without colors, as under NO_COLOR, keeps its own.
 pub fn themeForeground() ?u24 {
-    if (!vt_emulator.colors_enabled) return null;
-    const rgb = shared_theme.current().foreground orelse return null;
-    return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+    return rgbValue(shared_theme.current().foreground);
 }
 
 /// The background the active theme gives the terminal, which a terminal
 /// without colors keeps as its own.
 pub fn themeBackground() ?u24 {
+    return rgbValue(shared_theme.current().background);
+}
+
+fn rgbValue(color: anytype) ?u24 {
     if (!vt_emulator.colors_enabled) return null;
-    const rgb = shared_theme.current().background orelse return null;
+    const rgb = color orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
 }
 
 /// The background a frame gives the terminal: the theme's, or the one the
 /// terminal has while the frame keeps it.
-fn frameBackground(input: FrameCommitInput) ?u24 {
-    if (input.keep_terminal_background) return input.previous.default_background;
-    return themeBackground();
-}
-
 /// Gives the terminal the theme's background when it differs from the one
 /// the committed shadow says it has, as `writeThemeForeground` does for the
 /// text color (`tests/tla/theme/TerminalColors.tla` Shows, GivesBack).
@@ -1032,6 +1051,38 @@ test "a theme's foreground is sent until a whole frame commits it, never without
     defer plain_sink.deinit(alloc);
     try std.testing.expect((try flush_test_frame(&plain, &plain_sink, .{ .surface_shadow = targets[4] })).is_committed());
     try std.testing.expect(std.mem.find(u8, plain_sink.bytes.items, "\x1b]10;") == null);
+}
+
+test "a frame that shows another theme gives the terminal that theme's background, and the next one gives its own back" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var plain = saved;
+    plain.background = null;
+    plain.foreground = null;
+    shared_theme.activate(plain);
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("same");
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const previewed: ScreenColors = .{ .foreground = 0x102030, .background = 0x0b3d0b };
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target, .screen_colors = previewed })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;#0b3d0b\x1b\\") != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;#102030\x1b\\") != null);
+    try std.testing.expectEqual(@as(?u24, 0x0b3d0b), shadow.default_background);
+
+    // The same cells without the preview still go out, to give the
+    // terminal its own colors back.
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.background_reset_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
 }
 
 test "a frame whose only change is the theme's text color still sends it" {
@@ -1286,7 +1337,7 @@ fn recoverPartialFrame(
     // what the terminal did not take, and a frame larger than one write
     // still reaches the terminal, a part each time it reads (FXC-3248;
     // `tests/tla/flow_ledger/FlowLedger.tla` BusyFrame, CutRepaired).
-    const cut_row = shadowAfterCut(
+    shadowAfterCut(
         input.surface.alloc,
         input.previous,
         target,
@@ -1308,19 +1359,16 @@ fn recoverPartialFrame(
     };
     const append = frame_movement_segments.document_append;
     const accepted_bytes = accepted_write.accepted_bytes;
-    const cut: FrameCut = .{
-        .cursor_row = cut_row,
-        .phase = if (append.hasBytes() and accepted_bytes <= append.start)
-            .before_document_append
-        else if (append.hasBytes() and accepted_bytes <= append.document_start)
-            .document_clear
-        else if (append.hasBytes() and accepted_bytes < append.end)
-            .document_append
-        else if (accepted_bytes < frame_movement_segments.movement_end)
-            .after_document_append
-        else
-            .paint,
-    };
+    const cut: FrameCut = if (append.hasBytes() and accepted_bytes <= append.start)
+        .before_document_append
+    else if (append.hasBytes() and accepted_bytes <= append.document_start)
+        .document_clear
+    else if (append.hasBytes() and accepted_bytes < append.end)
+        .document_append
+    else if (accepted_bytes < frame_movement_segments.movement_end)
+        .after_document_append
+    else
+        .paint;
     // A cut inside the history append is a partial write like any other:
     // the rows that scrolled are counted from the bytes the terminal took
     // (`attributeAcceptedTerminalScrollRows`), always a prefix of the
@@ -1399,10 +1447,8 @@ fn cutWrite(
 
 /// Makes the shadow what the terminal got from a cut frame (`CutWrite`):
 /// the frame's first bytes, fed to a clone at `target`'s size, then the
-/// recovery bytes of its cleanup. Returns the cursor's row where the frame's
-/// bytes ended (`FrameCut.cursor_row`). A terminal that took none of
-/// the frame holds what it held, at its old size, so only a cleanup reaches
-/// the shadow.
+/// recovery bytes of its cleanup. A terminal that took none of the frame
+/// holds what it held, at its old size, so only a cleanup reaches the shadow.
 fn shadowAfterCut(
     alloc: Allocator,
     authoritative: *vt_emulator.Grid,
@@ -1410,22 +1456,19 @@ fn shadowAfterCut(
     wire: []const u8,
     cut_write: CutWrite,
     skip: ?WireSkip,
-) !u16 {
+) !void {
     if (consumeShadowTestFault(.cut_feed)) return error.OutOfMemory;
     if (cut_write.frame_taken == 0) {
-        const cut_row = authoritative.cursor_row;
         try authoritative.feed(cut_write.recovery());
-        return cut_row;
+        return;
     }
     var fed = try cloneAuthoritativeShadow(alloc, authoritative, target.cols, target.rows);
     errdefer fed.deinit();
     var stats: vt_emulator.FeedStats = .{};
     try feedWithSkip(&fed, wire, 0, cut_write.frame_taken, skip, &stats);
-    const cut_row = fed.cursor_row;
     try fed.feed(cut_write.recovery());
     authoritative.deinit();
     authoritative.* = fed;
-    return cut_row;
 }
 
 fn retry_result(
@@ -1956,7 +1999,7 @@ fn invalidationRequiresFullRepaint(set: paint_plan.FrameInvalidationSet) bool {
         switch (range.reason) {
             // A cut's retry is a diff: the shadow holds what the terminal
             // took (`recoverPartialFrame`).
-            .reserved_gap_clear, .owned_band_change, .partial_write => {},
+            .reserved_gap_clear, .owned_band_change, .partial_write, .screen_recolor => {},
             .resize,
             .viewport_reanchor,
             .terminal_scroll,
@@ -2557,6 +2600,7 @@ const TestFrameCommitOptions = struct {
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    screen_colors: ?ScreenColors = null,
     keep_terminal_background: bool = false,
 };
 
@@ -2593,6 +2637,7 @@ fn flush_test_frame(
         .keep_terminal_background = options.keep_terminal_background,
         .sink = sink.frameSink(),
         .metrics = &metrics,
+        .screen_colors = options.screen_colors,
     });
 }
 
@@ -6178,12 +6223,14 @@ test "a cut in an append's leading move or clear is before its document, and a c
             const frame = try flushCutFrame(alloc, &shadow, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, take);
             defer alloc.free(frame.taken);
             const cut = frame.result.cut orelse continue;
-            errdefer std.debug.print("{s}: cut after {d} bytes, document at {d}: phase={t} cursor_row={d}\n", .{ case.name, take, document_start, cut.phase, cut.cursor_row });
+            // The cleanup moves no cursor, so the shadow's cursor is where
+            // the terminal's bytes stopped.
+            errdefer std.debug.print("{s}: cut after {d} bytes, document at {d}: cut={t} cursor_row={d}\n", .{ case.name, take, document_start, cut, shadow.cursor_row });
             if (take <= document_start) {
-                try std.testing.expect(cut.phase != .document_append and cut.phase != .paint);
+                try std.testing.expect(cut != .document_append and cut != .paint);
             } else {
-                try std.testing.expectEqual(.document_append, cut.phase);
-                try std.testing.expect(cut.cursor_row >= case.append.start_row);
+                try std.testing.expectEqual(.document_append, cut);
+                try std.testing.expect(shadow.cursor_row >= case.append.start_row);
             }
         }
     }

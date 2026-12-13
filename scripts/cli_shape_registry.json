@@ -62,6 +62,10 @@
       "job": "internal",
       "stability": "internal"
     },
+    "FX_GOOGLE_PLAN": {
+      "job": "internal",
+      "stability": "internal"
+    },
     "FX_HERDR": {
       "job": "integration",
       "stability": "stable"

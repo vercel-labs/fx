@@ -308,15 +308,16 @@ VERDICTS
 
 # CancelMark.tla: once fx says a turn is cancelled, or its cancel is on
 # record, no start after that sends a model request for it, for the engine
-# with a host journal and for a durable session. Each planted bug breaks its
+# with a host journal on each core and for a durable session. Each planted bug breaks its
 # rule: NoMark is fx before the journal mark, ResumeIgnoresMark a resume
 # that continues a marked turn, ResumeThenCancel durable.js resuming and only
 # then cancelling, SnapshotDropsMark a snapshot taken while the mark stands,
 # ResultSkipsSettle a result that says cancelled before the mark is stored,
 # SayAtYield a result that says cancelled for a turn the core kept open at
-# its yield, and AbortFirst a host that aborts the native core's open request
+# its yield, AbortFirst a host that aborts the native core's open request
 # before the core has the cancel, so the turn ends as a finished one while fx
-# says it is cancelled. A run ends in a state with nothing left to do, so deadlock is
+# says it is cancelled, and WebReadEndsFinished a web core that ends a turn
+# whose read the host's cancel aborted as a finished one. A run ends in a state with nothing left to do, so deadlock is
 # not checked.
 echo "== CancelMark"
 # Every CancelMark check runs: this script's arguments are not config names.
@@ -331,5 +332,7 @@ CancelMark CancelMark-SnapshotDropsMark CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-ResultSkipsSettle SaidAfterMark -deadlock
 CancelMark CancelMark-SayAtYield CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-AbortFirst SaidCancelledEndsCancelled -deadlock
+CancelMark CancelMark-web - -deadlock
+CancelMark CancelMark-WebReadEndsFinished SaidCancelledEndsCancelled -deadlock
 VERDICTS
 exit "$status"
