@@ -1795,15 +1795,9 @@ fn appendOwnedGrant(
     pattern: []const u8,
     shell_epoch: u64,
 ) !void {
-    const owned_permission = try alloc.dupe(u8, permission_name);
-    errdefer alloc.free(owned_permission);
-
-    const owned_pattern = try alloc.dupe(u8, pattern);
-    errdefer alloc.free(owned_pattern);
-
-    try grants.append(alloc, .{
-        .tool_name = owned_permission,
-        .target_path = owned_pattern,
+    try types.appendPermissionGrantCopy(alloc, grants, .{
+        .tool_name = @constCast(permission_name),
+        .target_path = @constCast(pattern),
         .shell_epoch = shell_epoch,
     });
 }

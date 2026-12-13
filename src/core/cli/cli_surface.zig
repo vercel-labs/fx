@@ -6530,7 +6530,7 @@ fn resolvedConfigEntries(
     state.model_source = detailed.model_source orelse .compiled_default;
     try startup_state.resolveSettings(alloc, &state, &detailed);
     const selection = try config_runtime.selectProviderModel(cfg.default_model, &detailed.settings, null, config_runtime.modelEnvOverride());
-    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set);
+    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set, .of(&detailed));
     // Values borrow from `state`, which is freed on return.
     for (entries) |*entry| entry.value = try dupeJsonValue(arena, entry.value);
     return entries;

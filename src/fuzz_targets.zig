@@ -75,6 +75,7 @@ test {
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
+    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/monitor/schedule.zig");
     _ = @import("core/output/diff.zig");
@@ -144,6 +145,7 @@ test {
     _ = @import("tools/web/url_policy.zig");
     _ = @import("ui/assistant/pacer.zig");
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
+    _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/transcript_blocks.zig");
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");

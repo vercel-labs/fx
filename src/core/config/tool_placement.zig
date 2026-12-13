@@ -67,7 +67,7 @@ pub const OlderWords = struct {
     }
 
     /// "toolbox is now on_demand, and direct is now always".
-    pub fn writeChanges(self: OlderWords, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    fn writeChanges(self: OlderWords, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         var written: usize = 0;
         for (std.enums.values(Placement)) |placement| {
             if (!self.used[@backingInt(placement)]) continue;
@@ -213,12 +213,19 @@ pub fn parseJsonObject(value: std.json.Value) ParseError!Overrides {
     return result;
 }
 
+/// Where in a settings file a `tool_placement` object is.
+pub const Scope = enum {
+    /// The file's top level.
+    top_level,
+    /// This folder's entry of the profile, under `workspaces`.
+    folder_entry,
+};
+
 /// One entry of a settings file's `tool_placement` that uses an older word.
-pub const OlderEntry = struct {
+const OlderEntry = struct {
     tool: Tool,
     placement: Placement,
-    /// The entry is in this folder's entry of the profile, not at its top.
-    in_folder_entry: bool,
+    scope: Scope,
 };
 
 /// The entries of one settings file that use an older word: its top level,
@@ -227,14 +234,14 @@ pub const OlderEntries = struct {
     items: [2 * tool_count]OlderEntry = undefined,
     len: usize = 0,
 
-    pub fn slice(self: *const OlderEntries) []const OlderEntry {
+    fn slice(self: *const OlderEntries) []const OlderEntry {
         return self.items[0..self.len];
     }
 
     /// Adds the entries of a `tool_placement` object that use an older word.
     /// It adds nothing for an object fx refuses, since fx then ignores the
     /// file and says why.
-    pub fn collect(self: *OlderEntries, value: std.json.Value, in_folder_entry: bool) void {
+    pub fn collect(self: *OlderEntries, value: std.json.Value, scope: Scope) void {
         _ = parseJsonObject(value) catch return;
         var iterator = value.object.iterator();
         while (iterator.next()) |entry| {
@@ -243,7 +250,7 @@ pub const OlderEntries = struct {
             self.items[self.len] = .{
                 .tool = Tool.parse(entry.key_ptr.*).?,
                 .placement = placement.placement,
-                .in_folder_entry = in_folder_entry,
+                .scope = scope,
             };
             self.len += 1;
         }
@@ -256,7 +263,10 @@ pub const OlderEntries = struct {
             if (index > 0) try writer.writeAll("; ");
             try writer.print("{s}{s} is {s}, now called {s}", .{
                 @tagName(entry.tool),
-                if (entry.in_folder_entry) " in this folder's entry" else "",
+                switch (entry.scope) {
+                    .top_level => "",
+                    .folder_entry => " in this folder's entry",
+                },
                 entry.placement.olderWord(),
                 @tagName(entry.placement),
             });
@@ -406,9 +416,9 @@ test "a settings file's entries with older words are named, at the top and in th
     const refused = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"web_fetch\":\"toolbox\",\"shell\":\"hidden\"}", .{});
     defer refused.deinit();
     var entries: OlderEntries = .{};
-    entries.collect(top.value, false);
-    entries.collect(folder.value, true);
-    entries.collect(refused.value, false);
+    entries.collect(top.value, .top_level);
+    entries.collect(folder.value, .folder_entry);
+    entries.collect(refused.value, .top_level);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try out.writer.print("{f}", .{&entries});
