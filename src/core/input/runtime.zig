@@ -484,6 +484,19 @@ test "the space after a pasted image counts as the first space typed after it, a
     try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
 }
 
+test "an insert that fails to allocate leaves a completion's pending separator in place" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    try runtime.edit_state.setText(std.testing.allocator, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+
+    try std.testing.expectError(error.OutOfMemory, runtime.insertionState().insertSlice(failing.allocator(), "x"));
+
+    try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+    try std.testing.expect(runtime.entities.pending_auto_separator != null);
+}
+
 test "an insert that fails to allocate leaves the image's separator its own" {
     var runtime: Runtime = .{};
     defer runtime.deinit(std.testing.allocator);

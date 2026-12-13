@@ -2670,13 +2670,14 @@ class CappedJoinTests(unittest.TestCase):
         # safe only while no rule looks for a name that long.
         source = zig_text.read(ROOT / "scripts" / "zig_facts.zig")
         limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
-        names = [
-            name
-            for rules in check_boundaries.RULES.values()
-            for rule in rules
-            if isinstance(rule, check_boundaries.FieldSwitchScan)
-            for name in rule.fields
-        ]
+        names = []
+        for rules in check_boundaries.RULES.values():
+            for rule in rules:
+                if isinstance(rule, check_boundaries.FieldSwitchScan):
+                    names += rule.fields
+                elif isinstance(rule, check_boundaries.TargetPickScan):
+                    # #5889's review, item 4: its names come from the same reader.
+                    names += [*rule.picks, *rule.store_calls, *(name for pair in rule.store_fields for name in pair)]
         self.assertTrue(names)
         for name in names:
             self.assertLess(len(name.encode()), limit, name)
@@ -2889,14 +2890,24 @@ class ResolveEdgeTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
 
 
+# Starts the command it is given and prints its exit code and peak memory.
+PEAK_SCRIPT = """
+import os, subprocess, sys
+child = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+_pid, status, usage = os.wait4(child.pid, 0)
+print(os.waitstatus_to_exitcode(status), usage.ru_maxrss)
+"""
+
+
 def peak_kilobytes(command: list[str]) -> int:
-    """The most memory the child `command` held, in KB."""
-    child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _pid, status, usage = os.wait4(child.pid, 0)
-    child.returncode = os.waitstatus_to_exitcode(status)
-    assert child.returncode == 0, command
+    """The most memory the child `command` held, in KB. A small Python
+    process starts it: a child started from this one can count this
+    process's own peak from before its exec, which hides the child's."""
+    result = subprocess.run([sys.executable, "-c", PEAK_SCRIPT, *command], capture_output=True, text=True, check=True)
+    code, peak = map(int, result.stdout.split())
+    assert code == 0, command
     # Linux counts KB, macOS bytes.
-    return usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+    return peak // 1024 if sys.platform == "darwin" else peak
 
 
 class ResolveMemoryTests(unittest.TestCase):
@@ -3228,11 +3239,30 @@ class TargetPickScanTests(unittest.TestCase):
         )
         self.assertEqual({"src/acp/wrapped_picks.zig": {7, 10, 13, 16, 19, 22}}, self.found({"src/acp/wrapped_picks.zig": text}))
 
-    def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
+    def test_each_allowed_function_still_picks_beside_store_work(self) -> None:
+        # As for DoorScan's entries (#5889's review, item 4): an entry whose
+        # function is gone, renamed, or no longer picks beside store work lets
+        # a later function of that name pass. So the rule, with only that
+        # entry left out, must find that function in its file.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
         for rule in check_boundaries.RULES["session-store"]:
-            if isinstance(rule, check_boundaries.TargetPickScan):
-                for path, _function in rule.picks_allowed_in:
+            if not isinstance(rule, check_boundaries.TargetPickScan):
+                continue
+            for index, (path, function) in enumerate(rule.picks_allowed_in):
+                with self.subTest(path=path, function=function):
                     self.assertTrue((ROOT / path).is_file(), path)
+                    spans = tree.facts_of(path, names=True).fn_spans or ()
+                    lines = {span.line for span in spans if span.name == function and not span.in_test}
+                    self.assertTrue(lines, f"{path} has no function {function}")
+                    rest = tuple(entry for at, entry in enumerate(rule.picks_allowed_in) if at != index)
+                    found = check_boundaries.target_pick_scan(tree, dataclasses.replace(rule, sources=(path,), picks_allowed_in=rest))
+                    self.assertTrue(
+                        any(hit.startswith(f"{path}:{line}: ") for hit in found for line in lines),
+                        f"{path}: the rule finds no pick beside store work in {function}",
+                    )
+                    checked += 1
+        self.assertGreater(checked, 0)
 
 
 class FieldWalkMemoryTests(unittest.TestCase):
@@ -3252,6 +3282,229 @@ class FieldWalkMemoryTests(unittest.TestCase):
                 listing.write_bytes(path.name.encode() + b"\0")
                 peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"fields_{calls}.out")]))
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
+
+
+class ResolveReuseTests(unittest.TestCase):
+    """Source.resolve clears the visited set and field list it reuses at each
+    name (#5680's review): a name read after a long chain, or after an early
+    `other`, gets its own value, and a file that names one chain many times
+    gets each of its facts."""
+
+    def test_a_chain_named_many_times_gives_each_process_start(self) -> None:
+        text = (
+            'const std = @import("std");\nconst p0 = std.process;\n'
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
+            + "fn f(io: std.Io) !void {\n"
+            + "    _ = try p1999.spawn(io, .{});\n" * 1000
+            + "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([("std", "process", "spawn")] * 1000, [start.path for start in facts.starts])
+
+    def test_a_short_field_chain_after_a_long_one_gets_its_own_fields(self) -> None:
+        fields = [f"a{i}" for i in range(200)]
+        text = (
+            'const std = @import("std");\n'
+            "fn f(n: []const u8) bool {\n"
+            f'    return std.mem.eql(u8, n, @import("x.zig").{".".join(fields)}) and\n'
+            '        std.mem.eql(u8, n, @import("x.zig").b);\n'
+            "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([3, 4], [call.line for call in facts.eql])
+        long, short = facts.eql
+        imports = [value for value in long.values if value[0] == "import"]
+        self.assertEqual([("import", "x.zig", *fields[:count]) for count in range(201)], imports)
+        self.assertIn(("import", "x.zig", "b"), short.values)
+
+    def test_a_field_name_after_an_early_other_in_the_same_file_is_found(self) -> None:
+        # `ts.len` reads ts's string, then gives other for the field; the
+        # next name reads the same string again.
+        text = (
+            'const ts = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, ts.len);\n"
+            "    _ = @field(w, ts);\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:4: ", result.stderr)
+        self.assertNotIn(b"src/core/session/speed.zig:3: ", result.stderr)
+
+
+class TargetPickBypassTests(unittest.TestCase):
+    """Forms that passed TargetPickScan and the check before it (#5889's
+    review, item 3): a store opened through a branch, a wrapping inside
+    @as, and an alias through `try` or `.?`."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        return TargetPickScanTests.found(self, files)  # type: ignore[arg-type]
+
+    def test_a_store_opened_through_a_branch_is_a_store_call(self) -> None:
+        text = (
+            "fn byIf(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) session_adapter.Store else session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byOrelse(maybe: ?type) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (maybe orelse session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byCatch() !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (pick() catch session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn notAStore(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) other.Shelf else other.Box).open(undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {1, 5, 9}}, self.found({"src/acp/branches.zig": text}))
+
+    def test_a_wrapping_inside_at_as_makes_a_wrapped_alias(self) -> None:
+        text = (
+            "const in_parens = @as(bool, (@intFromBool(host_target.is_wasm) > 0));\n"
+            "const in_comptime = @as(bool, comptime @intFromBool(host_target.is_wasm) > 0);\n"
+            "const a_type = @as(usize, comptime @sizeOf(@TypeOf(host_target.is_wasm)));\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (in_parens) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (in_comptime) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+            "fn size(sink: anytype) !void {\n"
+            "    if (a_type > 0) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/as.zig": {4, 7}}, self.found({"src/acp/as.zig": text}))
+
+    def test_an_alias_through_try_or_an_unwrapped_optional_is_an_alias(self) -> None:
+        text = (
+            "const by_try = try detect(host_target.is_wasm);\n"
+            "const maybe_wasm: ?bool = host_target.is_wasm;\n"
+            "const by_unwrap = maybe_wasm.?;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (by_try) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (by_unwrap) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/unwrap.zig": {4, 7}}, self.found({"src/acp/unwrap.zig": text}))
+
+
+class AllowedPickPairsTests(unittest.TestCase):
+    """TargetPickScan's picks_allowed_in names (file, function) pairs, so two
+    functions of one file can both be allowed (#5889's review, item 2)."""
+
+    def test_two_allowed_functions_of_one_file_are_both_allowed(self) -> None:
+        repo = Repo(self)
+        body = "(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n"
+        repo.write({"src/acp/server.zig": f"fn dispatchA{body}fn dispatchB{body}fn other{body}"})
+        rule = next(rule for rule in check_boundaries.RULES["session-store"] if isinstance(rule, check_boundaries.TargetPickScan))
+        both = dataclasses.replace(
+            rule,
+            sources=("src/acp",),
+            picks_allowed_in=(("src/acp/server.zig", "dispatchA"), ("src/acp/server.zig", "dispatchB")),
+        )
+        found = check_boundaries.target_pick_scan(check_boundaries.Tree(repo.path), both)
+        self.assertEqual(["src/acp/server.zig:7: fn other(method: anytype) void {"], found)
+
+
+class JoinScratchMemoryTests(unittest.TestCase):
+    """The `++` walks and the const string walk reuse their lists for a file
+    too (#5866's review), so a file holds about as much memory as the same
+    file with little or nothing for them to read."""
+
+    def growth(self, small: str, large: str) -> int:
+        tool = str(zig_facts.tool())
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in (("small", small), ("large", large)):
+                path = pathlib.Path(folder) / f"{name}.zig"
+                path.write_text(text)
+                listing = pathlib.Path(folder) / f"{name}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out")]))
+        return peaks[1] - peaks[0]
+
+    def test_a_long_join_of_many_names_holds_no_more_memory(self) -> None:
+        # Each part of a `++` built a new list of all the names so far.
+        names = "const c = true;\nconst v = " + "".join(f'if (c) "a{i}" else ' for i in range(199)) + '"a199";\n'
+        field = "fn f(w: anytype) void {{\n    _ = @field(w, v{});\n}}\n"
+        self.assertLess(self.growth(names + field.format(' ++ ""'), names + field.format(' ++ ""' * 4000)), 16 * 1024)
+
+    def test_members_of_a_cycle_that_stop_growing_hold_no_more_memory(self) -> None:
+        # Each pass over a cycle copied every member's names, grown or not.
+        # A ring of 100 `++` takes a pass for each member, while each hub
+        # holds every name from the first pass on.
+        def cycle(hubs: int) -> str:
+            names = "".join(f'if (c) "n{i}" else ' for i in range(100))
+            ring = "const j0 = if (c) \"n0\" else (if (c) j1 else h0) ++ \"\";\n"
+            ring += "".join(f'const j{i} = if (c) "n{i}" else j{(i + 1) % 100} ++ "";\n' for i in range(1, 100))
+            hub = "".join(f'const h{m} = ({names}if (c) j{m} else h{(m + 1) % hubs}) ++ "";\n' for m in range(hubs))
+            return "const c = true;\n" + ring + hub + "fn f(w: anytype) void {\n    _ = @field(w, j0);\n}\n"
+
+        self.assertLess(self.growth(cycle(1), cycle(100)), 16 * 1024)
+
+    def test_many_joins_hold_no_more_memory_than_their_output(self) -> None:
+        # Each `++` that a @field call names got its own Tarjan lists. The
+        # same lines in a plain call parse the same and read no `++`; about
+        # 300 bytes of names and memo stay for each call.
+        def calls(call: str) -> str:
+            lines = "".join(f'    _ = {call}"x{i}" ++ (if (c) "a" else "b") ++ "y");\n' for i in range(100000))
+            return "const c = true;\nfn g(_: anytype, _: anytype) void {}\nfn f(w: anytype) void {\n" + lines + "}\n"
+
+        self.assertLess(self.growth(calls("g(w, "), calls("@field(w, ")), 48 * 1024)
+
+    def test_many_const_strings_hold_no_more_memory_than_vars(self) -> None:
+        # constText got a new list for each top-level const; it skips a var,
+        # which parses the same.
+        def strings(kind: str) -> str:
+            return "".join(f'{kind} s{i} = "x{i}";\n' for i in range(200000))
+
+        self.assertLess(self.growth(strings("var"), strings("const")), 16 * 1024)
+
+
+class TreeViewTests(unittest.TestCase):
+    """Tree.load reads each view of a file once and keeps the views it read
+    before (#5889's review, item 4)."""
+
+    def test_a_later_load_reads_only_the_views_and_files_it_lacks(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a.zig": "const a = 1;\nfn f() void {}\n", "src/b.zig": "const b = 2;\n"})
+        tree = check_boundaries.Tree(repo.path)
+        asked: list[tuple[list[str], tuple[bool, ...]]] = []
+        real = zig_facts.read
+
+        def read(root: pathlib.Path, paths: list[str], *views: bool) -> dict[str, zig_facts.Facts]:
+            asked.append((list(paths), views))
+            return real(root, paths, *views)
+
+        with mock.patch.object(zig_facts, "read", read):
+            tree.load(["src/a.zig"], code=True)
+            tree.load(["src/a.zig", "src/b.zig"], names=True)
+            tree.load(["src/a.zig", "src/b.zig"], code=True, names=True)
+            tree.load(["src/a.zig"], names=True)
+        self.assertEqual(
+            [
+                (["src/a.zig"], (True, False, False, False)),
+                (["src/a.zig", "src/b.zig"], (False, False, False, True)),
+                (["src/b.zig"], (True, False, False, True)),
+            ],
+            asked,
+        )
+        a = tree.facts["src/a.zig"]
+        self.assertIsNotNone(a.code)
+        self.assertEqual(["f"], [span.name for span in a.fn_spans or ()])
+        self.assertEqual(["a"], [binding.name for binding in a.bindings or ()])
+        self.assertIsNone(a.calls)
+        self.assertIsNotNone(tree.facts["src/b.zig"].code)
 
 
 if __name__ == "__main__":

@@ -879,13 +879,17 @@ test "records from many threads keep both rings bounded and in order" {
     // 1,072 failed calls fill the failure ring 33 times, and 3,200 calls
     // fill the window 50 times.
     const per_thread = 400;
-    // Each thread records its own letter, in a value twice as long as the
-    // part of it a kept failure holds, so every failed call copies a head and
-    // a tail, and a reader can tell a slot that two calls wrote from a whole one.
+    // Each thread records its own letter, in words of `word_len` letters and
+    // a space, in a value twice as long as the part of it a kept failure
+    // holds. A cut ends at a space, so every failed call copies a head and a
+    // tail, and a reader can tell a slot that two calls wrote from a whole one.
     const value_len = 2 * max_failure_field_len;
+    const word_len = 15;
     const values = try std.testing.allocator.alloc([value_len]u8, thread_count);
     defer std.testing.allocator.free(values);
-    for (values, 0..) |*value, index| @memset(value, threadLetter(index));
+    for (values, 0..) |*value, thread_index| for (value, 0..) |*byte, index| {
+        byte.* = if (index % (word_len + 1) == word_len) ' ' else threadLetter(thread_index);
+    };
 
     const Worker = struct {
         fn run(thread_index: usize, value: []const u8) void {
@@ -964,6 +968,9 @@ test "records from many threads keep both rings bounded and in order" {
         try std.testing.expectEqual(@as(u32, value_len), call.args.total_bytes);
         try std.testing.expect(call.args.omittedBytes() > 0);
         try std.testing.expect(call.args.head().len + call.args.tail().len <= max_failure_field_len);
+        for ([_][]const u8{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() }) |part| {
+            try std.testing.expect(part.len > 0);
+        }
     }
 }
 
@@ -972,13 +979,16 @@ fn threadLetter(thread_index: usize) u8 {
     return @intCast('a' + thread_index);
 }
 
-/// Whether each part holds only the letter of the thread that `id`,
-/// `t<thread>-<seq>`, names: no slot mixes two calls.
+/// Whether each part holds some of its text, and only the letter of the
+/// thread that `id`, `t<thread>-<seq>`, names, and the spaces between its
+/// words: no slot mixes two calls, and none keeps a call's ID without its text.
 fn holdsOnlyItsThreadLetter(id: []const u8, parts: []const []const u8) bool {
     const dash = std.mem.findScalar(u8, id, '-') orelse return false;
+    if (dash < 2 or id[0] != 't') return false;
     const thread_index = std.fmt.parseInt(u3, id[1..dash], 10) catch return false;
     for (parts) |part| {
-        for (part) |byte| if (byte != threadLetter(thread_index)) return false;
+        if (part.len == 0) return false;
+        for (part) |byte| if (byte != threadLetter(thread_index) and byte != ' ') return false;
     }
     return true;
 }
@@ -990,6 +1000,7 @@ fn idsAscendPerThread(comptime T: type, calls: []const T) bool {
     for (calls) |call| {
         const id = call.callId();
         const dash = std.mem.findScalar(u8, id, '-') orelse return false;
+        if (dash < 2 or id[0] != 't') return false;
         const thread_index = std.fmt.parseInt(usize, id[1..dash], 10) catch return false;
         const seq = std.fmt.parseInt(usize, id[dash + 1 ..], 10) catch return false;
         if (thread_index >= last.len) return false;

@@ -2011,6 +2011,31 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a refused run with a null placeholder command and a monitor stop with a stray session_id name only what their tools read",
+  async () => {
+    // The shell drops a "null" command before it runs, and the monitor tool
+    // stops the monitor its id names, never the shell session a stray
+    // session_id names.
+    const finalText = "The calls are done.";
+    const { pane } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
+        { at: 1, calls: [{ name: "shell", input: { action: "run", command: "null" } }] },
+        { at: 2, calls: [{ name: "monitor", input: { action: "stop", id: "m1", session_id: "shell-1" } }] },
+        { at: 3, text: finalText },
+      ],
+      { prompt: "run, refuse, and stop", finalText, width: 100 },
+    );
+    const rows = paneLines(pane).filter((line) => /^[●├└] /.test(line));
+    expect(rows.some((line) => /\bnull\b/.test(line))).toBe(false);
+    // The stop keeps a row of its own, named by its id, and joins no sleep row.
+    expect(rows.some((line) => /\bm1\b/.test(line) && !line.includes("sleep"))).toBe(true);
+    expect(rows.filter((line) => line.includes("sleep 30"))).toHaveLength(1);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a session's interact and stop that send a null or empty command name the session's program, live and after resume",
   async () => {
     // Strict-schema models send null, "" or "null" for the fields an action
@@ -2211,19 +2236,25 @@ test.skipIf(!tmuxAvailable())(
     const failedRows = (lines: string[]) => lines.filter((line) => /^[├└] Exited 1 /.test(line));
     expect(failedRows(paneLines(pane))).toEqual(want);
     // None of the output's escapes reaches the terminal, not even as bytes
-    // the terminal would hide.
-    const noOutputEscapes = (recorded: string) => {
-      const bytes = readFileSync(recorded).toString("latin1");
-      for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) expect(bytes).not.toContain(escape);
+    // the terminal would hide. The tape has a frame header between two
+    // writes, so fx's writes are searched joined, and the whole file too
+    // (FXC-4196).
+    const noOutputEscapes = async (recorded: string) => {
+      const written = (await writtenBytes(recorded, TIMEOUT)).toString("latin1");
+      const file = readFileSync(recorded).toString("latin1");
+      for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) {
+        expect(written).not.toContain(escape);
+        expect(file).not.toContain(escape);
+      }
     };
-    noOutputEscapes(tape!);
+    await noOutputEscapes(tape!);
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines } = await resumeStory(root, gateway, finalText, resumedTape, { ready: /^ {2}Ran 3 commands /m });
     expect(failedRows(lines)).toEqual(want);
-    noOutputEscapes(resumedTape);
+    await noOutputEscapes(resumedTape);
   },
   TIMEOUT * 3,
 );

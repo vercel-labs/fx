@@ -1225,7 +1225,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       // The resumed flow's first frame shows the live view and owes the
       // history, which the next frames write a slice at a time.
       await waitForTraceAfter(paths.resumedTracePath, 0, [
-        "resumed history owed rows=",
+        "unwritten flow owed rows=",
       ]);
       const resumeTraceStart = traceSize(paths.resumedTracePath);
       const resumeInputStarted = performance.now();

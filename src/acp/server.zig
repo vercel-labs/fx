@@ -598,6 +598,10 @@ pub const ServerState = struct {
                 .{@errorName(err)},
             );
         };
+        // The commands' ends and the session's end above can end the
+        // `fx mcp call` bridge's last command, whose own task then stops it:
+        // the server's end collects that task, and the socket goes with it.
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
@@ -1598,8 +1602,8 @@ fn serve(
 
 /// The error reply to a request whose handler failed with `err`.
 fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, err: anyerror) !void {
-    // A launch read that found no sign-in, as when there was none.
-    if (err == error.StartupCredentialMissing) return state.writer.writeError(alloc, id, missingSignInError(state.provider));
+    // A launch read that found no usable sign-in, as when there was none.
+    if (signInRequiredError(err, state.provider)) |answer| return state.writer.writeError(alloc, id, answer);
     const auth_notice = auth_runtime.preparationFailureNotice(err);
     try state.writer.writeError(alloc, id, if (err == error.Cancelled) .{
         .code = ErrorCode.request_cancelled,
@@ -3819,11 +3823,12 @@ pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
 
 /// Whether `initialize` found that nothing chose the model for the launch
 /// workspace, so its new sessions start on the start model: the Token Pass
-/// check runs for it, or waits for the launch credential read to start.
+/// check runs for it, or waits for the launch credential read or the first
+/// sign-in to start (`adoptFirstSignIn`).
 fn launchStartModel(state: *const ServerState) bool {
     if (state.token_pass_start != null) return true;
-    const pending = state.startup_credential orelse return false;
-    return state.provider == .gateway and pending.model_source == .compiled_default and !state.process_model_override;
+    const model_source = if (state.startup_credential) |pending| pending.model_source else state.awaiting_first_sign_in orelse return false;
+    return state.provider == .gateway and model_source == .compiled_default and !state.process_model_override;
 }
 
 /// `awaitTokenPassForNewSession` for a session whose own pair says whether
@@ -4432,7 +4437,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         !(startup.provider == .gateway and state.cfg.credential_override != null))
     {
         if (startup.credential_load_failure) |failure| {
-            if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
+            const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
+            // A damaged Google login is one to make again, so the reply
+            // offers the login and `session/new` names it (`signInRequiredError`).
+            if (!classified.damaged_google_session) {
+                if (auth_runtime.preparationError(classified)) |err| return err;
+            }
         }
     }
     if (!state.cfg.minimalKernel()) {
@@ -4602,14 +4612,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             }
         }
     }
-    // Whether a sign-in is in hand, so the catalog and Token Pass starts
-    // below can use it. A launch read still running leaves this false until
-    // it ends (`adoptStartupCredential` starts them).
-    const credential_ready = state.credential_source != null;
-    // With no sign-in and no launch read, the first sign-in starts them
-    // (`adoptFirstSignIn`).
-    const signed_out = !credential_ready and state.startup_credential == null;
-    state.awaiting_first_sign_in = if (signed_out and !state.cfg.minimalKernel()) startup.model_source else null;
 
     state.permission_mode = startup.permission_mode;
     state.permission_rules.deinit(state.alloc);
@@ -4632,8 +4634,23 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     // `--fast` value applies over the Token Pass start model, so with either
     // this reply waits for the read, as every reply did before.
     if (state.startup_credential != null and (startupChecksReadCatalog(state) or state.cfg.fast_override != null)) {
-        try settleStartupCredential(state);
+        settleStartupCredential(state) catch |err| {
+            // A read that found no usable sign-in leaves this launch signed
+            // out, so the reply offers the login.
+            if (signInRequiredError(err, state.provider) == null) return err;
+            dropStartupCredential(state);
+        };
     }
+    // Whether a sign-in is in hand, so the catalog and Token Pass starts
+    // below can use it. A launch read still running leaves this false until
+    // it ends (`adoptStartupCredential` starts them).
+    const credential_ready = state.credential_source != null;
+    // With no sign-in and no launch read, the first sign-in starts them
+    // (`adoptFirstSignIn`), and only the person's own catalog can verify a
+    // launch override, so each one stands until a turn checks it.
+    const signed_out = !credential_ready and state.startup_credential == null;
+    state.awaiting_first_sign_in = if (signed_out and !state.cfg.minimalKernel()) startup.model_source else null;
+    const override_check: OverrideCheck = if (signed_out) .after_sign_in else .catalog;
     if (comptime !host_target.is_wasm) {
         // Else the check starts once the read ends (`adoptStartupCredential`).
         if (!state.cfg.minimalKernel() and state.startup_credential == null and credential_ready) startTokenPassCheck(state, alloc, startup.model_source);
@@ -4678,18 +4695,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 .code = ErrorCode.invalid_params,
                 .message = "Invalid reasoning effort",
             });
-        if (!try applyEffortOverride(state, alloc, msg, effort)) return;
+        if (!try applyEffortOverride(state, alloc, msg, effort, override_check)) return;
     }
 
     if (state.cfg.fast_override) |fast| {
-        if (!try applyFastOverride(state, alloc, msg, fast)) return;
+        if (!try applyFastOverride(state, alloc, msg, fast, override_check)) return;
     }
-    // Only the person's own catalog can verify ultrafast, so a signed-out
-    // reply keeps the setting and offers the login; the prompt checks it
-    // once a sign-in exists (`ultrafastPromptAllowed`).
-    if (!signed_out) {
-        if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode)) return;
-    }
+    if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode, override_check)) return;
 
     state.terminal_ui = request.terminal_ui;
     state.client_fs_read = request.client_fs_read;
@@ -4746,10 +4758,6 @@ pub fn signInRequiredError(err: anyerror, provider: model_provider.ProviderId) ?
         else => return null,
     };
     return .{ .code = ErrorCode.authentication_required, .message = message };
-}
-
-pub fn writeAuthenticationRequired(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, provider: model_provider.ProviderId) !void {
-    return state.writer.writeError(alloc, id, missingSignInError(provider));
 }
 
 /// `authenticate` for the terminal method fx advertises. ACP v1 clients run
@@ -4967,6 +4975,9 @@ fn startSignInChecks(state: *ServerState, model_source: config_runtime.ModelSour
 pub fn supersedeStartupCredential(state: *ServerState) void {
     const pending = state.startup_credential orelse return;
     state.startup_credential = null;
+    // The server's own sign-in is still to come, so the first one starts
+    // what the read would have.
+    if (state.initialized and !state.cfg.minimalKernel()) state.awaiting_first_sign_in = pending.model_source;
     debug_trace.logf("auth", "acp launch credential read replaced by another credential", .{});
     const read = pending.read orelse return;
     if (read.isFinished()) return read.deinit();
@@ -5291,9 +5302,10 @@ fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provide
 /// advertised efforts whenever the catalog resolves; a catalog outage leaves
 /// the override in place, matching turn-time capability fallback. Returns
 /// false after writing the rejection response.
-fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
+fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort, check: OverrideCheck) !bool {
     state.turn_settings.effort = effort;
     state.process_effort_override = effort;
+    if (check == .after_sign_in) return true;
     if (!model_capabilities.effortNeedsCatalog(effort)) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -5341,10 +5353,10 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
 /// path whenever the catalog resolves; a catalog outage leaves the override in
 /// place, matching turn-time capability fallback. Disabling is always
 /// accepted. Returns false after writing the rejection response.
-fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, fast: bool) !bool {
+fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, fast: bool, check: OverrideCheck) !bool {
     state.turn_settings.fast_mode = fast;
     state.process_fast_override = fast;
-    if (!fast) return true;
+    if (!fast or check == .after_sign_in) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
@@ -5420,14 +5432,25 @@ test "fastOverrideRejection names models without a fast path" {
     try std.testing.expectEqualStrings("Fast mode is not available for model \"provider/plain\"", rejection);
 }
 
+/// How `initialize` checks a launch override against the model catalog.
+const OverrideCheck = enum {
+    /// Signed in: the catalog the sign-in loads verifies it now.
+    catalog,
+    /// Signed out: only the person's own catalog can verify it, so the
+    /// override stands and the turn checks it once a sign-in exists
+    /// (`ultrafastPromptAllowed`, the turn's capability fallback).
+    after_sign_in,
+};
+
 /// Applies a host-supplied ultrafast override before session creation. Unlike
 /// fast mode, enabling it requires a verified Gateway catalog capability; a
 /// catalog failure cannot silently send an unverified ultrafast request.
-fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, ultrafast: bool) !bool {
+fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, ultrafast: bool, check: OverrideCheck) !bool {
     if (!ultrafast) {
         state.turn_settings.ultrafast_mode = false;
         return true;
     }
+    if (check == .after_sign_in) return true;
     if (state.provider != .gateway) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     }
@@ -5531,7 +5554,7 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
     var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "initialize" };
 
     const started_ms = model_catalog.clockMs();
-    try std.testing.expect(!try applyUltrafastOverride(&state, std.testing.allocator, &msg, true));
+    try std.testing.expect(!try applyUltrafastOverride(&state, std.testing.allocator, &msg, true, .catalog));
     const elapsed_ms = model_catalog.clockMs() - started_ms;
 
     // The override fails as on any catalog outage, after the first load's wait
@@ -5640,6 +5663,11 @@ fn handleUserCancel(state: *ServerState) bool {
         }
     }
     handleCancel(state, true);
+    // A libfx host leaves the turn's open request to fx. It ends only now,
+    // after the mark and the cancel flags, so it can only end the turn as
+    // cancelled (`tests/tla/sdk/CancelMark.tla` `CancelEnd`, planted bug
+    // AbortFirst).
+    if (state.cfg.host_fetch_abort) |fetch| fetch.abort();
     return true;
 }
 
@@ -7761,6 +7789,77 @@ test "a launch Keychain read that finds no fx login answers the prompt with auth
     try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
 }
 
+test "an fx login that initialize reads from the Keychain for --fast starts the Token Pass check" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.keychain.hold_loads = false;
+    // `--fast` makes the reply wait for the read (`settleStartupCredential`).
+    fixture.state.cfg.fast_override = true;
+
+    try fixture.request(initialize_line);
+    try fixture.expectResultReply(1);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+    try std.testing.expect(fixture.state.token_pass_run != null);
+}
+
+test "a Keychain fx login that initialize reads for --fast and finds unusable still offers the terminal login" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.keychain.hold_loads = false;
+    // A login with no team sends no request, so it is no sign-in.
+    if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
+    fixture.keychain.value = try alloc.dupe(u8, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}");
+    fixture.state.cfg.fast_override = true;
+
+    try fixture.request(terminal_auth_initialize_line);
+    try fixture.expectResultReply(1);
+    const parsed = try fixture.reply(1);
+    defer parsed.deinit();
+    const methods = parsed.value.object.get("result").?.object.get("authMethods").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), methods.len);
+    try fixture.request(new_session_line_2);
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+}
+
+test "authenticate while the launch Keychain read still runs takes the login and starts the Token Pass check" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.request(initialize_line);
+    try fixture.expectResultReply(1);
+    try fixture.keychain.awaitLoadStarted();
+    try std.testing.expect(fixture.state.token_pass_run == null);
+    // The read `initialize` started stays held; the login `authenticate`
+    // reads is answered at once.
+    fixture.keychain.hold_loads = false;
+    try fixture.request(authenticate_line_3);
+    try fixture.expectResultReply(3);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+    try std.testing.expect(fixture.state.token_pass_run != null);
+}
+
+test "a request that a deferred Google Keychain read fails answers auth_required with the Google login" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.provider = .google;
+
+    try answerDispatchFailure(&fixture.state, std.testing.allocator, .{ .integer = 5 }, error.GoogleSignInRequired);
+    try fixture.expectErrorReply(5, ErrorCode.authentication_required, credentials.google_sign_in_required_message);
+    try answerDispatchFailure(&fixture.state, std.testing.allocator, .{ .integer = 6 }, error.GoogleSessionDamaged);
+    try fixture.expectErrorReply(6, ErrorCode.authentication_required, credentials.google_session_damaged_message);
+}
+
 test "EOF while a request waits for the Keychain read ends the request, and shutdown waits for the read" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
@@ -8258,6 +8357,81 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     try std.testing.expect(!session.turn_marks.requested(session.prompt_turn));
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+}
+
+// `tests/tla/sdk/CancelMark.tla` `HearCancel` and `CancelEnd`: planted bug
+// AbortFirst.
+test "a host's cancel aborts its open request only after fx marks the turn cancelling and sets its cancel flags" {
+    const alloc = std.testing.allocator;
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    // The host's journal and its fetch bridge: an abort records what the
+    // host held then.
+    const Host = struct {
+        appended: std.ArrayList(u8) = .empty,
+        session: ?*const ActiveSessionState = null,
+        aborts: usize = 0,
+        marked_at_abort: bool = false,
+        cancelled_at_abort: bool = false,
+
+        fn append(raw: *anyopaque, _: Allocator, params_json: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.appended.appendSlice(std.testing.allocator, params_json);
+        }
+
+        fn flush(_: *anyopaque, _: Allocator, _: []const u8) !void {}
+
+        fn abortFetch(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.aborts += 1;
+            self.marked_at_abort = std.mem.find(u8, self.appended.items, "\"type\":\"turn_cancelling\"") != null;
+            const session = self.session.?;
+            self.cancelled_at_abort = session.cancel_flag.load(.seq_cst) and session.turn_cancel.load(.seq_cst);
+        }
+    };
+    var host: Host = .{};
+    defer host.appended.deinit(alloc);
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+    };
+    state.cfg.minimal_kernel = true;
+    state.cfg.host_fetch_abort = .{ .context = &host, .abort_fn = Host.abortFetch };
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "default",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    defer session.steering.deinit(alloc);
+    try session.sink.openJournalForTest(alloc, "session", .{ .context = &host, .append_fn = Host.append, .flush_fn = Host.flush }, false);
+    defer session.sink.close();
+    // The turn's progress is on record, so its mark goes.
+    session.sink.openProgressForTest();
+    host.session = session;
+    // Only its presence is read.
+    var prompt: ActivePrompt = undefined;
+    state.active_prompt = &prompt;
+    closer.resetForTest();
+    defer closer.resetForTest();
+
+    try std.testing.expect(handleUserCancel(&state));
+    try std.testing.expectEqual(@as(usize, 1), host.aborts);
+    try std.testing.expect(host.marked_at_abort);
+    try std.testing.expect(host.cancelled_at_abort);
 }
 
 test "a session/cancel request after a close was taken gets an error that fx is closing, never success" {

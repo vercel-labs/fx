@@ -1235,13 +1235,13 @@ fn endBeforeFirstStep(
 const AskedAgain = enum { none, answered, cancelled };
 
 /// Asks again each question the stop left open in a resumed turn's newest
-/// step, before the turn's first request (D116), and puts each answer in the
+/// step, before the turn's first request (D118), and puts each answer in the
 /// place of the one that says it may have partly run, in `within_turn_suffix`.
 /// The question goes through the host's own question path, as a live call
 /// does: the terminal's box, or the answer a host that asks no one gives.
-/// First the turn is written as it stands, so the continuation's count of
-/// abrupt deaths and every answer the step holds are in the log before
-/// anything shows (`tests/tla/recovery/Resume.tla` `Rerun`); the next save
+/// Before each question the turn is written as it stands, so the
+/// continuation's count of abrupt deaths and every answer the step holds are
+/// in the log before anything shows (`tests/tla/recovery/Resume.tla` `Rerun`); the next save
 /// writes the new answer, as a fresh copy of the continuation. A turn
 /// cancelled before this asks nothing and writes nothing, and a cancel while
 /// one shows stops there, with the answer its cancel gave.
@@ -1270,12 +1270,12 @@ fn askStoppedQuestionsAgain(
         debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
         return .none;
     };
-    // The turn as it stands, with every answer it holds, such as one the
-    // control dir gave before the turn was queued, so none is lost when fx
-    // stops while a question shows again.
-    try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
     for (step.tool_calls) |call| {
         const question = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
+        // The turn as it stands, with every answer it holds, such as one the
+        // control dir gave before the turn was queued or one to a question
+        // before this one, so none is lost when fx stops while this one shows.
+        try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
         debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
         const execution = deps.executeToolCall(.{
             .call_allocator = arena,
@@ -4813,8 +4813,8 @@ fn checkRuleFiles(
     if (rules.instructions == null) return .{};
     var held: std.ArrayList(context_contract.HeldRule) = .empty;
     for (try rules.held(arena)) |copy| {
-        const stale_note = copy.text == null and containsString(replaced_sources.items, copy.path);
-        try held.append(arena, if (stale_note) .{ .path = copy.path, .stamp = noteStamp(note_stamps, copy.path), .text = null } else copy);
+        const stale_note_stamp: ?u64 = if (containsString(replaced_sources.items, copy.path)) noteStamp(note_stamps, copy.path) else null;
+        try held.append(arena, heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp));
     }
     for (session_start_stamps) |entry| {
         if (!rules.holds(entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = 0, .text = null });
@@ -4854,6 +4854,33 @@ fn checkRuleFiles(
     });
     debug_trace.logf("context", "rule updates queued files={d} bytes={d}", .{ sources.len, content.len });
     return .{ .files = held.items.len, .notes = sources.len };
+}
+
+/// The copy a turn checks a file against. `stale_note_stamp` is the stamp of
+/// the newest saved note that covers the file, when the file changed since.
+/// A copy the gather made (`seeded`) holds the file as the instructions do
+/// now, so such a note contradicts them: the file goes whole, whether the
+/// gather kept its stamp or, for a host, its text.
+fn heldForCheck(copy: context_contract.HeldRule, seeded: bool, stale_note_stamp: ?u64) context_contract.HeldRule {
+    const stamp = stale_note_stamp orelse return copy;
+    if (!seeded) return copy;
+    return .{ .path = copy.path, .stamp = stamp, .text = null };
+}
+
+test "a file the gather took that a stale saved note covers is checked against the note, host text or not" {
+    const note_stamp: u64 = 41;
+    // A host gather keeps the text it sent; a local gather keeps the stamp.
+    const host_seed = context_contract.HeldRule{ .path = "/w/AGENTS.md", .stamp = 0, .text = "current rules" };
+    const local_seed = context_contract.HeldRule{ .path = "/w/AGENTS.md", .stamp = 7, .text = null };
+    for ([_]context_contract.HeldRule{ host_seed, local_seed }) |seed| {
+        const checked = heldForCheck(seed, true, note_stamp);
+        try std.testing.expectEqual(note_stamp, checked.stamp);
+        try std.testing.expectEqual(@as(?[]const u8, null), checked.text);
+    }
+    // A copy a note of this process sent keeps its text, so a later edit is a diff.
+    const sent = context_contract.HeldRule{ .path = "/w/AGENTS.md", .stamp = 9, .text = "sent rules" };
+    try std.testing.expectEqualStrings("sent rules", heldForCheck(sent, false, note_stamp).text.?);
+    try std.testing.expectEqual(@as(u64, 7), heldForCheck(local_seed, true, null).stamp);
 }
 
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
@@ -8350,13 +8377,47 @@ fn renewRejectedCredentialForJob(
 
 const ProviderAdmission = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
+    deps: *const AgentRuntimeDeps,
+    turn_id: u64,
+    cancel_flag: *std.atomic.Value(bool),
 
     /// The request is on its way, and its model has done nothing yet: only
     /// the provider's own signal says that it thinks
     /// (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
+    /// A host that refuses it (`admit_model_request`) cancels the turn
+    /// before anything leaves.
     fn admit(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.admit_model_request) |admit_request| {
+            if (!admit_request(self.deps.ctx, self.turn_id)) {
+                self.cancel_flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
+        }
         runtime_assistant_stream.publishTurnPhase(self.stream, .working);
+    }
+
+    /// The request is about to send its first byte (`DeliveryCertainty.beginDelivery`). A host that refuses it
+    /// (`deliver_model_request`) cancels the turn, and the request sends nothing.
+    fn mayDeliver(raw: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const deliver = self.deps.deliver_model_request orelse return true;
+        if (deliver(self.deps.ctx, self.turn_id)) return true;
+        self.cancel_flag.store(true, .seq_cst);
+        return false;
+    }
+
+    /// The client judged that the attempt never reached the provider and sends it again
+    /// (`DeliveryCertainty.withdrawDelivery`).
+    fn withdraw(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.withdraw_model_request) |withdraw_request| withdraw_request(self.deps.ctx, self.turn_id);
+    }
+
+    /// A response byte came back (`DeliveryCertainty.confirmDelivery`).
+    fn confirm(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.confirm_model_request) |confirm_request| confirm_request(self.deps.ctx, self.turn_id);
     }
 };
 
@@ -9540,7 +9601,7 @@ fn processQueuedPromptInner(
     };
 
     // A question the stop left open is asked again before anything goes to
-    // the model (D116); the crash-loop guard above came first.
+    // the model (D118); the crash-loop guard above came first.
     if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
         if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
             try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
@@ -12747,7 +12808,11 @@ fn processQueuedPromptLoop(
             };
             var provider_admission = ProviderAdmission{
                 .stream = &stream_ctx,
+                .deps = deps,
+                .turn_id = turn_id,
+                .cancel_flag = config.cancel_flag,
             };
+            gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
                 .starts_user_turn = step == 0 and config.origin == .root,
@@ -15495,10 +15560,10 @@ fn processQueuedPromptLoop(
                         outcome
                     else
                         runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call, parallel_review_context, root_action_permission_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
-                            if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                            if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                             break :blk null;
                         };
-                    if (maybe_parallel_permission == null or config.cancel_flag.load(.seq_cst)) {
+                    if (maybe_parallel_permission == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
@@ -15570,7 +15635,7 @@ fn processQueuedPromptLoop(
                         if (hook_retry) try runtime_tool_batch.appendToolNotice(
                             arena,
                             &step_batch,
-                            try runtime_user_hooks.deniedRetryNote(arena, parallel_call.name),
+                            try runtime_user_hooks.deniedRetryNote(arena, parallel_call),
                         );
                         continue;
                     }
@@ -15604,7 +15669,7 @@ fn processQueuedPromptLoop(
 
                 const parallel_run = &parallel_scope.parallel_run;
                 if (executable_calls.items.len > 0) {
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
@@ -15789,7 +15854,7 @@ fn processQueuedPromptLoop(
                         if (parallel_run.*) |run| run.attempts.len else 0,
                     },
                 );
-                if (config.cancel_flag.load(.seq_cst)) {
+                if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
                     try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
@@ -16408,7 +16473,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                     live_authority_target orelse if (tool_call.toolbox_lookup) |lookup| lookup.target else null,
                 ) catch |err| {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     live_cancelled = true;
                     break :live null;
                 };
@@ -16648,7 +16713,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                     live_authority_target,
                 ) catch |err| {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     // Cancelled while the check read the tool's names again:
                     // the same end as a cancelled check of the call below.
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
@@ -16914,7 +16979,7 @@ fn processQueuedPromptLoop(
                 if (hook_retry) try runtime_tool_batch.appendToolNotice(
                     arena,
                     &step_batch,
-                    try runtime_user_hooks.deniedRetryNote(arena, tool_call.name),
+                    try runtime_user_hooks.deniedRetryNote(arena, tool_call),
                 );
                 try runtime_tool_admission.recordRejectedToolCall(
                     deps,

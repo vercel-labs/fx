@@ -1478,6 +1478,24 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+test "an ACP server's end collects the fx mcp call bridge's stop, so no task of the bridge's is left" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = try initTestAcpState(arena_state.allocator(), "/tmp/workspace", .ask);
+    // The open session's command still runs after its shell call returned, as
+    // a background terminal's does, so the session's end at the server's end
+    // ends the bridge's last registration (`endMcpCallAgent`).
+    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", null);
+    mcp_call_bridge.unfollow(registration);
+
+    state.deinit();
+    const left = mcp_call_bridge.closerLeftForTest();
+    // Collects what a failing end left, so the next test starts clean.
+    _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000);
+    try std.testing.expect(!left);
+}
+
 /// Stands in for a client that answers a host tool request and sends
 /// `session/cancel` before the prompt thread wakes, in the order it names.
 const AnswerAndCancel = struct {
@@ -2697,7 +2715,7 @@ pub fn handlePromptWithInputId(
             if (found.yielded) .yielded else .interrupted,
         );
         // The log holds the turn's own pieces; the continuation writes only the
-        // notice, or the whole turn when it asks an open question again (D116).
+        // notice, or the whole turn when it asks an open question again (D118).
         try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };

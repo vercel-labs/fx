@@ -55,11 +55,34 @@ def step_end(workflow: str, body_start: int) -> int:
     return len(workflow) if end is None else end.start()
 
 
+def step_start(workflow: str, name_line: str) -> int:
+    """Return where the first whole line `name_line` starts, or -1. A deeper
+    copy of the line, such as one in a block scalar, does not count."""
+    found = re.search(rf"(?m)^{re.escape(name_line)}", workflow)
+    return -1 if found is None else found.start()
+
+
+def step_index(workflow: str, name_line: str) -> int:
+    """Return where the first whole line `name_line` starts, or raise
+    ValueError. A deeper copy of the line does not count."""
+    start = step_start(workflow, name_line)
+    if start == -1:
+        raise ValueError(f"no step line {name_line!r}")
+    return start
+
+
 def workflow_step(workflow: str, name_line: str) -> str:
-    """Return the text of the step that starts with `name_line`, up to the next
-    step or the end of its job."""
-    body_start = workflow.index(name_line) + len(name_line)
+    """Return the text of the step that starts with the whole line
+    `name_line`, up to the next step or the end of its job."""
+    body_start = step_index(workflow, name_line) + len(name_line)
     return workflow[body_start : step_end(workflow, body_start)]
+
+
+def step_or_empty(workflow: str, name_line: str) -> str:
+    """Return the text of the step that starts with the whole line
+    `name_line`, or an empty string when there is no such step, so a check
+    reports a missing step as a problem instead of raising."""
+    return workflow_step(workflow, name_line) if step_start(workflow, name_line) != -1 else ""
 
 
 def header_line(indent: str, key: str) -> re.Pattern[str]:

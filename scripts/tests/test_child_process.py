@@ -28,6 +28,7 @@ from unittest import mock
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
 from scripts.pgso import distributed
 from scripts.tests import process_state
+from scripts.tests.sigterm import default_sigterm
 from scripts.zig_imports import display
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -112,6 +113,11 @@ def to_main(signum: int) -> None:
     signal.pthread_kill(threading.main_thread().ident, signum)
 
 
+def handlers() -> dict[int, object]:
+    """This process's actions for the signals that the tests change."""
+    return {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+
 def alive(pid: int) -> bool:
     """Whether `pid` runs. A zombie counts as gone, since some sandboxes have
     no first process that reaps orphans (scripts/tests/process_state.py)."""
@@ -129,20 +135,6 @@ def gone(pid: int) -> bool:
     return True
 
 
-@contextlib.contextmanager
-def default_sigterm():
-    """Gives SIGTERM its default action, which a run from a terminal has,
-    while the block starts children through code that sets no action of its
-    own. A test run started with SIGTERM ignored, as `trap '' TERM` starts
-    one, starts each child with it ignored, and a shell cannot undo that, so
-    the child outlived the stop's SIGTERM until its SIGKILL (FXC-4211)."""
-    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
 def read_pid(fifo: pathlib.Path) -> int:
     """The pid a child writes to `fifo`. The test holds a write end too, so
     the read waits for the child's line and never meets an early end."""
@@ -158,6 +150,10 @@ def read_pid(fifo: pathlib.Path) -> int:
 
 class Scratch(unittest.TestCase):
     def setUp(self) -> None:
+        # The first cleanup runs last, after every restore: a later test in
+        # this process runs with the actions that this one leaves.
+        found = handlers()
+        self.addCleanup(lambda: self.assertEqual(found, handlers(), "the test left a signal's action changed"))
         self.folder = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.folder)], check=False))
         self.pids: list[int] = []
@@ -577,8 +573,11 @@ class SignalTests(Scratch):
             patch = mock.patch.object(child_process, name, seconds)
             patch.start()
             self.addCleanup(patch.stop)
-        self.originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in self.originals.items()])
+        # A test sets self.originals to the handlers it installs, so the
+        # restore keeps its own copy of the ones the test found (FXC-4227).
+        found = handlers()
+        self.originals = dict(found)
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in found.items()])
 
     @contextlib.contextmanager
     def signals_at(self, *plan: tuple[str, int]):
@@ -662,7 +661,13 @@ class SignalTests(Scratch):
                     """
                     import os, signal, subprocess, sys
                     from scripts import child_process
+                    # A run that starts with a signal ignored, as `cmd &`
+                    # ignores SIGINT and nohup SIGHUP, passes it on ignored,
+                    # and the Child leaves an ignored signal alone: its swap
+                    # and restore steps would never come.
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGHUP, signal.SIG_DFL)
                     sent = []
                     def hook(step):
                         if step == sys.argv[1] and not sent:
@@ -722,6 +727,9 @@ class SignalTests(Scratch):
         calls: list[int] = []
         signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
         signal.signal(signal.SIGINT, lambda number, _frame: calls.append(number))
+        # The Child leaves an ignored SIGTERM alone, as a run under
+        # `trap '' TERM` has it, and then no "restoring SIGTERM" step comes.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         self.originals = {number: signal.getsignal(number) for number in self.originals}
         pid_file = self.folder / "pid"
         fds = set(os.listdir("/dev/fd"))
@@ -980,6 +988,12 @@ class SnapshotTests(Scratch):
 
 
 class TimeLimitTests(Scratch):
+    """A test that stops a child at its limit starts it with SIGTERM's
+    default action, and its stop ends before STOP_GRACE_SECONDS. Under
+    `trap '' TERM` each such child ignored SIGTERM and ran on until the
+    SIGKILL after the grace, and the class took 21.9 s, against 1.9 s
+    without the trap (FXC-4267)."""
+
     def test_a_gh_whose_reason_is_not_utf8_keeps_it(self) -> None:
         self.fake("gh", r"printf 'HTTP 401: Bad \377credentials\n' >&2; exit 4")
         with self.assertRaises(fuzz_nightly.FuzzNightlyError) as raised:
@@ -1003,7 +1017,8 @@ class TimeLimitTests(Scratch):
     def test_a_stream_ends_at_its_limit_while_the_child_writes_all_the_time(self) -> None:
         # The deep review of #4559 (B1): a pipe that stayed readable was read
         # past the limit, 1.50 s against 0.25 s.
-        with child_process.started(["yes"], stdout=subprocess.PIPE) as child:
+        stopped = time.monotonic()
+        with default_sigterm(), child_process.started(["yes"], stdout=subprocess.PIPE) as child:
             stream = child.stream("stdout", 0.25)
             began = time.monotonic()
             with self.assertRaisesRegex(TimeoutError, "did not end within its time limit"):
@@ -1014,6 +1029,8 @@ class TimeLimitTests(Scratch):
                     # again, so it is readable at every look.
                     time.sleep(0.01)
             self.assertLess(time.monotonic() - began, 0.25 + 1)
+        # Leaving the block stops `yes`.
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS)
 
     def test_a_poll_sees_a_child_that_has_ended(self) -> None:
         with child_process.started(["true"]) as child:
@@ -1041,21 +1058,27 @@ class TimeLimitTests(Scratch):
 
     def test_check_boundaries_fails_when_git_does_not_end(self) -> None:
         self.fake("git", "exec sleep 20")
-        with mock.patch.object(check_boundaries, "GIT_SECONDS", 0.5):
+        began = time.monotonic()
+        with mock.patch.object(check_boundaries, "GIT_SECONDS", 0.5), default_sigterm():
             with self.assertRaisesRegex(check_boundaries.CheckError, r"^git ls-files did not finish in 0\.5 s$"):
                 check_boundaries.Tree(self.folder).files("src")
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_check_unused_imports_fails_when_git_does_not_end(self) -> None:
         self.fake("git", "exec sleep 20")
-        with mock.patch.object(check_unused_imports, "GIT_SECONDS", 0.5):
+        began = time.monotonic()
+        with mock.patch.object(check_unused_imports, "GIT_SECONDS", 0.5), default_sigterm():
             with self.assertRaisesRegex(SystemExit, r"^git ls-files did not finish in 0\.5 s$"):
                 check_unused_imports.tracked_zig_files(self.folder)
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_a_gh_that_does_not_end_fails_the_report(self) -> None:
         self.fake("gh", "exec sleep 20")
-        with mock.patch.object(fuzz_nightly, "GH_SECONDS", 0.5):
+        began = time.monotonic()
+        with mock.patch.object(fuzz_nightly, "GH_SECONDS", 0.5), default_sigterm():
             with self.assertRaisesRegex(fuzz_nightly.FuzzNightlyError, r"^gh issue did not finish in 0\.5 s$"):
                 fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
 
 class OneWayTests(unittest.TestCase):

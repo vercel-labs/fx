@@ -2652,27 +2652,50 @@ test "an append after a full row writes no link close while no link is open" {
 }
 
 /// The OSC 8 closes and the closes written with no link open in `bytes`,
-/// for a terminal that holds a link before them when `link_open`.
+/// for a terminal that holds a link before them when `link_open`. Each
+/// sequence is read by the one OSC 8 parser (R1.8), so a BEL ends it as ESC \
+/// does, and one with no second `;` is no link at all (FXC-4214).
 fn countLinkCloses(bytes: []const u8, link_open: bool) struct { all: usize, lone: usize } {
+    const display_width = @import("../../core/shared/display_width.zig");
+    const link_rows = @import("../../core/shared/link_rows.zig");
     var open = link_open;
     var all: usize = 0;
     var lone: usize = 0;
-    var rest = bytes;
-    while (std.mem.find(u8, rest, "\x1b]8;")) |at| {
-        const body_and_rest = rest[at + "\x1b]8;".len ..];
-        const end = std.mem.find(u8, body_and_rest, "\x1b\\") orelse break;
-        const body = body_and_rest[0..end];
-        const semicolon = std.mem.findScalar(u8, body, ';') orelse body.len;
-        if (semicolon + 1 >= body.len) {
-            all += 1;
-            if (!open) lone += 1;
-            open = false;
-        } else {
-            open = true;
+    var offset: usize = 0;
+    while (std.mem.findPos(u8, bytes, offset, link_rows.osc8_prefix)) |start| {
+        const end = display_width.ansiSequenceEnd(bytes, start);
+        if (end <= start) break;
+        offset = end;
+        switch (link_rows.linkSequence(bytes[start..end]) orelse continue) {
+            .close => {
+                all += 1;
+                if (!open) lone += 1;
+                open = false;
+            },
+            .open => open = true,
         }
-        rest = body_and_rest[end + "\x1b\\".len ..];
     }
     return .{ .all = all, .lone = lone };
+}
+
+test "countLinkCloses reads OSC 8 as the terminal does" {
+    // FXC-4214: the count looked only for ESC \ terminators, so a close
+    // ended by BEL went uncounted, and it took an OSC 8 with no second `;`,
+    // which opens and closes nothing, for a close.
+    const Case = struct { bytes: []const u8, link_open: bool, all: usize, lone: usize };
+    for ([_]Case{
+        .{ .bytes = "A\x1b]8;;\x07B", .link_open = false, .all = 1, .lone = 1 },
+        .{ .bytes = "\x1b]8;;https://example.com\x07A\x1b]8;;\x07", .link_open = false, .all = 1, .lone = 0 },
+        .{ .bytes = "\x1b]8;id=7;\x1b\\A", .link_open = true, .all = 1, .lone = 0 },
+        .{ .bytes = "\x1b]8;id=7;https://example.com\x1b\\A\x1b]8;id=7;\x1b\\", .link_open = false, .all = 1, .lone = 0 },
+        .{ .bytes = "\x1b]8;https://example.com\x1b\\A", .link_open = false, .all = 0, .lone = 0 },
+        .{ .bytes = "\x1b]8;https://example.com\x07A\x1b]8;;\x1b\\", .link_open = false, .all = 1, .lone = 1 },
+    }) |case| {
+        errdefer std.debug.print("bytes {f}\n", .{std.zig.fmtString(case.bytes)});
+        const counted = countLinkCloses(case.bytes, case.link_open);
+        try std.testing.expectEqual(case.all, counted.all);
+        try std.testing.expectEqual(case.lone, counted.lone);
+    }
 }
 
 test "a full repaint closes a link the terminal holds once, before its first row" {

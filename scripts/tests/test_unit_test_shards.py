@@ -15,7 +15,7 @@ from unittest import mock
 from scripts import unit_test_shards as shards
 from scripts import zig_facts, zig_text
 from scripts.tests.test_ci_modules import LIST, runs_module
-from scripts.tests.workflow_text import workflow_files, workflow_job, workflow_job_span
+from scripts.tests.workflow_text import step_or_empty, step_start, workflow_files, workflow_job, workflow_job_span
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -163,7 +163,8 @@ def unit_test_step(ci: str) -> str:
     """The unit test job's text from its Test step to the job's end, with `#`
     comments removed; empty when the job has no Test step."""
     job = workflow_job(without_yaml_comments(ci), UNIT_JOB)
-    return job[job.index(UNIT_TEST_STEP) :] if UNIT_TEST_STEP in job else ""
+    start = step_start(job, UNIT_TEST_STEP)
+    return job[start:] if start != -1 else ""
 
 
 def write_and_build_offsets(ci: str) -> tuple[int, int]:
@@ -202,6 +203,9 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
 MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
 MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
 MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
+MACOS_RUN_STEP = "      - name: Run unit tests\n"
+MACOS_SIGNING_STEP = "      - name: Test signing and release routing\n"
+MACOS_SIGNING_GATE = "        if: matrix.shard == 0\n"
 
 
 def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
@@ -226,7 +230,8 @@ def macos_unit_problems(workflow: str) -> list[str]:
         found.append("does not take UNIT_SHARD_COUNT from the matrix's size")
     if MACOS_FILTERS not in job:
         found.append(f"does not run {MACOS_FILTERS!r}")
-    run = job[job.index("      - name: Run unit tests\n") :] if "      - name: Run unit tests\n" in job else ""
+    start = step_start(job, MACOS_RUN_STEP)
+    run = job[start:] if start != -1 else ""
     build = shard_build(run)
     write = run.find(IMPORTS_WRITE)
     if write == -1 or build is None or write > build.start():
@@ -238,8 +243,8 @@ def macos_unit_problems(workflow: str) -> list[str]:
     if shards.outside_problems(ci_yml_text=run):
         found.append("does not run `zig build test` on shard 0")
     signing = job.count(MACOS_SIGNING)
-    signing_step = re.search(r"      - name: Test signing and release routing\n        if: matrix\.shard == 0\n        run: ", job)
-    if signing != 1 or signing_step is None:
+    signing_step = step_or_empty(job, MACOS_SIGNING_STEP)
+    if signing != 1 or not signing_step.startswith(MACOS_SIGNING_GATE + "        run: "):
         found.append("does not run the signing tests once, on shard 0")
     return found
 
@@ -550,18 +555,18 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertGreater(ci.count(IMPORTS_WRITE), 1)
         write, _ = write_and_build_offsets(with_unit_job_line_commented(ci, IMPORTS_WRITE))
         self.assertEqual(-1, write)
-        later = f"jobs:\n  zig_mode:\n      - name: Test\n        run: {SHARD_BUILD}\n  other:\n        run: {IMPORTS_WRITE}\n"
+        later = f"jobs:\n  {UNIT_JOB}:\n{UNIT_TEST_STEP}        run: {SHARD_BUILD}\n  other:\n        run: {IMPORTS_WRITE}\n"
         self.assertEqual(-1, write_and_build_offsets(later)[0])
 
     def test_a_longer_name_before_the_shard_build_does_not_count(self) -> None:
-        ci = f"jobs:\n  zig_mode:\n      - name: Test\n        run: {IMPORTS_WRITE}\n        run: my{SHARD_BUILD}\n"
+        ci = f"jobs:\n  {UNIT_JOB}:\n{UNIT_TEST_STEP}        run: {IMPORTS_WRITE}\n        run: my{SHARD_BUILD}\n"
         write, build = write_and_build_offsets(ci)
         self.assertNotEqual(-1, write)
         self.assertEqual(-1, build)
 
     def test_a_trailing_comment_after_a_test_step_anchor_still_counts(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for anchor in ("  zig_mode:\n", "      - name: Test\n"):
+        for anchor in (f"  {UNIT_JOB}:\n", UNIT_TEST_STEP):
             with self.subTest(anchor=anchor):
                 write, build = write_and_build_offsets(ci.replace(anchor, anchor[:-1] + "  # note\n", 1))
                 self.assertNotEqual(-1, write)
@@ -688,6 +693,19 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertNotEqual(ci, broken)
                 self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
 
+    def test_a_deeper_test_step_line_does_not_stand_for_a_renamed_test_step(self) -> None:
+        # The deep review of #5903: with the real step renamed, a deeper
+        # `- name: Test` line, as in a block scalar, matched and hid it.
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        listed = LIST.read_text(encoding="utf-8")
+        start, end = workflow_job_span(ci, UNIT_JOB)
+        for decoy in ("  " + UNIT_TEST_STEP, "    " + UNIT_TEST_STEP):
+            with self.subTest(decoy=decoy):
+                job = ci[start:end].replace(UNIT_TEST_STEP, decoy + "      - name: Unit tests\n", 1)
+                broken = ci[:start] + job + ci[end:]
+                self.assertNotEqual(ci, broken)
+                self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
+
     def test_a_trailing_comment_on_a_shard_line_still_counts(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
@@ -733,6 +751,28 @@ class UnitTestShardTests(unittest.TestCase):
         relabeled = workflow.replace('label: "2/4"', 'label: "2/3"', 1)
         self.assertNotEqual(workflow, relabeled)
         self.assertNotEqual([], macos_unit_problems(relabeled))
+
+    def test_a_deeper_run_step_line_does_not_stand_for_a_renamed_macos_run_step(self) -> None:
+        workflow = MACOS_YML.read_text(encoding="utf-8")
+        start, end = workflow_job_span(workflow, "unit")
+        for decoy in ("  " + MACOS_RUN_STEP, "    " + MACOS_RUN_STEP):
+            with self.subTest(decoy=decoy):
+                job = workflow[start:end].replace(MACOS_RUN_STEP, decoy + "      - name: Unit tests\n", 1)
+                broken = workflow[:start] + job + workflow[end:]
+                self.assertNotEqual(workflow, broken)
+                self.assertIn("does not write the imports file before the shard build", macos_unit_problems(broken))
+
+    def test_a_deeper_signing_step_line_does_not_stand_for_a_signing_step_on_every_shard(self) -> None:
+        # The deep review of #5976: the signing step's pattern was not anchored,
+        # so a deeper copy, as in a block scalar, hid a real signing step
+        # that runs on every shard.
+        workflow = MACOS_YML.read_text(encoding="utf-8")
+        start, end = workflow_job_span(workflow, "unit")
+        decoy = "  " + MACOS_SIGNING_STEP + MACOS_SIGNING_GATE + "        run: echo\n"
+        job = workflow[start:end].replace(MACOS_SIGNING_STEP + MACOS_SIGNING_GATE, decoy + MACOS_SIGNING_STEP, 1)
+        broken = workflow[:start] + job + workflow[end:]
+        self.assertNotEqual(workflow, broken)
+        self.assertIn("does not run the signing tests once, on shard 0", macos_unit_problems(broken))
 
     def test_the_macos_check_requires_every_unit_shard(self) -> None:
         # A matrix job's result is success only when every shard succeeds.

@@ -978,7 +978,9 @@ Settled on 2026-09-28:
   read "FileTooBig" on one run and "Io" on another; the fault grid later
   found a new session in a read-only folder reading "Io". **Alternative:** keep `Io` and have every fx host
   remember the first error itself. No TLA+ change: the specs model a
-  session going down, not the name of the error.
+  session going down, not the name of the error. D117 lets one more line
+  through a session that a full disk failed cleanly: the open turn's
+  cancel mark.
 - **D41 Decision:** a host switching sessions may open the next session
   before it closes the current one. ACP creates or loads the next session
   first and closes the current one only once the next is ready, so a
@@ -1729,7 +1731,12 @@ rewriting a cached prompt prefix):
     instructions again, and a file that a saved note covers and that
     changed since goes whole, so no older note contradicts the
     instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
-    p6-mutant-edit-in-instructions.cfg).
+    p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
+    outside-read policy before it stats a file, so nothing about a file it
+    may not read reaches the model; a file it cannot stat keeps its copy, and
+    only a missing or empty file counts as deleted. A file the total limit
+    left out of the instructions holds no copy, and updates that do not fit
+    in `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
@@ -2993,7 +3000,40 @@ not drop the cached prompt):
   rules before S; or copy the source's rules in each host that forks,
   which every new fork path would have to repeat.
 
-- **D116 Decision:** a question that a stop left open is asked again when
+- **D117 Decision:** a session log keeps blocks held past its end, so the
+  open turn's cancel mark (D108) lands on a full disk
+  (`tests/tla/turn_cancel/design/SPACE.md`).
+  - **Reserve:** before each append the log makes sure the file holds the
+    blocks for the batch and 4 KiB past it (`log.reserve_bytes`), asking a
+    64 KiB step at a time: `fallocate` with `FALLOC_FL_KEEP_SIZE` on Linux.
+    The file's length stays where the lines end, so no reader, an older fx
+    included, sees the held blocks. A file system that has no such call, or
+    refuses it for any reason but space, gets no reserve, and its log writes
+    as before.
+  - **Refusal:** when the disk cannot hold the blocks, the log refuses the
+    batch before it touches the file, with the `NoSpaceLeft` cause (D29).
+    The session is then failed as D40 says, with one exception: the log is
+    whole, so the open turn's cancel mark alone still lands, once, in the
+    reserve, and is synced. A write that tore, a failed sync, and a failed
+    cut leave the log's end unknown, and the session takes no mark after
+    them. A snapshot the disk has no room for touches nothing, so it is
+    skipped and reported, and the session goes on (D114).
+  - **The mark:** a lone `turn_cancelling` batch may use the reserve
+    whenever the disk refuses more, while the session is live too. Then
+    every later batch needs new blocks.
+  - **macOS:** off until APFS proves that a write into `F_PREALLOCATE`
+    blocks and its sync land on a full disk. One switch turns it on,
+    `apfs_reserve_proven` in `storage.zig`. Until then a macOS log keeps
+    no reserve, and a cancel on a full disk keeps saying "Cancelling…".
+
+  **Why:** a disk that refused every new block after a turn's first write
+  lost the turn's cancel: the mark was refused, the session was failed, and
+  a crash resumed the turn (`tests/tla/turn_cancel/TurnCancel.tla`
+  `FullDiskCancelKept`, config `full-today`). **Alternative:** a cancel slot
+  file beside the log, which is a second record of the truth that every
+  reader must know (SPACE.md, option B).
+
+- **D118 Decision:** a question that a stop left open is asked again when
   its turn goes on (FXC-3594). A question is an `ask_user_question` call,
   direct or through `toolbox`, whose result was not recorded when fx
   stopped, so a resume answers it as one that may have partly run (D28).
@@ -3015,11 +3055,12 @@ not drop the cached prompt):
     first request holds it, so a later stop keeps it and asks nothing. A
     stop while the question shows again leaves the call open, and the next
     resume asks again.
-  - **Count:** before the question shows again, the continuation writes the
-    turn as it stands, so its count of abrupt deaths reaches the log first,
-    and with it every answer the step already holds, such as a control dir
+  - **Count:** before each question shows again, the continuation writes
+    the turn as it stands, so its count of abrupt deaths reaches the log
+    first, and with it every answer the step already holds: a control dir
     answer to another question of the step, which is acked and deleted once
-    the turn is queued. A question that kills fx each time it shows still
+    the turn is queued, and the answer to a question of the step that
+    showed again before this one. A question that kills fx each time it shows still
     meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
     and a turn at the guard asks nothing. The continuation writes the whole
     turn (the copy format), since its answer replaces the one the stopped
@@ -3028,7 +3069,8 @@ not drop the cached prompt):
   - **Same call:** a question that `toolbox` ran is asked as the question
     itself, as the live loop runs it, and its answer comes back under the
     `toolbox` call. The answer gets a live answer's size limit and stored
-    body (`max_tool_result_bytes`).
+    body (`max_tool_result_bytes`), and so does a control dir answer that
+    waited for the call.
   - **Cancel:** Esc on the question cancels the turn, as it does live: the
     turn ends cancelled, and the next launch does not resume it. A turn
     cancelled before its question shows asks nothing and writes nothing.

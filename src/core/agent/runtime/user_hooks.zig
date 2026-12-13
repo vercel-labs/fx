@@ -329,17 +329,18 @@ pub const TurnHooks = struct {
         if (comptime host_target.is_wasm) return .{ .output = output };
         if (!self.active()) return .{ .output = output };
         const event_name: hooks_engine.EventName = if (succeeded) .post_tool_use else .post_tool_use_failure;
-        if (!self.wantsTool(event_name, hookToolOf(call), mcpNamesOf(call, call.mcp_permission))) return .{ .output = output };
+        const tool = hookToolOf(call);
+        if (!self.wantsTool(event_name, tool, mcpNamesOf(call, call.mcp_permission))) return .{ .output = output };
         const outcome = self.postToolDispatch(arena, succeeded, call, output) orelse return .{ .output = output };
 
         var applied = PostToolApplied{ .output = output };
         if (succeeded) {
             if (outcome.updated_output) |updated| {
-                applied = self.capReplacement(arena, call.name, updated, output);
+                applied = self.capReplacement(arena, tool.name, updated, output);
             }
         }
         const framed_event: []const u8 = if (succeeded) "PostToolUse" else "PostToolUseFailure";
-        if (outcome.additional_context) |text| appendPostToolNote(arena, batch, framed_event, call.name, text);
+        if (outcome.additional_context) |text| appendPostToolNote(arena, batch, framed_event, tool.name, text);
         if (outcome.stop_reason) |reason| {
             if (batch.stop_reason == null) {
                 batch.stop_reason = reason;
@@ -1076,7 +1077,7 @@ fn writeToolCallsJson(
     for (calls, 0..) |call, index| {
         if (index > 0) try writer.writeAll(",");
         try writer.writeAll("{\"tool_name\":");
-        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.name, .{}));
+        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, hookToolOf(call).name, .{}));
         try writer.writeAll(",\"tool_use_id\":");
         try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.id, .{}));
         try writer.writeAll(",\"tool_input\":");
@@ -1629,9 +1630,10 @@ pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.Lifecy
     return true;
 }
 
-/// The note the model reads when a PermissionDenied hook allowed one retry of `tool`.
-pub fn deniedRetryNote(arena: std.mem.Allocator, tool: []const u8) ![]u8 {
-    return frameContext(arena, "PermissionDenied", tool, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
+/// The note the model reads when a PermissionDenied hook allowed one retry of
+/// `call`, which it names as the call's hooks name it (`hookToolOf`).
+pub fn deniedRetryNote(arena: std.mem.Allocator, call: types.ToolCall) ![]u8 {
+    return frameContext(arena, "PermissionDenied", hookToolOf(call).name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
 }
 
 /// Rewrites a toolbox run's outer arguments so its `arguments` key holds `updated`.
@@ -2900,7 +2902,7 @@ test "the PermissionDenied retry note is framed for the model" {
 
     try std.testing.expectEqualStrings(
         "<hook-context event=\"PermissionDenied\" tool=\"shell\">\nA user hook allows one retry of this denied call. Try it again only if a change makes it safe.\n</hook-context>",
-        try deniedRetryNote(arena, "shell"),
+        try deniedRetryNote(arena, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }),
     );
 }
 
@@ -3152,6 +3154,81 @@ test "a PostToolBatch hook sees every call of the step in order and adds one not
     const shell_at = std.mem.find(u8, input, "\"tool_name\":\"shell\"") orelse return error.MissingShellCall;
     const read_at = std.mem.find(u8, input, "\"tool_name\":\"read_file\"") orelse return error.MissingReadCall;
     try std.testing.expect(shell_at < read_at);
+}
+
+/// A toolbox open of skill `demo`, which hooks see as `skill`.
+const skill_open_call = types.ToolCall{
+    .id = "call-skill",
+    .name = "toolbox",
+    .arguments_json = "{\"open\":\"demo\"}",
+    .toolbox_lookup = .{ .permission = "skill", .target = "demo" },
+};
+
+const post_tool_context_on_toolbox_file =
+    \\{"hooks":{"PostToolUse":[{"matcher":"toolbox","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"check the skill\"}}'"}]}]}}
+;
+
+test "a skill open's PostToolUse context names the tool skill, and a toolbox matcher still runs for it" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    try writeHookFile(alloc, &fixture, post_tool_context_on_toolbox_file);
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    _ = turn.postToolResult(arena, &batch, skill_open_call, "skill body", true);
+    try std.testing.expectEqual(@as(usize, 1), batch.pending_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PostToolUse\" tool=\"skill\">\ncheck the skill\n</hook-context>",
+        batch.pending_notices.items[0].content.?,
+    );
+}
+
+test "a PermissionDenied retry note names a skill open as its hooks do" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PermissionDenied\" tool=\"skill\">\nA user hook allows one retry of this denied call. Try it again only if a change makes it safe.\n</hook-context>",
+        try deniedRetryNote(arena_state.allocator(), skill_open_call),
+    );
+}
+
+test "a skill open reaches PostToolBatch as skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const copied_path = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "batch.json" });
+    try writeHookFile(alloc, &fixture, try postToolBatchCopyFile(arena, copied_path));
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const calls = [_]types.ToolCall{
+        skill_open_call,
+        .{ .id = "call-search", .name = "toolbox", .arguments_json = "{\"search\":\"demo\"}", .toolbox_lookup = .{ .permission = "capability_search", .target = "*" } },
+    };
+    turn.postToolBatch(arena, &batch, &calls);
+
+    var copied = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/batch.json", .{});
+    defer copied.close(io_mod.getIo());
+    const input = try io_mod.readFileToEnd(alloc, &copied, 65536);
+    defer alloc.free(input);
+    try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"skill\",\"tool_use_id\":\"call-skill\"") != null);
+    // A search is still toolbox, as its other hooks name it.
+    try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"toolbox\",\"tool_use_id\":\"call-search\"") != null);
 }
 
 test "a SubagentStart hook gets the subagent id once, as agent_id" {

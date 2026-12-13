@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
-import { writtenBytes } from "./tape-writes";
+import { tapeHoldsText, writtenBytes } from "./tape-writes";
+import { tapeBytes } from "./render-lab/joined-stdout";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -134,7 +135,9 @@ function summary(values: readonly number[]) {
 }
 
 function stripTerminalEscapes(text: string): string {
-  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  // CSI and OSC first, then every other ECMA-35 escape, such as ESC 7 or
+  // ESC ( B, so no byte of one is left as text (FXC-4133).
+  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -\/]*[0-~]/g, "");
 }
 
 function frameLatency(
@@ -1172,6 +1175,10 @@ describe("tape helpers", () => {
     expect(stripTerminalEscapes("\x1b[0 q[All]")).toBe("[All]");
   });
 
+  test("stripTerminalEscapes leaves no byte of ESC 7 or ESC ( B", () => {
+    expect(stripTerminalEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b$(Bpa04")).toBe("pa01pa02pa03pa04");
+  });
+
   test("stripTerminalEscapes removes OSC sequences ended by BEL or by ST", () => {
     expect(stripTerminalEscapes("\x1b]0;title\x07[All]")).toBe("[All]");
     expect(stripTerminalEscapes("[All]\x1b]7501;state=idle\x1b\\")).toBe("[All]");
@@ -1331,6 +1338,34 @@ describe("tape helpers", () => {
         expect(outcome).toBeInstanceOf(Error);
         expect((outcome as Error).message).toContain(error);
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // FXC-4196: two checks that a secret never reached the terminal searched
+  // the tape file, where a frame header sits between two writes, so a secret
+  // that fx wrote in two writes passed them unseen.
+  test("tapeHoldsText finds a text that two writes split, and one in a frame of another kind", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-secret-"));
+    try {
+      const secret = "vck_split_secret_0123456789";
+      const tapeOf = (name: string, frames: { kind: number; payload: string }[]) => {
+        const tapePath = join(dir, `${name}.fxtape`);
+        writeFileSync(tapePath, tapeBytes(frames));
+        return tapePath;
+      };
+      for (let cut = 1; cut < secret.length; cut += 1) {
+        const tapePath = tapeOf(`cut-${cut}`, [
+          { kind: 1, payload: `key ${secret.slice(0, cut)}` },
+          { kind: 1, payload: `${secret.slice(cut)} shown` },
+        ]);
+        // The file alone misses it, as the old checks did.
+        expect({ cut, held: tapeHoldsText(tapePath, secret), inFile: readFileSync(tapePath).includes(Buffer.from(secret)) })
+          .toEqual({ cut, held: true, inFile: false });
+      }
+      expect(tapeHoldsText(tapeOf("input", [{ kind: 2, payload: secret }]), secret)).toBe(true);
+      expect(tapeHoldsText(tapeOf("none", [{ kind: 1, payload: `key ${"\u2022".repeat(8)} shown` }]), secret)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
