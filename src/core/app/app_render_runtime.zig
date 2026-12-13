@@ -1086,11 +1086,15 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            // Shares the buffer: the footer shows it only without a waiting note.
-            const working_note: []const u8 = if (comptime @hasDecl(App, "hiddenAgentWorkingNote"))
-                (if (waiting_note.len == 0) app.hiddenAgentWorkingNote(waiting_note_buf) else "")
-            else
-                "";
+            // A waiting note takes the subagents' count's place, and the
+            // monitors stay beside it.
+            const background: render_input.BackgroundWork = .{
+                .working_subagents = if (comptime @hasDecl(App, "hiddenSubagentsWorking"))
+                    (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
+                else
+                    0,
+                .monitors = monitorCount(app, agent),
+            };
             return .{
                 .slash_registry = app.slashRegistry(),
                 .stream = visible_stream,
@@ -1241,7 +1245,7 @@ pub fn Runtime(comptime App: type) type {
                 .upgrade_status = upgrade_label,
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
-                .working_note = working_note,
+                .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
@@ -1300,10 +1304,13 @@ pub fn Runtime(comptime App: type) type {
                     items.session_title = app_session_runtime.Runtime(App).cachedSessionTitle(agent);
                 }
             }
-            if (comptime @hasField(App, "monitor_enabled") and agents.hasAgentField(App, "monitors")) {
-                if (app.monitor_enabled) items.monitor_count = agent.monitors.count();
-            }
             return items;
+        }
+
+        /// The running monitors of the agent on screen.
+        fn monitorCount(app: *App, agent: *AppAgent) usize {
+            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
+            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would

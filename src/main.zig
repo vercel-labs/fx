@@ -4950,10 +4950,10 @@ const App = struct {
         return AgentsAppRuntime.waitingNote(self, buf);
     }
 
-    /// The footer note for hidden subagents working, such as
+    /// How many hidden subagents work, which the footer shows as
     /// "1 subagent working".
-    pub fn hiddenAgentWorkingNote(self: *App, buf: []u8) []const u8 {
-        return AgentsAppRuntime.workingNote(self, buf);
+    pub fn hiddenSubagentsWorking(self: *App) usize {
+        return AgentsAppRuntime.workingCount(self);
     }
 
     /// The activity row while the agent on screen waits on its subagents.
