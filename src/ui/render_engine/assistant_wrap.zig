@@ -151,6 +151,10 @@ const AssistantContinuation = union(enum) {
     blockquote: struct {
         indent: usize,
         depth: usize,
+        /// The columns of a list marker after the rails, for a list item in
+        /// a quote: its rows after the first draw the rails and then this
+        /// many spaces, so its text lines up under the item's (FXC-4136).
+        list: usize = 0,
     },
 };
 
@@ -264,8 +268,10 @@ fn wrapAssistantTextWithBaseGutter(
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
-    // Where the text of a line whose marker wraps starts (`ProseLineStart`).
+    // Where the text of a line whose marker wraps starts, and where the
+    // line's marker ends (`ProseLineStart`).
     var marker_text_start: ?usize = null;
+    var line_marker_end: usize = 0;
     // Whether only escapes came before `i` on its line. MarkdownProcessor
     // writes a footnote or definition marker only at a line's start, so the
     // same bytes after a tab, a space, a mark, or a control byte of the
@@ -278,6 +284,7 @@ fn wrapAssistantTextWithBaseGutter(
         continuation = line.continuation;
         drop_blank = line.drop;
         marker_text_start = line.text_start;
+        line_marker_end = line.marker_end;
     }
     var i: usize = 0;
     while (i < text.len) {
@@ -367,6 +374,7 @@ fn wrapAssistantTextWithBaseGutter(
                 continuation = line.continuation;
                 drop_blank = line.drop;
                 marker_text_start = line.text_start;
+                line_marker_end = line.marker_end;
             }
             continue;
         }
@@ -615,7 +623,8 @@ fn wrapAssistantTextWithBaseGutter(
             try out.appendSlice(alloc, text[i .. i + unit.byte_len]);
         }
         col += w;
-        if (ch == ' ' and has_word_on_row and !isContinuationMarkerSeparator(col - 1, continuation, base_gutter)) {
+        // A space in the line's marker is the marker's, so no break.
+        if (ch == ' ' and has_word_on_row and i >= line_marker_end) {
             word_breaks.record(out.items, .{
                 .start = if (opens_link) link_start else space_start,
                 .end = out.items.len,
@@ -1064,6 +1073,7 @@ fn openAssistantContinuationRow(
                     for (0..blockquote.depth) |_| {
                         try ansi.writeMarked(alloc, out, shared_theme.current().quote_open, ansi.vertical_rule_prefix, .dim);
                     }
+                    try out.appendNTimes(alloc, ' ', blockquote.list);
                 },
             }
             col = @intCast(total_indent + 1);
@@ -1278,14 +1288,16 @@ const BlankDrop = struct {
 /// wrap reaches: then `text_start` is where that text starts, and the wrap
 /// finds its blanks there (FXC-4053). A footnote or definition marker that
 /// does not fit is left out instead (`leftOutMarker`), and the loop finds
-/// them again where it ends.
-const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop, text_start: ?usize = null };
+/// them again where it ends. `marker_end` is where the marker ends: every
+/// space before it, such as a quote rail's before a list marker, is the
+/// marker's, so no wrap breaks there (FXC-4136).
+const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop, text_start: ?usize = null, marker_end: usize };
 
 fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, content_cols: u16, too_wide: TooWide) ProseLineStart {
     const continuation = assistantContinuation(text, line_start);
     const line_text = lineTextStart(text, line_start, continuation);
     if (@as(usize, col) + line_text.width > @as(usize, cols) + 1 and leftOutMarker(text, line_start) == null) {
-        return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index };
+        return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index, .marker_end = line_text.index };
     }
     const drop = lineStartBlankDrop(text, line_text, col, cols, content_cols, too_wide);
     // The drop takes the spaces that a prose indent counts, so the line's
@@ -1294,7 +1306,7 @@ fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, cont
     // leaves them, and the indent with them, as the text without the marks
     // keeps it (FXC-4129).
     const drops_indent = continuation != null and continuation.? == .prose_indent and dropTakesSpace(text, drop);
-    return .{ .continuation = if (drops_indent) null else continuation, .drop = drop };
+    return .{ .continuation = if (drops_indent) null else continuation, .drop = drop, .marker_end = line_text.index };
 }
 
 /// Whether `drop` holds a space of `text`, outside its escapes.
@@ -1624,15 +1636,6 @@ fn infeasibleMarkerEnd(text: []const u8, start: usize, base_gutter: u16, cols: u
     return marker.end;
 }
 
-fn isContinuationMarkerSeparator(
-    col_before_space: u16,
-    continuation: ?AssistantContinuation,
-    base_gutter: u16,
-) bool {
-    const prefix = continuation orelse return false;
-    return col_before_space == base_gutter + continuationWidth(prefix);
-}
-
 /// How the orphan rule wrapped at a space that did not fit.
 const OrphanWrap = struct {
     /// The column where the new row goes on.
@@ -1746,7 +1749,7 @@ fn isFinalWordOnLine(text: []const u8, start: usize) bool {
 fn continuationWidth(continuation: AssistantContinuation) usize {
     return switch (continuation) {
         .list_indent, .prose_indent => |indent| indent,
-        .blockquote => |blockquote| blockquote.indent + 2 * blockquote.depth,
+        .blockquote => |blockquote| blockquote.indent + 2 * blockquote.depth + blockquote.list,
     };
 }
 
@@ -1774,7 +1777,9 @@ fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinua
         depth += 1;
         i = end;
     }
-    if (depth > 0) return .{ .blockquote = .{ .indent = indent, .depth = depth } };
+    // A list item in a quote has its marker after the rails, and the marker
+    // is part of the line's prefix, as it is outside a quote (FXC-4136).
+    if (depth > 0) return .{ .blockquote = .{ .indent = indent, .depth = depth, .list = listContinuationIndentWidth(text, i) orelse 0 } };
     return if (proseIndent(text, line_start)) |width| .{ .prose_indent = width } else null;
 }
 
@@ -2399,6 +2404,32 @@ test "wrapAssistantText repeats paced nested blockquote rules" {
     );
 }
 
+// FXC-4136: a list item in a quote has its marker after the rails. The wrap
+// read only the rails as the line's marker, so it broke between the bullet
+// and the item's text, and the rows after the first started under the
+// rail, not under the item's text.
+test "wrapAssistantText keeps a list item's marker in a quote on its first row and its rows under its text" {
+    const alloc = std.testing.allocator;
+    const rail = "\x1b[2m\xe2\x94\x82 \x1b[22m";
+    const bullet = "\x1b[2m\xe2\x80\xa2 \x1b[22m";
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    for ([_]Case{
+        .{ .text = rail ++ bullet ++ "alpha beta gamma", .cols = 14, .want = rail ++ bullet ++ "alpha\n" ++ rail ++ "  beta gamma" },
+        .{ .text = rail ++ bullet ++ "alphabetagamma", .cols = 7, .want = rail ++ bullet ++ "alp\n" ++ rail ++ "  hab\n" ++ rail ++ "  eta\n" ++ rail ++ "  gam\n" ++ rail ++ "  ma" },
+        // Each line finds its own marker, so the space inside a later
+        // line's marker is no break either, and the marker is no word
+        // before `alpha`.
+        .{ .text = "a\n\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta gamma", .cols = 20, .want = "a\n\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta\n      gamma" },
+        // A nested list's item in a quote: its indent is the marker's too.
+        .{ .text = rail ++ "  " ++ bullet ++ "alpha beta gamma", .cols = 16, .want = rail ++ "  " ++ bullet ++ "alpha\n" ++ rail ++ "    beta gamma" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+}
+
 test "wrapAssistantText preserves bold SGR across wrap boundary" {
     const alloc = std.testing.allocator;
     const input = "\x1b[1mabcdef\x1b[22m";
@@ -2768,10 +2799,13 @@ test "wrapAssistantText indents pending and completed task list continuations" {
         pending,
     );
 
+    // The space inside the marker is the marker's, so no break, and the
+    // marker is no word before `alpha` that would let `beta` move down with
+    // `gamma`, as for a bullet (FXC-4136).
     const ordered = try wrapAssistantText(alloc, "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta gamma", 20);
     defer alloc.free(ordered);
     try std.testing.expectEqualStrings(
-        "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha\n      beta gamma",
+        "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta\n      gamma",
         ordered,
     );
 
