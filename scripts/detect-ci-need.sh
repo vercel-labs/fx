@@ -68,9 +68,8 @@
 # driver in tests/tla/drivers/turn_cancel/, the session log's reserve in
 # src/core/session_manager/log.zig and storage.zig, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
-# tests/e2e/tmux-helpers.ts, tests/e2e/fixtures/held-replies.ts,
-# tests/e2e/saved-sessions.ts, tests/evals/eval-helpers.ts, and
-# tests/e2e/fixtures/mcp-modern-http.ts.
+# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
+# tests/evals/eval-helpers.ts, and tests/e2e/fixtures/mcp-modern-http.ts.
 #
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
