@@ -31,6 +31,7 @@ import {
 } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
+import { tapeHoldsText } from "./tape-writes";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -1529,10 +1530,9 @@ tmuxTest(
     const pane = await session.capturePane();
     await session.sendText("/quit");
     await session.waitForSessionEnd(TIMEOUT);
-    const tape = readFileSync(tapePath);
     expect(pane).not.toContain(typedKey);
     expect(readFileSync(tracePath, "utf8")).not.toContain(typedKey);
-    expect(tape.includes(Buffer.from(typedKey))).toBe(false);
+    expect(tapeHoldsText(tapePath, typedKey)).toBe(false);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
