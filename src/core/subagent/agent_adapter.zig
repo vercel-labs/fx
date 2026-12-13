@@ -685,7 +685,6 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .mcp_permission_for_call = mcpPermissionForCall,
-        .mcp_alias_owned_by = mcpAliasOwnedBy,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -981,7 +980,9 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, me
         .workspace_root = tool_ctx.workspace_root,
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
-        .permission_mode = context.admission.permission_mode,
+        // The mode the child's tool calls resolve now, as its hooks report
+        // it, so a change during the turn reaches the model at its next step.
+        .permission_mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena) orelse context.admission.permission_mode,
         .model = model,
     }, arena, messages);
 }
@@ -1214,11 +1215,6 @@ fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall,
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
     return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
-}
-
-fn mcpAliasOwnedBy(raw: *anyopaque, _: Allocator, name: []const u8, server: []const u8) bool {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    return tool_runtime.mcpAliasOwnedBy(context.toolContext(), name, server);
 }
 
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {

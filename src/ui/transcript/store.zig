@@ -784,7 +784,7 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (comptime @hasDecl(@TypeOf(self.*), "discardTranscriptArchive")) self.discardTranscriptArchive();
     }
     // This call frees every entry, so no resumed row is owed any more.
-    if (comptime @hasField(@TypeOf(self.*), "installed_flow_unwritten")) self.installed_flow_unwritten = false;
+    if (comptime @hasField(@TypeOf(self.*), "flow_unwritten")) self.flow_unwritten = false;
     for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
     self.notebook.folded_command_blocks.clearRetainingCapacity();
     for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);

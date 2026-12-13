@@ -5566,15 +5566,13 @@ fn appendGrantToQueuedPrompt(alloc: std.mem.Allocator, prompt: *QueuedPrompt, to
         permissions.advanceGrantShellEpoch(grant, shell_epoch);
         return;
     }
-    const tool_name_dup = try alloc.dupe(u8, tool_name);
-    errdefer alloc.free(tool_name_dup);
-    const target_path_dup = try alloc.dupe(u8, target_path);
-    errdefer alloc.free(target_path_dup);
+    const copy = try types.dupePermissionGrant(alloc, .{ .tool_name = @constCast(tool_name), .target_path = @constCast(target_path), .shell_epoch = shell_epoch });
+    errdefer types.freePermissionGrant(alloc, copy);
     const current = prompt.grants;
     const next = try alloc.alloc(types.PermissionGrant, current.len + 1);
     errdefer alloc.free(next);
     if (current.len > 0) @memmove(next[0..current.len], current);
-    next[current.len] = .{ .tool_name = tool_name_dup, .target_path = target_path_dup, .shell_epoch = shell_epoch };
+    next[current.len] = copy;
     alloc.free(current);
     prompt.grants = next;
 }
@@ -7481,6 +7479,31 @@ test "a copied terminal event keeps the notice of its shell result, and a failed
     }.run, .{event});
 }
 
+test "a copied terminal event keeps the views of its images, and a failed copy frees them" {
+    const alloc = std.testing.allocator;
+    const views = [_]types.ToolImageView{
+        .{ .path = "/tmp/fx-images-test/a.png", .width_px = 1200, .height_px = 675 },
+        .{ .path = "/tmp/fx-images-test/b.png", .width_px = 40, .height_px = 40 },
+    };
+    const event: types.ToolLifecycleEvent = .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "mcp-1" },
+        .outcome = .{ .kind = .completed, .summary = "Used a tool" },
+        .result_memory = .{ .tool_image_views = &views },
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    const copied = copy.terminal.result_memory.?.tool_image_views;
+    try std.testing.expectEqual(@as(usize, 2), copied.len);
+    try std.testing.expectEqualStrings("/tmp/fx-images-test/b.png", copied[1].path);
+    try std.testing.expect(copied[1].path.ptr != views[1].path.ptr);
+    try std.testing.expectEqual(@as(u32, 675), copied[0].height_px);
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
+}
+
 test "a copied start event keeps the MCP tool core named for the call" {
     const alloc = std.testing.allocator;
     var server = "my_srv".*;
@@ -7553,7 +7576,10 @@ fn dupeToolResultMemory(
     errdefer types.freeOpenedRecord(alloc, opened_record);
     const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
     errdefer if (display_output) |value| alloc.free(value);
+    const tool_image_views = try types.dupeToolImageViews(alloc, memory.tool_image_views);
+    errdefer types.freeToolImageViews(alloc, tool_image_views);
     return .{
+        .tool_image_views = tool_image_views,
         .output_handle = output_handle,
         .preview = preview,
         .notice = notice,
@@ -7586,6 +7612,7 @@ fn freeToolResultMemory(
     if (value.quiet_crossing) |crossing| alloc.free(@constCast(crossing.command));
     types.freeOpenedRecord(alloc, value.opened_record);
     if (value.display_output) |display| alloc.free(@constCast(display));
+    types.freeToolImageViews(alloc, value.tool_image_views);
 }
 
 /// A prompt the user typed. A test of another author's prompt sets `author`.

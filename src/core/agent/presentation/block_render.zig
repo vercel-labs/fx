@@ -779,7 +779,9 @@ test "a table payload's header and aligned body cells keep each link on its own 
     // only by a zero-width character. In the grid, `a` and `b` carry their
     // links, and no padding space, `o`, or column rule carries one.
     const alloc = std.testing.allocator;
-    var header = [_][]u8{ @constCast(link_rows.test_link_a ++ "aa"), @constCast("oo") };
+    // The centered header is two cells wider than its body cell, so that
+    // cell takes a space on each side (FXC-4187).
+    var header = [_][]u8{ @constCast(link_rows.test_link_a ++ "aaa"), @constCast("oo") };
     var first = [_][]u8{ @constCast("\x1b]8;;https://a.example\x07a"), @constCast("\x1b]8;id=x;https://b.example\x1b\\b") };
     var second = [_][]u8{ @constCast("o"), @constCast(link_rows.test_link_b ++ "\u{200b}") };
     var rows = [_]payload.TableRow{ .{ .cells = &header }, .{ .cells = &first }, .{ .cells = &second } };
@@ -793,6 +795,6 @@ test "a table payload's header and aligned body cells keep each link on its own 
     // The opener before only a zero-width character opens no link.
     try std.testing.expect(std.mem.find(u8, out.items, "https://b.example\x1b\\\u{200b}") == null);
     // The centered and right-aligned cells take their padding outside the link.
-    try std.testing.expect(std.mem.find(u8, out.items, "a" ++ link_rows.link_close ++ " ") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, " \x1b]8;;https://a.example\x07a" ++ link_rows.link_close ++ " ") != null);
     try std.testing.expect(std.mem.find(u8, out.items, " \x1b]8;id=x;https://b.example\x1b\\b") != null);
 }

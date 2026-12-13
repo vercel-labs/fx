@@ -41,7 +41,7 @@ pub const Engine = struct {
         if (self.wants(hooks, ev.name, ev.match_value)) return true;
         if (ev.alt_match_value) |alt| if (self.wants(hooks, ev.name, alt)) return true;
         for (hooks) |hook| {
-            if (runsForOlder(olderMatch(hook, ev), ev.name)) return true;
+            if (hookMatchesOlder(hook, ev)) return true;
         }
         return false;
     }
@@ -93,8 +93,7 @@ pub const Engine = struct {
         for (hooks) |hook| {
             const on_name = hookMatches(hook, ev.name, ev.match_value);
             const on_alt = if (ev.alt_match_value) |alt| hookMatches(hook, ev.name, alt) else false;
-            const older = olderMatch(hook, ev);
-            const on_older = runsForOlder(older, ev.name);
+            const on_older = hookMatchesOlder(hook, ev);
             if (!on_name and !on_alt and !on_older) continue;
             if (cancel) |flag| {
                 if (flag.load(.acquire)) {
@@ -167,8 +166,7 @@ pub const Engine = struct {
             };
             // A hook can always deny or ask; whether its allow stands is the event's rule (`Event.allow_stands`).
             const on_permission = if (ev.alt_match_value != null) on_alt else on_name;
-            // A hook that matched only a name an older fx gave the tool runs every action but an allow. When that
-            // name is another listed tool's alias, the hook is that tool's: for this one only a deny, ask, or stop counts.
+            // A hook that matched only a name an older fx gave the tool runs every action but an allow.
             const older_only = !on_name and !on_alt;
             const allows = if (older_only)
                 false
@@ -176,13 +174,8 @@ pub const Engine = struct {
                 rule(on_name, on_permission, hook.matcher.isExact())
             else
                 true;
-            const result = if (older_only and older == .listed) restrictiveOnly(given) else if (allows) given else withoutAllow(given);
-            if (older_only and older == .listed) {
-                self.host.trace(self.host.ctx, try arena.print("hook {s} {s} matched only a name that is another listed tool's alias, so only its deny, ask, or stop counts", .{
-                    hook.id,
-                    ev.name.fileName(),
-                }));
-            } else if (older_only and isAllow(given)) {
+            const result = if (allows) given else withoutAllow(given);
+            if (older_only and isAllow(given)) {
                 self.host.trace(self.host.ctx, try arena.print("hook {s} {s} matched only a name an older fx gave the tool, so its allow counts as no decision", .{
                     hook.id,
                     ev.name.fileName(),
@@ -231,54 +224,20 @@ fn hookMatches(hook: *const config.Hook, name: event.EventName, match_value: ?[]
     };
 }
 
-/// How `hook` spells out whole a name an older fx gave the event's tool
+/// Whether `hook` spells out whole a name an older fx gave the event's tool
 /// (`Event.older_name`), as a name of a list or a plain name at the top of a
 /// regular expression (`Matcher.spelledNames`), which a `-` in the name makes
-/// of the matcher: `none`, `definite` when one such name is no listed tool's
-/// alias, or `listed` when each is another listed tool's alias
-/// (`Event.listed_alias`). It asks about a name only when the name fits, so
-/// its work grows with the names the hook spells, never with the tools.
-const OlderMatch = enum { none, listed, definite };
-
-fn olderMatch(hook: *const config.Hook, ev: event.Event) OlderMatch {
-    const fits = ev.older_name orelse return .none;
-    if (hook.event != ev.name) return .none;
-    const permission = ev.alt_match_value orelse ev.match_value orelse return .none;
-    var found: OlderMatch = .none;
+/// of the matcher. Such a hook runs on every event, whatever tools the MCP
+/// servers list now: a server's list never stops a hook the person trusted
+/// from running for the tool it names.
+fn hookMatchesOlder(hook: *const config.Hook, ev: event.Event) bool {
+    const fits = ev.older_name orelse return false;
+    if (hook.event != ev.name) return false;
+    const permission = ev.alt_match_value orelse ev.match_value orelse return false;
     for (hook.matcher.spelledNames()) |name| {
-        if (!fits(name, permission)) continue;
-        const listed = if (ev.listed_alias) |check| check.listed(check.ctx, name) else false;
-        if (!listed) return .definite;
-        found = .listed;
+        if (fits(name, permission)) return true;
     }
-    return found;
-}
-
-/// Whether a hook matched only by an older name runs for an event named
-/// `name`. One whose name is another listed tool's alias runs only where its
-/// deny or ask can hold the call, so a hook written for that tool never sees
-/// or changes this one's output (PostToolUse and PostToolUseFailure), nor
-/// asks to retry it (PermissionDenied).
-fn runsForOlder(older: OlderMatch, name: event.EventName) bool {
-    return switch (older) {
-        .none => false,
-        .definite => true,
-        .listed => name.capabilities().deny or name.capabilities().ask,
-    };
-}
-
-/// `result` with only what holds a call kept: a deny or ask and its reason,
-/// and a stop. A failure or a changed hook stays as it is, since each can
-/// only hold the call.
-fn restrictiveOnly(result: answer.Result) answer.Result {
-    return switch (result) {
-        .answer => |given| .{ .answer = .{
-            .decision = if (given.decision == .deny or given.decision == .ask) given.decision else .proceed,
-            .reason = given.reason,
-            .stop_reason = given.stop_reason,
-        } },
-        else => result,
-    };
+    return false;
 }
 
 fn isAllow(result: answer.Result) bool {
@@ -404,11 +363,13 @@ test "hooks run in order and their answers merge" {
     try std.testing.expectEqualStrings("two", fake.calls.items[1].argv[0]);
 }
 
-/// `tool_names.olderFxAliasOf` for these tests, which may import only `std`: the name cut at 64 bytes, or
+/// The longest MCP tool alias, as `tool_names` writes it, for the test stand-ins below.
+const max_alias_bytes = 64;
+
+/// `tool_names.olderFxAliasOf` for these tests, which may import only `std`: the name cut at max_alias_bytes, or
 /// cut for `_` and a number from 2 and then that ending, where the kept start holds more than `mcp_` and the
 /// name is no hashed alias.
 fn olderForTest(name: []const u8, permission_name: []const u8) bool {
-    const max_alias_bytes = 64;
     if (name.len > max_alias_bytes or !std.mem.startsWith(u8, name, "mcp_")) return false;
     if (permission_name.len > max_alias_bytes and std.mem.eql(u8, name, permission_name[0..max_alias_bytes])) return true;
     if (hashedForTest(name)) return false;
@@ -423,29 +384,18 @@ fn olderForTest(name: []const u8, permission_name: []const u8) bool {
 /// `tool_names.isHashedAlias` for these tests: `mcp_`, a start, `_`, and 16 lowercase hex digits.
 fn hashedForTest(name: []const u8) bool {
     const hex_digits = 16;
-    if (name.len < "mcp_".len + 1 + hex_digits or name.len > 64) return false;
+    if (name.len < "mcp_".len + 1 + hex_digits or name.len > max_alias_bytes) return false;
     const end = name[name.len - hex_digits - 1 ..];
     if (end[0] != '_') return false;
     for (end[1..]) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
     return true;
 }
 
-/// The names of a test catalog's listed tools, as `Event.listed_alias` asks about them, with a count of
-/// the questions.
-const ListedForTest = struct {
-    names: std.StringHashMapUnmanaged(void) = .empty,
-    asked: usize = 0,
-
-    fn deinit(self: *ListedForTest) void {
-        self.names.deinit(std.testing.allocator);
-    }
-
-    fn listed(raw: *const anyopaque, name: []const u8) bool {
-        const self: *ListedForTest = @ptrCast(@alignCast(@constCast(raw)));
-        self.asked += 1;
-        return self.names.contains(name);
-    }
-};
+test "the older-name stand-in cuts a name at 64 bytes, written out" {
+    const permission_name = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
+    try std.testing.expect(olderForTest("mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_name", permission_name));
+    try std.testing.expect(!olderForTest("mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names", permission_name));
+}
 
 /// What one hook run for a call of `mcp_fixture_x` produced.
 const OlderRun = struct {
@@ -457,8 +407,8 @@ const OlderRun = struct {
 };
 
 /// Runs one hook of `event_name` with `matcher`, whose answer `fake` scripts, for a call of `mcp_fixture_x`
-/// read with the older-name check and `listed` as the catalog's aliases. `fake` keeps the traces.
-fn runOlderNameHook(fake: *Fake, event_name: []const u8, matcher: []const u8, listed: *ListedForTest) !OlderRun {
+/// read with the older-name check. `fake` keeps the traces.
+fn runOlderNameHook(fake: *Fake, event_name: []const u8, matcher: []const u8) !OlderRun {
     const alloc = std.testing.allocator;
     const text = try alloc.print("{{\"hooks\":{{\"{s}\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"],\"id\":\"older\"}}]}}]}}}}", .{ event_name, matcher });
     defer alloc.free(text);
@@ -472,7 +422,6 @@ fn runOlderNameHook(fake: *Fake, event_name: []const u8, matcher: []const u8, li
         .scope = testScope(),
         .match_value = "mcp_fixture_x",
         .older_name = olderForTest,
-        .listed_alias = .{ .ctx = listed, .listed = ListedForTest.listed },
     };
     const wanted = runner.wantsEvent(hooks, ev);
     var outcome = try runner.run(alloc, hooks, ev, null);
@@ -486,106 +435,39 @@ fn runOlderNameHook(fake: *Fake, event_name: []const u8, matcher: []const u8, li
     };
 }
 
-test "a hook written for another listed tool's alias still denies the tool whose older name it reads like" {
-    const deny = "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}";
-    const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = deny } } }};
-    var listed: ListedForTest = .{};
-    defer listed.deinit();
-    try listed.names.put(std.testing.allocator, "mcp_fixture_x_2", {});
-    var fake = Fake{ .scripts = &scripts };
-    defer fake.deinit();
-    const run = try runOlderNameHook(&fake, "PreToolUse", "mcp_fixture_x_2", &listed);
-    try std.testing.expect(run.wanted);
-    try std.testing.expectEqual(@as(usize, 1), run.ran);
-    try std.testing.expectEqual(answer.Decision.deny, run.decision);
-}
-
-test "a hook written for another listed tool's alias changes nothing else of the tool whose older name it reads like" {
+test "a hook matched only by an older name runs on every event and keeps every action but an allow" {
     const rewrite = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"text\":\"other\"},\"additionalContext\":\"note\"}}";
-    const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = rewrite } } }};
-    // x_2 is listed: the hook is x_2's, so for x it runs only to deny or ask.
-    var listed: ListedForTest = .{};
-    defer listed.deinit();
-    try listed.names.put(std.testing.allocator, "mcp_fixture_x_2", {});
-    var owned_fake = Fake{ .scripts = &scripts };
-    defer owned_fake.deinit();
-    const owned = try runOlderNameHook(&owned_fake, "PreToolUse", "mcp_fixture_x_2", &listed);
-    try std.testing.expectEqual(@as(usize, 1), owned.ran);
-    try std.testing.expectEqual(answer.Decision.proceed, owned.decision);
-    try std.testing.expect(!owned.updated_input and !owned.added_context);
-    var traced = false;
-    for (owned_fake.traces.items) |line| {
-        if (std.mem.eql(u8, line, "hook older PreToolUse matched only a name that is another listed tool's alias, so only its deny, ask, or stop counts")) traced = true;
-    }
-    try std.testing.expect(traced);
-    // No listed tool has the name: it is x's older name, and every action but the allow stands.
-    var none: ListedForTest = .{};
-    defer none.deinit();
-    var older_fake = Fake{ .scripts = &scripts };
-    defer older_fake.deinit();
-    const older = try runOlderNameHook(&older_fake, "PreToolUse", "mcp_fixture_x_2", &none);
-    try std.testing.expectEqual(answer.Decision.proceed, older.decision);
-    try std.testing.expect(older.updated_input and older.added_context);
-}
+    const pre = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = rewrite } } }};
+    var pre_fake = Fake{ .scripts = &pre };
+    defer pre_fake.deinit();
+    const changed = try runOlderNameHook(&pre_fake, "PreToolUse", "mcp_fixture_x_2");
+    try std.testing.expectEqual(@as(usize, 1), changed.ran);
+    try std.testing.expectEqual(answer.Decision.proceed, changed.decision);
+    try std.testing.expect(changed.updated_input and changed.added_context);
 
-test "a hook written for another listed tool's alias never runs after the tool whose older name it reads like" {
-    const replace = "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":\"other\"}}";
-    const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = replace } } }};
-    var listed: ListedForTest = .{};
-    defer listed.deinit();
-    try listed.names.put(std.testing.allocator, "mcp_fixture_x_2", {});
-    for ([_][]const u8{ "PostToolUse", "PostToolUseFailure", "PermissionDenied" }) |event_name| {
-        var fake = Fake{ .scripts = &scripts };
-        defer fake.deinit();
-        const run = try runOlderNameHook(&fake, event_name, "mcp_fixture_x_2", &listed);
-        try std.testing.expect(!run.wanted);
-        try std.testing.expectEqual(@as(usize, 0), run.ran);
-    }
-    // With no listed x_2 the name is x's older name, and the hook runs after x.
-    var none: ListedForTest = .{};
-    defer none.deinit();
-    var fake = Fake{ .scripts = &scripts };
-    defer fake.deinit();
-    const run = try runOlderNameHook(&fake, "PostToolUse", "mcp_fixture_x_2", &none);
-    try std.testing.expect(run.wanted);
-    try std.testing.expectEqual(@as(usize, 1), run.ran);
-}
-
-test "the engine asks about a hook's own names only, however many tools the catalog lists" {
     const deny = "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}";
-    const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = deny } } }};
-    const alloc = std.testing.allocator;
-    var listed: ListedForTest = .{};
-    defer listed.deinit();
-    var keys: std.ArrayList([]u8) = .empty;
-    defer {
-        for (keys.items) |key| alloc.free(key);
-        keys.deinit(alloc);
+    const denies = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = deny } } }};
+    var deny_fake = Fake{ .scripts = &denies };
+    defer deny_fake.deinit();
+    try std.testing.expectEqual(answer.Decision.deny, (try runOlderNameHook(&deny_fake, "PreToolUse", "mcp_fixture_x_2")).decision);
+
+    const replace = "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":\"other\"}}";
+    const post = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = replace } } }};
+    for ([_][]const u8{ "PostToolUse", "PostToolUseFailure", "PermissionDenied" }) |event_name| {
+        var fake = Fake{ .scripts = &post };
+        defer fake.deinit();
+        const run = try runOlderNameHook(&fake, event_name, "mcp_fixture_x_2");
+        try std.testing.expect(run.wanted);
+        try std.testing.expectEqual(@as(usize, 1), run.ran);
     }
-    const count = 20_000;
-    for (0..count) |index| {
-        const key = try alloc.print("mcp_fixture_t{d}_2", .{index});
-        try keys.append(alloc, key);
-        try listed.names.put(alloc, key, {});
-    }
-    try listed.names.put(alloc, "mcp_fixture_x_2", {});
-    var fake = Fake{ .scripts = &scripts };
-    defer fake.deinit();
-    // Three names: one is not a name x could have had, so only two are asked about, once by the check that a
-    // hook listens and once by the run.
-    const run = try runOlderNameHook(&fake, "PreToolUse", "Read|mcp_fixture_x_2|mcp_fixture_x_3", &listed);
-    try std.testing.expectEqual(answer.Decision.deny, run.decision);
-    try std.testing.expect(listed.asked <= 4);
 }
 
 test "an allow from a hook that matched only an older name is traced as no decision" {
     const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
     const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = allow } } }};
-    var none: ListedForTest = .{};
-    defer none.deinit();
     var fake = Fake{ .scripts = &scripts };
     defer fake.deinit();
-    const result = try runOlderNameHook(&fake, "PreToolUse", "mcp_fixture_x_2", &none);
+    const result = try runOlderNameHook(&fake, "PreToolUse", "mcp_fixture_x_2");
     try std.testing.expectEqual(@as(usize, 1), result.ran);
     try std.testing.expectEqual(answer.Decision.proceed, result.decision);
     var found = false;
@@ -617,7 +499,7 @@ test "a hook that matches either name fires, and its allow stands as the event's
     const hashed = "mcp_files_read_page_1ab767d02ee36b6a";
     const long_s = "mcp_tttttttttttttttttttt-long-server-name-for-t";
     const long_name = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
-    const cut = long_name[0..64];
+    const cut = long_name[0..max_alias_bytes];
     for ([_]Case{
         // A name list on the permission name alone does not allow a hashed alias; it denies.
         .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .proceed },

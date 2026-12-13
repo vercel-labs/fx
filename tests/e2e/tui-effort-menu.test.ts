@@ -1259,7 +1259,8 @@ test.skipIf(!tmuxAvailable())("a level the model does not offer, or a malformed 
   const current = await launch();
   const { session } = current;
   await session.sendText("/effort turbo");
-  await session.waitForText("turbo is not available for acme/thinker; levels: default, low, medium,", 5_000);
+  // The status line says it, cut with "…" where an 80-column row ends.
+  await session.waitForText("effort: turbo is not available for acme/thinker; levels: default, low", 5_000);
   await session.sendText("/effort !!");
   await session.waitForText("levels for acme/thinker: default, low, medium, high, xhigh", 5_000);
   expect(savedEffort(current)).toBeUndefined();
@@ -1273,8 +1274,10 @@ test.skipIf(!tmuxAvailable())("a model without levels gets a notice instead of a
   const { session } = current;
   await session.sendText("/effort");
   await session.waitForText("acme/plain has no levels to choose from", 5_000);
+  // The note goes from the status line after a few seconds, then the next command says the same.
+  await session.waitForPane((pane) => !pane.includes("acme/plain has no levels to choose from"), 10_000);
   await session.sendText("/effort high");
-  await session.waitForPane((pane) => count(pane, "acme/plain has no levels to choose from") === 2, 5_000);
+  await session.waitForText("acme/plain has no levels to choose from", 5_000);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -1364,7 +1367,7 @@ test.skipIf(!tmuxAvailable())("Tab opens /effort's running column, as Tab opens 
 
   // A level with no match runs as the command, which names the levels.
   await session.sendText("/effort tur");
-  await session.waitForText("tur is not available for acme/thinker; levels: default, low, medium,", 5_000);
+  await session.waitForText("effort: tur is not available for acme/thinker; levels: default, low", 5_000);
   expect(savedEffort(current)).toBe("xhigh");
 
   // /model keeps its own effort column after the model.

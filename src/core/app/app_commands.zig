@@ -71,6 +71,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
+const status_note = @import("../output/status_note.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
 else
@@ -94,9 +95,10 @@ else
 
 const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
 
+/// Shows how `/trace` went in the status line, where "Preparing trace…" showed while it ran, so the flow starts
+/// and ends in one place.
 fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
-    try app.writeDomainNotice(.{ .topic = "", .tone = tone, .body = body }, true);
-    app.shell.render_requests.request(.transcript);
+    try status_note.showOn(app, .{ .topic = "trace", .tone = tone, .body = body });
 }
 
 /// Where a finished `/trace` job left the trace, as its notice says it.
@@ -132,13 +134,24 @@ fn format_trace_notice(
 
     switch (disposition) {
         .copied_file => try out.writer.writeAll("Trace copied to clipboard. Review and redact it before sharing."),
-        .copy_failed => |path| try out.writer.print("Clipboard copy failed. Trace saved at {s}. Review and redact it before sharing.", .{path}),
-        .saved => |path| try out.writer.print("Trace saved at {s}. Review and redact it before sharing.", .{path}),
+        // The path is in the transcript (`tracePathLine`): a status line can be too short for it, and it goes.
+        .copy_failed => try out.writer.writeAll("Clipboard copy failed. Trace saved. Review and redact it before sharing."),
+        .saved => try out.writer.writeAll("Trace saved. Review and redact it before sharing."),
         .unavailable => try out.writer.writeAll("Could not create trace."),
     }
     // A trace that was not written contains no crash report to name.
     if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
     return out.toOwnedSlice();
+}
+
+/// The transcript line that names a saved trace's file, or null when the trace was copied or not written. The
+/// person may need the path after the status line's note has gone, so the transcript keeps it. The caller owns
+/// the returned bytes.
+fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
+    return switch (disposition) {
+        .copy_failed, .saved => |path| try alloc.print("Trace saved at {s}.", .{path}),
+        .copied_file, .unavailable => null,
+    };
 }
 
 fn writeIncludedCrash(writer: *std.Io.Writer, included: trace_report.IncludedCrash) !void {
@@ -305,11 +318,11 @@ fn handleWorkspaceCommand(app: anytype, rest: []const u8) !void {
     };
 
     if (!tryBeginWorkspaceMutation(app)) {
-        try app.writeDomainNotice(.{
+        try status_note.showOn(app, .{
             .topic = "workspace",
             .tone = .neutral,
             .body = "Workspace changes are unavailable until the active and queued work finishes.",
-        }, true);
+        });
         return;
     }
     defer agents.screenAgentOf(app).worker.releaseTurnStartHold();
@@ -541,18 +554,18 @@ pub fn Handlers(comptime App: type) type {
                 break :blk app.urlOpener().open(app.alloc, feedback_runtime.url) catch false;
             } else false;
             if (opened) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "",
                     .tone = .neutral,
                     .body = "Opened https://fx.sh/feedback.",
-                }, true);
+                });
                 return;
             }
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "",
                 .tone = .@"error",
                 .body = "Could not open https://fx.sh/feedback. Open it manually.",
-            }, true);
+            });
         }
 
         /// Takes the trace's snapshot here, with reads that never wait, and
@@ -578,6 +591,7 @@ pub fn Handlers(comptime App: type) type {
                 try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
+            if (comptime @hasField(App, "status_note")) app.status_note.clear();
             app.shell.render_requests.request(.footer);
         }
 
@@ -593,6 +607,10 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
             if (result.outcome == .build_failed) return write_trace_notice(app, .@"error", "Failed to build trace.");
             const disposition = traceDisposition(result.outcome) orelse return;
+            if (try tracePathLine(app.alloc, disposition)) |line| {
+                defer app.alloc.free(line);
+                try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
+            }
             const body = try format_trace_notice(app.alloc, disposition, result.crash);
             defer app.alloc.free(body);
             const tone: types.NoticeTone = switch (disposition) {
@@ -1859,11 +1877,11 @@ pub fn Handlers(comptime App: type) type {
             var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
             if (replies.len == 0) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .neutral,
                     .body = "No assistant reply to copy.",
-                }, true);
+                });
                 return;
             }
             const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
@@ -1876,26 +1894,26 @@ pub fn Handlers(comptime App: type) type {
                         break :blk copyReply(app, candidate.text);
                     }
                 }
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .@"error",
                     .body = "Copy target not found. Type /copy followed by a space to see targets.",
-                }, true);
+                });
                 return;
             };
             if (!copied) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .@"error",
                     .body = "Failed to copy to clipboard.",
-                }, true);
+                });
                 return;
             }
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "clipboard",
                 .tone = .neutral,
                 .body = "Copied to clipboard.",
-            }, true);
+            });
         }
 
         fn commandSubmitFeedback(ctx: *anyopaque) !void {
@@ -2315,7 +2333,7 @@ test "workspace list reports refresh rejection without replacing access" {
             return false;
         }
 
-        noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.last_tone = notice.tone;
             try self.transcript.appendSlice(self.alloc, notice.body);
         }
@@ -2492,7 +2510,7 @@ fn applyStatuslineItemNow(app: anytype, item: config_runtime.StatuslineItem, ena
                 .{ @tagName(item), if (enabled) "on" else "off" },
             );
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "statusline", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "statusline", .tone = .neutral, .body = message });
         },
         .silent => try persistUserPreferencesSilently(app, "statusline", patch, runtime_changed),
     }
@@ -2610,11 +2628,11 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
         ),
     }
 
-    try app.writeDomainNotice(.{
+    try status_note.showNamedOn(app, .{
         .topic = "sound",
         .tone = .neutral,
         .body = level.label(),
-    }, true);
+    });
 }
 
 /// The theme list `/theme` reads: the app's live catalog, or, for an app
@@ -2645,6 +2663,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         }
         try themes.writeChoices(&body.writer, try themeCatalog(app, &held));
         if (terminal_env.noColor()) try body.writer.writeAll(" · NO_COLOR is set, so fx shows no colors");
+        // The list of themes is an answer the person reads, so it stays in the transcript.
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
         return;
     };
@@ -2716,7 +2735,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     }
     const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.text())});
     defer app.alloc.free(applied_body);
-    try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = applied_body }, true);
+    try status_note.showNamedOn(app, .{ .topic = "theme", .tone = .neutral, .body = applied_body });
 }
 
 pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
@@ -2859,7 +2878,7 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
             if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) {
                 const message = try effortUnavailableText(app.alloc, effort, provider_runtime.model(app));
                 defer app.alloc.free(message);
-                try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+                try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
                 return;
             }
             try session_commands.Commands(@TypeOf(app.*)).selectEffortFromSettings(app, agents.screenAgentOf(app), effort);
@@ -3067,7 +3086,7 @@ const CreditsCommandFakeApp = struct {
         return .{ .balance = alloc.dupe(u8, "10") catch null };
     }
 
-    noinline fn writeDomainNotice(
+    pub noinline fn writeDomainNotice(
         self: *CreditsCommandFakeApp,
         notice: types.SemanticNotice,
         _: bool,
@@ -3144,7 +3163,7 @@ const HookJobFakeApp = struct {
         fn request(_: *RenderRequestsFake, _: anytype) void {}
     };
 
-    noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
+    pub noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
         try self.shown.appendSlice(self.alloc, notice.body);
         try self.shown.append(self.alloc, '\n');
     }
@@ -3238,7 +3257,7 @@ const ClipboardCommandFakeApp = struct {
         if (self.copied_text) |text| self.alloc.free(text);
     }
 
-    noinline fn writeDomainNotice(
+    pub noinline fn writeDomainNotice(
         self: *ClipboardCommandFakeApp,
         notice: types.SemanticNotice,
         _: bool,
@@ -3300,7 +3319,7 @@ const ChangeCommandFakeApp = struct {
         self.transcript.deinit(self.alloc);
     }
 
-    noinline fn writeDomainNotice(
+    pub noinline fn writeDomainNotice(
         self: *ChangeCommandFakeApp,
         notice: types.SemanticNotice,
         _: bool,
@@ -3338,11 +3357,11 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
         },
         .{
             .disposition = .{ .copy_failed = report_path },
-            .expected = "Clipboard copy failed. Trace saved at /tmp/trace.jsonl. Review and redact it before sharing.",
+            .expected = "Clipboard copy failed. Trace saved. Review and redact it before sharing.",
         },
         .{
             .disposition = .{ .saved = report_path },
-            .expected = "Trace saved at /tmp/trace.jsonl. Review and redact it before sharing.",
+            .expected = "Trace saved. Review and redact it before sharing.",
         },
         .{
             .disposition = .unavailable,
@@ -3359,13 +3378,24 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
     }
 }
 
+test "only a saved trace gets a transcript line, which names its whole path" {
+    const report_path = "/Users/example/.fx/traces/fx-trace-2026-12-12-185952-cb5dae1b0061.jsonl";
+    for ([_]TraceReportDisposition{ .{ .saved = report_path }, .{ .copy_failed = report_path } }) |disposition| {
+        const line = (try tracePathLine(std.testing.allocator, disposition)).?;
+        defer std.testing.allocator.free(line);
+        try std.testing.expectEqualStrings("Trace saved at " ++ report_path ++ ".", line);
+    }
+    try std.testing.expect(try tracePathLine(std.testing.allocator, .{ .copied_file = report_path }) == null);
+    try std.testing.expect(try tracePathLine(std.testing.allocator, .unavailable) == null);
+}
+
 test "trace notice says when the trace includes a crash report and when it was saved" {
     const report_path = "/tmp/trace.jsonl";
     const timed: trace_report.IncludedCrash = .{ .at_ms = 1_794_966_120_000 };
     const saved = try format_trace_notice(std.testing.allocator, .{ .saved = report_path }, timed);
     defer std.testing.allocator.free(saved);
     try std.testing.expectEqualStrings(
-        "Trace saved at /tmp/trace.jsonl. Review and redact it before sharing. Includes the crash report from 2026-11-18 01:42 UTC.",
+        "Trace saved. Review and redact it before sharing. Includes the crash report from 2026-11-18 01:42 UTC.",
         saved,
     );
 
@@ -3453,7 +3483,7 @@ const TokenPassReplyFakeApp = struct {
 
     fn adoptRenewedCredential(_: *TokenPassReplyFakeApp, _: *const credentials.Credential) !void {}
 
-    fn writeDomainNotice(self: *TokenPassReplyFakeApp, _: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *TokenPassReplyFakeApp, _: types.SemanticNotice, _: bool) !void {
         self.notices += 1;
     }
 
@@ -3960,7 +3990,7 @@ fn VersionTestApp(comptime channel: update_target.Channel, comptime revision: []
             self.notice_body.deinit(self.alloc);
         }
 
-        noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notice_topic = notice.topic;
             self.notice_tone = notice.tone;
             try self.notice_body.appendSlice(self.alloc, notice.body);
@@ -4000,7 +4030,7 @@ test "/trust writes unavailable warning notice when MCP capability is disabled" 
             self.notice_body.deinit(self.alloc);
         }
 
-        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notice_topic = notice.topic;
             self.notice_tone = notice.tone;
             try self.notice_body.appendSlice(self.alloc, notice.body);
@@ -4322,7 +4352,7 @@ test "sandbox setup command builds prompt with live settings, last remote destin
             if (self.submitted) |text| self.alloc.free(text);
         }
 
-        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
 
         fn submitUserPrompt(self: *@This(), text: []const u8) !void {
             if (self.submitted) |old| self.alloc.free(old);
@@ -4375,7 +4405,7 @@ test "sandbox setup command ignores malformed workspace .fx.json" {
             if (self.submitted) |text| self.alloc.free(text);
         }
 
-        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
 
         fn submitUserPrompt(self: *@This(), text: []const u8) !void {
             if (self.submitted) |old| self.alloc.free(old);
@@ -4409,7 +4439,7 @@ const ThemeCommandTestApp = struct {
         return true;
     }
 
-    fn writeDomainNotice(self: *ThemeCommandTestApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *ThemeCommandTestApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
         try self.notices.append(self.alloc, '\n');
     }
