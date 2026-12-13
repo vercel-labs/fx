@@ -15,6 +15,7 @@ from scripts.tests.workflow_text import (
     WORKFLOW_SUFFIXES,
     has_line,
     read_workflow,
+    step_index,
     top_level_block,
     workflow_job,
     workflow_job_span,
@@ -849,8 +850,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         self,
     ) -> None:
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
-        step_start = workflow.index(LIBFX_PUBLISH_STEP_NAME)
-        env_start = workflow.index("        env:\n", step_start)
+        publish_start = step_index(workflow, LIBFX_PUBLISH_STEP_NAME)
+        env_start = workflow.index("        env:\n", publish_start)
         env_end = workflow.index("        run: |\n", env_start)
         env_block = workflow[env_start:env_end]
         without_env = workflow[:env_start] + workflow[env_end:]
@@ -991,7 +992,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         package_position = sign_release.index('tar -czf "$archive"')
         self.assertLess(report_position, signing_position)
         self.assertLess(signing_position, package_position)
-        intel_check = sign_release.index("      - name: Confirm the Intel binary is the one the build made\n")
+        intel_check = step_index(sign_release, "      - name: Confirm the Intel binary is the one the build made\n")
         intel_signing = sign_release.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"')
         intel_package = sign_release.index("tar -czf fx-macos-x86_64.tar.gz")
         self.assertLess(intel_check, intel_signing)
@@ -1097,7 +1098,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("artifact-ids: ${{ matrix.artifact-id }}", package)
         self.assertNotIn("environment:", package)
         report = package.index("python3 -m scripts.pgso report")
-        digest = package.index("- name: Confirm the candidate is the qualified binary")
+        digest = step_index(package, "      - name: Confirm the candidate is the qualified binary\n")
         smoke = package.index('candidate/fx" --version')
         archive = package.index("tar -czf")
         self.assertLess(report, digest)
@@ -1311,7 +1312,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
             "      - name: Confirm release eligibility\n",
             "      - name: Sign and notarize stable release candidate\n",
         ]
-        positions = [self.sign.index(name) for name in order]
+        positions = [step_index(self.sign, name) for name in order]
         self.assertEqual(sorted(positions), positions)
         stop = workflow_step(self.sign, "      - name: Stop when the arm64 candidate did not qualify\n")
         self.assertTrue(has_line(stop, "if: needs.build-macos-arm64.result != 'success'"))
@@ -1458,8 +1459,8 @@ class SignFromRunWorkflowTests(unittest.TestCase):
         self.assertNotIn("scripts.pgso report", self.job)
 
     def test_the_run_guard_comes_before_checkout_and_download(self) -> None:
-        guard = self.job.index(SIGN_FROM_RUN_GUARD_STEP)
-        self.assertEqual(-1, self.job.find("      - ", 0, guard))
+        guard = step_index(self.job, SIGN_FROM_RUN_GUARD_STEP)
+        self.assertIsNone(re.search(r"(?m)^      - ", self.job[:guard]))
         self.assertLess(guard, self.job.index("actions/checkout@"))
         self.assertLess(guard, self.job.index("actions/download-artifact@"))
         step = workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP)
@@ -1541,7 +1542,7 @@ class SignFromRunWorkflowTests(unittest.TestCase):
         step = workflow_step(self.job, SIGN_FROM_RUN_HASH_STEP)
         self.assertIn("EXPECTED_SHA256: ${{ inputs.expected_sha256 }}", step)
         self.assertNotIn("manifest", step)
-        self.assertLess(self.job.index(SIGN_FROM_RUN_HASH_STEP), self.job.index("scripts/sign-and-notarize-macos.sh"))
+        self.assertLess(step_index(self.job, SIGN_FROM_RUN_HASH_STEP), self.job.index("scripts/sign-and-notarize-macos.sh"))
         script = step_script(step)
         expected = hashlib.sha256(b"qualified").hexdigest()
         for shipped, given, expected_exit in (
