@@ -28,6 +28,7 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from scripts import child_process, zig_text
 from scripts.zig_imports import string_value
@@ -79,19 +80,18 @@ class StartCall:
     path: tuple[str, ...]
 
 
-@dataclass(frozen=True)
-class NameAt:
+class NameAt(NamedTuple):
     """One name as Zig reads it: the byte it starts at, the name, a quoted
     one or an @field call's decoded, and each name of what it is a field of
-    (see zig_facts.zig's `names`)."""
+    (see zig_facts.zig's `names`). A file holds thousands, so it is a tuple,
+    which builds faster than a dataclass."""
 
     start: int
     name: str
     objects: tuple[str, ...]
 
 
-@dataclass(frozen=True)
-class FnSpan:
+class FnSpan(NamedTuple):
     """One function: its bytes, from `start` to `end`, the byte after its
     last token, the line and name of its name, and whether a test holds it."""
 
@@ -102,11 +102,11 @@ class FnSpan:
     in_test: bool
 
 
-@dataclass(frozen=True)
-class Binding:
-    """One `const` or `var` with a value: its name, its value's bytes, the
-    value's kind, its node's tag or a builtin's name such as `@field`, and
-    whether a test holds it (see zig_facts.zig's `bindings`)."""
+class Binding(NamedTuple):
+    """One `const` or `var` with a value: its name, its value's bytes and
+    kind, read through parentheses and `comptime`, the kind being its node's
+    tag or a builtin's name such as `@field`, and whether a test holds it
+    (see zig_facts.zig's `bindings`)."""
 
     name: str
     start: int
@@ -304,6 +304,15 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             raise FactsError(failed(SOURCE.name, result.returncode, result.stderr))
         lines = output.read_bytes().splitlines()
     found = {}
+    # A file's names repeat, so each is decoded once.
+    seen: dict[str, str] = {}
+
+    def decoded(hex_bytes: str) -> str:
+        name = seen.get(hex_bytes)
+        if name is None:
+            name = seen[hex_bytes] = text(hex_bytes)
+        return name
+
     for line in lines:
         entry = json.loads(line)
         path = text(entry["path"])
@@ -338,7 +347,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             if "calls" in entry
             else None,
             functions=tuple((first, last, text(name)) for first, last, name in entry["functions"]) if "functions" in entry else None,
-            names=tuple(NameAt(start, text(name), tuple(text(part) for part in objects)) for start, name, objects in entry["names"]) if "names" in entry else None,
+            names=tuple(NameAt(start, decoded(name), tuple(map(decoded, objects)) if objects else ()) for start, name, objects in entry["names"]) if "names" in entry else None,
             fn_spans=tuple(FnSpan(start, end, line, text(name), bool(in_test)) for start, end, line, name, in_test in entry["fn_spans"]) if "fn_spans" in entry else None,
             bindings=tuple(Binding(text(name), start, end, text(kind), bool(in_test)) for name, start, end, kind, in_test in entry["bindings"]) if "bindings" in entry else None,
             code=text(entry["code"]) if "code" in entry else None,

@@ -35,6 +35,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -202,13 +203,19 @@ class TargetPickScan:
     build target beside store work: the sink picks the store by the build
     target once. The function `picks_allowed_in` names in its file may, as it
     picks far more than the store by the target. A pick is a name in
-    `picks`, or the name of a `const` or `var` outside a test whose value
-    holds a pick and is one of `alias_kinds`, until no new name comes. Store
+    `picks`, or the name of a `const` or `var` outside a test whose value,
+    through parentheses and `comptime`, is one of `alias_kinds` and holds a
+    pick, until no new name comes; a value of `field_name_kinds`, an @field
+    call, holds one only in the names it gives itself, not in its object. Store
     work is a name in `store_calls`, or a field and its object in
     `store_fields`, such as `open` of `Store`. Zig's own parser reads every
     name (zig_facts' `names`): a quoted name is decoded, an @field call's
     name is read through a constant, a branch, `++`, or a multiline string,
-    and a comment or another string is no name."""
+    and a comment or another string is no name. Not read, as before: an
+    @field name that only a run gives, such as a call's result, a `switch`,
+    a labeled block, `@as`, a parameter, or a constant of another file
+    (FXC-3876); store work named through a constant bound to `Store` or to
+    `Store.open`; and a pick beside store work outside any function."""
 
     sources: str
     message: str
@@ -216,6 +223,7 @@ class TargetPickScan:
     alias_kinds: tuple[str, ...]
     store_calls: tuple[str, ...]
     store_fields: tuple[tuple[str, str], ...] = ()
+    field_name_kinds: tuple[str, ...] = ()
     picks_allowed_in: tuple[tuple[str, str], ...] = ()
 
 
@@ -965,8 +973,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # is no alias, nor is a builtin call but @field, the pick itself.
             alias_kinds=(
                 "identifier", "field_access", "bool_not", "bool_and", "bool_or", "equal_equal", "bang_equal",
-                "grouped_expression", "comptime", "call_one", "call_one_comma", "call", "call_comma", "@field",
+                "call_one", "call_one_comma", "call", "call_comma", "orelse", "catch", "@field",
             ),
+            # @field(if (host_target.is_wasm) A else B, "name") picks by
+            # the target but gives the name `name`, which picks nothing.
+            field_name_kinds=("@field",),
             # The sink's calls, the stores' constructors and doors, and the
             # session/* handlers whose store depends on the build target.
             store_calls=(
@@ -1099,6 +1110,10 @@ def inside(path: str, place: str) -> bool:
     return path == place or path.startswith(place + "/")
 
 
+# The facts a read gives only when asked (zig_facts.read's flags).
+VIEWS = ("code", "calls", "functions", "strings", "names", "fn_spans", "bindings")
+
+
 class Tree:
     """The repository the check reads, each file read once."""
 
@@ -1198,8 +1213,8 @@ class Tree:
         """Reads the facts of each file of `paths` not read yet, all in one run
         of Zig's parser; with `code`, each file's code view too, with `calls`,
         its calls, with `strings`, its strings view, and with `names`, its
-        names, functions, and bindings. A file read again keeps the facts it
-        had."""
+        names, functions, and bindings. A file read again keeps the views it
+        had, and only the views it lacks are read."""
 
         def lacks(path: str) -> bool:
             facts = self.facts.get(path)
@@ -1217,14 +1232,20 @@ class Tree:
         missing = [path for path in dict.fromkeys(paths) if lacks(path)]
         if not missing:
             return
-        had_code = any(path in self.facts and self.facts[path].code is not None for path in missing)
-        had_calls = any(path in self.facts and self.facts[path].calls is not None for path in missing)
-        had_strings = any(path in self.facts and self.facts[path].strings is not None for path in missing)
-        had_names = any(path in self.facts and self.facts[path].names is not None for path in missing)
         try:
-            self.facts.update(zig_facts.read(self.root, missing, code or had_code, calls or had_calls, strings or had_strings, names or had_names))
+            read = zig_facts.read(self.root, missing, code, calls, strings, names)
         except zig_facts.FactsError as error:
             raise CheckError(str(error)) from None
+        for path, facts in read.items():
+            old = self.facts.get(path)
+            if old is not None and old.error is None and facts.error is None:
+                # The default facts are the same in every read; a view read
+                # before stays when this read did not ask for it.
+                facts = dataclasses.replace(
+                    facts,
+                    **{view: getattr(old, view) for view in VIEWS if getattr(facts, view) is None},
+                )
+            self.facts[path] = facts
 
     def facts_of(self, path: str, code: bool = False, calls: bool = False, strings: bool = False, names: bool = False) -> zig_facts.Facts:
         """What Zig reads in the file `path`; a file Zig cannot read fails the check."""
@@ -1507,7 +1528,14 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
         while added:
             added = False
             for binding in aliases:
-                if binding.name not in picks and any(name.name in picks for name in names_between(facts.names, starts, binding.start, binding.end)):
+                if binding.name in picks:
+                    continue
+                held = names_between(facts.names, starts, binding.start, binding.end)
+                if binding.kind in rule.field_name_kinds:
+                    # The call's own names are at its first token; its
+                    # arguments' names come after it.
+                    held = tuple(name for name in held if name.start == binding.start)
+                if any(name.name in picks for name in held):
                     picks.add(binding.name)
                     added = True
         hits = set()

@@ -3124,6 +3124,51 @@ class TargetPickScanTests(unittest.TestCase):
         )
         self.assertEqual({"src/acp/order.zig": {3}}, self.found({"src/acp/order.zig": text}))
 
+    def test_an_alias_through_orelse_or_catch_is_an_alias(self) -> None:
+        text = (
+            "const on = maybe orelse host_target.is_wasm;\n"
+            "const off = load() catch host_target.is_wasm;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (comptime on) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (comptime off) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/sides.zig": {3, 6}}, self.found({"src/acp/sides.zig": text}))
+
+    def test_a_wrapped_value_or_an_at_field_object_that_takes_a_pick_is_no_alias(self) -> None:
+        # #5814's review: `comptime` or parentheses around @as, @TypeOf, or an
+        # `if` that only takes the pick, and an @field call whose object takes
+        # it, are no alias; an @field call named by the pick still is.
+        text = (
+            'const Chosen = comptime @as(type, if (host_target.is_wasm) struct {} else struct {});\n'
+            'fn useChosen(sink: anytype) !void {\n'
+            '    _ = Chosen;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const PickType = (@TypeOf(host_target.is_wasm));\n'
+            'fn useType(sink: anytype) !void {\n'
+            '    _ = PickType;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const Tools = (if (host_target.is_wasm) struct {} else struct {});\n'
+            'fn useTools(sink: anytype) !void {\n'
+            '    _ = Tools;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const ChosenName = @field(if (host_target.is_wasm) struct { const name = 1; } else struct { const name = 2; }, "name");\n'
+            'fn useName(sink: anytype) !void {\n'
+            '    _ = ChosenName;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const still_pick = comptime @field(host_target, "is_wasm");\n'
+            'fn useStillPick(sink: anytype) !void {\n'
+            '    if (comptime still_pick) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+        )
+        self.assertEqual({"src/acp/wrapped.zig": {22}}, self.found({"src/acp/wrapped.zig": text}))
+
     def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
         for rule in check_boundaries.RULES["session-store"]:
             if isinstance(rule, check_boundaries.TargetPickScan):

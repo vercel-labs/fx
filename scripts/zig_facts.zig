@@ -121,9 +121,9 @@
 //! by START: its bytes from START to END, the byte after its last token,
 //! the line and the name of its name, and whether a test holds it (1 or 0).
 //! `bindings` holds each `const` or `var` with a value, by START: its name,
-//! its value's bytes, the value's KIND, its node's tag such as `field_access`
-//! or, for a builtin call, the builtin's name such as `@field`, and whether
-//! a test holds it. A test here is any `test` block, a member's too.
+//! its value's bytes and KIND, both read through parentheses and `comptime`:
+//! its node's tag such as `field_access` or, for a builtin call, the
+//! builtin's name such as `@field`; and whether a test holds it. A test here is any `test` block, a member's too.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
@@ -1068,7 +1068,7 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
     for (bindings.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
         const decl = tree.fullVarDecl(entry[1]).?;
-        const value = decl.ast.init_node.unwrap().?;
+        const value = withoutComptime(tree, decl.ast.init_node.unwrap().?);
         try out.writeByte('[');
         try writeHex(out, try source.name(decl.ast.mut_token + 1));
         try out.print(",{d},{d},", .{ tree.tokenStart(tree.firstToken(value)), tokenEnd(tree, tree.lastToken(value)) });
