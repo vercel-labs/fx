@@ -91,6 +91,7 @@ const input_history_runtime = @import("input_history_runtime.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
+const auth_secret = @import("../auth/secret.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
@@ -389,9 +390,28 @@ pub fn Runtime(comptime App: type) type {
             settleModelPickerDraft(app);
         }
 
+        /// Ctrl+V reads the clipboard, which may hold the key a key entry
+        /// takes or saves, so the rule for late composer writes decides
+        /// before any read (`RULES.md` R4.8;
+        /// `tests/tla/clipboard_read/ClipboardRead.tla` NoTextReadUnderKeyEntry).
+        /// No key field opened since the press, so only an entry that holds
+        /// the composer now refuses it: the inline field's line while its key
+        /// saves, or a staged field or code entry that shows. Returns whether
+        /// it refused, with a notice.
+        fn refuseCtrlVOverKeyEntry(app: *App) !bool {
+            const late = provider_picker_runtime.Runtime(App).lateComposerWrite(app, false);
+            if (late == .lands) return false;
+            debug_trace.logf("input", "ctrl+v clipboard read refused reason={t}", .{late});
+            try paste_rt.noticeKeyFieldHoldsComposer(app, input_paste_runtime.keyFieldPasteNotice(late));
+            return true;
+        }
+
         /// Reads the clipboard text and pastes it into the composer, or shows
-        /// why it could not. Returns whether it reached the paste.
+        /// why it could not. Returns whether it reached the paste. The text
+        /// may be a key, so its buffer is zeroed before it is freed, whether
+        /// the paste took a copy or dropped it.
         fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
+            if (try refuseCtrlVOverKeyEntry(app)) return false;
             const maybe_text = readClipboardText(app) catch |err| {
                 debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
                 try status_note.showOn(app, .{
@@ -401,7 +421,7 @@ pub fn Runtime(comptime App: type) type {
                 });
                 return false;
             };
-            defer if (maybe_text) |owned| app.alloc.free(owned);
+            defer if (maybe_text) |owned| auth_secret.zeroAndFree(app.alloc, owned);
             const text: []const u8 = maybe_text orelse "";
             if (text.len == 0) {
                 debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
@@ -2186,6 +2206,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 ctrl_v_byte => {
+                    if (try refuseCtrlVOverKeyEntry(app)) return;
                     // A menu's search takes the clipboard text, as a
                     // terminal paste does there; an image would outlive it.
                     if (paste_rt.composerBorrowedAsQuery(app)) {
@@ -5378,6 +5399,9 @@ const RoutingFakeApp = struct {
     clipboard_text: ?[]const u8 = null,
     clipboard_text_reads: usize = 0,
     clipboard_text_error: ?anyerror = null,
+    /// The buffer the last clipboard text read handed out, which its
+    /// reader frees (`ClipboardFreeCheck`).
+    clipboard_text_handed_out: ?[*]const u8 = null,
 
     pub fn slashRegistry(_: *const RoutingFakeApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -5401,7 +5425,9 @@ const RoutingFakeApp = struct {
         self.clipboard_text_reads += 1;
         if (self.clipboard_text_error) |err| return err;
         const text = self.clipboard_text orelse return null;
-        return try alloc.dupe(u8, text);
+        const owned = try alloc.dupe(u8, text);
+        self.clipboard_text_handed_out = owned.ptr;
+        return owned;
     }
 
     /// Counts the card's answers and takes the card away, as the app does.
@@ -14884,6 +14910,196 @@ const HeldClipboardRead = struct {
         return error.NoClipboardImage;
     }
 };
+
+/// Puts the inline `/provider` key field into its save, as Enter on its key
+/// does: the field takes no more keys, and its line holds the composer.
+fn startRoutingKeySave(app: *RoutingFakeApp) !void {
+    app.auth.openApiKeyPickerInline(app.alloc);
+    app.input_runtime.picker.key_field_open = true;
+    app.auth.cancelInlineApiKeyEntry(app.alloc);
+    app.auth.api_key_save.running = true;
+    try std.testing.expect(app.auth.apiKeySaveInFlight());
+    try std.testing.expect(!provider_picker_runtime.Runtime(RoutingFakeApp).keyFieldTakesKeys(app));
+}
+
+test "a Ctrl+V while a /provider key saves reads nothing from the clipboard, then or after the save ends" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.auth.closePicker(alloc);
+    var held: HeldClipboardRead = .{};
+    app.clipboard_read.loader = held.loader();
+    app.clipboard_text = "sk-copied-key";
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    try startRoutingKeySave(&app);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    const started = clipboardReadStarted(&app.clipboard_read);
+    // The save ends, and the key column with it.
+    app.auth.api_key_save.running = false;
+    app.input_runtime.picker.key_field_open = false;
+    if (started) {
+        held.release.set(std.testing.io);
+        try waitClipboardReadDone(&app.clipboard_read);
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+    }
+
+    try std.testing.expect(!started);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+}
+
+test "Ctrl+V's clipboard text read, where fx reads no image first, is refused while a /provider key saves" {
+    const alloc = std.testing.allocator;
+    // After the image read found none, and into a menu's search.
+    for (std.enums.values(Runtime(RoutingFakeApp).ClipboardTextMiss)) |miss| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        app.clipboard_text = "sk-copied-key";
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+        try startRoutingKeySave(&app);
+
+        try Runtime(RoutingFakeApp).pasteClipboardTextOr(&app, app.agent(), RoutingFakeApp.input_byte_limit, miss);
+
+        try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+        try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+    }
+}
+
+/// Passes every call to `backing`, and records whether the buffer the fake
+/// clipboard last handed out was zeroed when it was freed.
+const ClipboardFreeCheck = struct {
+    backing: std.mem.Allocator,
+    app: *const RoutingFakeApp,
+    freed: usize = 0,
+    freed_unzeroed: usize = 0,
+
+    fn allocator(self: *ClipboardFreeCheck) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ClipboardFreeCheck = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ClipboardFreeCheck = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ClipboardFreeCheck = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ClipboardFreeCheck = @ptrCast(@alignCast(ctx));
+        if (self.app.clipboard_text_handed_out) |handed| {
+            if (memory.ptr == handed) {
+                self.freed += 1;
+                if (!std.mem.allEqual(u8, memory, 0)) self.freed_unzeroed += 1;
+            }
+        }
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "Ctrl+V zeroes the clipboard text it read before freeing it, whether the composer took a copy or the text was dropped" {
+    const alloc = std.testing.allocator;
+    // A bracketed paste still arriving drops the text (`pasteArriving`).
+    for ([_]bool{ false, true }) |paste_arriving| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.clipboard_text = "sk-copied-key";
+        if (paste_arriving) app.input_runtime.paste.begin(.composer, RoutingFakeApp.input_byte_limit);
+        var check: ClipboardFreeCheck = .{ .backing = alloc, .app = &app };
+        app.alloc = check.allocator();
+        const pasted = Runtime(RoutingFakeApp).pasteClipboardTextOrNotice(&app, app.agent(), RoutingFakeApp.input_byte_limit);
+        app.alloc = alloc;
+        try pasted;
+        if (paste_arriving) app.input_runtime.paste.resetWithTrace(.session_reset);
+
+        try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
+        try std.testing.expectEqual(@as(usize, 1), check.freed);
+        try std.testing.expectEqual(@as(usize, 0), check.freed_unzeroed);
+        const want: []const u8 = if (paste_arriving) "" else "sk-copied-key";
+        try std.testing.expectEqualStrings(want, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "a Ctrl+V clipboard read that the sign-in code entry opened during never reads the clipboard text, even after the entry closes" {
+    const alloc = std.testing.allocator;
+    // Whether fx collected its facts while the entry was open, or the entry
+    // opened and closed within one read of input.
+    for ([_]bool{ true, false }) |collect_while_open| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        var held: HeldClipboardRead = .{};
+        app.clipboard_read.loader = held.loader();
+        app.clipboard_text = "copied-sign-in-code";
+        try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
+        try enterPendingTestSignIn(&app, alloc, true);
+        try std.testing.expect(app.auth.toggleSignInCodeEntry());
+        try std.testing.expect(app.auth.signInCodeEntryActive());
+        if (collect_while_open) try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+        app.auth.closePicker(alloc);
+        held.release.set(std.testing.io);
+        try waitClipboardReadDone(&app.clipboard_read);
+
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+        try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_opened_paste_notice, app.notice_body.items);
+    }
+}
+
+test "a Ctrl+V under a turn that hides the sign-in code entry pastes into the composer, unless the entry shows again before its read ends" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |shows_at_end| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        var held: HeldClipboardRead = .{};
+        app.clipboard_read.loader = held.loader();
+        app.clipboard_text = "clip text";
+        try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+        try enterPendingTestSignIn(&app, alloc, true);
+        try std.testing.expect(app.auth.toggleSignInCodeEntry());
+        app.agent().stream.active = true;
+        try std.testing.expectEqual(composer_menu.SignInPicker.Place.hidden, composer_menu.Menus(RoutingFakeApp).signInPlace(&app, app.agent()));
+        // fx collected its facts once after the entry opened.
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
+        // The turn ends, and the sign-in picker shows its code entry again.
+        if (shows_at_end) app.agent().stream.active = false;
+        held.release.set(std.testing.io);
+        try waitClipboardReadDone(&app.clipboard_read);
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try std.testing.expect(app.auth.signInCodeEntryActive());
+        if (shows_at_end) {
+            try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+            try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
+            try std.testing.expectEqualStrings("draft clip text", app.input_runtime.edit_state.input.items);
+        }
+    }
+}
 
 /// The API key entries a test opens: the inline `/provider` field, and the
 /// sign-in picker's staged field, which takes the composer's place.

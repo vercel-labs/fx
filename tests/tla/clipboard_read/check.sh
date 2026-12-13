@@ -26,6 +26,8 @@
 #                    once the field closed or while a turn hides it
 #   hidden-drops     the person's own read is dropped while a turn     DropOnlyWhenClosed
 #                    hides a staged key field
+#   no-press-check   Ctrl+V while a key saves reads the clipboard      NoTextReadUnderKeyEntry
+#                    text once the save ends
 #
 # The trace-*.cfg configs check TraceClipboardRead, the checker the driver
 # uses, on the sample runs in ClipboardTraces.tla: four runs of the design
@@ -63,6 +65,7 @@ ClipboardRead clipboard-read-mutation-no-key-check KeyFieldUntouched
 ClipboardRead clipboard-read-mutation-inline-only KeyFieldUntouched
 ClipboardRead clipboard-read-mutation-no-open-mark NoWriteAfterKeyFieldOpened
 ClipboardRead clipboard-read-mutation-hidden-drops DropOnlyWhenClosed
+ClipboardRead clipboard-read-mutation-no-press-check NoTextReadUnderKeyEntry
 TraceClipboardRead trace-image -
 TraceClipboardRead trace-timeout -
 TraceClipboardRead trace-quit -
