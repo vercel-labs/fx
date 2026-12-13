@@ -167,6 +167,8 @@ MUTANTS = [
      "    /\\ repairing' = TRUE\n    /\\ UNCHANGED <<plog, childLog, thread>>",
      "    /\\ repairing' = FALSE\n    /\\ UNCHANGED <<plog, childLog, thread>>",
      "NoIndeterminate"),
+    ("Catalog", "list skips folders whose first put was lost",
+     " \\cup Unindexed", "", "AllLiveListed"),
     ("Catalog", "list skips the folder check",
      'Listed == {s \\in Indexed : dir[s] = "live"}', "Listed == Indexed",
      "ListedAreLive"),

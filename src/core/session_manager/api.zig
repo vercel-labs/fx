@@ -1682,6 +1682,54 @@ const api_tests = struct {
         back.release();
     }
 
+    test "a published session is listed and remembered even when the index never took its first write" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        m.env.options.lock_wait_ms = 0;
+        try m.ready();
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        {
+            const lock = try holdIndexLockOfTest(m);
+            defer releaseIndexLockOfTest(m, lock);
+            _ = try s.append(&.{ .turn_started, piece });
+            const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingSession;
+            defer gpa.free(found);
+            try testing.expectEqualStrings(s.id(), found);
+            try testing.expect(try m.lastOpened(gpa, "/w", .ask) == null);
+            try testing.expect(try m.lastOpened(gpa, "/elsewhere", .app) == null);
+        }
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 1), ids.len);
+        try testing.expectEqualStrings(s.id(), ids[0]);
+        try testing.expectEqual(@as(usize, 1), try indexLines(&f));
+    }
+
+    test "a lost index does not expose children or credit the app for a conversion" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-import";
+        const parent = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer parent.release();
+        _ = try parent.appendAt(&.{ .{ .set = .{ .key = .v1_source, .value = "{}" } }, .turn_started, piece, .turn_committed }, 2000);
+        try parent.publishImport();
+        const child = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = id });
+        defer child.release();
+        _ = try child.append(&.{ .turn_started, piece });
+        var dir = try f.dir();
+        defer dir.close(io);
+        try dir.deleteFile(io, "index.jsonl");
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try expectIdSet(ids, &.{id});
+        try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
+    }
+
     test "lastOpened names the app's session from the index, and isBusy sees its writer" {
         var f: Fixture = undefined;
         try f.init();
@@ -2922,9 +2970,11 @@ const api_tests = struct {
         // The index is lost, and a leftover sits in .trash.
         try root.deleteFile(io, "index.jsonl");
         try root.createDirPath(io, ".trash/leftover");
-        const empty = try listIds(m, .all);
-        defer freeIds(empty);
-        try testing.expectEqual(@as(usize, 0), empty.len);
+        const recovered = try listIds(m, .all);
+        defer freeIds(recovered);
+        try testing.expectEqual(healed.len, recovered.len);
+        for (healed, recovered) |expected, actual| try testing.expectEqualStrings(expected, actual);
+        try root.deleteFile(io, "index.jsonl");
         const rebuilt = try m.rebuild();
         try testing.expectEqual(@as(u64, 2), rebuilt.sessions);
         try testing.expectEqual(@as(u64, 1), rebuilt.swept);
