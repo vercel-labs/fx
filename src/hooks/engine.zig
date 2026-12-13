@@ -391,6 +391,12 @@ fn hashedForTest(name: []const u8) bool {
     return true;
 }
 
+test "the older-name stand-in cuts a name at 64 bytes, written out" {
+    const permission_name = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
+    try std.testing.expect(olderForTest("mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_name", permission_name));
+    try std.testing.expect(!olderForTest("mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names", permission_name));
+}
+
 /// What one hook run for a call of `mcp_fixture_x` produced.
 const OlderRun = struct {
     wanted: bool,
