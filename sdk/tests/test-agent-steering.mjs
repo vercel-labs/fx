@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { maxSteersPerTurn } from "../engine.js";
 import { createFxEngine, supportsJspi } from "../node.js";
 import { testHooks } from "./hooks-fixture.mjs";
 
@@ -185,6 +186,11 @@ const toolServer = createServer((request, response) => {
     toolBodies.push(body);
     let events = reply("DONE");
     if (body.includes("AFTER_HAND_BACK")) events = reply("AFTER_DONE");
+    // The resumed turn's request carries the first agent's steps.
+    else if (body.includes("RESUME_STEER") && !body.includes("resume_first_step")) events = toolCall("resume_first_step", "first");
+    else if (body.includes("RESUME_STEER") && !body.includes("resume_second_step")) events = toolCall("resume_second_step", "second");
+    else if (body.includes("RESUME_STEER") && !body.includes("resume_third_step")) events = toolCall("resume_third_step", "third");
+    else if (body.includes("RESUME_STEER")) events = reply("RESUME_STEER_DONE");
     // The second turn's request also carries the first turn.
     else if (body.includes("TURN_TWO") && !body.includes("turn_two_step")) events = toolCall("turn_two_step", "first");
     else if (body.includes("TURN_TWO")) events = reply("TURN_TWO_DONE");
@@ -501,6 +507,98 @@ try {
       await nextTurn.close().catch(() => {});
     }
     await expectOpensAgain(store, "a steer id reused in the next turn");
+  }
+
+  // A turn another agent resumes from the journal keeps the ids the first
+  // agent's steers took: a steer that reuses one is refused, and the stored
+  // session opens again.
+  {
+    const label = "a steer id the resumed turn took before the handoff";
+    const id = "steer-before-handoff";
+    const store = storedJournal();
+    let turn;
+    let first;
+    const handing = await createFxEngine({
+      ...toolOptions([
+        { name: "first", async execute() { first = turn.steer("BEFORE_HANDOFF", id); first.catch(() => {}); return "FIRST_DONE"; } },
+        { name: "second", async execute() { await first; turn.cancel({ reason: "handoff" }); return "HANDED"; } },
+      ]),
+      persistence: store,
+    });
+    try {
+      turn = handing.prompt("RESUME_STEER please");
+      for await (const _event of turn) {}
+      assert.equal((await turn.result).stopReason, "cancelled", `the handed-off turn ends as a cancel (${label})`);
+      assert.deepEqual(await first, { id }, `the first agent's steer joins the turn (${label})`);
+    } finally {
+      await handing.close().catch(() => {});
+    }
+    let again = null;
+    const resuming = await createFxEngine({
+      ...toolOptions([
+        { name: "third", async execute() { again = turn.steer("AFTER_HANDOFF", id); again.catch(() => {}); return "THIRD_DONE"; } },
+      ]),
+      persistence: store,
+    });
+    try {
+      const firstRequest = toolBodies.length;
+      turn = resuming.resume();
+      for await (const _event of turn) {}
+      assert.equal((await turn.result).stopReason, "end_turn", `the resumed turn ends (${label})`);
+      assert.ok(again, `the resumed turn ran the tool that steers (${label})`);
+      await assert.rejects(again, /Invalid or repeated input id/, `the resumed turn refuses the id (${label})`);
+      assert.ok(toolBodies.slice(firstRequest).every((body) => !body.includes("AFTER_HANDOFF")), `no request carries the refused steer (${label})`);
+      assert.equal(store.events().filter((event) => event.type === "input_accepted" && event.data?.id === id).length, 1, `the journal accepts the id once (${label})`);
+    } finally {
+      await resuming.close().catch(() => {});
+    }
+    await expectOpensAgain(store, label);
+  }
+
+  // A turn takes at most maxSteersPerTurn steer ids, withdrawn ones too; the
+  // next turn takes ids again.
+  {
+    const label = "the most steers a turn takes";
+    let turn;
+    let turns = 0;
+    let over = null;
+    let next = null;
+    const capped = await createFxEngine({
+      ...toolOptions([
+        {
+          name: "first",
+          async execute() {
+            turns += 1;
+            if (turns === 2) {
+              next = turn.steer("CAP_NEXT_TURN", "cap-0");
+              next.catch(() => {});
+              return "FIRST_DONE";
+            }
+            for (let index = 0; index < maxSteersPerTurn; index += 1) {
+              const steer = turn.steer("CAP_WITHDRAWN", `cap-${index}`);
+              steer.catch(() => {});
+              assert.equal(await turn.withdraw(`cap-${index}`), "withdrawn", `steer ${index} is withdrawn (${label})`);
+              await steer;
+            }
+            over = turn.steer("CAP_OVER", "cap-over");
+            over.catch(() => {});
+            return "FIRST_DONE";
+          },
+        },
+      ]),
+      persistence: storedJournal(),
+    });
+    try {
+      for (const prompt of ["TURN_ONE please", "TURN_TWO please"]) {
+        turn = capped.prompt(prompt);
+        for await (const _event of turn) {}
+        assert.equal((await turn.result).stopReason, "end_turn", `the turn ends (${prompt}, ${label})`);
+      }
+      await assert.rejects(over, /Too many steers in this turn/, `the steer past the limit is refused (${label})`);
+      assert.deepEqual(await next, { id: "cap-0" }, `the next turn takes an id again (${label})`);
+    } finally {
+      await capped.close().catch(() => {});
+    }
   }
 
   // A steer the core refuses, as its full queue does, was never accepted:

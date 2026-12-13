@@ -10,6 +10,7 @@ import {
   maxSteeringMessageBytes,
   maxSteeringMessages,
   maxSteeringQueueBytes,
+  maxSteersPerTurn,
   strictDecoder,
   supportsJspi,
   utf8Prefix,
@@ -504,6 +505,7 @@ function createRuntime(options) {
     }
     if (id) {
       if (steeringIds.has(id)) throw new Error("Invalid or repeated input id");
+      if (steeringIds.size >= maxSteersPerTurn) throw new Error("Too many steers in this turn");
       steeringIds.add(id);
     }
     steering.push({ id, value });
@@ -1054,9 +1056,11 @@ function createRuntime(options) {
     discardAttachments() { inboundAttachments.clear(); },
     wake() { stdin.wake(); },
     closeStdin() { closeSteering(); stdin.close(); },
-    openSteering() {
+    // A resumed turn keeps the ids its steers took (`openTurnSteerIds`).
+    openSteering(takenIds = []) {
       if (aborted || stdin.closed || exitCode !== null) return;
       clearSteering();
+      for (const id of takenIds) steeringIds.add(id);
       steeringOpen = true;
     },
     steer: queueSteering,
