@@ -14488,7 +14488,7 @@ test "fx ask goes on with its setup while a slow Keychain read of the fx login r
     var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
     defer oauth_session.FakeOAuthKeychain.uninstall();

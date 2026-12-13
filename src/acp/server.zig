@@ -7258,7 +7258,7 @@ const HeldKeychainFixture = struct {
         const alloc = std.testing.allocator;
         try self.home.install(alloc);
         errdefer self.home.deinit();
-        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
         self.keychain.install();
         self.replies = .empty;
         self.input = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -7564,7 +7564,7 @@ test "with no request after initialize, the ACP request loop takes the fx login 
     var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
     defer oauth_session.FakeOAuthKeychain.uninstall();
@@ -7682,7 +7682,7 @@ test "an fx login the Keychain holds but does not hand over fails the first prom
     try fixture.init();
     defer fixture.deinit();
     fixture.state.cfg.model_override = "test-model";
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     fixture.keychain.fail_load = error.KeychainReadFailed;
 
     // What a read made before the reply gives, as `initialize` did.
@@ -7768,7 +7768,7 @@ test "ACP authenticate takes the sign-in saved since initialize" {
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
 
     try fixture.request(initialize_line);
     try fixture.expectResultReply(1);
@@ -7806,7 +7806,7 @@ test "an fx login that initialize reads from the Keychain for --fast starts the 
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     // `--fast` makes the reply wait for the read (`settleStartupCredential`).
     fixture.state.cfg.fast_override = true;
 
@@ -7822,7 +7822,7 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     // A login with no team sends no request, so it is no sign-in.
     if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
     fixture.keychain.value = try alloc.dupe(u8, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
@@ -7852,7 +7852,7 @@ test "authenticate while the launch Keychain read still runs takes the login and
     try std.testing.expect(fixture.state.token_pass_run == null);
     // The read `initialize` started stays held; the login `authenticate`
     // reads is answered at once.
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     try fixture.request(authenticate_line_3);
     try fixture.expectResultReply(3);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
