@@ -3778,8 +3778,14 @@ describe("cli: closed terminal", () => {
 
   for (const { verb, argv, env } of [
     { verb: "login", argv: (_base: string) => ["mcp", "login", "fixture"], env: {} },
-    // `add` signs in to the new server only when it can open a browser.
-    { verb: "add", argv: (base: string) => ["mcp", "add", "fresh", `${base}/fresh/mcp`], env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined } },
+    // `add` signs in to the new server only when it can open a browser, which
+    // fx never does over SSH (`canOpenBrowser` in src/core/mcp_host/verbs.zig),
+    // so the run must not inherit the SSH_CONNECTION of a host reached by SSH.
+    {
+      verb: "add",
+      argv: (base: string) => ["mcp", "add", "fresh", `${base}/fresh/mcp`],
+      env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined, SSH_CONNECTION: undefined },
+    },
   ]) {
     test.skipIf(!Bun.which("python3"))(
       `fx mcp ${verb} whose terminal closes while a kept sign-out's revocation hangs exits 129 before it signs in`,
