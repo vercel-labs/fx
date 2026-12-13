@@ -666,6 +666,14 @@ const FetchBridge = struct {
         self.ready.?.notify();
     }
 
+    /// fx aborts the open request itself once it takes the host's cancel
+    /// (`acp_runner.Config.host_fetch_abort`); `sdk/engine.js` `cancel()`
+    /// leaves it open for that.
+    fn abortForCore(raw: *anyopaque) void {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw));
+        self.abort();
+    }
+
     fn shutdown(self: *FetchBridge) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -806,6 +814,7 @@ const Runtime = struct {
                 .home_override = self.home,
                 .workspace_root_override = self.workspace_root,
                 .host_attachments = self.attachments.store(),
+                .host_fetch_abort = .{ .context = &self.fetch, .abort_fn = FetchBridge.abortForCore },
             },
             jsonrpc.Reader.initCallback(self, Runtime.readInput),
             jsonrpc.Writer.initCallback(self, Runtime.writeOutput),

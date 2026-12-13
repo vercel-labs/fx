@@ -1038,14 +1038,53 @@ pub fn prepareToolExecutionOutput(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
+    return prepareExecutionOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, execution, capture);
+}
+
+/// Prepares `answer`, the answer a host took for the question `call` asks
+/// while no turn ran, such as one that waited in the control dir for a
+/// stopped turn, as a live answer's result is prepared: within
+/// `max_tool_result_bytes`, its whole body stored in the session behind a
+/// preview's handle when it is larger, and marked as the user's words.
+/// Allocates in `arena`.
+pub fn prepareHostAnswer(
+    arena: Allocator,
+    capability: ?*session_child_store.SessionChildCapability,
+    max_tool_result_bytes: usize,
+    call: ToolCall,
+    answer: []const u8,
+) !result_store.PreparedResult {
+    return prepareExecutionOutputIn(arena, .{ .session_child_capability = capability }, max_tool_result_bytes, call, .{ .status = .success, .model_output = answer }, null);
+}
+
+/// Where a result larger than its limit keeps its whole body: the session's
+/// side files, or a folder. The two fields of `Config` that preparing a
+/// result reads.
+const ResultStorage = struct {
+    session_child_capability: ?*session_child_store.SessionChildCapability = null,
+    tool_result_dir: ?[]const u8 = null,
+
+    fn of(config: Config) ResultStorage {
+        return .{ .session_child_capability = config.session_child_capability, .tool_result_dir = config.tool_result_dir };
+    }
+};
+
+fn prepareExecutionOutputIn(
+    arena: Allocator,
+    storage: ResultStorage,
+    max_tool_result_bytes: usize,
+    tool_call: ToolCall,
+    execution: runtime_tool_contracts.ToolExecutionResult,
+    capture: ?*command_replay_store.Capture,
+) !result_store.PreparedResult {
     var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
-        try prepareCapturedToolModelOutput(arena, config, max_tool_result_bytes, tool_call, execution.model_output, capture)
+        try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, execution.model_output, capture)
     else blk: {
         if (capture != null) return error.InvalidSkillContentResult;
         const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
         errdefer arena.free(full);
         if (full.len > max_tool_result_bytes) return error.SkillContentLimitExceeded;
-        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, max_tool_result_bytes, tool_call, full, null);
+        var skill_prepared = try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, full, null);
         arena.free(skill_prepared.model_output);
         skill_prepared.model_output = full;
         skill_prepared.memory.truncated = false;
@@ -1097,6 +1136,17 @@ pub fn prepareCapturedToolModelOutput(
     raw_output: []const u8,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
+    return prepareCapturedOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, raw_output, capture);
+}
+
+fn prepareCapturedOutputIn(
+    arena: Allocator,
+    storage: ResultStorage,
+    max_tool_result_bytes: usize,
+    tool_call: ToolCall,
+    raw_output: []const u8,
+    capture: ?*command_replay_store.Capture,
+) !result_store.PreparedResult {
     if (std.mem.eql(u8, tool_call.name, "read_tool_result")) {
         const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
             arena,
@@ -1111,14 +1161,14 @@ pub fn prepareCapturedToolModelOutput(
             .truncated = prepared.truncated,
         };
         if (prepared.truncated and
-            (config.session_child_capability != null or config.tool_result_dir != null))
+            (storage.session_child_capability != null or storage.tool_result_dir != null))
         {
             const complete_output = try text_utils.sanitizeModelText(arena, raw_output);
             defer if (complete_output.ptr != raw_output.ptr) arena.free(complete_output);
-            memory.output_handle = if (config.session_child_capability) |capability|
+            memory.output_handle = if (storage.session_child_capability) |capability|
                 try result_store.storeLargeResultManaged(arena, capability, tool_call.id, tool_call.name, complete_output)
             else
-                try result_store.storeLargeResult(arena, config.tool_result_dir.?, tool_call.id, tool_call.name, complete_output);
+                try result_store.storeLargeResult(arena, storage.tool_result_dir.?, tool_call.id, tool_call.name, complete_output);
             memory.stored_output_bytes = complete_output.len;
         }
         return .{
@@ -1132,7 +1182,7 @@ pub fn prepareCapturedToolModelOutput(
     else
         false;
     if (!required_command_replay) {
-        if (config.session_child_capability) |capability| {
+        if (storage.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
                 capability,
@@ -1143,7 +1193,7 @@ pub fn prepareCapturedToolModelOutput(
                 effective_cap,
             );
         }
-        if (config.tool_result_dir) |dir| {
+        if (storage.tool_result_dir) |dir| {
             return result_store.prepare(
                 arena,
                 dir,
@@ -1802,6 +1852,22 @@ test "committed file presentation saves a file's invalid UTF-8 as visible escape
 
 fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
     return .{ .id = id, .name = name, .arguments_json = args };
+}
+
+test "an answer a host took outside a turn keeps the result size limit and stays the user's words" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = try arena.alloc(u8, 3000);
+    @memset(long, 'x');
+    const answer = try arena.print("[{{\"question\":\"Paste the note\",\"answer\":\"{s}\"}}]", .{long});
+    const call = toolCall("ask_1", types.user_question_tool_name, "{}");
+    const limit = tool_result_limits.min_configured_tool_result_bytes;
+    const prepared = try prepareHostAnswer(arena, null, limit, call, answer);
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.model_output.len <= limit);
+    try std.testing.expectEqual(answer.len, prepared.memory.output_bytes);
+    try std.testing.expectEqualStrings(answer, prepared.memory.user_answer_text.?);
 }
 
 test "command sidebands merge without file-view metadata" {

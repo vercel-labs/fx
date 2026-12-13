@@ -19,6 +19,7 @@ from scripts import child_process
 from scripts.pgso import runner
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.tests.sigterm import default_sigterm
 
 
 class FakeChild:
@@ -66,20 +67,6 @@ def read_exactly(fd: int, count: int, seconds: float) -> bytes:
             break
         data += os.read(fd, count - len(data))
     return data
-
-
-@contextlib.contextmanager
-def default_sigterm():
-    """Gives SIGTERM its default action, which a run from a terminal has,
-    while the block starts a child. A test run started with SIGTERM ignored,
-    as `trap '' TERM` starts one, starts each child with it ignored, and a
-    shell cannot undo that, so the child outlived the timeout's SIGTERM
-    until its SIGKILL (FXC-4211)."""
-    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
 
 
 class SteppedClock:

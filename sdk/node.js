@@ -418,11 +418,16 @@ function createNativeCoreRuntime(addon, options) {
     state.drainStarted = performance.now();
     state.timer = setTimeout(() => state.controller.abort(), cleanupTimeoutMs);
   }
-  const abortHostEffects = () => {
+  // Aborts the host's HTTP fetch. An abort the host made itself is no
+  // failure the core hears of: its side of the request stays open.
+  const cancelHostFetch = () => {
     if (fetchState) {
       fetchState.canceled = true;
       fetchState.controller.abort();
     }
+  };
+  const abortHostEffects = () => {
+    cancelHostFetch();
     if (!settled) { try { addon.abortCoreFetch(core); } catch {} }
   };
   const finish = (code, error) => {
@@ -602,6 +607,9 @@ function createNativeCoreRuntime(addon, options) {
   return {
     exited,
     get error() { return outputError; },
+    // A turn's cancel: the core ends its side of the request once it takes
+    // the turn's `session/cancel`.
+    cancelHostFetch,
     write(data) { addon.writeCore(core, Buffer.from(data)); },
     // The addon copies attachment bytes before returning.
     writeAttachment(id, bytes) {

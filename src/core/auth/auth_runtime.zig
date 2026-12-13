@@ -3097,6 +3097,10 @@ pub const Runtime = struct {
     api_key_inline: bool = false,
     api_key_returns_to_root: bool = false,
     api_key_target: ApiKeyTarget = .gateway,
+    /// How many key fields have opened, inline or staged, counting on and
+    /// wrapping. A clipboard read compares it to learn that a key field
+    /// opened while it ran (`clipboard_read.Runtime.noteKeyEntriesOpened`).
+    api_key_entries_opened: u32 = 0,
     api_key_save: ApiKeySaveRuntime = .{},
     /// The running save's ticket, or null when its caller keeps no provider
     /// choice generation.
@@ -3171,7 +3175,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 47) {
+            if (@typeInfo(Self).@"struct".field_names.len != 48) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3206,6 +3210,7 @@ pub const Runtime = struct {
         storage.api_key_inline = false;
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
+        storage.api_key_entries_opened = 0;
         storage.api_key_save = .{};
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
@@ -3990,6 +3995,7 @@ pub const Runtime = struct {
         self.api_key_returns_to_root = returns_to_root;
         self.api_key_inline = is_inline;
         self.api_key_target = target;
+        self.api_key_entries_opened +%= 1;
     }
 
     pub fn apiKeyInlineActive(self: *const Self) bool {
@@ -4212,6 +4218,10 @@ pub const Runtime = struct {
         return self.picker_active and self.picker_stage == .api_key;
     }
 
+    pub fn apiKeyEntriesOpened(self: *const Self) u32 {
+        return self.api_key_entries_opened;
+    }
+
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
         if (!self.apiKeyEntryActive()) return false;
         if (self.api_key_input.items.len >= max_api_key_entry_bytes) return true;
@@ -4317,7 +4327,7 @@ pub const Runtime = struct {
             .reload_failed => .reload_failed,
             .saved_while_endpoint_set => blk: {
                 if (!current) {
-                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    debug_trace.logf("auth", "api key save stored the key only reason={t}", .{staleness});
                     break :blk .{ .saved = .{ .adopted = false } };
                 }
                 break :blk .saved_while_endpoint_set;
@@ -7152,6 +7162,43 @@ test "a key saved while the gateway endpoint is set, after a newer choice, store
 
     try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+}
+
+test "a key saved while the gateway endpoint is set, after a change of routing, names that reason in the trace" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fixture: ApiKeySaveFixture = .{};
+    var runtime = Runtime.init(fixture.validator(), oauth_transport.unavailable_provider, fixture.secretStore());
+    defer runtime.deinit(alloc);
+    try enterTestApiKey(&runtime, alloc, "vck_saved_for_later");
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySaveWithDeps(alloc, .{
+        .ctx = @ptrCast(&fixture),
+        .validator = fixture.validator(),
+        .store = ApiKeySaveFixture.store,
+        .loader = EndpointLoadFixture.load,
+    }));
+    runtime.api_key_save_ticket = .{ .asked = .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 3 }, .switch_provider = true };
+    const result = while (true) {
+        if (runtime.takeApiKeySaveResult(alloc, .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 4 })) |value| break value;
+    };
+    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expect(std.mem.find(u8, trace, "api key save stored the key only reason=routing_changed") != null);
 }
 
 test "switch credential stage includes the active source and pops to its root action" {

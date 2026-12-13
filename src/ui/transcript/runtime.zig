@@ -6038,6 +6038,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "test_plant_kept",
     "test_tty",
     "test_replays_ending_on_area_bottom",
+    "test_append_bases_at_owed_line_end",
+    "test_first_commits_owing_rows",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "frame_presentation",
@@ -6177,6 +6179,14 @@ pub const TranscriptRuntime = struct {
     /// last row, with a line feed of its own after it, where the cursor stays
     /// on that row (FXC-3766): tests check that their chains reach the case.
     test_replays_ending_on_area_bottom: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    /// The frames that find their append base at a line end the stable
+    /// anchor's cursor still owes (FXC-4077), whether or not they then
+    /// append: tests check that their chains reach the case.
+    test_append_bases_at_owed_line_end: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    /// The first stable commits after the flow was unwritten that leave rows
+    /// above the view still owed (FXC-4058): tests check that their chains
+    /// reach the case.
+    test_first_commits_owing_rows: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     /// How the frames show the cells fx owns. The frame builder and the
@@ -6343,10 +6353,12 @@ pub const TranscriptRuntime = struct {
     /// `viewport_top_row`.
     has_painted_transcript: bool = false,
     /// No row of the flow is on this terminal yet: the viewport just started
-    /// on it (`initViewportWithReservedRows`, at launch), or a resumed flow
-    /// was installed (startup, the picker, a session switch, the relaunch
-    /// after an update), since a switch's reset cleared the screen and its
-    /// scrollback. The flow's first frame paints the live view and owes every
+    /// on it (`initViewportWithReservedRows`, at launch), a resumed flow was
+    /// installed (startup, the picker, a session switch, the relaunch after
+    /// an update), since a switch's reset cleared the screen and its
+    /// scrollback, or the transcript was cleared for a fresh session
+    /// (`transcript_store.clearTranscript`, `/new`), whose old rows went to
+    /// scrollback first. The flow's first frame paints the live view and owes every
     /// row above it; later frames write those rows a slice at a time
     /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
     /// SessionSwitch).
@@ -9342,7 +9354,7 @@ pub const TranscriptRuntime = struct {
 
     /// The screen is about to be cleared and replayed from the entries: the
     /// drops held for rows on screen can go, so the replay starts at the
-    /// held cycle. A resumed flow with none of its rows written yet is the
+    /// held cycle. A flow with none of its rows written yet is the
     /// exception: its first frame writes no replay and owes every row, which
     /// still shows the cycle before the newest compaction, so those entries
     /// stay until the history replay has written them.
@@ -9350,7 +9362,7 @@ pub const TranscriptRuntime = struct {
         const window = if (self.transcript_window) |*value| value else return;
         if (window.pending_drops.items.len == 0) return;
         if (self.flow_unwritten) {
-            debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=resumed_flow_unwritten", .{window.pending_drops.items.len});
+            debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=flow_unwritten", .{window.pending_drops.items.len});
             return;
         }
         const hold: TranscriptWindowDropHold = .none;
@@ -9382,7 +9394,7 @@ pub const TranscriptRuntime = struct {
     /// rows released into terminal history.
     fn transcriptWindowDropHold(self: *TranscriptRuntime, alloc: Allocator) !TranscriptWindowDropHold {
         if (self.fullTranscriptActive()) return .all;
-        // A resumed flow with none of its rows written yet owes all of them;
+        // A flow with none of its rows written yet owes all of them;
         // after its first frame the history offset says which rows are
         // written.
         if (self.flow_unwritten) return .all;
@@ -13702,6 +13714,12 @@ pub const TranscriptRuntime = struct {
             base.history_replay != null
         else
             false;
+        if (comptime @import("builtin").is_test) if (append_base) |base| switch (self.transcript_commit_state) {
+            .stable => |anchor| if (base.history_replay == null and anchor.cursor_line_end_owed and base.flow_len + 1 == anchor.flow.len) {
+                self.test_append_bases_at_owed_line_end += 1;
+            },
+            .invalid, .recovering => {},
+        };
 
         const base_proven = if (append_base) |base| base.proven else false;
         const source_flow_end_exact = switch (self.transcript_commit_state) {
@@ -14175,9 +14193,12 @@ pub const TranscriptRuntime = struct {
             self.notebook.last_rendered_cols = transition.target_layout.terminal_cols;
             if (self.flow_unwritten) {
                 self.flow_unwritten = false;
+                if (comptime @import("builtin").is_test) {
+                    if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
+                }
                 debug_trace.logf(
                     "session",
-                    "resumed history owed rows={d} viewport={d}",
+                    "unwritten flow owed rows={d} viewport={d}",
                     .{ transition.visual_offset -| transition.history_visual_offset, transition.visual_offset },
                 );
             }
@@ -17369,7 +17390,7 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     try std.testing.expect(std.mem.find(
         u8,
         trace,
-        "resumed history owed rows=3 viewport=3",
+        "unwritten flow owed rows=3 viewport=3",
     ) != null);
 }
 
