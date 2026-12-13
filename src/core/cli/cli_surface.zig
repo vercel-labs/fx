@@ -1324,14 +1324,22 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
 /// handled separately and intentionally excluded here.
 fn topLevelHelpRequest(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
     if (args.len < 2) return null;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) break;
+    } else return null;
     const kind = command_specs.topLevelKindFromToken(command_catalog, args[0]) orelse return null;
     if (kind == .help) return null;
     // `fx resume` was removed, so its help request gets the removal hint.
     if (kind == .@"resume" and std.mem.eql(u8, args[0], "resume")) return null;
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return kind;
-    }
-    return null;
+    return kind;
+}
+
+/// Only a command and its help flag. Launch modifiers need validation first,
+/// and MCP handles its own help and arguments after `--`.
+pub fn plainCommandHelp(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
+    if (args.len != 2 or std.mem.startsWith(u8, args[0], "-")) return null;
+    const kind = topLevelHelpRequest(command_catalog, args) orelse return null;
+    return if (kind == .mcp) null else kind;
 }
 
 /// Runs the command `args` name. A command that ends because fx couldn't
@@ -1374,11 +1382,37 @@ const OwnOutput = struct {
     }
 };
 
+test "the stdout hang-up watch starts no task for a pipe, a file, or the null device" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "usage.json", .{});
+    defer file.close(io);
+    const null_file = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer null_file.close(io);
+    for ([_]std.posix.fd_t{ pipe[1], file.handle, null_file.handle }) |fd| {
+        var watch: StdoutHangupWatch = .{ .stdout = fd };
+        watch.start();
+        defer watch.stop();
+        try std.testing.expect(watch.task == null);
+        try std.testing.expect(!watch.hungUp());
+        try std.testing.expect(!watch.cancel.load(.seq_cst));
+    }
+}
+
 test "the stdout hang-up watch ends as soon as its request returns, and leaves a live request alone" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
-    // The test runner's stdout is a pipe, never a terminal that hung up.
-    var watch: StdoutHangupWatch = .{};
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
     watch.start();
+    defer watch.stop();
     try std.testing.expect(watch.task != null);
     watch.stop();
     try std.testing.expect(watch.task == null);
@@ -1495,11 +1529,19 @@ fn runNoConfigIfRequestedWithDeps(
     command_catalog: CommandCatalog,
     deps: RunDeps,
 ) !bool {
-    if (args.len != 1 or !command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
-        return false;
+    if (args.len == 1 and command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
+        try writeTopLevelHelp(alloc, command_catalog, deps, version, .stdout);
+        return true;
     }
-    try writeTopLevelHelp(alloc, command_catalog, deps, version, .stdout);
+    const kind = plainCommandHelp(command_catalog, args) orelse return false;
+    try writeCommandHelp(alloc, command_catalog, deps, kind);
     return true;
+}
+
+fn writeCommandHelp(alloc: Allocator, catalog: CommandCatalog, deps: RunDeps, kind: TopLevelKind) !void {
+    const text = try command_specs.renderTopLevelCommandHelp(alloc, catalog, kind);
+    defer alloc.free(text);
+    try writeStdout(deps, text);
 }
 
 const ProviderActivationCaller = enum {
@@ -1923,6 +1965,7 @@ const StdoutHangupWatch = struct {
     /// so the caller sees it before its first request or change.
     fn start(self: *StdoutHangupWatch) void {
         if (comptime builtin.single_threaded) return;
+        if (!terminal_hangup.canHangUp(self.stdout orelse std.posix.STDOUT_FILENO)) return;
         if (self.sawHangUp()) return;
         self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
             debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
@@ -2310,6 +2353,7 @@ fn activateProviderSelectionFallible(
 }
 
 fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
+    if (try runNoConfigIfRequestedWithDeps(alloc, args, cfg.version, cfg.command_catalog, deps)) return .handled_success;
     var parsed_launch = parseInteractiveLaunch(alloc, args, cfg.command_catalog) catch |err| {
         if (err == error.InvalidResumeArgs) {
             try writeTopLevelUsage(cfg.command_catalog, deps, .@"resume");
@@ -2486,9 +2530,7 @@ fn runNonInteractiveWithDeps(
 
     // The MCP verbs print their own help, and pass `-h` after `--` to the server.
     if (topLevelHelpRequest(cfg.command_catalog, effective_args)) |kind| if (kind != .mcp) {
-        const text = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, kind);
-        defer alloc.free(text);
-        try writeStdout(deps, text);
+        try writeCommandHelp(alloc, cfg.command_catalog, deps, kind);
         return .handled_success;
     };
 
@@ -9775,6 +9817,26 @@ test "global ultrafast launch modifier is ACP-only" {
     try std.testing.expectEqual(@as(?bool, true), acp.modifiers.ultrafast_override);
     try std.testing.expect(acp.modifiers.hasOnlyUltrafastOverride());
     try std.testing.expectEqualStrings("acp", acp.remaining[0]);
+}
+
+test "runNoConfigIfRequested renders plain command help without entering the command" {
+    const alloc = std.testing.allocator;
+    const catalog = testCommandCatalog();
+    const expected = try command_specs.renderTopLevelCommandHelp(alloc, catalog, .usage);
+    defer alloc.free(expected);
+    for ([_][:0]const u8{ "-h", "--help" }) |flag| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        try std.testing.expect(try runNoConfigIfRequestedWithDeps(alloc, &.{ "usage", flag }, "0.0.0", catalog, capture.deps()));
+        try std.testing.expectEqualStrings(expected, capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    for ([_][]const [:0]const u8{ &.{ "usage", "--json" }, &.{ "mcp", "--help" }, &.{ "resume", "--help" }, &.{ "--model", "usage", "--help" } }) |args| {
+        try std.testing.expect(!try runNoConfigIfRequestedWithDeps(alloc, args, "0.0.0", catalog, capture.deps()));
+    }
+    try std.testing.expectEqualStrings("", capture.stdout.written());
 }
 
 test "runNoConfigIfRequested handles help without config" {

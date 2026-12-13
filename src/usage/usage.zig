@@ -285,6 +285,7 @@ pub const Dashboard = struct {
     /// atomic on wasm32; readers only compare it, so wrapping is harmless.
     generation: std.atomic.Value(usize) = .init(0),
     worker: ?std.Thread = null,
+    fetch_done: Io.Event = .unset,
     /// Runs each fetch inside `tick` and `waitForFetch` instead of on a worker
     /// thread: always in single-threaded builds (wasm), and in tests of that
     /// path.
@@ -501,12 +502,16 @@ pub const Dashboard = struct {
                 self.cancel.store(true, .release);
                 break;
             }
-            // The worker and the caller's watch only set flags, so the wait
-            // polls them. A cancelled sleep ends the polling and cancels the
-            // fetch, so the join below does not wait on a fetch nobody stops.
-            self.io().sleep(.fromMilliseconds(stop_poll_ms), .awake) catch {
-                self.cancel.store(true, .release);
-                break;
+            // Completion wakes the caller. Only the external stop flag needs polling.
+            self.fetch_done.waitTimeout(self.io(), .{ .duration = .{
+                .raw = .fromMilliseconds(stop_poll_ms),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => {
+                    self.cancel.store(true, .release);
+                    break;
+                },
             };
         }
         self.joinWorker();
@@ -705,6 +710,7 @@ pub const Dashboard = struct {
                 self.worker = null;
             }
             self.cancel.store(false, .release);
+            self.fetch_done.reset();
             self.worker = std.Thread.spawn(.{}, runJob, .{ self, job }) catch {
                 var j = job;
                 j.deinit(self.gpa);
@@ -721,6 +727,7 @@ pub const Dashboard = struct {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         self.fetch_state.in_flight = false;
+        defer self.fetch_done.set(self.io());
         switch (outcome) {
             .stored => |owned| {
                 self.fetch_state.failed_at_ms = null;
@@ -1508,6 +1515,33 @@ test "a wait for the fetch that its caller stops cancels the fetch and stores no
     try testing.expectEqual(@as(f64, 0), instant.of(.today).totals.total_cost);
 }
 
+test "a Google allowance reply wakes the command before its next stop check" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Clock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
+    var clock = Clock.install();
+    defer clock.deinit();
+    var gateway: FakeGateway = .{ .slow_match = google.path, .slow_release = .init(false) };
+    var host = gateway.host("");
+    host.io_fn = struct {
+        fn io(_: ?*anyopaque) Io {
+            return @import("../core/shared/io.zig").getIo();
+        }
+    }.io;
+    var dashboard = Dashboard.init(testing.allocator, host);
+    defer dashboard.deinit();
+    defer gateway.slow_release.store(true, .release);
+    const plan: Credential = .{ .scope = .google, .bearer = "test", .team = null, .subject = "test" };
+    var stop = std.atomic.Value(bool).init(false);
+    dashboard.open(plan);
+    Clock.releaseAt(3, &gateway.slow_release);
+    dashboard.waitForFetchUnless(&stop);
+    try testing.expectEqual(@as(i64, 3), Clock.elapsedMs());
+    var snapshot = try dashboard.snapshot(testing.allocator);
+    defer snapshot.deinit();
+    try testing.expect(snapshot.status == .ready);
+    try testing.expectEqual(@as(f64, 94.9), snapshot.google_usage.?.remaining_percent);
+}
+
 test "a wait for the fetch whose stop stays unset waits for the whole fetch" {
     if (builtin.single_threaded) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -1658,7 +1692,7 @@ test "a wait for the fetch whose own task is cancelled cancels the fetch before 
             g.escape.store(true, .release);
         }
     };
-    // The stop never comes: the wait's sleep fails when its task is cancelled.
+    // The stop never comes: cancelling the task interrupts the wait.
     var stop = std.atomic.Value(bool).init(false);
     // Without a spare thread, `deinit` cancels the held request and joins it.
     var waiting = testing.io.concurrent(Dashboard.waitForFetchUnless, .{ &dashboard, &stop }) catch return error.SkipZigTest;
