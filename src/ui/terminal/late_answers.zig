@@ -17,7 +17,7 @@
 //! for the same replies, where `owed_replies.zig` only counts and the paste
 //! guard drops the whole delivery. The read stops after the delivery with
 //! the last owed answer, so later deliveries stay for the shell or the
-//! prompt; a prompt still drops them before it reads (`cli_ask.zig`).
+//! prompt.
 
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -94,15 +94,9 @@ pub const LateAnswers = struct {
     /// wait passes at `deadline_ms`, `stop` is set, or the terminal hangs up.
     /// It never reads past the delivery with the last owed answer.
     pub fn read(self: *LateAnswers, fd: std.posix.fd_t, deadline_ms: i64, stop: *const std.atomic.Value(bool)) Read {
-        return self.readSeen(fd, deadline_ms, stop, null);
-    }
-
-    /// `read`, which also hands every delivery it reads, taken or dropped, to
-    /// `seen`, such as fx ask's paste marks (`paste_marks.zig`).
-    pub fn readSeen(self: *LateAnswers, fd: std.posix.fd_t, deadline_ms: i64, stop: *const std.atomic.Value(bool), seen: ?*const fn ([]const u8) void) Read {
         var read_bytes: usize = 0;
         var answer_bytes: usize = 0;
-        const outcome = self.readUntilLast(fd, deadline_ms, stop, seen, &read_bytes, &answer_bytes);
+        const outcome = self.readUntilLast(fd, deadline_ms, stop, &read_bytes, &answer_bytes);
         return .{ .outcome = outcome, .answer_bytes = answer_bytes, .dropped_bytes = read_bytes - answer_bytes };
     }
 
@@ -111,7 +105,6 @@ pub const LateAnswers = struct {
         fd: std.posix.fd_t,
         deadline_ms: i64,
         stop: *const std.atomic.Value(bool),
-        seen: ?*const fn ([]const u8) void,
         read_bytes: *usize,
         answer_bytes: *usize,
     ) Outcome {
@@ -134,7 +127,6 @@ pub const LateAnswers = struct {
             const n = std.posix.read(fd, &delivery) catch return .hung_up;
             if (n == 0) return .hung_up;
             read_bytes.* += n;
-            if (seen) |see| see(delivery[0..n]);
             if (tainted) {
                 // Never its bytes: they may be a secret someone pasted.
                 debug_trace.logf("ask", "late probe answers: delivery dropped bytes={d} reason=after a dropped delivery", .{n});

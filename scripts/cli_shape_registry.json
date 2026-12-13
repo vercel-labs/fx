@@ -359,10 +359,6 @@
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_PROMPT_QUIET_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
     "FX_TEST_REVIEW_RETRY_BUDGET_MS": {
       "job": "test",
       "stability": "internal"
