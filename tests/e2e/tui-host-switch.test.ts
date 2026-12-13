@@ -26,6 +26,7 @@ import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { startFakeHerdr } from "./fake-herdr";
 import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
@@ -10229,6 +10230,58 @@ describe("a subagent's wait shows in the view the person is on", () => {
         undefined,
         "--instances 2",
       );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S7b: a later instance whose own model picker is open stays idle to herdr",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let taskCalls = 0;
+      const herdr = await startFakeHerdr();
+      try {
+        await withFx(
+          async (body) => {
+            if (body.includes("WAIT_S7B_TASK")) {
+              taskCalls += 1;
+              if (taskCalls === 1) return outOfCredits();
+            }
+            return text("s7b_done", "WAIT_S7B_DONE");
+          },
+          async (session) => {
+            await session.sendKeys("C-x");
+            await session.waitForText(LIST_HINT, 10_000);
+            await session.sendKeys("Down");
+            await session.sendKeys("Enter");
+            await session.sendText("SWITCH_USER WAIT_S7B_TASK");
+            const prompt = await session.waitForPane((pane) => pane.includes("Switch to another model"), 30_000);
+            await session.sendKeys(cardDigit(prompt, "Switch to another model"));
+            await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+            // fx 2's request ended at the out-of-credits wait, and its own
+            // picker is no item a view holds for it, so herdr hears that the
+            // pane is idle, not working.
+            await until(
+              "herdr to hear idle after the out-of-credits wait",
+              () => herdr.reports.includes("blocked") && herdr.reports.at(-1) === "idle",
+              10_000,
+            );
+            expect(herdr.reports.slice(herdr.reports.lastIndexOf("blocked"))).toEqual(["blocked", "idle"]);
+          },
+          undefined,
+          false,
+          herdr.env,
+          {
+            models: [
+              { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+              { id: secondModel, type: "language", tags: ["tool-use"] },
+            ],
+          },
+          "--instances 2",
+        );
+      } finally {
+        await herdr.close();
+      }
     },
     TIMEOUT,
   );

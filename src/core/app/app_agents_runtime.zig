@@ -1631,11 +1631,12 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// The view's name for `agent`: a subagent's own, else the id it was
-        /// started with. Empty for an agent the app does not host.
-        pub fn agentNameOf(app: *App, agent: *const AppAgent) []const u8 {
-            const child = hostedOf(app, agent) orelse return "";
-            return child.displayName();
+        /// The view's name for `agent`, as the agent list and the waiting
+        /// note give it (`noteName`): a subagent's own, an instance's place,
+        /// "fx 2", or "main". `main_agent`, which the app does not host, is
+        /// the first instance. May use `buf`.
+        pub fn agentNameOf(app: *App, agent: *const AppAgent, buf: []u8) []const u8 {
+            return noteName(app, hostedOf(app, agent), buf);
         }
 
         /// Whether `child` waits on something only the person can continue,
@@ -1694,6 +1695,9 @@ pub fn Runtime(comptime App: type) type {
         /// lent over it, and the view keeps its wait as it does a card.
         fn modelPickerOpenFor(app: *App, child: *const ChildAgent) bool {
             if (comptime !@hasField(App, "model_choice_target")) return false;
+            // An instance's own worker opens its picker too, but no view
+            // lends an instance's items, so its waits stay its own (`viewShows`).
+            if (child.agent.role != .subagent) return false;
             if (app.model_choice_target != &child.agent) return false;
             return modelPickerHolds(app);
         }

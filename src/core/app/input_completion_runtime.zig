@@ -1617,11 +1617,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             return column.rows[column.index];
         }
 
-        /// Opens the model picker for `agent`: the choice changes that
-        /// agent's model, not the one on screen (`app.model_choice_target`).
-        /// Null picks the model of the agent on screen, for main's worker.
-        /// `reason` names the opener in the traces of what it closes.
-        pub fn openModelPickerForAgent(app: *App, agent: ?*AppAgent, reason: []const u8) !void {
+        /// Opens the model picker for `agent`, the subagent or instance whose
+        /// worker or card asked for it: the choice changes that agent's
+        /// model, even when another agent is on screen
+        /// (`app.model_choice_target`). `reason` names the opener in the
+        /// traces of what it closes.
+        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
             // A model picker already open gives its draft back as the menus
             // close, so the draft the picker sets aside is the person's and
             // not a picker's query.
