@@ -772,6 +772,13 @@ pub fn Runtime(comptime App: type) type {
                 .skill_tokens = app.input_runtime.entities.skill_tokens.items,
             }, position.row_index, position.content_column) orelse return false;
 
+            // The footer keeps the composer rows of the last frame it drew,
+            // so a press on them while a screen or a compact menu covers the
+            // composer is not on the composer, and changes nothing under it.
+            if (composerCover(app)) |cover| {
+                debug_trace.logf("input", "composer press ignored reason={t}", .{cover});
+                return false;
+            }
             // A prompt takes no press, so the press closes no sign-in picker
             // or `/fork` list under it and moves no cursor behind it, as a
             // key the prompt drops does.
@@ -785,6 +792,19 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
             }
             return true;
+        }
+
+        const ComposerCover = enum { alternate_screen, compact_menu };
+
+        /// What hides the composer, if anything: a screen that owns the
+        /// terminal, such as the full transcript, or a compact command menu,
+        /// which draws in the composer's place.
+        fn composerCover(app: *App) ?ComposerCover {
+            if (comptime @hasField(App, "terminal")) {
+                if (app.terminal.alternate_screen_owner != .none) return .alternate_screen;
+            }
+            if (activeCompactCommandMenu(app) != null) return .compact_menu;
+            return null;
         }
 
         pub fn expireTerminalInputGestures(app: *App, agent: *AppAgent, now: i64) !void {
@@ -14853,7 +14873,7 @@ test "app_input_runtime ctrl+v with a clipboard image attaches it and reads no c
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
-    try std.testing.expectEqualStrings("see [Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("see [Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
@@ -19364,6 +19384,96 @@ test "the sign-in picker alone takes a press on the composer row, and stays" {
     }
 }
 
+/// Opens the full-transcript screen with Ctrl+O, writing its bytes to `sink`.
+fn openRoutingFullTranscript(app: *RoutingFakeApp, sink: std.Io.File) !void {
+    app.shell.stdout_file = sink;
+    try Runtime(RoutingFakeApp).handleByte(app, ctrl_o_byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+}
+
+test "a press on the old composer row behind the full-transcript screen closes no /fork list and moves no caret" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+    const cursor = app.input_runtime.edit_state.cursor;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    app.agent().session_persistence.fork_menu = .{ .points = points };
+    setRoutingComposerRow(&app);
+    // The next frame closes the screen over `/fork` (`footerMenuTakesFrame`),
+    // so the press comes in the same read as Ctrl+O.
+    try openRoutingFullTranscript(&app, sink);
+
+    try clickRoutingComposerRow(&app, 4);
+
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+    try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+}
+
+test "a press on the old composer row behind the full-transcript screen closes no team search and ends no prompt that waits for it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openRoutingSignInStage(&app, .team_search);
+    try app.input_runtime.textReplacementState().replace(alloc, "draft words");
+    const cursor = app.input_runtime.edit_state.cursor;
+    app.prompt_retry_after_auth = true;
+    setRoutingComposerRow(&app);
+    try openRoutingFullTranscript(&app, sink);
+
+    try clickRoutingComposerRow(&app, 3);
+
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+    try expectRoutingSignInStageKept(&app, .team_search);
+    try std.testing.expect(app.prompt_retry_after_auth);
+    try std.testing.expectEqualStrings("draft words", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+}
+
+test "a press on the old composer row before a compact command menu draws closes no /fork list and moves no caret" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { statusline, info_panel, workspace };
+    for (std.enums.values(Menu)) |menu| {
+        errdefer std.log.err("menu={t}", .{menu});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+        const cursor = app.input_runtime.edit_state.cursor;
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points };
+        // The composer's frame is the last one committed: the menu has not drawn yet.
+        setRoutingComposerRow(&app);
+        switch (menu) {
+            .statusline => app.input_runtime.statusline_menu.open(),
+            .info_panel => app.input_runtime.info_panel.active = true,
+            .workspace => app.input_runtime.workspace_menu.open(),
+        }
+
+        try clickRoutingComposerRow(&app, 4);
+
+        try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+        switch (menu) {
+            .statusline => try std.testing.expect(app.input_runtime.statusline_menu.active),
+            .info_panel => try std.testing.expect(app.input_runtime.info_panel.active),
+            .workspace => try std.testing.expect(app.input_runtime.workspace_menu.active),
+        }
+    }
+}
+
 test "file approval enter waits for the matching committed modal frame" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -21502,7 +21612,7 @@ test "app_input_runtime keeps a repeated image command local while an image is p
         try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
         try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items[1].id);
         try std.testing.expectEqualStrings(second_path, app.agent().pending_images.items[1].path);
-        try std.testing.expectEqualStrings("[Image #1][Image #2]", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("[Image #1][Image #2] ", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
         try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
         try std.testing.expectEqual(@as(usize, 1), app.input_runtime.composer_history.count());
@@ -21539,7 +21649,7 @@ test "app_input_runtime attaches three sequential image commands in appearance o
         try std.testing.expectEqual(expected_id, app.agent().pending_images.items[expected_id - 1].id);
     }
 
-    try std.testing.expectEqualStrings("[Image #1][Image #2][Image #3]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] [Image #2] [Image #3] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 3), app.command_count);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
@@ -21665,7 +21775,7 @@ test "app_input_runtime rejected second image keeps the first pending image and 
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
     try std.testing.expectEqualStrings(first_snapshot, app.agent().pending_images.items[0].snapshot_path.?);
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
     try std.testing.expect(app.last_prompt == null);
@@ -23642,7 +23752,7 @@ test "app_input_runtime image path paste resolves paths from the workspace" {
         FakeSubmitApp.input_byte_limit,
     );
 
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqualStrings(expected_path, app.agent().pending_images.items[0].path);
 }
@@ -23727,7 +23837,7 @@ fn checkImagePathPasteAllocationFailureIsAtomic(
         return err;
     };
 
-    try std.testing.expectEqualStrings("[Image #7]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #7] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 7), app.agent().pending_images.items[0].id);
     try std.testing.expectEqual(@as(usize, 8), app.next_image_id_counter);

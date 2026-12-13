@@ -1969,11 +1969,7 @@ pub const FakeAgentRuntimeDeps = struct {
             }
             self.last_execute_grants.clearRetainingCapacity();
             for (request.session_grants) |grant| {
-                try self.last_execute_grants.append(self.alloc, .{
-                    .shell_epoch = grant.shell_epoch,
-                    .tool_name = try self.alloc.dupe(u8, grant.tool_name),
-                    .target_path = try self.alloc.dupe(u8, grant.target_path),
-                });
+                try types.appendPermissionGrantCopy(self.alloc, &self.last_execute_grants, grant);
             }
             if (request.live_authority) |live| {
                 self.last_live_authority_generation = live.generation;
@@ -2654,11 +2650,7 @@ fn freeStringList(alloc: Allocator, list: *std.ArrayList([]u8)) void {
 }
 
 fn appendGrant(alloc: Allocator, list: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
-    try list.append(alloc, .{
-        .shell_epoch = grant.shell_epoch,
-        .tool_name = try alloc.dupe(u8, grant.tool_name),
-        .target_path = try alloc.dupe(u8, grant.target_path),
-    });
+    try types.appendPermissionGrantCopy(alloc, list, grant);
 }
 
 fn freeGrantList(alloc: Allocator, list: *std.ArrayList(PermissionGrant)) void {

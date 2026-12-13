@@ -1710,7 +1710,7 @@ fn setAlternateScreenOwner(
 ) void {
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
-    shell.forgetScreenPaintCut(.alternate_screen_owner_change);
+    shell.screenChanged();
 }
 
 fn setAlternateScreenMouseTracking(
@@ -3091,6 +3091,31 @@ test "the exit's line says each group of prompts it drops once, in order, and on
     const max = std.math.maxInt(usize);
     const longest = unsentPromptsLine(&buffer, .{ .unsent = max, .unsaved = max, .subagent = max, .unconfirmed = max, .subagent_unconfirmed = max }).?;
     try std.testing.expect(std.mem.endsWith(u8, longest, " subagent prompts may not have reached the model.\n"));
+}
+
+test "each change of the alternate screen's owner owes the terminal its tool images again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-images.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    _ = try shell.inline_images.show(alloc, .{ .path = "/tmp/fx-images-test/a.png", .width_px = 30, .height_px = 20 });
+    const image = &shell.inline_images.images.items[0];
+    image.owed = false;
+
+    // The alternate screen starts with no image.
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expect(image.owed);
+    image.owed = false;
+    // The terminal dropped the alternate screen's images; the main screen is owed nothing it lacks, and one more
+    // copy is harmless.
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expect(image.owed);
 }
 
 test "the exit's last words are claimed once, by the exit's end or by a cut, and kept ready to write" {

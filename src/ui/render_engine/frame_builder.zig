@@ -116,6 +116,7 @@ pub fn buildAndFlushFrame(
             shell.history_reset_uses_ris,
             paste_events_enabled,
         ),
+        shell.frame_presentation,
     );
     defer movement.deinit(alloc);
 
@@ -138,6 +139,7 @@ pub fn buildAndFlushFrame(
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
         .prepared_movement = &movement,
+        .presentation = shell.frame_presentation,
         .keep_terminal_background = options.keep_terminal_background,
         .sink = shell.frameSink(),
         .metrics = metrics,
@@ -1363,6 +1365,7 @@ test "traceRetainedTranscriptChanges skips scan without counters when frame_diff
         0,
         .none,
         .none,
+        .styled,
     );
     defer movement.deinit(alloc);
 
