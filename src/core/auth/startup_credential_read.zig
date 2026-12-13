@@ -107,7 +107,7 @@ test "a launch credential read runs beside its caller, which takes the login it 
     var keychain: oauth_session.FakeOAuthKeychain = .{
         .alloc = alloc,
         .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json),
-        .hold_loads = true,
+        .hold_loads = .init(true),
     };
     defer keychain.deinit();
     keychain.install();
