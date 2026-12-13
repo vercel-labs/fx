@@ -755,23 +755,29 @@ fn appendFormFields(writer: *std.Io.Writer, fields: []const [2][]const u8) !void
     }
 }
 
+/// A form body that holds the authorization code, the code verifier, the
+/// client secret, or a token. It grows as it is written, so it is written
+/// through `secret.Wiping`: each block the growth gives back is wiped first
+/// (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 const SecretFormBody = struct {
-    body: std.Io.Writer.Allocating,
+    alloc: Allocator,
+    bytes: []u8,
 
     fn init(alloc: Allocator, fields: []const [2][]const u8) !SecretFormBody {
-        var self: SecretFormBody = .{ .body = .init(alloc) };
-        errdefer self.deinit();
-        try appendFormFields(&self.body.writer, fields);
-        return self;
+        var wiping: secret.Wiping = .init(alloc);
+        var body: std.Io.Writer.Allocating = .init(wiping.allocator());
+        errdefer body.deinit();
+        try appendFormFields(&body.writer, fields);
+        // The result comes straight from `alloc`, so `deinit` frees it there.
+        return .{ .alloc = alloc, .bytes = try body.toOwnedSlice() };
     }
 
-    fn written(self: *SecretFormBody) []const u8 {
-        return self.body.written();
+    fn written(self: *const SecretFormBody) []const u8 {
+        return self.bytes;
     }
 
     fn deinit(self: *SecretFormBody) void {
-        std.crypto.secureZero(u8, self.body.writer.buffer);
-        self.body.deinit();
+        secret.zeroAndFree(self.alloc, self.bytes);
     }
 };
 
@@ -1546,7 +1552,8 @@ pub fn parseManualCallbackTargetAlloc(
     };
     if (raw_query.len == 0) return error.InvalidGoogleCallbackUrl;
 
-    return alloc.print(redirect_path ++ "?{s}", .{raw_query});
+    // The query holds the authorization code.
+    return secret.allocPrint(alloc, redirect_path ++ "?{s}", .{raw_query});
 }
 
 fn parseBrowserCallbackTarget(
@@ -1614,7 +1621,9 @@ fn splitScopesAlloc(alloc: Allocator, granted: []const u8) ![][]u8 {
     var tokens = std.mem.tokenizeScalar(u8, granted, ' ');
     while (tokens.next()) |scope| {
         if (list.items.len >= max_granted_scopes) break;
-        try list.append(alloc, try alloc.dupe(u8, scope));
+        const copy = try alloc.dupe(u8, scope);
+        errdefer alloc.free(copy);
+        try list.append(alloc, copy);
     }
     return list.toOwnedSlice(alloc);
 }
@@ -2238,6 +2247,20 @@ test "Google token response checks required scope and id_token claims" {
     try testing.expectError(error.GoogleIdTokenInvalidNonce, validateIdTokenClaims(alloc, bad_nonce, "cid", "n1", now_s));
 }
 
+fn splitThreeScopes(alloc: Allocator, granted: []const u8) !void {
+    const scopes = try splitScopesAlloc(alloc, granted);
+    defer {
+        for (scopes) |scope| alloc.free(scope);
+        alloc.free(scopes);
+    }
+    try testing.expectEqual(@as(usize, 3), scopes.len);
+}
+
+test "a granted scope copied before its list could grow is freed when the growth runs out of memory" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, splitThreeScopes, .{"openid email https://www.googleapis.com/auth/cloud-platform"});
+}
+
 test "checking a Google ID token gives back no block that still holds its claims" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
     const now_s: i64 = 1_700_000_000;
@@ -2369,6 +2392,51 @@ test "a Google error reply that fails its parse after a token gives back no bloc
     const testing_allocator = @import("../shared/testing_allocator.zig");
     var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
     try testing.expect(parseErrorCodeAlloc(scan.allocator(), "{\"error_description\":\"" ++ escaped_google_token ++ "\",\"error\":") == null);
+    try scan.expectWiped();
+}
+
+test "a Google code exchange, refresh, or revoke form body gives back no block that still holds its secrets" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // Long enough that the body grows again after it holds the secret.
+    const long = "SECRET_MARK" ++ @as([4096]u8, @splat('x'));
+    const bodies = [_][]const [2][]const u8{
+        &.{
+            .{ "grant_type", "authorization_code" },
+            .{ "code", long },
+            .{ "code_verifier", long },
+            .{ "redirect_uri", "http://127.0.0.1:53682/oauth2callback" },
+            .{ "client_id", "cid" },
+            .{ "client_secret", long },
+        },
+        &.{
+            .{ "grant_type", "refresh_token" },
+            .{ "refresh_token", long },
+            .{ "client_id", "cid" },
+            .{ "client_secret", long },
+        },
+        &.{.{ "token", long }},
+    };
+    for (bodies) |fields| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        {
+            var body = try SecretFormBody.init(scan.allocator(), fields);
+            defer body.deinit();
+            try testing.expect(std.mem.find(u8, body.written(), "SECRET_MARK") != null);
+        }
+        try scan.expectWiped();
+    }
+}
+
+test "a pasted Google callback URL with a long code gives back no block that still holds the code" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // Long enough that the copy grows after it holds the code.
+    const code = "SECRET_MARK" ++ @as([3900]u8, @splat('c'));
+    const query = "code=" ++ code ++ "&state=st";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    const target = try parseManualCallbackTargetAlloc(alloc, "http://127.0.0.1:53682/oauth2callback?" ++ query, "http://127.0.0.1:53682/oauth2callback");
+    try testing.expectEqualStrings(redirect_path ++ "?" ++ query, target);
+    secret.zeroAndFree(alloc, target);
     try scan.expectWiped();
 }
 

@@ -63,10 +63,13 @@ const Job = struct {
     /// The stamp the load wrote of the config it read (`Extras.read_stamp`), or null when it did not read it.
     read_stamp: ?u64 = null,
     future: ?std.Io.Future(void) = null,
+    /// `State.wake` when the job started.
+    wake: ?*const fn () void = null,
 
     fn run(self: *Job) void {
-        defer self.done.store(true, .release);
         self.outcome = self.load();
+        self.done.store(true, .release);
+        if (self.wake) |wake| wake();
     }
 
     fn load(self: *Job) Outcome {
@@ -109,6 +112,9 @@ pub const State = struct {
     stopped: bool = false,
     /// The running reload changes the host at once: it was started so, or a person asked for MCP since.
     now: bool = false,
+    /// Wakes the terminal's loop once a reload ends, so its next pass takes the outcome at once, not at its next
+    /// idle poll. Called on the reload's task.
+    wake: ?*const fn () void = null,
 
     /// Starts a reload as an `std.Io` task. One runs at a time: the caller waits for `finished` before it starts
     /// another. `alloc` must be thread-safe; the load builds a new host with it. After `cancel`, it starts none and
@@ -120,7 +126,7 @@ pub const State = struct {
         errdefer alloc.destroy(job);
         // Without a thread the load runs here, so it must not wait for a go-ahead only this thread can give.
         const go = request.changes == .now or builtin.single_threaded;
-        job.* = .{ .alloc = alloc, .request = request, .gate = .init(if (go) gate_go else gate_wait) };
+        job.* = .{ .alloc = alloc, .request = request, .gate = .init(if (go) gate_go else gate_wait), .wake = self.wake };
         job.request.workspace_root = try alloc.dupe(u8, request.workspace_root);
         errdefer alloc.free(job.request.workspace_root);
         self.now = go;
@@ -294,6 +300,35 @@ test "a reload runs as a task: nothing waits for it, and its outcome is there on
     try testing.expect(state.finished().? == .loaded);
     state.finish();
     try testing.expect(!state.running());
+}
+
+/// Counts the loop's wakes.
+const Woken = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+
+    fn wake() void {
+        _ = count.fetchAdd(1, .acq_rel);
+        io_mod.getIo().futexWake(u32, &count.raw, 1);
+    }
+};
+
+test "a reload that ends wakes the terminal's loop, and its outcome is there by then" {
+    HeldLoad.reset();
+    Woken.count.store(0, .release);
+    var state: State = .{ .wake = Woken.wake };
+    try state.start(testing.allocator, heldRequest(.now));
+    try HeldLoad.waitStarted();
+    try testing.expectEqual(@as(u32, 0), Woken.count.load(.acquire));
+    HeldLoad.letGo();
+    // Only the wake is waited for, at most 10 seconds, so a reload that ends without one fails here, not hangs.
+    var waits: usize = 0;
+    while (Woken.count.load(.acquire) == 0 and waits < 1000) : (waits += 1) {
+        // A timeout or a cancel only goes back to the check.
+        io_mod.getIo().futexWaitTimeout(u32, &Woken.count.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
+    }
+    try testing.expectEqual(@as(u32, 1), Woken.count.load(.acquire));
+    try testing.expect(state.finished().? == .loaded);
+    state.finish();
 }
 
 test "a reload a prompt started reads the config at once, and changes the host only once the gate opens" {

@@ -649,8 +649,7 @@ fn replaceActiveComposer(
             .{dropped_bytes},
         );
     }
-    active.picker.clearModelPickerFlow();
-    active.picker.resetProviderHighlights();
+    active.picker.forgetMovedHighlights();
 
     var previous_text: std.ArrayList(u8) = .empty;
     active.edit.swapInput(&previous_text);

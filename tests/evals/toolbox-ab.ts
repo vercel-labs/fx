@@ -241,8 +241,9 @@ function finalOutput(stdout: string): string {
  * TmuxSession adds the rest of the environment itself and writes every name
  * it gets but the credentials into the pane's launch script in the temp
  * folder, so the TUI task gets only its own names, `FX_PERMISSION_MODE`, and
- * the shell's credentials, which a live model needs. fx ask starts through
- * node's spawn, so it gets fxChildEnv's environment.
+ * the shell's credentials, which a live model needs. A credential that the
+ * task sets itself wins over the shell's, as it does for fx ask. fx ask
+ * starts through node's spawn, so it gets fxChildEnv's environment.
  */
 export function taskEnvs(
   own: Record<string, string>,
@@ -254,7 +255,7 @@ export function taskEnvs(
     if (value !== undefined) credentials[key] = value;
   }
   return {
-    tui: { ...own, ...credentials, FX_PERMISSION_MODE: "auto" },
+    tui: { ...credentials, ...own, FX_PERMISSION_MODE: "auto" },
     ask: fxChildEnv(own, { keepCredentials: true, inherited }),
   };
 }

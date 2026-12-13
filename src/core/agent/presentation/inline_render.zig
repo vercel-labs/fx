@@ -4,6 +4,7 @@ const display_width = @import("../../shared/display_width.zig");
 const Allocator = std.mem.Allocator;
 const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const unicode_classes = @import("../../shared/unicode_classes.zig");
 const payload = @import("payload.zig");
 const shared_theme = @import("../../shared/theme.zig");
@@ -433,7 +434,8 @@ fn tokenize(
 /// still pair with later bytes, so it and everything after it wait. The last
 /// word waits too, since later bytes can still join it, and so does a wide
 /// character at the very end, which a skin tone or a combining mark can still
-/// join (FXC-2779).
+/// join (FXC-2779). `text` is the line as it renders, its terminal-safe copy:
+/// a control byte that the copy escapes can change which marks pair.
 pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
@@ -541,7 +543,7 @@ fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []c
     var shown: usize = 0;
     var pos: usize = 0;
     while (pos < cut) {
-        const end = display_width.nextWordPieceEnd(text, pos, false);
+        const end = display_width.nextWordPieceEnd(text, pos);
         if (end <= pos or end > cut) break;
         pos = end;
         const blank_after = text[end - 1] == ' ' or text[end - 1] == '\t';
@@ -1416,15 +1418,17 @@ fn malformedInlineLinkCandidateEnd(text: []const u8, start: usize) ?usize {
     return candidate_end;
 }
 
+/// A link's address must be text that hides none of itself from the reader
+/// (`text_utils.isLinkAddressText`), so one that holds a control or a
+/// character that draws nothing or turns text around makes no link.
 fn isValidLinkUrl(url: []const u8) bool {
     if (url.len == 0 or url.len > ansi.max_link_url_bytes) return false;
-    for (url) |b| if (b < 0x20 or b == 0x7f) return false;
-    return true;
+    return text_utils.isLinkAddressText(url);
 }
 
 fn isValidLinkUrlWithPrefix(prefix: []const u8, url: []const u8) bool {
     if (prefix.len + url.len > ansi.max_link_url_bytes) return false;
-    for (prefix) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    if (!text_utils.isLinkAddressText(prefix)) return false;
     return isValidLinkUrl(url);
 }
 
@@ -1645,7 +1649,13 @@ test "every saved input of the decided_open_length fuzz target starts with the l
 fn fuzzDecidedOpenLength(_: void, smith: *std.testing.Smith) !void {
     var input: [max_fuzz_bytes]u8 = undefined;
     const len = smith.slice(&input);
-    try expectDecidedIsShownPrefix(std.testing.allocator, input[0..len]);
+    // fx renders a line only as the terminal-safe copy that
+    // `handleModelLine` makes, so no raw control byte reaches this file.
+    // Rendered raw, an ESC would join the byte after it.
+    var shown_line: std.ArrayList(u8) = .empty;
+    defer shown_line.deinit(std.testing.allocator);
+    try text_utils.appendTerminalSafeText(std.testing.allocator, &shown_line, input[0..len]);
+    try expectDecidedIsShownPrefix(std.testing.allocator, shown_line.items);
 }
 
 /// The decided part of an open line shows the same text as the whole line

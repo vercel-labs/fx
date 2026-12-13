@@ -460,10 +460,15 @@ Quit(p) ==
 -----------------------------------------------------------------------------
 (* fx's own steps.                                                         *)
 
-\* Optional rerun of a safe call before the continuation's first send.
-\* The continuation's count reaches the log in the first write before any
-\* rerun or send. Planted defect rerun_death_uncounted: the count reaches
-\* the log only with the first send, after the rerun.
+\* Optional rerun of a safe call before the continuation's first send: a
+\* call the libfx host asked to run again (prompt.zig rerun_step), or a
+\* question the stop left open, which the agent loop asks again in the
+\* terminal and ACP (orchestrator.zig askStoppedQuestionsAgain, D118 in
+\* session_manager/system-design.md). A death while it runs leaves the turn
+\* to resume and rerun again. The continuation's count reaches the log in
+\* the first write before any rerun or send, so a question that kills fx
+\* each time it shows meets the guard. Planted defect rerun_death_uncounted:
+\* the count reaches the log only with the first send, after the rerun.
 Rerun(p) ==
     /\ Proposed /\ ps[p].pc = "save" /\ ps[p].cont /\ Holds(p) /\ ~up.pending
     /\ turn.req = ps[p].req /\ turn.st \in {"crash", "closed"}

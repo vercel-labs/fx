@@ -21,7 +21,12 @@
 (* Any process can crash at any step, a sweeper too.                       *)
 (*                                                                         *)
 (* Folder "x" stands for one the sweep must never touch: another user's    *)
-(* folder, or a link, which can look stale from here.                      *)
+(* folder, or a link, which can look stale from here. Folder "h" is this   *)
+(* user's real folder with a socket, but its live file is not a regular    *)
+(* file with one name: a FIFO, which an open without a writer waits on     *)
+(* forever, a link to a file outside, or a second name of one. The sweep   *)
+(* opens a live file without following a link and without waiting, then    *)
+(* sees what it is, so it leaves "h" and goes on.                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -29,13 +34,14 @@ CONSTANTS
     Owners,  \* the fx processes; each starts its bridge once
     Bug      \* "none", or the planted defect to check
 
-Bugs == {"none", "no-socket-check", "lock-ignored", "follow-foreign"}
+Bugs == {"none", "no-socket-check", "lock-ignored", "follow-foreign", "open-blocks", "follow-live"}
 ASSUME Bug \in Bugs
-ASSUME "x" \notin Owners
+ASSUME "x" \notin Owners /\ "h" \notin Owners
 
 \* Each owner's own folder has the owner's name.
-Folders == Owners \cup {"x"}
-Phases == {"idle", "sweep", "made", "opened", "locked", "running", "stopped", "crashed", "failed"}
+Folders == Owners \cup {"x", "h"}
+\* A sweeper whose open of a live file waits forever is "stuck".
+Phases == {"idle", "sweep", "made", "opened", "locked", "running", "stopped", "crashed", "failed", "stuck"}
 \* The phases in which an owner relies on its folder.
 Alive == {"made", "opened", "locked", "running"}
 
@@ -53,10 +59,11 @@ vars == <<phase, dir, live, sock, lock, todo, picked, bound>>
 
 Init ==
     /\ phase = [p \in Owners |-> "idle"]
-    \* Another user's folder looks stale: a socket, a live file, a free lock.
-    /\ dir = [f \in Folders |-> f = "x"]
-    /\ live = [f \in Folders |-> f = "x"]
-    /\ sock = [f \in Folders |-> f = "x"]
+    \* Another user's folder, and this user's folder whose live file is not a
+    \* regular file, look stale: a socket, a live file, a free lock.
+    /\ dir = [f \in Folders |-> f \in {"x", "h"}]
+    /\ live = [f \in Folders |-> f \in {"x", "h"}]
+    /\ sock = [f \in Folders |-> f \in {"x", "h"}]
     /\ lock = [f \in Folders |-> "none"]
     /\ todo = [p \in Owners |-> {}]
     /\ picked = [p \in Owners |-> {}]
@@ -82,18 +89,25 @@ Look(p, f) ==
                     ELSE picked
     /\ UNCHANGED <<phase, dir, live, sock, lock, bound>>
 
-\* It tries the live file's lock without waiting. A held lock means the
-\* folder's owner runs, so the folder stays.
+\* It opens the live file without following a link and without waiting,
+\* and tries its lock without waiting. A live file that is not a regular
+\* file, or a held lock, means the folder stays.
 TryLock(p, f) ==
     /\ phase[p] = "sweep"
     /\ f \in picked[p]
     /\ lock[f] # p
-    /\ IF live[f] /\ (lock[f] = "none" \/ Bug = "lock-ignored")
-       THEN /\ lock' = [lock EXCEPT ![f] = p]
-            /\ UNCHANGED picked
-       ELSE /\ picked' = [picked EXCEPT ![p] = @ \ {f}]
-            /\ UNCHANGED lock
-    /\ UNCHANGED <<phase, dir, live, sock, todo, bound>>
+    /\ IF f = "h" /\ Bug = "open-blocks"
+       THEN /\ phase' = [phase EXCEPT ![p] = "stuck"]
+            /\ UNCHANGED <<lock, picked>>
+       ELSE /\ IF /\ live[f]
+                  /\ (f # "h" \/ Bug = "follow-live")
+                  /\ (lock[f] = "none" \/ Bug = "lock-ignored")
+               THEN /\ lock' = [lock EXCEPT ![f] = p]
+                    /\ UNCHANGED picked
+               ELSE /\ picked' = [picked EXCEPT ![p] = @ \ {f}]
+                    /\ UNCHANGED lock
+            /\ UNCHANGED phase
+    /\ UNCHANGED <<dir, live, sock, todo, bound>>
 
 \* Holding the lock, it removes the socket, then the live file, then the
 \* folder, one step each. A crash between them leaves what is left, which
@@ -193,6 +207,12 @@ NoLiveFolderRemoved ==
 
 \* Another user's folder, or a link, is never touched.
 ForeignUntouched == dir["x"] /\ live["x"] /\ sock["x"]
+
+\* A folder whose live file is not a regular file is never touched.
+HostileUntouched == dir["h"] /\ live["h"] /\ sock["h"]
+
+\* No sweep waits forever on a folder, so a bridge start always goes on.
+NeverStuck == \A p \in Owners : phase[p] # "stuck"
 
 \* Must be violated (socket-sweep-witness.cfg): a killed fx's folder does
 \* get removed, so the sweep is not vacuous.

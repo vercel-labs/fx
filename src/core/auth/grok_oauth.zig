@@ -648,8 +648,8 @@ fn requestRefreshToken(
         return error.GrokOAuthRequestFailed;
     }
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "Grok refresh request rejected", .{});
-        if (std.mem.find(u8, response.body, "\"invalid_grant\"") != null) {
+        debug_trace.logf("auth", "Grok refresh request rejected status={d}", .{response.status});
+        if (response.refusedByIssuer() and std.mem.find(u8, response.body, "\"invalid_grant\"") != null) {
             return error.CredentialRefreshRejected;
         }
         return error.GrokOAuthRequestFailed;

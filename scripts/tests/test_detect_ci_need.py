@@ -2,13 +2,32 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
 
+from scripts.tests.workflow_text import workflow_jobs
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-ci-need.sh"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+GATED_STEP = re.compile(r"needs\.ci-need\.outputs\.([a-z_]+) == 'true'")
+RUN_FILE = re.compile(r"(?:^|[\s\"'=])(?:\./)?((?:scripts|sdk|tests)/[\w./-]+\.(?:sh|py|ts|mjs))")
+
+
+def files_each_gated_job_runs() -> dict[str, set[str]]:
+    """Map each ci-need output to the files of this repository that the jobs
+    it gates name in their steps, comment lines left out."""
+    runs: dict[str, set[str]] = {}
+    for body in workflow_jobs(CI_WORKFLOW.read_text(encoding="utf-8")).values():
+        text = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
+        for output in set(GATED_STEP.findall(text)):
+            for path in RUN_FILE.findall(text):
+                if (REPO_ROOT / path).is_file():
+                    runs.setdefault(output, set()).add(path)
+    return runs
 
 
 class DetectCiNeedTests(unittest.TestCase):
@@ -262,7 +281,34 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/subagent/stop-message.test.ts",
             "tests/tla/drivers/session/write.test.ts",
             "tests/tla/drivers/session/live.test.ts",
+            "src/core/app/app_session_runtime.zig",
+            "tests/tla/turn_cancel/TurnCancel.tla",
+            "tests/tla/turn_cancel/check.sh",
+            "tests/tla/drivers/turn_cancel/full_disk.test.ts",
+            "tests/tla/session/AcceptedInput.tla",
+            "tests/tla/session/accepted-design-a.cfg",
+            "tests/tla/drivers/session/accepted-input.test.ts",
+            "tests/tla/session/check.sh",
         ), libfx=False, mcp=False, subagent=True)
+
+    def test_the_session_log_reserve_needs_the_libfx_and_subagent_checks(self) -> None:
+        self.commit_each((
+            "src/core/session_manager/log.zig",
+            "src/core/session_manager/storage.zig",
+        ), libfx=True, mcp=False, subagent=True)
+
+    def test_every_file_a_gated_job_runs_starts_its_check(self) -> None:
+        runs = files_each_gated_job_runs()
+        self.assertIn("tests/tla/subagent/check.sh", runs.get("subagent", set()))
+        for output, paths in sorted(runs.items()):
+            for path in sorted(paths):
+                with self.subTest(output=output, path=path):
+                    # Each output changes the file anew, so no commit is empty.
+                    self.write(path, f"// {output} {path}\n")
+                    self.commit(path)
+                    code, outputs, text = self.detect(base="HEAD~1")
+                    self.assertEqual(0, code, text)
+                    self.assertEqual("true", outputs[output], text)
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
         self.commit_each((
@@ -359,6 +405,7 @@ class DetectCiNeedTests(unittest.TestCase):
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
+            "scripts/download-tla2tools.sh",
         ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
 
     def test_mcp_driver_folders_do_not_need_the_libfx_check(self) -> None:

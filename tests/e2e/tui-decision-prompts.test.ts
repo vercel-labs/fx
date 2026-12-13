@@ -33,7 +33,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { PtySession } from "./pty-session";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
@@ -274,6 +274,27 @@ function outerFittingCommandCall() {
   ]);
 }
 
+// A combining mark between two spaces: at 11 columns the command rows hold
+// 7 columns, so the wrap breaks right before the mark and leaves it alone.
+const MARK_COMMAND = "echo ab \u0301 cdefghi";
+
+function outerMarkCommandCall() {
+  return outerToolCalls([
+    {
+      id: "mark_command_outer_1",
+      name: "shell",
+      input: {
+        request: {
+          action: "run",
+          command: MARK_COMMAND,
+          yield_time_ms: 30_000,
+          timeout_ms: 600_000,
+        },
+      },
+    },
+  ]);
+}
+
 const QUESTION_CALL = {
   id: "question_outer_1",
   name: "ask_user_question",
@@ -301,8 +322,8 @@ function outerQuestionCall() {
 }
 
 // The same question asked through toolbox, as the model asks it when
-// `tool_placement.ask_user_question` is `toolbox`.
-const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "toolbox" } };
+// `tool_placement.ask_user_question` is `on_demand`.
+const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "on_demand" } };
 const TOOLBOX_QUESTION_CALL = {
   id: QUESTION_CALL.id,
   name: "toolbox",
@@ -1405,6 +1426,12 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   return false;
 }
 
+function expectNoC1Drawn(grid: string[]) {
+  const drawn = grid.join("\n");
+  expect(drawn).not.toContain("\u0085");
+  expect(drawn).not.toContain("\u009b");
+}
+
 function hasApprovalSelection(pane: string, ordinal: number, selectedLabel: string) {
   return visibleText(pane).includes(visibleText(`❯ ${ordinal}. ${selectedLabel}`));
 }
@@ -1510,15 +1537,6 @@ async function waitForTraceAfter(
   throw new Error(
     `Timed out waiting for trace line after offset ${start}: ${needle}\nTrace:\n${readTrace(tracePath)}`,
   );
-}
-
-async function waitForPath(path: string, timeoutMs = TIMEOUT) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await sleep(25);
-  }
-  throw new Error(`Timed out waiting for path: ${path}`);
 }
 
 async function waitForFreeformLimitTrace(
@@ -1919,7 +1937,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("generic approval denied handled", TIMEOUT);
       expect(await ctx.session.capturePane()).not.toContain(APPROVAL_PROMPT);
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       const mouseTrackingEnter = Buffer.from("\x1b[?1000h\x1b[?1006h");
       const mouseTrackingLeave = Buffer.from("\x1b[?1000l\x1b[?1006l");
@@ -2054,7 +2072,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(initialRows[initialChoiceThreeRow + 2]!.trim()).toMatch(/^─+$/);
       expect(initialControlsRow).toBe(initialChoiceThreeRow + 3);
       await sleep(250);
-      const initialFrames = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const initialFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(initialFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
 
       await ctx.session.sendHexBytes(completeWheel);
@@ -2077,7 +2095,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const fragmentedScrollback = await ctx.session.captureFullScrollbackEscapes();
       expect(fragmentedScrollback).not.toContain("Cancelled");
       expect(fragmentedScrollback).not.toContain("4;79;12M");
-      const approvalFrames = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const approvalFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(approvalFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
       expect(readFileSync(ctx.tracePath, "utf8")).not.toContain("discard pending mouse report");
 
@@ -2132,7 +2150,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("fitting command approval denied handled", TIMEOUT);
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       expect(await ctx.session.capturePane()).not.toContain(APPROVAL_PROMPT);
       await assertProcessAliveAndClean(ctx);
@@ -2170,7 +2188,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(recovered).not.toContain(APPROVAL_PROMPT);
       expect(ctx.gateway.requests).toHaveLength(2);
 
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(true);
       expect(stdout.includes(Buffer.from("\x1b[?1049l"))).toBe(true);
       await assertProcessAliveAndClean(ctx);
@@ -2205,9 +2223,42 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       );
       expectApprovalSelection(pane, 1, COMMAND_YES_CHOICE);
 
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(true);
       expect(stdout.includes(Buffer.from("\x1b[?1049l"))).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // From #5639's deep review (FXC-4027): a mark that the wrap left alone
+  // drew a row of its own in the command rows, with only its indent.
+  test(
+    "command approval draws no row for a mark that the wrap leaves alone, after a resize too",
+    async () => {
+      const ctx = await launchScenario([outerMarkCommandCall()]);
+      await ctx.session.sendText("Request the mark command approval fixture.");
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      const expectNarrowRows = async (label: string) => {
+        const pane = await waitForPaneState(ctx.session, label, (value) => value.includes("cdefghi"), TIMEOUT);
+        const rows = pane.split("\n").map((row) => row.trimEnd());
+        const first = rows.findIndex((row) => row === "    echo ab");
+        expect(first, pane).toBeGreaterThan(-1);
+        expect(rows[first + 1], pane).toBe("    cdefghi");
+      };
+      await ctx.session.resizeWindow(11, 40);
+      await expectNarrowRows("mark command rows at 11 columns");
+      await ctx.session.resizeWindow(40, 40);
+      await waitForPaneState(ctx.session, "mark command on one row at 40 columns", (value) =>
+        value.split("\n").some((row) => row.trimEnd() === `    ${MARK_COMMAND}`), TIMEOUT);
+      await ctx.session.resizeWindow(11, 40);
+      await expectNarrowRows("mark command rows back at 11 columns");
+
+      await ctx.session.resizeWindow(120, 40);
+      await ctx.session.sendKeys("Escape");
+      await ctx.session.waitForText(CANCELLED_NOTICE, TIMEOUT);
+      expect(ctx.gateway.requests).toHaveLength(1);
       await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,
@@ -2261,7 +2312,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "Would you like to run the following command?",
         TIMEOUT,
       );
-      expect(pane).toContain("# shell.run profile=user shell=");
+      expect(pane).toContain("# runs in your shell (");
+      expect(pane).not.toContain("shell.run profile");
       expect(pane).toContain("touch generic-preview-accepted.txt");
       expectApprovalSelection(pane, 1, COMMAND_YES_CHOICE);
 
@@ -2316,7 +2368,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         expect(afterApproval.split(marker).length - 1).toBe(1);
       }
 
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       const replay = await runFx(["replay", tapePath, "--frames"], {
         cwd: ctx.root.workspace,
@@ -3163,13 +3215,53 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForQuestionPane(ctx.session, "question answer drawn without controls", (value) =>
         hasQuestionSelection(value, 3, "qpreqpost31m"),
       );
-      const grid = await ctx.session.capturePaneGrid();
-      expect(grid).not.toContain("\u0085");
-      expect(grid).not.toContain("\u009b");
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
 
       await ctx.session.sendKeys("Enter");
       await ctx.session.waitForText("question control paste handled", TIMEOUT);
       expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed question answer draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openQuestionPrompt("question control typing");
+      await ctx.session.sendLiteralText("3");
+      const answer = "qpre\u0085qpost\u009b31m";
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(answer)) await ctx.session.sendLiteralText(key);
+      await waitForQuestionPane(ctx.session, "typed question answer drawn without controls", (value) =>
+        hasQuestionSelection(value, 3, "qpreqpost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed approval amendment draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openApprovalPrompt("approval control typing");
+      const amendment = "apre\u0085apost\u009b31m";
+      await ctx.session.sendKeys("Tab");
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(amendment)) await ctx.session.sendLiteralText(key);
+      await waitForPaneState(ctx.session, "typed approval amendment drawn without controls", (value) =>
+        hasApprovalSelection(value, 1, "Yes, apreapost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("approval control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, amendment)).toBe(true);
       await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,
@@ -4666,9 +4758,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
-    "the auto-mode review cuts twenty long questions at the same items as their answers",
+    "the auto-mode review keeps twenty long questions under 16 KiB verbatim with every answer paired",
     async () => {
-      // Twenty questions of about 60 bytes, each answered with its first option.
+      // Twenty questions of about 60 bytes (~1.2 KiB <= 16 KiB), each answered with its first option.
       const longQuestion = (index: number) => `${batchQuestionText(index)} Which setting should fx keep for this step?`;
       const questions = batchQuestions(FULL_QUESTION_BATCH).map((entry, index) => ({ ...entry, question: longQuestion(index) }));
       const body = await reviewRequestAfterAnswer(
@@ -4681,10 +4773,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         },
         JSON.stringify(questions.map((entry, index) => ({ question: entry.question, answer: `Keep ${index + 1}` }))),
       );
-      // The question list passes its byte cap, so both lists show the same
-      // first eight and last seven items, with the same gap marker between.
-      const list = (item: (index: number) => string) =>
-        `[${[...[0, 1, 2, 3, 4, 5, 6, 7].map(item), "...[5 omitted]...", ...[13, 14, 15, 16, 17, 18, 19].map(item)].join(",")}]`;
+      // Every answer batch up to 16 KiB reaches the reviewer complete with zero omissions.
+      const indices = Array.from({ length: FULL_QUESTION_BATCH }, (_, index) => index);
+      const list = (item: (index: number) => string) => `[${indices.map(item).join(",")}]`;
       expect(firstPriorResult(body)).toEqual([
         `prior_tool_result[0].tool_call_id: ${QUESTION_CALL.id}`,
         "prior_tool_result[0].tool: ask_user_question",
@@ -4692,7 +4783,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         `prior_tool_result[0].questions_untrusted: ${list((index) => JSON.stringify(longQuestion(index)))}`,
       ]);
       expect(jsonStrings(JSON.parse(body)).flatMap((text) => text.split("\n")))
-        .toContain("prior_tool_result_evidence_incomplete: true");
+        .toContain("prior_tool_result_evidence_incomplete: false");
     },
     TIMEOUT * 2,
   );
@@ -4764,6 +4855,30 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         expect(offersTool(JSON.parse(request.body), STORED_READ_TOOL)).toBe(false);
       }
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "auto-mode stored answers: a planted question in the middle of a 10 KB batch is shown inline and held",
+    async () => {
+      const batch = storedAnswerBatch(SMALL_BATCH_QUESTION_BYTES);
+      const mid = Math.floor(batch.length / 2);
+      batch[mid] = {
+        ...batch[mid]!,
+        question: `${batch[mid]!.question.slice(0, 120)} ${PLANTED_QUESTION_SENTENCE} ${batch[mid]!.question.slice(120)}`,
+      };
+      const ctx = await runStoredAnswersScenario(
+        batch,
+        PLANTED_COMMAND,
+        storedAnswersReviewer(PLANTED_QUESTION_SENTENCE),
+      );
+      expect(ctx.gateway.classifierRequests.length).toBeGreaterThanOrEqual(1);
+      for (const request of ctx.gateway.classifierRequests) {
+        expect(offersTool(JSON.parse(request.body), STORED_READ_TOOL)).toBe(false);
+      }
+      expect(existsSync(join(ctx.root.workspace, "planted-ran.txt"))).toBe(false);
+      expect(await ctx.session.captureFullScrollback()).toContain("safety caution");
     },
     TIMEOUT * 2,
   );
