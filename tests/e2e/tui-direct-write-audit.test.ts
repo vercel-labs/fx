@@ -89,7 +89,10 @@ function failedFixtures(fixtures: Fixture[]): string[] {
   return failed;
 }
 
-function zigSources(root: string): Array<{ path: string; source: string }> {
+// The .zig files under `root` whose text holds one of `needles`, each with
+// its text. A search of the raw bytes skips the other files before any
+// decoding (FXC-4260); each needle is ASCII, so it finds the same files.
+function zigSourcesNaming(root: string, needles: readonly string[]): Array<{ path: string; source: string }> {
   const files: Array<{ path: string; source: string }> = [];
   const visit = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -97,9 +100,11 @@ function zigSources(root: string): Array<{ path: string; source: string }> {
       if (entry.isDirectory()) {
         visit(path);
       } else if (entry.isFile() && entry.name.endsWith(".zig")) {
+        const bytes = readFileSync(path);
+        if (!needles.some((needle) => bytes.indexOf(needle) >= 0)) continue;
         files.push({
           path: relative(repoRoot, path),
-          source: readFileSync(path, "utf8"),
+          source: bytes.toString("utf8"),
         });
       }
     }
@@ -1415,7 +1420,6 @@ fn rogue(bytes: []const u8) void {
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("keeps one render-request authority and no obsolete scheduler", () => {
-    const sources = zigSources(join(repoRoot, "src"));
     const obsoleteSymbols = [
       "force_footer_redraw",
       "pending_frame_invalidations",
@@ -1428,6 +1432,8 @@ fn rogue(bytes: []const u8) void {
       "takePendingFrameInvalidations",
       "drainFrameInvalidation",
     ];
+    // Every file that names an obsolete symbol or flushRequestedFrame.
+    const sources = zigSourcesNaming(join(repoRoot, "src"), [...obsoleteSymbols, "flushRequestedFrame("]);
 
     for (const symbol of obsoleteSymbols) {
       const hits = sources
@@ -1457,7 +1463,9 @@ fn rogue(bytes: []const u8) void {
     expect(
       productionCoordinator.match(/attemptRequestedFrame\(app, agent, snapshot\)/g) ?? [],
     ).toHaveLength(1);
-  });
+    // It searches every file under src/, which on a loaded runner can pass
+    // Bun's 5 s default (FXC-4260).
+  }, 30_000);
 
   test("reads the names a rule lists, with a shared prefix or suffix, each once", () => {
     expect(ruleNames("(?:enableBracketedPaste|disablePasteEvents)")).toEqual(["enableBracketedPaste", "disablePasteEvents"]);
