@@ -1743,9 +1743,35 @@ fn wordBreakFits(
 ) !bool {
     const indent = @as(usize, base_gutter) + if (continuation) |prefix| continuationWidth(prefix) else 0;
     if (indent >= cols) return false;
-    const available = @as(usize, cols) - indent;
-    const moved_width = try redrawMovedText(alloc, null, null, out, from, tabs, @intCast(indent + 1), cols) - (indent + 1);
-    return moved_width + gap + remainingWordWidth(text, word_start) <= available;
+    const moved_end = try redrawMovedText(alloc, null, null, out, from, tabs, @intCast(indent + 1), cols);
+    return wordEndColumn(text, word_start, moved_end + gap, cols) <= @as(usize, cols) + 1;
+}
+
+/// The column after the word at `start` in `text` when it is drawn from
+/// column `col`. A tab in the word goes to the next tab stop, as the wrap
+/// draws it, so it can take more than one column, and none past the row's
+/// last column (FXC-4272).
+fn wordEndColumn(text: []const u8, start: usize, col: usize, cols: u16) usize {
+    var at = col;
+    var i = start;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, i);
+            if (end <= i) break;
+            i = end;
+            continue;
+        }
+        if (text[i] == ' ' or text[i] == '\r' or text[i] == '\n') break;
+        if (text[i] == '\t') {
+            if (at < cols) at = display_width.nextTabStopColumn(@intCast(at), cols);
+            i += 1;
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, i);
+        at += unit.cell_width;
+        i += unit.byte_len;
+    }
+    return at;
 }
 
 fn remainingWordWidth(text: []const u8, start: usize) usize {
@@ -1777,12 +1803,23 @@ fn isFinalWordOnLine(text: []const u8, start: usize) bool {
             continue;
         }
         if (text[i] == '\r' or text[i] == '\n') return true;
-        if (text[i] == ' ') {
+        // The tabs and zero-width characters among the spaces after the word
+        // start no word, as the wrap's scan of a line's end reads them
+        // (`scanRestOfLine`), so a line that ends with them ends with the
+        // word, as it does with them trimmed. A tab or a mark right after
+        // the word is no break, so it stays in the word (FXC-4272,
+        // FXC-4282).
+        if (text[i] == ' ' or (passed_current_word and text[i] == '\t')) {
             passed_current_word = true;
             i += 1;
             continue;
         }
-        if (passed_current_word) return false;
+        if (passed_current_word) {
+            const marks_end = display_width.nonAsciiMarksEnd(text, i);
+            if (marks_end == i) return false;
+            i = marks_end;
+            continue;
+        }
         const rune = display_width.decodeNextRune(text, i);
         i += rune.len;
     }
@@ -3706,16 +3743,60 @@ test "the orphan rule moves a word down only when it fits with the space before 
     const exact_word_command = try wrapLiteralCommandOutput(alloc, "y   r    b   abcdefghijk", 14);
     defer alloc.free(exact_word_command);
     try std.testing.expectEqualStrings("\u{2502} y   r    b\n\u{2502}  abcdefghijk", exact_word_command);
-    // The fit counts a tab inside the last word as no column, but the row
-    // draws it to its tab stop, so the word does not fit after the kept space
-    // after all. A row that starts with a kept space has no word before it,
-    // so the space is no break, and the word wraps on with no empty row.
+    // A tab inside the last word draws to its tab stop, so the fit counts it
+    // that way, and the word does not fit after the kept space: it wraps as
+    // the word as wide as the row does, with no empty row (FXC-4272).
     const tab_word = try wrapLiteralToolOutput(alloc, "y   r    b   a\tbcdefghijk", 16);
     defer alloc.free(tab_word);
-    try std.testing.expectEqualStrings("    y   r    b\n     a  bcdefghi\n    jk", tab_word);
+    try std.testing.expectEqualStrings("    y   r    b  \n    a   bcdefghi\n    jk", tab_word);
     const tab_word_command = try wrapLiteralCommandOutput(alloc, "y   r    b   a\tbcdefghijk", 14);
     defer alloc.free(tab_word_command);
-    try std.testing.expectEqualStrings("\u{2502} y   r    b\n\u{2502}  a    bcdefg\n\u{2502} hijk", tab_word_command);
+    try std.testing.expectEqualStrings("\u{2502} y   r    b  \n\u{2502} a     bcdefg\n\u{2502} hijk", tab_word_command);
+}
+
+// FXC-4272, FXC-4282: the orphan rule read a tab or a mark after the spaces
+// that follow a line's last word as one more word, so a line that ends with
+// them moved no word where the same line without them moved one. Its fit
+// check gave a tab before or in the last word no column, so it moved a word
+// down that the tab still kept from fitting, and the last word took a row
+// alone after all, one row more.
+test "the orphan rule reads the tabs and marks around a line's last word as the row draws them" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    for ([_]Case{
+        // Blanks after the last word end the line with it, as without them.
+        .{ .text = "aaaa bbbb cccc dddd \t", .cols = 14, .want = "aaaa bbbb\ncccc dddd    " },
+        .{ .text = "aaaa bbbb cccc dddd \t \t", .cols = 14, .want = "aaaa bbbb\ncccc dddd     " },
+        .{ .text = "aaaa bbbb cccc dddd\t \t", .cols = 14, .want = "aaaa bbbb\ncccc dddd     " },
+        // A mark after the space draws on it and starts no word either, also
+        // in a link. A word after the mark does.
+        .{ .text = "aaaa bbbb cccc dddd \u{301}", .cols = 14, .want = "aaaa bbbb\ncccc dddd \u{301}" },
+        .{ .text = "aaaa bbbb cccc dddd \x1b]8;;https://a.example\x1b\\\u{301}\x1b]8;;\x1b\\", .cols = 14, .want = "aaaa bbbb\ncccc dddd \u{301}" },
+        .{ .text = "aaaa bbbb cccc dddd \u{301}e", .cols = 14, .want = "aaaa bbbb cccc\ndddd \u{301}e" },
+        // The tab before the last word goes to the next tab stop, so
+        // `bbbbbbbbbbb \tcc` needs 18 columns and the last word stays alone.
+        // The wrap at the space takes the tab after it too (FXC-4181); a
+        // control byte between them keeps the tab on the next row.
+        .{ .text = "aaaa bbbbbbbbbbb \tcc", .cols = 16, .want = "aaaa bbbbbbbbbbb\ncc" },
+        .{ .text = "aaaa bbbbbbbbbbb \x07\tcc", .cols = 16, .want = "aaaa bbbbbbbbbbb\n\x07        cc" },
+        // `bbb \tcc` needs 10, so the word moves down.
+        .{ .text = "aaaaaaaaaaaa bbb \tcc", .cols = 16, .want = "aaaaaaaaaaaa\nbbb     cc" },
+        // A tab in the last word counts the same way.
+        .{ .text = "aaaa bbbbbbb c\tdd", .cols = 12, .want = "aaaa bbbbbbb\nc       dd" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // The prose wrap fuzz text, in the transcript's gutter, takes the same
+    // two rows with or without the blanks at its end.
+    for ([_][]const u8{ "ghij \tghij \tghijghij \tghij", "ghij \tghij \tghijghij \tghij \t" }) |text| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
+        const out = try wrapTranscriptAssistantTextInterruptible(alloc, text, 24, null);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("  ghij  ghij\n  ghijghij      ghij", std.mem.trimEnd(u8, out, " "));
+    }
 }
 
 // FXC-4143: a reflow moved the text after the row's last space down as it
@@ -4582,6 +4663,16 @@ test "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, st
             // with marks and the text without them broke the row in other
             // places (FXC-4181).
             "\x07\xb7\x86\xe3\x92\x09\x25\xba\x0a\xb5\xa0\x49\xb5\x32\xb8\xd8\x89\xee\xe0\x61\x67\x19\x43\xf2\xb9\xf7\x04\x97\x82\x14\x5e\x12\x61\xb1\xb2\x28\xed\x7b\x36\x91",
+            // At 24 columns a line ends with a space and a tab after its last
+            // word. The orphan rule read that tab as one more word, so it
+            // moved no word where the text without them moved one
+            // (FXC-4272).
+            "\x17\x03\x09\xf3\x03\x09\xf3\x77\x03\x09\xf3\x03\x09\xf3",
+            // At 21 columns the text without marks moved a word down with the
+            // line's last word, a tab and `\u{6f22}x`, which then did not fit
+            // after all. The text read a mark after the last space as one
+            // more word and moved none, so it took one row fewer (FXC-4282).
+            "\xec\xcb\x94\xf1\x00\x63\xec\xcb\x94\xf1\xd6\x40\x7d\x83\xad\x93",
         }) ++ @import("fuzz_corpus").prose_wrap.*),
     });
 }
