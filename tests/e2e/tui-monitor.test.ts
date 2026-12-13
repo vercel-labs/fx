@@ -1131,6 +1131,32 @@ scenario("a reminder sent with a null placeholder command asks as a reminder and
   await shell.quit();
 });
 
+// Two reminders sent with a null placeholder command stay two reminder
+// rows, and a call with no action, which the tool refuses, counts as no
+// command run.
+scenario("placeholder reminders and a call with no action never count as commands in the transcript", async (profile) => {
+  profile.script("Set two placeholder reminders.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "First reminder", label: "first" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", command: "null", every: "2h", prompt: "Second reminder", label: "second" }),
+    () => fakeGatewayToolCall("r3", "monitor", { command: "sleep 614" }),
+    () => fakeGatewayFinalText("PLACEHOLDER_STORY_DONE"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Set two placeholder reminders.");
+  for (const prompt of ["First reminder", "Second reminder"]) {
+    const asked = await shell.session.waitForPane((pane) => pane.includes(prompt) && pane.includes("Would you like to set a reminder"), 30_000);
+    expect(asked).toContain("Would you like to set a reminder");
+    await shell.session.sendKeys("1");
+  }
+  const ended = await shell.session.waitForReplyAndTurnEnd("PLACEHOLDER_STORY_DONE", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(2);
+  expect(ended).not.toContain("×2");
+  expect(ended).not.toMatch(/Ran \d+ commands?/);
+  expect(ended).toContain("Couldn't run monitor request");
+  expect(ended.match(/Started monitor reminder/g) ?? []).toHaveLength(2);
+  await shell.quit();
+});
+
 // A configured `bash: allow` never lets a reminder past `monitor: ask`.
 test.skipIf(!tmuxAvailable())("a reminder with a null placeholder command still meets a configured monitor ask", async () => {
   const profile = new Profile("placeholder-monitor-ask", FX_BIN);
