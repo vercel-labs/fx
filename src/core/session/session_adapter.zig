@@ -2760,7 +2760,11 @@ pub const Session = struct {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const due = try self.host.recordsDue(a);
+        // A session the full disk failed takes the open turn's cancel mark
+        // alone, into its log's reserve (D117): the compaction records, whose
+        // blob it cannot store, wait for a session that can write.
+        const lone_mark = events.len == 1 and events[0] == .turn_cancelling;
+        const due = if (lone_mark and self.handle.failedCause() != null) null else try self.host.recordsDue(a);
         if (due) |records| write_test_controls.holdDueRecords(records.added.len);
         const with_records = if (due) |records| try std.mem.concat(a, sm.Event, &.{ try self.recordLines(a, records), events }) else events;
         const pending = try self.host.pendingCopy(a);
@@ -3806,9 +3810,12 @@ pub const Session = struct {
     /// session's lock and `host.write_lock`. A failed write is traced and
     /// leaves the turn unmarked, so the marker's next scan writes it once
     /// writes work again (`tests/tla/turn_cancel/TurnCancel.tla`
-    /// MarkSync(FALSE)); a store a disk fault poisoned takes no later write
+    /// MarkSync(FALSE)). A store a disk fault poisoned takes no later write
     /// (D40), and then the turn's end, or the next launch's repair of an
-    /// open turn, decides.
+    /// open turn, decides, but for one case: when the full disk refused a
+    /// write before it touched the log, the mark still lands in the log's
+    /// reserve (D117, `tests/tla/turn_cancel/TurnCancel.tla`
+    /// FullDiskCancelKept).
     fn writeCancelMarkHeld(self: *Session) void {
         const written = if (builtin.is_test and test_cancel_mark_write_fails) error.OutOfMemory else self.writeLocked(&.{.turn_cancelling});
         _ = written catch |err| {

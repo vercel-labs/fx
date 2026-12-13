@@ -78,7 +78,7 @@ Each rule is an invariant of `../TurnCancel.tla`.
 | Stop and the turn ends at the same time | one locked step: either the turn is cancelled or it ended; no later turn is hit (B10) |
 | Cancel before the turn's first write | the mark goes into that write (B13) |
 | First write fails (out of memory) | the log and its owner stay as they were; the request waits for the next write (B14) |
-| Disk fault (D40) after the cancel | no write lands; the notice stays "Cancelling…" |
+| Disk fault (D40) after the cancel | no write lands; the notice stays "Cancelling…". A full disk on Linux still takes the mark, in the log's reserve, and the notice says "Cancelled" (D117) |
 | The turn's end fails to save | no "Cancelled" until a mark or a close of its log turn is synced (B4, B8) |
 | A marked log turn is still open when the next turn writes | the next write closes it as cancelled; it never continues it (B12) |
 | An unmarked log turn of a failed commit is open when the next turn writes | the next write closes it as superseded (B11) |
@@ -94,7 +94,7 @@ Each rule is an invariant of `../TurnCancel.tla`.
 - A failed mark write leaves the turn unmarked, and the marker's next scan writes it, as `MarkSync(FALSE)` lets the model try again. Test: `session_adapter.zig` "a cancel whose mark fails to write is kept past more requests than the record holds, and its mark lands once writes work (D108)".
 - The host's record holds 16 requests (`turn_marks.zig`, `capacity`). The session copies its open log turn's owner's request the first time it sees it (`Session.open_mark_asked`), so a request for a turn that has written is never lost to the bound. When the record is full, a final turn's request gives way first.
 - Gap the model does not have: more than 16 requests of one agent whose turns are not final and have written nothing can drop the oldest of them before its turn's first write. That turn has no log turn yet, so nothing resumes it, and the worker's stop of it (`stopped_turns`, which grows as needed) still stops it. If it then writes before its end, its log turn opens without the mark, and its screen keeps saying "Cancelling…" until its end saves. The same holds for a request of a final turn that a later request pushed out and whose turn then opens a new log turn (`clearFinal`).
-- Gap the model does not have: the model's failed write can succeed later. In the code, only a failure that leaves the session writable, such as out of memory, can: a disk fault poisons the session's store (D40), so no later write lands until the next launch. A turn whose mark never landed never showed "Cancelled", so its resume after a crash keeps `ShownCancelKept`. `SPACE.md` plans a reserve that closes this gap for a full disk; the model's `full-today` config shows the gap (`FullDiskCancelKept`), and `full-reserved` shows the plan.
+- Gap the model does not have: the model's failed write can succeed later. In the code, only a failure that leaves the session writable, such as out of memory, can: a disk fault poisons the session's store (D40), so no later write lands until the next launch. A turn whose mark never landed never showed "Cancelled", so its resume after a crash keeps `ShownCancelKept`. On Linux D117 closes this gap for a full disk: the log keeps a reserve past its end, a write that the full disk refuses touches nothing, and the mark still lands in the reserve (`SPACE.md`). The model's `full-today` config shows the gap (`FullDiskCancelKept`), and `full-reserved` the reserve. macOS keeps the gap until APFS is proven.
 
 ## Not in scope
 
@@ -108,7 +108,7 @@ Each rule is an invariant of `../TurnCancel.tla`.
 - Keep the `cancel requested processing=` trace line; four E2E tests wait for it.
 - `TurnMarks.request` must stay safe in a signal handler (`cli_ask.zig`'s Ctrl+C).
 - No input thread waits for the disk (RULES.md R2.1).
-- Do not touch `src/core/recovery/` or the session manager.
+- Do not touch `src/core/recovery/` or the session manager, but for the log's reserve for the cancel mark, which Pranit approved (D117, `SPACE.md`).
 
 ## Done when
 

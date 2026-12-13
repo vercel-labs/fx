@@ -35,6 +35,15 @@ pub const Fault = struct {
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
     fail_error: storage.Error = error.Io,
+    /// The disk is full, and stays so until a test clears it: it refuses
+    /// every new block. A write past the blocks a file holds keeps the bytes
+    /// that fit, then fails with `NoSpace`, as a real write does; a reserve
+    /// past them fails with `NoSpace` (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// DiskFills).
+    disk_full: bool = false,
+    /// How far each file's blocks reach past its length, by inode, as the
+    /// reserves that landed left them (`storage.reserve`).
+    held: std.ArrayList(Held) = .empty,
     /// Written files, keyed by inode, each with a private duplicate handle so
     /// a power loss can cut it after its owner has closed or renamed it.
     files: std.ArrayList(Tracked) = .empty,
@@ -74,6 +83,15 @@ pub const Fault = struct {
         synced: u64,
     };
 
+    const Held = struct {
+        inode: Io.File.INode,
+        end: u64,
+    };
+
+    /// The block size the full disk counts in: a write inside a file's last
+    /// block needs no new one.
+    const block_bytes = 4096;
+
     const NameOp = struct {
         kind: enum { create, rename },
         /// Folder whose sync makes the op durable (the new parent).
@@ -93,6 +111,7 @@ pub const Fault = struct {
         f.files.deinit(f.gpa);
         f.ops.deinit(f.gpa);
         f.writers.deinit(f.gpa);
+        f.held.deinit(f.gpa);
     }
 
     // -- test controls ------------------------------------------------------
@@ -226,6 +245,48 @@ pub const Fault = struct {
         f.synced_lock.lockUncancelable(f.io);
         defer f.synced_lock.unlock(f.io);
         if (f.find(st.inode)) |tracked| tracked.synced = @min(tracked.synced, new_length);
+        // A cut frees the blocks past the new length, a reserve's too.
+        if (f.findHeld(st.inode)) |held| held.end = @min(held.end, new_length);
+    }
+
+    /// On a full disk, how many bytes of a write of `len` at `offset` fit
+    /// in the blocks `file` holds; null when the whole write fits.
+    pub fn roomOnFullDisk(f: *Fault, s: storage.Storage, file: storage.File, offset: u64, len: usize) ?usize {
+        if (!f.disk_full) return null;
+        const holds = f.blocksEnd(s, file) orelse return 0;
+        if (offset + len <= holds) return null;
+        return if (holds > offset) @intCast(holds - offset) else 0;
+    }
+
+    /// Whether the full disk refuses a reserve of `[offset, offset + len)`:
+    /// it does unless the file already holds those blocks.
+    pub fn refusesReserve(f: *Fault, s: storage.Storage, file: storage.File, offset: u64, len: u64) bool {
+        if (!f.disk_full) return false;
+        const holds = f.blocksEnd(s, file) orelse return true;
+        return offset + len > holds;
+    }
+
+    /// A reserve that landed: `file`'s blocks reach at least to `end`.
+    pub fn noteReserve(f: *Fault, s: storage.Storage, file: storage.File, end: u64) void {
+        const st = file.handle.stat(s.io) catch return;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
+        if (f.findHeld(st.inode)) |held| {
+            held.end = @max(held.end, end);
+            return;
+        }
+        f.held.append(f.gpa, .{ .inode = st.inode, .end = end }) catch {};
+    }
+
+    /// How far `file`'s blocks reach: its length rounded up to a block, or
+    /// further where a reserve holds more. Null when it cannot be read.
+    fn blocksEnd(f: *Fault, s: storage.Storage, file: storage.File) ?u64 {
+        const st = file.handle.stat(s.io) catch return null;
+        const blocks = std.mem.alignForward(u64, st.size, block_bytes);
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
+        const held = if (f.findHeld(st.inode)) |h| h.end else 0;
+        return @max(blocks, held);
     }
 
     pub fn forgetWriter(f: *Fault, file: storage.File) void {
@@ -288,6 +349,13 @@ pub const Fault = struct {
     fn find(f: *Fault, inode: Io.File.INode) ?*Tracked {
         for (f.files.items) |*tracked| {
             if (tracked.inode == inode) return tracked;
+        }
+        return null;
+    }
+
+    fn findHeld(f: *Fault, inode: Io.File.INode) ?*Held {
+        for (f.held.items) |*held| {
+            if (held.inode == inode) return held;
         }
         return null;
     }

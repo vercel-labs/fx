@@ -1,6 +1,13 @@
 # Space for the cancel mark
 
-A plan, not built yet. It closes the D40 gap that `TECHNICAL.md` names in "The model and the code's bounds": on a disk that refuses every new write after the turn's first write, the cancel's mark never lands, the turn resumes after a crash, and the screen stays "Cancelling…".
+It closes the D40 gap that `TECHNICAL.md` names in "The model and the code's bounds": on a disk that refuses every new write after the turn's first write, the cancel's mark never lands, the turn resumes after a crash, and the screen stays "Cancelling…".
+
+Status: option A is built for Linux as D117 (`tests/tla/session_manager/system-design.md`). macOS waits for the tests in "What needs a Mac"; `apfs_reserve_proven` in `src/core/session_manager/storage.zig` is the one switch that turns it on. Pranit's answers: Q1 yes, Q2 yes, Q3 run the Mac tests, and if APFS fails, keep the gap on macOS and ship A for Linux only.
+
+## What the build found
+
+- fx ends a turn when its own save fails: a failed save of a step's tool calls, or of the record before a request, ends the turn, and a message the person types while the turn runs is delivered into it and saved, so its failure ends the turn too. So a cancel rarely comes after a refused write of its own turn. The common case is the model's `full-today` trace: the disk fills while the turn waits, then the mark itself needs a new block. Today that happens to about one cancel in 25, when the log's end sits near a block's end; the reserve makes it never happen.
+- `bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts` walks that trace on a real full tmpfs: it pads the prompt so the log's end sits a few bytes short of a block's end, fills the disk, and presses Esc twice.
 
 ## Goal
 
@@ -44,8 +51,8 @@ The log keeps R bytes, at least one block and at least one mark line, allocated 
 2. A refused batch marks the session failed (D40), as now, with one difference: the session notes that the refusal was clean. A clean failure still lets one line through, the `turn_cancelling` mark of the open log turn, and only if no mark is there yet.
 3. The mark goes at `end`, into the reserve, which needs no new block. Then fx syncs, and the screen may say "Cancelled".
 4. After a torn write, a failed sync, or a failed `cutBack`, the session is failed as today, and no mark is written: torn bytes before the mark could make the scan read the log as corrupt.
-5. `Log.open` and `cutBack` take the reserve again after they cut, because a cut frees it on Linux. When that fails, the log has no reserve, and the next append that cannot take it is refused cleanly.
-6. When the filesystem has no reserve call (EOPNOTSUPP, a network mount), the log runs as today and says so in the trace.
+5. After `Log.open` or `cutBack`, the log counts no reserve, because a cut frees it on Linux, so its next append asks again. When that fails, the append is refused cleanly.
+6. When the file system has no reserve call (EOPNOTSUPP, a network mount), or refuses it for any reason but space, the log runs as today.
 
 Cost: one new storage call (`reserve`) with a fault hook, one field in `Log`, a check before each append, a clean-refusal note in `Session`, and a narrow door for the mark when the session is failed. About 200 lines and their tests in `src/core/session_manager/`. Hot path: one `fallocate` per 64 KiB of log. Disk: up to 64 KiB more per open session log, given back when the log closes only on filesystems where a truncate frees it.
 
@@ -96,8 +103,8 @@ The model does not show the filesystem's own behavior. It assumes that a write i
 
 On Linux, the same steps run on a small ext4 or XFS loop image, or on tmpfs with a `size=` limit, which supports `fallocate`. They need a mount, so a CI job needs `sudo`. Step 3 on Linux checks that a truncate frees the reserve, which item 5 of option A takes for granted.
 
-## Open questions for Pranit
+## Questions Pranit answered
 
-- Q1: May this change touch `src/core/session_manager/` and add an exception to D40, the clean refusal that lets the mark through?
-- Q2: Is 64 KiB per open session log fine as the reserve step?
-- Q3: If APFS fails item 1, take B, or keep today's "Cancelling…" on a full disk and close the gap as known?
+- Q1: May this change touch `src/core/session_manager/` and add an exception to D40, the clean refusal that lets the mark through? Yes.
+- Q2: Is 64 KiB per open session log fine as the reserve step? Yes.
+- Q3: If APFS fails item 1, take B, or keep today's "Cancelling…" on a full disk and close the gap as known? Run the Mac tests first; if APFS fails, keep the gap on macOS, and ship A for Linux only.
