@@ -4639,6 +4639,23 @@ pub fn hasSecretKeyPart(word: []const u8) bool {
     return false;
 }
 
+/// Whether `text` ends with a name or a part of the key rule, as
+/// `hasSecretKeyPart` reads them; a scan that feeds a word one byte at a
+/// time asks this after each byte.
+pub fn endsWithSecretKeyPart(text: []const u8) bool {
+    inline for (secret_key_words) |part| {
+        if (std.ascii.endsWithIgnoreCase(text, part)) return true;
+    }
+    return false;
+}
+
+/// The longest name or part, with its separators, of the key rule.
+pub const secret_key_word_max_bytes: usize = blk: {
+    var longest: usize = 0;
+    for (secret_key_words) |word| longest = @max(longest, word.len);
+    break :blk longest;
+};
+
 const secret_key_words: []const []const u8 = blk: {
     var words: []const []const u8 = &.{};
     for (secret_key_names ++ secret_key_parts) |name| {

@@ -152,29 +152,70 @@ pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
 
 /// The start of the first line of `text` that holds a secret-named word
 /// (`text_utils.hasSecretKeyPart`), or null when no line does. A word is a
-/// run of letters, digits, `_`, `-`, and `.`. A line ends at `\n`, `\r`, or
-/// the `\n` and `\r` escapes a JSON string writes for them, so a command's
-/// JSON result cuts at its own lines. One pass, no lookahead.
+/// run of letters, digits, `_`, `-`, and `.`, each written as itself, as a
+/// JSON `\uXXXX` escape after any run of backslashes (so JSON inside a JSON
+/// string too), or as a URL `%XX` escape, so `\u0061pi_key` and `api%5Fkey`
+/// name a secret. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a
+/// JSON string writes for them, so a command's JSON result cuts at its own
+/// lines. One pass, no lookahead past an escape.
 fn secretLineStart(text: []const u8) ?usize {
     var line_start: usize = 0;
+    var window: [text_utils.secret_key_word_max_bytes]u8 = undefined;
+    var window_len: usize = 0;
     var at: usize = 0;
     while (at < text.len) {
         const break_len = lineBreakLenAt(text, at);
         if (break_len > 0) {
             at += break_len;
             line_start = at;
+            window_len = 0;
             continue;
         }
-        if (!isWordByte(text[at])) {
-            at += 1;
+        const decoded = wordByteAt(text, at) orelse {
+            window_len = 0;
+            // Past a run of backslashes at once, but its last one, which can
+            // start a `\n` escape.
+            at = if (text[at] == '\\') @max(at + 1, backslashRunEnd(text, at) - 1) else at + 1;
             continue;
+        };
+        if (window_len == window.len) {
+            @memmove(window[0 .. window.len - 1], window[1..]);
+            window_len -= 1;
         }
-        var word_end = at;
-        while (word_end < text.len and isWordByte(text[word_end])) word_end += 1;
-        if (text_utils.hasSecretKeyPart(text[at..word_end])) return line_start;
-        at = word_end;
+        window[window_len] = decoded.byte;
+        window_len += 1;
+        if (text_utils.endsWithSecretKeyPart(window[0..window_len])) return line_start;
+        at += decoded.len;
     }
     return null;
+}
+
+/// One byte of a word and how many bytes of the text spell it.
+const WordByte = struct { byte: u8, len: usize };
+
+/// The word byte at `at`, written as itself or escaped as
+/// `secretLineStart` says, or null when none starts there.
+fn wordByteAt(text: []const u8, at: usize) ?WordByte {
+    const byte = text[at];
+    if (isWordByte(byte)) return .{ .byte = byte, .len = 1 };
+    if (byte == '%' and at + 3 <= text.len) {
+        const value = std.fmt.parseInt(u8, text[at + 1 .. at + 3], 16) catch return null;
+        return if (isWordByte(value)) .{ .byte = value, .len = 3 } else null;
+    }
+    if (byte == '\\') {
+        const run_end = backslashRunEnd(text, at);
+        if (run_end + 5 > text.len or text[run_end] != 'u') return null;
+        const code = std.fmt.parseInt(u16, text[run_end + 1 .. run_end + 5], 16) catch return null;
+        if (code >= 0x80 or !isWordByte(@intCast(code))) return null;
+        return .{ .byte = @intCast(code), .len = run_end + 5 - at };
+    }
+    return null;
+}
+
+fn backslashRunEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len and text[end] == '\\') end += 1;
+    return end;
 }
 
 fn isWordByte(byte: u8) bool {
@@ -402,6 +443,29 @@ test "free text stops before the first line with a secret-named word, for every 
     }
 }
 
+test "free text reads a secret-named word that a JSON or URL escape spells" {
+    const alloc = std.testing.allocator;
+    const shapes = [_][]const u8{
+        "{\"output_delta\":\"{\\\"\\\\u0061pi_key\\\": \\\"opaque-a\\\"}\\n\"}",
+        "{\"\\u0061pi_key\": \"opaque-b\"}",
+        "{\"cl\\u0069ent_s\\u0065cret\": \"opaque-c\"}",
+        "https://example.com/p?api%5Fkey=opaque-d",
+        "%54OKEN=opaque-e",
+    };
+    inline for (shapes) |shape| {
+        const preview = try previewResult(alloc, "head: ok\n" ++ shape);
+        defer preview.deinit(alloc);
+        std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{preview.text});
+            return err;
+        };
+        try std.testing.expect(std.mem.startsWith(u8, preview.text, "head: ok\n" ++ secret_cut_marker));
+    }
+    const shown = (try boundArguments(alloc, "{\"content\":\"head: ok\\n{\\\"\\\\u0061pi_key\\\": \\\"opaque-f\\\"}\"}")).?;
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+}
+
 test "free text without a secret-named word shows whole, and the cut counts the bytes it hides" {
     const alloc = std.testing.allocator;
     const plain = try maskFreeText(alloc, "name: demo\nregion: us-east-1\n");
@@ -531,6 +595,8 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"o\":\"{\\\"secrets\\\":{\\\"a\\\":\\\"b\\\"}}\"}",
             "client_secret: 'a\n  b\\''\n  c\nn: 1\n",
             "ok\\nx-api-key: v\\r\\nnext\n",
+            "{\"o\":\"{\\\"\\\\u0061pi_key\\\": 1}\"}",
+            "a?api%5Fkey=v&x=\\\\\\\\n",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
