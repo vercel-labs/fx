@@ -15,6 +15,7 @@ const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const app_skills_install_job_runtime = @import("app_skills_install_job_runtime.zig");
 const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
@@ -1389,6 +1390,15 @@ pub fn Handlers(comptime App: type) type {
             const provider = app.skillsCommandProvider();
             const command = provider.parseCommand(rest);
 
+            // An install that may clone runs as a job, so the composer stays
+            // live while it runs (R2.1).
+            if (comptime @hasField(App, "skills_install_job")) switch (command) {
+                .install => |install| if (provider.install_fn) |install_fn| {
+                    return startSkillsInstall(app, agents.screenAgentOf(app), install_fn, install);
+                },
+                else => {},
+            };
+
             if (comptime @hasDecl(App, "requestSkillsRefresh")) switch (command) {
                 .list => {
                     const generation = try app.requestSkillsRefresh();
@@ -1409,6 +1419,50 @@ pub fn Handlers(comptime App: type) type {
                 .install, .create, .remove, .path, .usage => {},
             };
             try executeSkillsCommand(app, agents.screenAgentOf(app), provider, command);
+            try collectSkillsRefreshFacts(app, agents.screenAgentOf(app));
+        }
+
+        /// Says the install started and starts its job (app_skills_install_job_runtime.zig). The tick shows its
+        /// result (`collectSkillsInstallFacts`).
+        fn startSkillsInstall(
+            app: *App,
+            agent: *AppAgent,
+            install_fn: skill_commands.InstallFn,
+            install: skill_commands.InstallCommand,
+        ) !void {
+            try writeSkillDiagnosticNotice(app, agent);
+            const install_notice = try app.alloc.print("Installing from {s}...", .{install.source});
+            defer app.alloc.free(install_notice);
+            try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = install_notice }, true);
+            app.skills_install_job.start(app.alloc, install_fn, app.skills.dir, install) catch |err| {
+                debug_trace.logf("skills", "skill install not started err={s}", .{@errorName(err)});
+                try app.writeDomainNotice(.{
+                    .topic = "skills",
+                    .tone = .@"error",
+                    .body = "Failed to install. fx could not start the install.",
+                }, true);
+            };
+        }
+
+        /// Shows the result of the install job that ended, and frees retired jobs, whose results are dropped.
+        pub fn collectSkillsInstallFacts(app: *App) !void {
+            if (comptime !@hasField(App, "skills_install_job")) return;
+            const job = &app.skills_install_job;
+            job.reapRetired();
+            const outcome = job.finished() orelse return;
+            defer job.finish();
+            switch (outcome.*) {
+                .running => unreachable,
+                .done => |*result| try applySkillsCommandResult(app, result),
+                .failed => |err| {
+                    debug_trace.logf("skills", "skill install failed err={s}", .{@errorName(err)});
+                    try app.writeDomainNotice(.{
+                        .topic = "skills",
+                        .tone = .@"error",
+                        .body = "Failed to install. Check the source path or URL and try again.",
+                    }, true);
+                },
+            }
             try collectSkillsRefreshFacts(app, agents.screenAgentOf(app));
         }
 
@@ -3309,6 +3363,120 @@ const SkillsInstallReplayApp = struct {
     }
 };
 
+/// A `/skills install` whose clone holds until it is released or cancelled, as a clone from a remote that stalls does.
+const HeldSkillInstall = struct {
+    var calls: std.atomic.Value(usize) = .init(0);
+    var released: std.atomic.Value(bool) = .init(false);
+
+    const provider = skill_commands.Provider{
+        .parse_command_fn = test_builtin_skills.command_provider.parse_command_fn,
+        .execute_command_fn = execute,
+        .install_fn = install,
+    };
+
+    fn reset() void {
+        calls.store(0, .seq_cst);
+        released.store(false, .seq_cst);
+    }
+
+    fn install(
+        alloc: std.mem.Allocator,
+        _: []const u8,
+        command: skill_commands.InstallCommand,
+        stop: skill_commands.InstallStop,
+    ) anyerror!skill_commands.CommandResult {
+        _ = calls.fetchAdd(1, .seq_cst);
+        while (!released.load(.seq_cst)) {
+            if (stop.cancel) |cancel| if (cancel.load(.seq_cst)) {
+                return .{ .notice = .{ .text = try alloc.print("Stopped installing from {s}.", .{command.source}) } };
+            };
+            // A failed yield only spins once more.
+            std.Thread.yield() catch {};
+        }
+        return .{ .notice = .{ .text = try alloc.print("Installed: {s}", .{command.source}), .reload = true } };
+    }
+
+    /// The install where the command runs, as `/skills install` ran on the input loop.
+    fn execute(
+        alloc: std.mem.Allocator,
+        command: skill_commands.Command,
+        request: skill_commands.CommandRequest,
+    ) anyerror!skill_commands.CommandResult {
+        return switch (command) {
+            .install => |value| install(alloc, request.skills_dir, value, .{}),
+            else => test_builtin_skills.command_provider.executeCommand(alloc, command, request),
+        };
+    }
+
+    fn waitCalls(target: usize) !void {
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (calls.load(.seq_cst) < target) {
+            if (io_mod.awakeMilliTimestamp() >= until) return error.TestInstallNeverStarted;
+            // A failed yield only spins once more.
+            std.Thread.yield() catch {};
+        }
+    }
+
+    /// Releases the clone after `give_up_ms`, or once `stop` is set, so an input loop that waits for it returns,
+    /// late. For a thread of its own.
+    fn releaseLater(stop: *const std.atomic.Value(bool), give_up_ms: i64) void {
+        const deadline_ms = io_mod.awakeMilliTimestamp() + give_up_ms;
+        // A failed yield only spins once more.
+        while (!stop.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) std.Thread.yield() catch {};
+        released.store(true, .seq_cst);
+    }
+};
+
+/// `SkillsInstallReplayApp` with the `/skills install` job the terminal app has.
+const SkillsInstallJobApp = struct {
+    main_agent: struct {} = .{},
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    skills: skill_runtime.Runtime = .{},
+    shell: transcript_runtime.TranscriptRuntime = .{},
+    skills_install_job: app_skills_install_job_runtime.State = .{},
+    reload_count: usize = 0,
+
+    fn skillsCommandProvider(_: *const SkillsInstallJobApp) skill_commands.Provider {
+        return HeldSkillInstall.provider;
+    }
+
+    fn deinit(self: *SkillsInstallJobApp) void {
+        self.skills_install_job.deinit();
+        self.input_runtime.deinit(self.alloc);
+        self.shell.deinit(self.alloc);
+    }
+
+    pub fn requestSkillsRefresh(self: *SkillsInstallJobApp) !u64 {
+        self.reload_count += 1;
+        self.skills.fresh_through_generation = self.reload_count;
+        return self.reload_count;
+    }
+
+    pub noinline fn writeDomainNotice(self: *SkillsInstallJobApp, notice: types.SemanticNotice, _: bool) !void {
+        _ = try self.shell.appendSemanticNotice(self.alloc, notice);
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    fn shows(self: *const SkillsInstallJobApp, body: []const u8) bool {
+        for (self.shell.notebook.entries.items) |entry| switch (entry) {
+            .semantic_notice => |notice| if (std.mem.eql(u8, notice.body, body)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// One tick of the input loop, as the terminal's thread runs it.
+    fn tick(self: *SkillsInstallJobApp) !void {
+        input_loop_guard.enter();
+        defer input_loop_guard.leave();
+        try Handlers(SkillsInstallJobApp).collectSkillsInstallFacts(self);
+    }
+};
+
 const ChangeCommandFakeApp = struct {
     alloc: std.mem.Allocator,
     main_agent: struct {
@@ -3665,6 +3833,70 @@ test "skills install groups command notice fragments for entry replay" {
     try std.testing.expect(std.mem.startsWith(u8, rendered, "* skills: Installing from "));
     try std.testing.expect(std.mem.find(u8, rendered, "\n\n* skills: Installed: root-skill") != null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "  Installed: nested-skill"));
+}
+
+test "skills install: the input loop never waits for a held clone, and the tick shows its result" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    HeldSkillInstall.reset();
+    var stop = std.atomic.Value(bool).init(false);
+    const releaser = try std.Thread.spawn(.{}, HeldSkillInstall.releaseLater, .{ &stop, 2_000 });
+    defer releaser.join();
+    defer stop.store(true, .seq_cst);
+    var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install held/pack");
+    input_loop_guard.leave();
+    // The command returned while the clone still holds: the loop did not wait for it.
+    try std.testing.expect(!HeldSkillInstall.released.load(.seq_cst));
+    try std.testing.expect(app.shows("Installing from held/pack..."));
+    try HeldSkillInstall.waitCalls(1);
+    try app.tick();
+    try std.testing.expect(!app.shows("Installed: held/pack"));
+
+    stop.store(true, .seq_cst);
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.shows("Installed: held/pack"));
+    try std.testing.expect(!app.skills_install_job.running());
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "skills install: a newer install drops the older result, and an interrupt stops the running clone" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    HeldSkillInstall.reset();
+    var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install old/pack");
+    try HeldSkillInstall.waitCalls(1);
+    const older = app.skills_install_job.job.?;
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install new/pack");
+    try HeldSkillInstall.waitCalls(2);
+    // The newer install stopped the older clone; its result never shows.
+    try std.testing.expect(waitFor(&older.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.skills_install_job.retired == null);
+    try std.testing.expect(!app.shows("Stopped installing from old/pack."));
+    try std.testing.expect(app.skills_install_job.running());
+
+    // Esc twice stops the newer clone, and the tick says so.
+    try std.testing.expect(app.skills_install_job.cancelable());
+    try std.testing.expect(app.skills_install_job.cancel());
+    try std.testing.expect(!app.skills_install_job.cancelable());
+    try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.shows("Stopped installing from new/pack."));
+    try std.testing.expect(!app.shows("Installed: new/pack"));
+    try std.testing.expect(!app.skills_install_job.cancel());
+
+    // The App's end stops a clone that still holds, and waits for it.
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install last/pack");
+    try HeldSkillInstall.waitCalls(3);
 }
 
 test "help command opens the catalog without writing transcript output" {
