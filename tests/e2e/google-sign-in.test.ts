@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tapeHoldsText } from "./tape-writes";
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
@@ -32,6 +31,7 @@ import {
 } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
+import { tapeHoldsText } from "./tape-writes";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
