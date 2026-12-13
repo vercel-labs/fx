@@ -8094,8 +8094,12 @@ test "the exit does not count steering that a model request already carried" {
     _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
     try std.testing.expect(runtime.admitModelRequest(41));
     try std.testing.expect(runtime.deliverModelRequest(41));
+    // A response byte came back, so the provider has the steer.
+    runtime.confirmModelRequest(41);
 
-    try std.testing.expectEqual(@as(usize, 0), runtime.closeQueueForExit().total());
+    const counted = runtime.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 0), counted.total());
+    try std.testing.expectEqual(@as(usize, 0), counted.unconfirmed.total());
     try std.testing.expect(runtime.admitModelRequest(41));
     try std.testing.expect(runtime.deliverModelRequest(41));
 }
