@@ -88,19 +88,43 @@ def step_or_empty(workflow: str, name_line: str) -> str:
 
 def run_script(step: str, key_indent: str) -> str:
     """Return the script of `step`'s `run: |` block, dedented: the lines
-    below the whole line `run: |` at `key_indent`, up to the first line with
-    content at that indent or less. A deeper copy of the line, such as one in
-    another key's block scalar, and a commented-out one do not count, so a
-    step that lost its `run:` raises ValueError instead of reading another
-    block."""
-    header = f"{key_indent}run: |\n"
-    start = step_index(step, header) + len(header)
+    below the whole line `run: |` at `key_indent`, which may end in a
+    comment, up to the first line with content at that indent or less. A
+    deeper copy of the line, such as one in another key's block scalar, and a
+    commented-out one do not count, so a step that lost its `run:` raises
+    ValueError instead of reading another block. A line left of the block's
+    own indent but right of `key_indent`, which YAML refuses, raises too."""
+    header = re.search(rf"(?m)^{re.escape(key_indent)}run: \|[ \t]*(?:#.*)?\n", step)
+    if header is None:
+        raise ValueError(f"no step line {key_indent + 'run: |'!r}")
     lines = []
-    for line in step[start:].splitlines():
+    block_indent: int | None = None
+    for line in step[header.end() :].splitlines():
         if line.strip() and not line.startswith(f"{key_indent} "):
             break
+        if line.strip():
+            indent = len(line) - len(line.lstrip(" "))
+            if block_indent is None:
+                block_indent = indent
+            elif indent < block_indent:
+                raise ValueError(f"a line left of the run block's indent: {line!r}")
         lines.append(line)
     return textwrap.dedent("\n".join(lines))
+
+
+def first_code_line(text: str, needle: str, start: int = 0, end: int | None = None) -> int:
+    """Return where the first line of `text[start:end]` that names `needle`
+    starts, or -1. A comment line, YAML's or the shell's, does not count; any
+    other line does, in any form or at any indent, so a second real use of a
+    step or command is found where a whole-line read would miss it."""
+    stop = len(text) if end is None else end
+    for found in re.finditer(r"(?m)^.*$", text[:stop]):
+        if found.start() < start:
+            continue
+        line = found.group(0)
+        if needle in line and not line.lstrip().startswith("#"):
+            return found.start()
+    return -1
 
 
 def header_line(indent: str, key: str) -> re.Pattern[str]:

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import comment_out, has_line, step_index, workflow_job, workflow_step
+from scripts.tests.workflow_text import comment_out, first_code_line, has_line, step_index, workflow_job, workflow_step
 
 from scripts.binary_size import (
     BinarySizeError,
@@ -392,11 +392,15 @@ SAVE_USES = "        uses: actions/cache/save@v4\n"
 
 
 def keep_before_save(workflow: str) -> str:
-    """The text from the step that keeps the head binary to the cache save's
-    whole `uses:` line at its step key indent. A comment or a deeper copy of
-    the line, such as one in a script, is not the save, so a save step that
-    is gone raises instead of ending the text there."""
-    return workflow[step_index(workflow, KEEP_STEP) : step_index(workflow, SAVE_USES)]
+    """The text from the step that keeps the head binary to the first cache
+    save. The save step must be there as its whole `uses:` line at its step
+    key indent, so a save that is gone raises instead of ending the text at a
+    comment of it. The text ends at the first other line that names a cache
+    save, in any form, so a second save before the copy cuts it short (R7.4);
+    a comment line is not a save."""
+    keep = step_index(workflow, KEEP_STEP)
+    step_index(workflow, SAVE_USES)
+    return workflow[keep : max(keep, first_code_line(workflow, "actions/cache/save@"))]
 
 GATE_LINES = (
     "if: github.event_name == 'push'",
@@ -552,6 +556,16 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         )
         self.assertNotEqual(self.workflow, decoy)
         self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(decoy))
+
+    def test_a_second_cache_save_before_the_copy_is_found(self) -> None:
+        keep = step_index(self.workflow, KEEP_STEP)
+        for early in (
+            "      - uses: actions/cache/save@v4\n        with:\n          path: early\n          key: early\n",
+            "      - name: Save early\n        uses: actions/cache/save@v4 # early\n        with:\n          path: early\n          key: early\n",
+        ):
+            with self.subTest(early=early):
+                broken = self.workflow[:keep] + early + self.workflow[keep:]
+                self.assertNotIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(broken))
 
     def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
         self.assertIn("::warning title=Base commit does not build::", self.workflow)

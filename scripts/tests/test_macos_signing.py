@@ -13,6 +13,7 @@ import unittest
 
 from scripts.tests.workflow_text import (
     WORKFLOW_SUFFIXES,
+    first_code_line,
     has_line,
     read_workflow,
     step_index,
@@ -1356,6 +1357,15 @@ def sign_from_run_signs(job: str) -> int:
     """Where the job's signing command starts, as the whole `run:` line of
     its step. A comment or a deeper copy is not the command."""
     return step_index(job, SIGN_FROM_RUN_SIGN)
+
+
+def signs_only_after_hash(job: str) -> bool:
+    """Whether the job signs only after its hash check: the signing step's
+    whole `run:` line comes after the hash step, and no other line before the
+    hash step names the signing script, in any form, such as a second sign
+    step in a `run: |` block. A comment line is not a use (R7.4)."""
+    hash_at = step_index(job, SIGN_FROM_RUN_HASH_STEP)
+    return hash_at < sign_from_run_signs(job) and first_code_line(job, "sign-and-notarize-macos.sh", 0, hash_at) == -1
 GOOD_RUN_FIELDS = (
     ".github/workflows/release.yml",
     "push",
@@ -1500,6 +1510,18 @@ class SignFromRunWorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "no step line"):
                     read(broken)
 
+    def test_a_second_sign_step_before_the_hash_check_is_found(self) -> None:
+        hash_at = step_index(self.job, SIGN_FROM_RUN_HASH_STEP)
+        for early in (
+            '      - name: Sign early\n        run: |\n          scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/early"\n',
+            "      - name: Sign early\n        run: ./scripts/sign-and-notarize-macos.sh x\n",
+        ):
+            with self.subTest(early=early):
+                self.assertFalse(signs_only_after_hash(self.job[:hash_at] + early + self.job[hash_at:]))
+        # A comment that names the script before the hash check is no use.
+        note = "      # scripts/sign-and-notarize-macos.sh runs after the hash check\n"
+        self.assertTrue(signs_only_after_hash(self.job[:hash_at] + note + self.job[hash_at:]))
+
     def run_guard(self, fields: tuple[str, ...], run_id: str = "48386029908") -> subprocess.CompletedProcess[str]:
         script = step_script(workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP))
         with tempfile.TemporaryDirectory(prefix="fx-sign-from-run-") as tmp:
@@ -1574,7 +1596,7 @@ class SignFromRunWorkflowTests(unittest.TestCase):
         step = workflow_step(self.job, SIGN_FROM_RUN_HASH_STEP)
         self.assertIn("EXPECTED_SHA256: ${{ inputs.expected_sha256 }}", step)
         self.assertNotIn("manifest", step)
-        self.assertLess(step_index(self.job, SIGN_FROM_RUN_HASH_STEP), sign_from_run_signs(self.job))
+        self.assertTrue(signs_only_after_hash(self.job))
         script = step_script(step)
         expected = hashlib.sha256(b"qualified").hexdigest()
         for shipped, given, expected_exit in (

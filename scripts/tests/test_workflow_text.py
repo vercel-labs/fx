@@ -9,6 +9,7 @@ from scripts.tests.test_ci_modules import CI, LIST, ci_runs_the_list, listed_mod
 from scripts.tests.workflow_text import (
     WorkflowYamlError,
     comment_out,
+    first_code_line,
     has_line,
     read_workflow,
     run_script,
@@ -208,6 +209,36 @@ class RunScriptTests(unittest.TestCase):
         ):
             with self.subTest(step=step), self.assertRaisesRegex(ValueError, "no step line"):
                 run_script(step, "        ")
+
+    def test_a_run_line_may_end_in_a_comment(self) -> None:
+        self.assertEqual("echo one", run_script("        run: |  # note\n          echo one\n", "        "))
+
+    def test_a_line_left_of_the_block_indent_is_refused(self) -> None:
+        # YAML refuses this block; the old reads stopped at the line, so the
+        # script is never read with it shifted.
+        step = "        run: |\n          echo one\n         echo two\n"
+        with self.assertRaisesRegex(ValueError, "left of the run block's indent"):
+            run_script(step, "        ")
+
+
+class FirstCodeLineTests(unittest.TestCase):
+    TEXT = (
+        "      - name: Early\n"
+        "        # scripts/sign.sh runs later\n"
+        "        run: |\n"
+        "          # scripts/sign.sh is not run here\n"
+        "          ./scripts/sign.sh x\n"
+        "      - name: Sign\n"
+        "        run: scripts/sign.sh y\n"
+    )
+
+    def test_a_comment_line_does_not_count_and_any_other_line_does(self) -> None:
+        self.assertEqual(self.TEXT.index("          ./scripts"), first_code_line(self.TEXT, "scripts/sign.sh"))
+
+    def test_it_reads_only_between_start_and_end(self) -> None:
+        sign = self.TEXT.index("      - name: Sign")
+        self.assertEqual(self.TEXT.index("        run: scripts"), first_code_line(self.TEXT, "scripts/sign.sh", sign))
+        self.assertEqual(-1, first_code_line(self.TEXT, "scripts/sign.sh", 0, self.TEXT.index("          ./scripts")))
 
 
 class ReadWorkflowTests(unittest.TestCase):
