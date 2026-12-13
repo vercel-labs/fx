@@ -1075,7 +1075,10 @@ pub fn Runtime(comptime App: type) type {
             const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             if (comptime agents.hasAgentField(App, "routed_model")) {
-                if (pending_model == null) statusline.routed_model = agent.routed_model.routedFor(visible_model);
+                if (pending_model == null) {
+                    const shown_provider = provider_runtime.providerOf(app, agent);
+                    statusline.routed_model = agent.routed_model.routedFor(shown_provider.label(), visible_model);
+                }
             }
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode

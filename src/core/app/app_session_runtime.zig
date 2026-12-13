@@ -2482,6 +2482,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session.reset(app.alloc);
             app.shell.clearTranscript(app.alloc);
             clearCachedSessionTitle(app, agent);
+            forgetRoutedModel(agent);
             try beginFreshJsHostSession(app, agent, null);
             try finishLiveSessionTransition(app);
         }
@@ -9661,7 +9662,7 @@ test "js-host resume restores transcript context preferences and revision" {
 
     try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
 
-    try std.testing.expect(app.agent().routed_model.routedFor("restored/model") == null);
+    try std.testing.expect(app.agent().routed_model.routedFor("gateway", "restored/model") == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     try std.testing.expectEqual(@as(usize, 1), app.cards.items.len);
     try std.testing.expectEqualStrings("remember this prompt", app.cards.items[0].text);
@@ -10080,9 +10081,11 @@ test "js-host resume store failures and missing records fall back to fresh sessi
         );
         app.agent().session_persistence.js_host_store = fake.store();
         app.requested_resume = .last;
+        app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "fresh/model", .routed_model = "openai/gpt-5" });
 
         try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
 
+        try std.testing.expect(app.agent().routed_model.routedFor("gateway", "fresh/model") == null);
         const owner = app.agent().session_persistence.js_host_session orelse
             return error.TestExpectedFreshJsHostSession;
         try std.testing.expect(!std.mem.eql(u8, "unusable-session", owner.state.id));
@@ -10591,7 +10594,7 @@ test "a fresh session clears usage counters without a durable store" {
     app.agent().total_web_search_requests = 3;
     // The model the previous session's last turn was routed to, which the footer shows.
     app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "router/coding", .routed_model = "openai/gpt-5" });
-    try std.testing.expectEqualStrings("openai/gpt-5", app.agent().routed_model.routedFor("router/coding").?);
+    try std.testing.expectEqualStrings("openai/gpt-5", app.agent().routed_model.routedFor("gateway", "router/coding").?);
 
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
 
@@ -10599,7 +10602,7 @@ test "a fresh session clears usage counters without a durable store" {
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_input_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_output_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_web_search_requests);
-    try std.testing.expect(app.agent().routed_model.routedFor("router/coding") == null);
+    try std.testing.expect(app.agent().routed_model.routedFor("gateway", "router/coding") == null);
 }
 
 test "v2 ultrafast resume applies process overrides without persisting them" {
