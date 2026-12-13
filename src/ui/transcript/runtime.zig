@@ -16733,7 +16733,7 @@ fn resolveRecoveryMaterializedEndpoint(
         planned.flow_len = null;
         return planned;
     }
-    if (band_replay) if (result.cut) |cut| if (cut.phase == .document_clear) {
+    if (band_replay) if (result.cut) |cut| if (cut == .document_clear) {
         // The bytes stopped in the band clear before the replay's rows: no
         // row of the frame reached the terminal, and the clear may have
         // erased rows of the frame before, so the end the frame started from
