@@ -3648,5 +3648,59 @@ class TreeViewKeepTests(unittest.TestCase):
         self.assertIsNotNone(facts.code)
 
 
+class NeedOnceTests(unittest.TestCase):
+    """Every scan needs each file and folder its rule's own lists name once,
+    in the rule's order, however many entries name it (#6060's review). The
+    files of its sources are needed by Tree.sources, which this leaves out."""
+
+    def test_each_scan_needs_each_path_once(self) -> None:
+        cb = check_boundaries
+        # Each scan and the fields of paths it needs; each field is doubled.
+        kinds = {
+            cb.Scan: (cb.scan, ("allowed", "allowed_in")),
+            cb.NoReach: (cb.no_reach, ("banned", "step_banned")),
+            cb.DoorScan: (cb.door_scan, ("allowed", "allowed_in", "allowed_decls")),
+            cb.StartDoor: (cb.start_door, ("allowed", "exceptions")),
+            cb.FieldSwitchScan: (cb.field_switch_scan, ("allowed",)),
+            cb.TargetPickScan: (cb.target_pick_scan, ("picks_allowed_in",)),
+        }
+        tree = cb.Tree(ROOT)
+        real = tree.need
+        real_sources = tree.sources
+        listing = False
+
+        def sources(names: str | tuple[str, ...]) -> list[str]:
+            nonlocal listing
+            listing = True
+            try:
+                return real_sources(names)
+            finally:
+                listing = False
+
+        seen: set[type] = set()
+        for name, rules in cb.RULES.items():
+            for rule in rules:
+                if type(rule) not in kinds:
+                    continue
+                run, fields = kinds[type(rule)]
+                doubled = dataclasses.replace(rule, **{field: getattr(rule, field) * 2 for field in fields})
+                needed: list[str] = []
+
+                def need(path: str, folder: bool = False) -> None:
+                    if not listing:
+                        needed.append(path)
+                    real(path, folder)
+
+                with (
+                    self.subTest(name, kind=type(rule).__name__),
+                    mock.patch.object(tree, "need", need),
+                    mock.patch.object(tree, "sources", sources),
+                ):
+                    run(tree, doubled)
+                    self.assertEqual(list(dict.fromkeys(needed)), needed)
+                    seen.add(type(rule))
+        self.assertEqual(set(kinds), seen)
+
+
 if __name__ == "__main__":
     unittest.main()
