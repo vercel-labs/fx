@@ -570,14 +570,28 @@ const Closing = enum { at_value_end, at_any_quote };
 /// backslash, so the lines after are searched too, within `text_max_bytes`
 /// of the first line's end, and a value that closes there is one value
 /// whatever its lines read like. In `"` a backslash escapes the byte after
-/// it; in `'`, as YAML and TOML read it, a backslash is a byte and `''` is
-/// a quote.
+/// it. In `'`, `''` is a quote, and a backslash is read both as a byte, as
+/// YAML and TOML read it, and as an escape, as Python and JavaScript do;
+/// the longer value wins.
 fn quotedEnd(text: []const u8, start: usize, quote: []const u8, closing: Closing) QuoteEnd {
     if (quote.len == 2) {
         const end = innerQuotedEnd(text, start);
         return .{ .end = end, .closed = std.mem.startsWith(u8, text[end..], quote) };
     }
     const quote_byte = quote[0];
+    if (quote_byte == '"') return quotedEndRead(text, start, quote_byte, closing, .escapes);
+    // A single-quoted value's language is unknown: YAML and TOML read its
+    // backslash as a byte, Python and JavaScript as an escape. The longer of
+    // the two ends is kept, so the mask covers either reading.
+    const as_byte = quotedEndRead(text, start, quote_byte, closing, .byte);
+    const as_escape = quotedEndRead(text, start, quote_byte, closing, .escapes);
+    return if (as_escape.end > as_byte.end) as_escape else as_byte;
+}
+
+/// How a backslash inside a quoted value reads.
+const Backslash = enum { byte, escapes };
+
+fn quotedEndRead(text: []const u8, start: usize, quote_byte: u8, closing: Closing, backslash: Backslash) QuoteEnd {
     var first_line_end: ?usize = null;
     var end = start;
     while (end < text.len) {
@@ -594,7 +608,7 @@ fn quotedEnd(text: []const u8, start: usize, quote: []const u8, closing: Closing
             end += 1;
             continue;
         }
-        if (quote_byte == '"' and byte == '\\' and end + 1 < text.len) {
+        if (backslash == .escapes and byte == '\\' and end + 1 < text.len) {
             if (isLineBreakByte(text[end + 1]) and first_line_end == null) first_line_end = end + 1;
             end += 2;
             continue;
@@ -1057,6 +1071,34 @@ test "maskSecretFields reads a YAML single-quoted value's backslash as a byte an
     }
 }
 
+test "maskSecretFields hides a single-quoted secret whole when a backslash escapes an apostrophe in it, as Python and JavaScript read it" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "client_secret = 'abc\\', opaque-x'\nname = 'demo'\n",
+        "    \"api_key\": 'it\\'s, opaque-y',\n    \"name\": 'demo',\n",
+        "secrets = ['a\\', opaque-z', 'b']\nname = 'demo'\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{masked});
+            return err;
+        };
+        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
+    }
+}
+
+test "boundArguments hides a single-quoted secret with an escaped apostrophe in an argument string" {
+    const alloc = std.testing.allocator;
+    const bound = (try boundArguments(alloc, "{\"content\":\"client_secret = 'abc\\\\', opaque-w'\\nname = 'demo'\\n\"}")).?;
+    defer alloc.free(bound);
+    std.testing.expect(std.mem.find(u8, bound, "opaque") == null) catch |err| {
+        std.debug.print("leaked: {s}\n", .{bound});
+        return err;
+    };
+}
+
 test "maskSecretFields hides a closed multi-line quoted secret whole, also when a line inside it reads like a field" {
     const alloc = std.testing.allocator;
     const cases = [_][]const u8{
@@ -1262,6 +1304,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "client_secret: 'a\n  token: b c\n  d'\nx: \"e\n  y: f\nname: g\n",
             "{\"secrets\": {\"c\": {\"a\": \"b\"}, \"o\": \"x\"}, \"n\": 1}",
             "secrets: [ # it's\n  'a]b',\n  c\n]\nn: 1\n",
+            "client_secret = 'a\\', b'\nn = 'c'\n",
             "client_secret = \"\"\"a\"\\nb\"\"\"\nn = 1\n",
             "{\"o\":\"api_key = 'a'\\nclient_secret = ',b'\\n\",\"t\":[{\"token\":7}]}",
             "{\"o\":\"{\\\"secrets\\\":{\\\"a\\\":\\\"b\\\"}}\"}",
