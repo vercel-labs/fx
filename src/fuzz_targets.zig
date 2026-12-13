@@ -63,6 +63,7 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_data.zig");
     _ = @import("core/images/still_image.zig");
+    _ = @import("core/images/tool_image_display.zig");
     _ = @import("core/images/image_fit/image_fit.zig");
     _ = @import("core/images/image_route.zig");
     _ = @import("core/mcp/elicitation.zig");
@@ -75,7 +76,6 @@ test {
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
-    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/monitor/schedule.zig");
     _ = @import("core/output/diff.zig");

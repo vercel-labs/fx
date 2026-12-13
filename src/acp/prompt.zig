@@ -1478,6 +1478,24 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+test "an ACP server's end collects the fx mcp call bridge's stop, so no task of the bridge's is left" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = try initTestAcpState(arena_state.allocator(), "/tmp/workspace", .ask);
+    // The open session's command still runs after its shell call returned, as
+    // a background terminal's does, so the session's end at the server's end
+    // ends the bridge's last registration (`endMcpCallAgent`).
+    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", null);
+    mcp_call_bridge.unfollow(registration);
+
+    state.deinit();
+    const left = mcp_call_bridge.closerLeftForTest();
+    // Collects what a failing end left, so the next test starts clean.
+    _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000);
+    try std.testing.expect(!left);
+}
+
 /// Stands in for a client that answers a host tool request and sends
 /// `session/cancel` before the prompt thread wakes, in the order it names.
 const AnswerAndCancel = struct {
@@ -2467,20 +2485,9 @@ pub fn handlePromptWithInputId(
         .unused_v2_input_id = v2_input_id,
     };
     defer scope.release();
-    const selected = server.selectCredentialForProvider(state, session.provider) catch |err| {
-        const message = switch (err) {
-            error.GoogleSignInRequired => credentials.google_sign_in_required_message,
-            error.GoogleSessionDamaged => credentials.google_session_damaged_message,
-            else => return err,
-        };
-        return .{ .rpc_error = .{ .code = ErrorCode.invalid_request, .message = message } };
-    };
-    if (!selected) {
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = server.missingCredentialMessage(session.provider),
-        } };
-    }
+    const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
+        return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
+    if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
     if (!ultrafastPromptAllowed(state, session)) {
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
@@ -4247,7 +4254,7 @@ fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.state.active_session) |session| {
+    if (ctx.state.active_session) |*session| {
         const mode = ctx.captured_mode orelse session.mode;
         if (try ctx.state.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.state), mode, call.name)) |reason| {
             return .{ .result = .{ .failure = reason } };
@@ -9653,7 +9660,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
     })).result;
-    const session = state.active_session orelse return error.TestExpectedEqual;
+    const session = if (state.active_session) |*active| active else return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,

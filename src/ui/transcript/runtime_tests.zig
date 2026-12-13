@@ -1307,6 +1307,35 @@ fn expectDocumentWireEqualsLogical(
     try std.testing.expectEqualStrings(logical, decoded.items);
 }
 
+/// Feeds an append's bytes to the committed screen, with the cursor where the
+/// stable anchor left it, and checks that `first_appended` lands alone on the
+/// row under `last_row`. No paint follows, as for rows that the append
+/// scrolls into history, so an append that does not first write the line end
+/// the cursor owes joins its first row to `last_row` (FXC-4077).
+fn expectAppendLandsUnderLastRow(
+    alloc: Allocator,
+    runtime: *TranscriptRuntime,
+    append: []const u8,
+    last_row: []const u8,
+    first_appended: []const u8,
+) !void {
+    const anchor = runtime.transcript_commit_state.stable;
+    const shadow = runtime.shadow_vt orelse return error.TestNoShadowScreen;
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    try shadow.rowTextTrimmed(anchor.cursor_row, &row_text);
+    try std.testing.expectEqualStrings(last_row, row_text.items);
+    shadow.cursor_row = anchor.cursor_row;
+    shadow.cursor_col = anchor.cursor_col;
+    try shadow.feed(append);
+    row_text.clearRetainingCapacity();
+    try shadow.rowTextTrimmed(anchor.cursor_row, &row_text);
+    try std.testing.expectEqualStrings(last_row, row_text.items);
+    row_text.clearRetainingCapacity();
+    try shadow.rowTextTrimmed(anchor.cursor_row + 1, &row_text);
+    try std.testing.expectEqualStrings(first_appended, row_text.items);
+}
+
 fn expectRendererAppendRestored(
     runtime: *TranscriptRuntime,
     alloc: Allocator,
@@ -2592,6 +2621,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
     const stable = runtime.stableTranscriptProjectionForFlow(flow) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(wide_offset, stable.visual_offset);
+    try std.testing.expect(runtime.transcript_commit_state.stable.cursor_line_end_owed);
 
     var append_source = try testSource(alloc, grown_flow, runtime.layout.cols);
     defer append_source.deinit(alloc);
@@ -2621,11 +2651,15 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         append_scroll_plan,
     );
     defer append_transition.deinit(alloc);
+    // `five` is the transcript area's last row and ends with a line feed, so
+    // the cursor stays at the end of its text and still owes that line end:
+    // the append writes it first (FXC-4077).
     try expectDocumentWireEqualsLogical(
         alloc,
-        grown_flow[flow.len..],
+        grown_flow[flow.len - 1 ..],
         append_transition.document_append.bytes,
     );
+    try expectAppendLandsUnderLastRow(alloc, &runtime, append_transition.document_append.bytes, "five", "six");
 }
 
 test "stable origin projection rebase wide to narrow retains debt until exhausted" {
@@ -2743,6 +2777,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         recovery.state,
     );
     try std.testing.expectEqual(@as(u16, 0), recovery.remaining_inline_rows);
+    try std.testing.expect(runtime.transcript_commit_state.stable.cursor_line_end_owed);
 
     var append_source = try testSource(alloc, grown_flow, runtime.layout.cols);
     defer append_source.deinit(alloc);
@@ -2772,11 +2807,15 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         append_scroll_plan,
     );
     defer append_transition.deinit(alloc);
+    // `base` is the transcript area's last row and ends with a line feed, so
+    // the cursor stays at the end of its text and still owes that line end:
+    // the append writes it first (FXC-4077).
     try expectDocumentWireEqualsLogical(
         alloc,
-        grown_flow[flow.len..],
+        grown_flow[flow.len - 1 ..],
         append_transition.document_append.bytes,
     );
+    try expectAppendLandsUnderLastRow(alloc, &runtime, append_transition.document_append.bytes, "base", "next");
 }
 
 test "overlay frame retains an exact-end measured history floor after reset" {

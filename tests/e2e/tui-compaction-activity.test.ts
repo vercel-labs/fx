@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
+import { tapeHoldsText } from "./tape-writes";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -1781,9 +1782,10 @@ type ReopenScenario = {
   project?: Record<string, unknown>;
   /// The widths the terminal takes after the reopening turns, in order.
   resizes?: number[];
-  /// Records each run's terminal output (`FX_RECORD`), so a test can read
-  /// every byte fx wrote.
-  tapes?: boolean;
+  /// Texts that no byte fx writes may hold. Each run records its terminal
+  /// output (`FX_RECORD`), and the result names, for each run, the ones its
+  /// tape holds.
+  neverWritten?: string[];
 };
 const BULK_TEXT = "history alpha beta gamma delta sample line and some more words here\n".repeat(390);
 const REOPEN_ROWS: ReopenScenario = {
@@ -1866,7 +1868,8 @@ const HOSTILE_TURNS: ReopenTurn[] = [
 const REOPEN_HOSTILE_ROWS: ReopenScenario = {
   seed: HOSTILE_SEED, turns: HOSTILE_TURNS,
   files: { "bulk-1.txt": BULK_TEXT, "bulk-2.txt": BULK_TEXT },
-  tapes: true,
+  // The raw escapes of the tool names, which fx shows only as text.
+  neverWritten: ["\x1b[31mboom", "\x1b]8;;https://evil.example"],
 };
 
 /// Where a run of `reopenSavedCalls` records its terminal output, beside
@@ -1951,7 +1954,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
   async function launch(args: string) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const launchEnv = scenario.tapes ? { ...env, FX_RECORD: tapePathOf(stderrPath) } : env;
+    const launchEnv = scenario.neverWritten ? { ...env, FX_RECORD: tapePathOf(stderrPath) } : env;
     const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} ${args}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
@@ -2017,7 +2020,13 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
     const log = endedLogLines(home, onlySessionId(home)) as any[];
     const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
       line.kind === "item" && line.type === "tool_result" && line.data?.call_id === id && /^result-./.test(line.data?.artifact_ref ?? "")));
-    const tapes = scenario.tapes ? stderrPaths.map((path) => readFileSync(tapePathOf(path))) : [];
+    // Each run's tape is searched here, before the root goes, in fx's writes
+    // joined as well as in the file: the file has a frame header between two
+    // writes (FXC-4196).
+    const neverWritten = scenario.neverWritten;
+    const tapes = neverWritten
+      ? stderrPaths.map((path) => neverWritten.filter((raw) => tapeHoldsText(tapePathOf(path), raw)))
+      : [];
     passed = true;
     return { rows, full, resized, stored, tapes };
   } finally {
@@ -2090,9 +2099,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     // No byte fx wrote, live with Ctrl+O or after resume, is a raw escape
     // from the names.
     expect(tapes).toHaveLength(2);
-    const written = tapes.flatMap((tape, run) => ["\x1b[31mboom", "\x1b]8;;https://evil.example"]
-      .filter((raw) => tape.includes(Buffer.from(raw)))
-      .map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
+    const written = tapes.flatMap((found, run) => found.map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
     expect(written).toEqual([]);
     expect(full).not.toMatch(RECORD_ID);
   }, 180_000);

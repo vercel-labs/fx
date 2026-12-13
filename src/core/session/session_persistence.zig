@@ -1010,8 +1010,15 @@ pub const SessionPickerOpen = struct {
             alloc.destroy(self);
         }
 
+        /// Every await of the task goes through here. One whose task has set
+        /// `done`, its last step, returns at once, so on the input loop it
+        /// is a finished wait; one that has not is reported as any other.
         fn await(self: *Task) void {
-            if (self.future) |*future| future.await(io_mod.getIo());
+            if (self.future) |*future| {
+                const finished_wait = input_loop_guard.beginFinishedWait(self.done.load(.acquire));
+                future.await(io_mod.getIo());
+                finished_wait.end();
+            }
             self.future = null;
         }
 
@@ -1202,9 +1209,7 @@ pub const SessionPickerOpen = struct {
         const task = self.task orelse return null;
         if (task.stage == .replay) return null;
         if (!task.done.load(.acquire)) return null;
-        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
         task.await();
-        finished_wait.end();
         return task;
     }
 
@@ -2021,6 +2026,18 @@ pub const PendingInputRestore = struct {
             self.pending = pending;
         }
 
+        /// Every await of the task goes through here: a finished wait on the
+        /// input loop once the task has set `done`, its last step, and one
+        /// the guard reports while it runs.
+        fn await(self: *Task) void {
+            if (self.future) |*future| {
+                const finished_wait = input_loop_guard.beginFinishedWait(self.done.load(.acquire));
+                future.await(io_mod.getIo());
+                finished_wait.end();
+            }
+            self.future = null;
+        }
+
         pub fn deinit(self: *Task) void {
             freeVerifiedImages(self.image_verified);
             if (self.pending) |*pending| pending.deinit(alloc);
@@ -2140,7 +2157,7 @@ pub const PendingInputRestore = struct {
             const next = task.next;
             if (task.done.load(.acquire)) {
                 if (prev) |p| p.next = next else self.retired_head = next;
-                if (task.future) |*future| future.await(io_mod.getIo());
+                task.await();
                 task.deinit();
             } else {
                 prev = task;
@@ -2158,12 +2175,7 @@ pub const PendingInputRestore = struct {
             .idle, .queued => return null,
         };
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
-            future.await(io_mod.getIo());
-            finished_wait.end();
-        }
-        task.future = null;
+        task.await();
         self.state = .idle;
         return task;
     }
@@ -2181,7 +2193,7 @@ pub const PendingInputRestore = struct {
                     debug_trace.logf("session", "event=pending_input_restore_dropped reason=deinit session={s}", .{task.session_id});
                 }
                 task.cancel_requested.store(true, .release);
-                if (task.future) |*future| future.await(io_mod.getIo());
+                task.await();
                 task.deinit();
             },
         }
@@ -2189,7 +2201,7 @@ pub const PendingInputRestore = struct {
         while (self.retired_head) |task| {
             self.retired_head = task.next;
             task.cancel_requested.store(true, .release);
-            if (task.future) |*future| future.await(io_mod.getIo());
+            task.await();
             task.deinit();
         }
     }
@@ -2496,8 +2508,8 @@ pub const Persistence = struct {
         self.fork_copies.shrinkRetainingCapacity(kept);
         const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
         self.fork_copies.append(alloc, task) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_awaited err={s}", .{@errorName(err)});
-            task.finish();
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={s}", .{@errorName(err)});
+            task.leave();
         };
     }
 
@@ -2505,6 +2517,9 @@ pub const Persistence = struct {
     /// freeing thousands of cached sessions one by one only delays exit.
     pub fn deinitForProcessExit(self: *Persistence, alloc: Allocator) void {
         self.deinitWithCatalog(alloc, .abandon);
+        // The fork copies still running, this session's and those closed
+        // agents left, each end within their own deadline.
+        turn_capture.finishLeftForkCopies();
     }
 
     fn deinitWithCatalog(self: *Persistence, alloc: Allocator, catalog: enum { free, abandon }) void {
@@ -2533,7 +2548,9 @@ pub const Persistence = struct {
         self.tool_identities.deinit(std.heap.c_allocator);
         self.switch_recorded_input_ids.deinit(alloc);
         if (self.v2) |v2| v2.close();
-        for (self.fork_copies.items) |copy| copy.finish();
+        // An agent's close runs this on the input loop: a fork copy still
+        // running is left, never waited for (`ForkCopy.leave`).
+        for (self.fork_copies.items) |copy| copy.leave();
         self.fork_copies.deinit(alloc);
         if (self.workspace_preferences) |*preferences| preferences.deinit(alloc);
         if (self.session_preferences) |*preferences| preferences.deinit(alloc);
@@ -3465,4 +3482,71 @@ test "a person's choice in a session replaces the launch's for it, and leaves th
     try std.testing.expect(persistence.launch_choices.effort == null and persistence.launch_effort_choice == null);
     try std.testing.expect(persistence.process_effort_override == null);
     try std.testing.expect(!persistence.launch_choices.any());
+}
+
+test "Esc on an open whose read finished before the tick took it frees it on the input loop as a finished wait" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    const task = open.task.?;
+    var spins: u64 = 0;
+    while (!task.done.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(task.done.load(.acquire));
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    open.cancel("escape");
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(open.task == null);
+}
+
+test "an agent's close leaves a fork copy still running, so the input loop never waits for it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var hold: turn_capture.TestHold = .{};
+    try hold.begin();
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    try persistence.fork_copies.append(std.testing.allocator, try turn_capture.ForkCopy.startEmptyForTest());
+
+    // A closed agent's state is freed on the input loop (`freeInContext`).
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    persistence.deinit(std.testing.allocator);
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    hold.release();
+    turn_capture.finishLeftForkCopies();
+    try std.testing.expectEqual(reports, after);
+}
+
+test "a pending input restore that a session switch retired is freed on the input loop as a finished wait" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    restore.abandonActive("session_switch");
+    const retired = restore.retired_head orelse return error.SkipZigTest;
+    var spins: u64 = 0;
+    while (!retired.done.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(retired.done.load(.acquire));
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    const taken = restore.takeCompleted();
+    input_loop_guard.leave();
+    try std.testing.expect(taken == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(restore.retired_head == null);
 }

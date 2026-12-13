@@ -4745,6 +4745,12 @@ test "a graceful deadline control round-trips, and a control with no mode keeps 
 /// a hang: a loaded runner can take seconds to start a shell or Python.
 const marker_wait_ms: i64 = 30_000;
 
+/// The timeout a test gives a command that it expects to end on its own or
+/// by its cancel. It only guards against a hang, so it outlasts
+/// `marker_wait_ms`: a test that waits that long for the command's marker
+/// still cancels it before the timeout.
+const command_guard_timeout_ms: usize = 2 * marker_wait_ms;
+
 /// Spawns, before its readiness, a child that writes `marker_path` only once
 /// it has lived 30 s, so a cleanup that kills it leaves no file and one that
 /// waits for its own end leaves one, on a runner of any speed. It is one
@@ -5993,8 +5999,10 @@ test "zero-output cancellation remains a bare error" {
     defer alloc.free(ready_path);
     const quoted_ready = try shellQuote(alloc, ready_path);
     defer alloc.free(quoted_ready);
+    // The sleep outlasts the guard timeout, so only the cancel ends the
+    // command, however late the watcher sees the marker.
     const command = try alloc.print(
-        ": > {s}; exec sleep 5",
+        ": > {s}; exec sleep 120",
         .{quoted_ready},
     );
     defer alloc.free(command);
@@ -6008,7 +6016,7 @@ test "zero-output cancellation remains a bare error" {
             seen: *std.atomic.Value(bool),
         ) void {
             const started_ms = io_mod.milliTimestamp();
-            while (io_mod.milliTimestamp() - started_ms < 2000) {
+            while (io_mod.milliTimestamp() - started_ms < marker_wait_ms) {
                 if (absoluteFileExists(path)) {
                     seen.store(true, .seq_cst);
                     break;
@@ -6028,7 +6036,7 @@ test "zero-output cancellation remains a bare error" {
     try std.testing.expectError(error.Cancelled, executeCommand(.{
         .max_command_output_bytes = 1024,
         .cancel_flag = &cancel,
-        .timeout_ms = 3000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace));
     try std.testing.expect(ready_seen.load(.seq_cst));
 }
@@ -6080,7 +6088,7 @@ test "artifact write failure after cancellation remains a bare error" {
     const Watcher = struct {
         fn run(path: []const u8, flag: *std.atomic.Value(bool), seen: *std.atomic.Value(bool)) void {
             const started_ms = io_mod.milliTimestamp();
-            while (io_mod.milliTimestamp() - started_ms < 2000) {
+            while (io_mod.milliTimestamp() - started_ms < marker_wait_ms) {
                 if (absoluteFileExists(path)) {
                     seen.store(true, .seq_cst);
                     break;
@@ -6415,14 +6423,35 @@ test "timeout terminates foreground process group descendants" {
     );
     defer alloc.free(command);
 
-    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
-    }, alloc, command, workspace));
-
-    const pid_text = try readAbsoluteFile(alloc, ready_path, 64);
-    defer alloc.free(pid_text);
-    const pid = try testing_pid.parse(pid_text);
+    const Reported = struct {
+        /// The child's pid, or null when the shell wrote none before the
+        /// timeout stopped it.
+        fn pid(path: []const u8) !?std.posix.pid_t {
+            const text = readAbsoluteFile(std.testing.allocator, path, 64) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer std.testing.allocator.free(text);
+            if (text.len == 0) return null;
+            return try testing_pid.parse(text);
+        }
+    };
+    // The timeout counts from the call, so on a loaded runner it can stop
+    // the shell before the shell starts the child. That run checks nothing,
+    // so the test runs again with twice the timeout, while the timeout stays
+    // within `marker_wait_ms`.
+    var timeout_ms: usize = 2000;
+    const pid = while (true) : (timeout_ms *= 2) {
+        try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = timeout_ms,
+        }, alloc, command, workspace));
+        if (try Reported.pid(ready_path)) |reported| break reported;
+        if (2 * timeout_ms > marker_wait_ms) {
+            std.debug.print("the shell started no child within a {d} ms timeout\n", .{timeout_ms});
+            return error.TestUnexpectedResult;
+        }
+    };
 
     const started_ms = io_mod.milliTimestamp();
     while (true) {
@@ -6663,7 +6692,7 @@ test "natural command completion terminates background child inheriting pipes" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6698,7 +6727,7 @@ test "natural command completion terminates background child with redirected str
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);

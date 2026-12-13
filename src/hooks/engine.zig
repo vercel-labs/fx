@@ -363,11 +363,13 @@ test "hooks run in order and their answers merge" {
     try std.testing.expectEqualStrings("two", fake.calls.items[1].argv[0]);
 }
 
-/// `tool_names.olderFxAliasOf` for these tests, which may import only `std`: the name cut at 64 bytes, or
+/// The longest MCP tool alias, as `tool_names` writes it, for the test stand-ins below.
+const max_alias_bytes = 64;
+
+/// `tool_names.olderFxAliasOf` for these tests, which may import only `std`: the name cut at max_alias_bytes, or
 /// cut for `_` and a number from 2 and then that ending, where the kept start holds more than `mcp_` and the
 /// name is no hashed alias.
 fn olderForTest(name: []const u8, permission_name: []const u8) bool {
-    const max_alias_bytes = 64;
     if (name.len > max_alias_bytes or !std.mem.startsWith(u8, name, "mcp_")) return false;
     if (permission_name.len > max_alias_bytes and std.mem.eql(u8, name, permission_name[0..max_alias_bytes])) return true;
     if (hashedForTest(name)) return false;
@@ -382,11 +384,17 @@ fn olderForTest(name: []const u8, permission_name: []const u8) bool {
 /// `tool_names.isHashedAlias` for these tests: `mcp_`, a start, `_`, and 16 lowercase hex digits.
 fn hashedForTest(name: []const u8) bool {
     const hex_digits = 16;
-    if (name.len < "mcp_".len + 1 + hex_digits or name.len > 64) return false;
+    if (name.len < "mcp_".len + 1 + hex_digits or name.len > max_alias_bytes) return false;
     const end = name[name.len - hex_digits - 1 ..];
     if (end[0] != '_') return false;
     for (end[1..]) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
     return true;
+}
+
+test "the older-name stand-in cuts a name at 64 bytes, written out" {
+    const permission_name = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
+    try std.testing.expect(olderForTest("mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_name", permission_name));
+    try std.testing.expect(!olderForTest("mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names", permission_name));
 }
 
 /// What one hook run for a call of `mcp_fixture_x` produced.
@@ -491,7 +499,7 @@ test "a hook that matches either name fires, and its allow stands as the event's
     const hashed = "mcp_files_read_page_1ab767d02ee36b6a";
     const long_s = "mcp_tttttttttttttttttttt-long-server-name-for-t";
     const long_name = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
-    const cut = long_name[0..64];
+    const cut = long_name[0..max_alias_bytes];
     for ([_]Case{
         // A name list on the permission name alone does not allow a hashed alias; it denies.
         .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .proceed },
