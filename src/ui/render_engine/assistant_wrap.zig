@@ -557,6 +557,10 @@ fn wrapAssistantTextWithBaseGutter(
                     try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i, run_end));
                     i = run_end;
                 }
+                // Prose's next row starts at the word after the run, so it
+                // draws its indent only when that word's first cell fits after
+                // it, as a reflow there measures the row (FXC-4259).
+                const first_width: u16 = if (literal_command) w else if (firstVisibleWidth(text[i..])) |width| too_wide.width(content_cols, width) else w;
                 // The next row opens the link before its first cell, which
                 // can be past a close or another link.
                 col = try openAssistantContinuationRow(
@@ -567,7 +571,7 @@ fn wrapAssistantTextWithBaseGutter(
                     continuation,
                     cols,
                     base_gutter,
-                    w,
+                    first_width,
                     literal,
                 );
                 link_due = hyperlink != null;
@@ -588,7 +592,7 @@ fn wrapAssistantTextWithBaseGutter(
                         !in_open_line and
                         isFinalWordOnLine(text, i))
                     {
-                        const moved = try movedText(alloc, out.items, previous.end, row_tabs.after(row_starts.count, previous.source_end), continuation, cols, base_gutter);
+                        const moved = try movedText(alloc, out.items, previous.end, row_tabs.after(row_starts.count, previous.source_end), continuation, cols, base_gutter, w);
                         if (moved != null and wordBreakFits(moved.?, 0, text, i, cols)) break_to_use = previous;
                     }
                 }
@@ -1071,6 +1075,23 @@ fn appendAssistantContinuation(
     return openAssistantContinuationRow(alloc, out, sgr, opens, continuation, cols, base_gutter, next_width, literal);
 }
 
+/// Whether a continuation row draws `prefix`, the marker's indent or the
+/// line's prose indent, before a first cell `first_width` wide: only when
+/// the row has room for both. A row too narrow for them draws the gutter
+/// alone, and its text starts right after it.
+fn drawsContinuationPrefix(prefix: AssistantContinuation, cols: u16, base_gutter: u16, first_width: usize) bool {
+    const total_indent = @as(usize, base_gutter) + continuationWidth(prefix);
+    return total_indent < cols and first_width <= @as(usize, cols) - total_indent;
+}
+
+/// The columns before the text of a continuation row whose first cell is
+/// `first_width` wide (`drawsContinuationPrefix`). The reflows measure the
+/// row that `openAssistantContinuationRow` draws with it (FXC-4259).
+fn continuationRowIndent(continuation: ?AssistantContinuation, cols: u16, base_gutter: u16, first_width: usize) usize {
+    if (continuation) |prefix| if (drawsContinuationPrefix(prefix, cols, base_gutter, first_width)) return @as(usize, base_gutter) + continuationWidth(prefix);
+    return base_gutter;
+}
+
 /// `appendAssistantContinuation` after the row's styles are closed: the line
 /// break, the gutter and marker indent, and the reopened styles.
 fn openAssistantContinuationRow(
@@ -1095,9 +1116,8 @@ fn openAssistantContinuationRow(
     var col: u16 = base_gutter + 1;
     if (continuation) |prefix| {
         const indent = continuationWidth(prefix);
-        const width: usize = cols;
         const total_indent = @as(usize, base_gutter) + indent;
-        if (total_indent < width and @as(usize, next_width) <= width - total_indent) {
+        if (drawsContinuationPrefix(prefix, cols, base_gutter, next_width)) {
             switch (prefix) {
                 .list_indent, .prose_indent => try out.appendNTimes(alloc, ' ', indent),
                 .blockquote => |blockquote| {
@@ -1579,8 +1599,7 @@ fn reflowAtWordBreak(
 ) !?Reflow {
     const suffix = out.items[word_break.end..];
     const first_width = firstVisibleWidth(suffix) orelse next_width;
-    const local_indent = if (continuation) |prefix| continuationWidth(prefix) else 0;
-    const indent = @as(usize, base_gutter) + local_indent;
+    const indent = continuationRowIndent(continuation, cols, base_gutter, first_width);
     if (indent >= cols) return null;
     const suffix_width = try redrawMovedText(alloc, null, null, out.items, word_break.end, tabs, @intCast(indent + 1), cols) - (indent + 1);
     if (suffix_width + next_width > @as(usize, cols) - indent) return null;
@@ -1736,22 +1755,25 @@ fn orphanWrapAtSpace(
     source_map: ?*RetentionSourceMap,
 ) !?OrphanWrap {
     if (remainingWordWidth(text, next_word_start) == 0 or !isFinalWordOnLine(text, next_word_start)) return null;
-    const moved = try movedText(alloc, out.items, word_break.end, tabs, continuation, cols, base_gutter) orelse return null;
+    const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
+    const moved = try movedText(alloc, out.items, word_break.end, tabs, continuation, cols, base_gutter, next_width) orelse return null;
     const moves_word = display_width.visibleWidthIgnoringAnsi(out.items[word_break.end..]) > 0;
     // A tab that drew no space at the row's end draws spaces on the new
     // row, so the row keeps the space after it, as a row that the tab
     // starts does, though no word moves (FXC-4288).
     const keeps_space = moves_word or moved.end > moved.start or literal != .prose;
     if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, next_word_start, cols)) return null;
-    const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
     const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
     return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
 }
 
 /// Where `out[from..]`, the text that a reflow moves, starts and ends on a
 /// continuation row, with its tab runs `tabs` drawn again from their new
-/// column (FXC-4143): the row's first column for text, and the column after
-/// the moved text. Null when the row has no column for text.
+/// column (FXC-4143): the row's first column for text, after the indent that
+/// the row draws before its first cell (`continuationRowIndent`, FXC-4259),
+/// and the column after the moved text. `next_width` is the width of the
+/// cell after the moved text, the row's first when the moved text draws
+/// none, as the reflow takes it. Null when the row has no column for text.
 const MovedText = struct { start: usize, end: usize };
 
 fn movedText(
@@ -1762,8 +1784,10 @@ fn movedText(
     continuation: ?AssistantContinuation,
     cols: u16,
     base_gutter: u16,
+    next_width: usize,
 ) !?MovedText {
-    const indent = @as(usize, base_gutter) + if (continuation) |prefix| continuationWidth(prefix) else 0;
+    const first_width: usize = if (firstVisibleWidth(out[from..])) |width| width else next_width;
+    const indent = continuationRowIndent(continuation, cols, base_gutter, first_width);
     if (indent >= cols) return null;
     return .{ .start = indent + 1, .end = try redrawMovedText(alloc, null, null, out, from, tabs, @intCast(indent + 1), cols) };
 }
@@ -2300,6 +2324,60 @@ test "a mark among a line's leading blanks does not change its prose indent" {
         const drawn_plain = try std.mem.replaceOwned(u8, alloc, drawn, "\u{302}", "");
         defer alloc.free(drawn_plain);
         try std.testing.expectEqualStrings(want, drawn_plain);
+    }
+}
+
+// FXC-4259, from the prose_wrap fuzz target: a line whose leading blanks
+// give it a prose indent too wide for the row draws its rows after the first
+// with no indent, but the reflows measured those rows with the indent, found
+// no column for text, and moved no word. So the rows broke words where they
+// ran out of columns, where the same text with a mark among its blanks,
+// which then take no indent, broke at its spaces.
+test "a line whose prose indent does not fit moves its words as a row with no indent does" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, want: []const u8 };
+    const blank_row = "        ";
+    for ([_]Case{
+        // The reflow at a break.
+        .{ .text = "       \u{6f22}x def klm nop", .want = blank_row ++ "\n  \u{6f22}x\n  def\n  klm\n  nop" },
+        // The orphan rule's checks, at a space and in a word.
+        .{ .text = "       aa bbb c", .want = blank_row ++ "\n  aa\n  bbb c" },
+        .{ .text = "       a b c dd", .want = blank_row ++ "\n  a b\n  c dd" },
+    }) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const out = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, 8, null);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // With a mark among the blanks, they make no row and take no indent, and
+    // the rows break the same way.
+    const marked = try wrapTranscriptAssistantTextInterruptible(alloc, "      \u{301} \u{6f22}x def klm nop", 8, null);
+    defer alloc.free(marked);
+    try std.testing.expectEqualStrings("  \u{6f22}x\n  def\n  klm\n  nop", marked);
+}
+
+// FXC-4259: the row after a space that wraps starts at the word after the
+// space's run, but the wrap opened it for a cell as wide as the space. At 5
+// columns a list or quote marker leaves one column after its indent, so the
+// row drew the indent, the wide character did not fit after it, and the row
+// kept only the indent. The orphan rule's reflow at that space measures the
+// row by the character, so the closed line drew it right after the gutter,
+// and the open line, which has no orphan rule, drew one row more.
+test "a row that a wrapped space opens draws its indent only when its word's first cell fits after it" {
+    const alloc = std.testing.allocator;
+    const bullet = "\x1b[2m\u{2022} \x1b[22m";
+    const rail = "\x1b[2m\u{2502} \x1b[22m";
+    const Case = struct { text: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .text = bullet ++ "  \u{65e5} b", .want = "  " ++ bullet ++ " \n  \u{65e5}\n    b" },
+        .{ .text = bullet ++ "  \u{302}\u{65e5}", .want = "  " ++ bullet ++ "\n  \u{65e5}" },
+        .{ .text = rail ++ "  \u{65e5}", .want = "  " ++ rail ++ "\n  \u{65e5}" },
+    }) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const closed = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, 5, null);
+        defer alloc.free(closed);
+        try std.testing.expectEqualStrings(case.want, closed);
+        try expectOpenDrawsClosedRows(alloc, case.text, 5, closed);
     }
 }
 
@@ -4869,6 +4947,18 @@ test "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, st
             // after all. The text read a mark after the last space as one
             // more word and moved none, so it took one row fewer (FXC-4282).
             "\xec\xcb\x94\xf1\x00\x63\xec\xcb\x94\xf1\xd6\x40\x7d\x83\xad\x93",
+            // At 8 columns a line starts with blanks that give it a prose
+            // indent too wide for the row, so its rows after the first draw
+            // none, but the reflows measured them with it and moved no word.
+            // The text with marks among the blanks takes no indent, so the
+            // two broke their rows in other places (FXC-4259).
+            "\xf7\x0a\x27\x2d\x27\x66\x43\x40\x43\x8a\x47\xb0\xda\x04\xd5\x40\x43\x8a\x47\xb0\xda\x04\x15\xb0\xda\x04\x15\x84\x40\x2e\x40\x43\x8a\x47\xb0\xda\x04\xd5\x40\x43\x8a\x47\xb0\xda\x04\x15\x84\x40\x2e\xb8\x12\x95\x31\x3d\x93\x15\x81\x42\x95\xf7\x0a",
+            // At 5 columns a list item's text is two spaces, a mark, and a
+            // wide character. Once the orphan rule measured the row by that
+            // character, the closed line drew it right after the gutter, but
+            // the open line's wrap at the second space still drew the item's
+            // indent first and then moved the character on (FXC-4259).
+            "\x04\x15\x0a\x00\x05\x08\x06\x6b\xa9\xb8\xd8\xd0",
         }) ++ @import("fuzz_corpus").prose_wrap.*),
     });
 }
