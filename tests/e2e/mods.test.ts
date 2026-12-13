@@ -2942,8 +2942,8 @@ describe("mod threats in the installed store", () => {
   // store would, and check the loader's own defense.
 
   test.skipIf(!tmuxAvailable())("a skill folder that links outside the mod does not load", async () => {
-    // Defense: the mod root is strict like the managed root, so `collectSkillEntries`
-    // skips a linked entry (`allow_linked` is false) in `skill_runtime.zig`.
+    // Defense: the mod root is strict like the managed root, so `appendSkillCandidate`
+    // in `skill_runtime.zig` follows no linked entry and reports `link_not_followed`.
     const f = fixture(() => completion("glm-model", "reply"));
     let session: TmuxSession | null = null;
     try {
