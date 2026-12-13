@@ -762,7 +762,7 @@ const note_gap_columns: usize = 4;
 
 /// Puts the status note at the right end of `row`, the hint row a menu or an approval draws in place of the status
 /// line, so a note about input into the menu still shows. When the row has no room for it, the note takes the row's
-/// place for its few seconds, unless `keep_row`: an approval's keys always stay.
+/// place for its few seconds, unless `keep_row`: an approval's keys and an armed Ctrl+C prompt always stay.
 pub fn addStatusNote(alloc: Allocator, row: *std.ArrayList(u8), ctx: RenderContext, width: u16, keep_row: bool) !void {
     if (ctx.status_note.len == 0) return;
     const width_usize: usize = width;

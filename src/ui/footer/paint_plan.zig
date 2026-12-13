@@ -1090,7 +1090,7 @@ pub fn composeFooterFrame(
         );
     };
     frame.danger_status_visible = danger_status_visible;
-    if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, approval_active);
+    if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, approval_active or ctx.ctrl_c_pending);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
     if (input.input_visible) {
@@ -1517,6 +1517,90 @@ test "transcript viewer footer shows the status note beside its keys" {
         "  esc close · pgup/pgdn scroll                      Failed to copy to clipboard.",
     );
     try std.testing.expect(std.mem.find(u8, warn_frame.rows.items[0].text.items, ui_render.red_style) != null);
+
+    // An armed Ctrl+C shows the note beside its prompt.
+    planner_input.ctx.status_note = "typing not added while the key field is open";
+    planner_input.ctx.status_note_warns = false;
+    planner_input.ctx.ctrl_c_pending = true;
+    const armed_plan = planFooterPaint(&shell, planner_input);
+    var armed_frame = try composeFooterFrame(alloc, &shell, planner_input, armed_plan.paint);
+    defer armed_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(
+        &armed_frame,
+        armed_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  press ctrl+c again to exit        typing not added while the key field is open",
+    );
+
+    // On a narrow terminal the note takes the keys' place for its few
+    // seconds, but an armed Ctrl+C keeps its row.
+    shell.layout.cols = 40;
+    planner_input.ctx.ctrl_c_pending = false;
+    const narrow_plan = planFooterPaint(&shell, planner_input);
+    var narrow_frame = try composeFooterFrame(alloc, &shell, planner_input, narrow_plan.paint);
+    defer narrow_frame.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), narrow_frame.rows.items.len);
+    try expectFrameRowContains(&narrow_frame, narrow_plan.paint.footer.hint, shell.layout.cols, "typing not added");
+    try std.testing.expect(std.mem.find(u8, narrow_frame.rows.items[0].text.items, "esc close") == null);
+
+    planner_input.ctx.ctrl_c_pending = true;
+    const narrow_armed_plan = planFooterPaint(&shell, planner_input);
+    var narrow_armed_frame = try composeFooterFrame(alloc, &shell, planner_input, narrow_armed_plan.paint);
+    defer narrow_armed_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(
+        &narrow_armed_frame,
+        narrow_armed_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  press ctrl+c again to exit",
+    );
+}
+
+test "a menu's hint row keeps an armed Ctrl+C prompt when a status note does not fit beside it" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 24,
+            .cols = 40,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 10,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+    var ctx = testContext(&input);
+    ctx.status_note = "paste not added while the key field is open; paste again";
+    var planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .picker_rows = 2,
+        .banner_active = false,
+        .show_picker = true,
+        .picker_kind = .help,
+        .picker_items = &.{ "/model", "/usage" },
+    };
+
+    // Unarmed, the note takes the keys' place for its few seconds.
+    const plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, plan.paint);
+    defer frame.deinit(alloc);
+    try expectFrameRowContains(&frame, plan.paint.footer.hint, shell.layout.cols, "paste not added");
+
+    planner_input.ctx.ctrl_c_pending = true;
+    const armed_plan = planFooterPaint(&shell, planner_input);
+    var armed_frame = try composeFooterFrame(alloc, &shell, planner_input, armed_plan.paint);
+    defer armed_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(&armed_frame, armed_plan.paint.footer.hint, shell.layout.cols, "press ctrl+c again to exit");
 }
 
 test "transcript viewer footer says when older history could not load or is damaged" {
