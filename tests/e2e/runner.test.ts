@@ -16,7 +16,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
-import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
+import { type FakeVercelFaults, type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import { endedLogLines, onlySessionId } from "./saved-sessions";
 import {
   expectRemoteLoginNeverSent,
@@ -2625,6 +2625,10 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     runner?.stop();
     rmSync(runRoot, { recursive: true, force: true });
   });
+  // A test that sets a fault and ends before the fake uses it must not hand the fault to the next test.
+  afterEach(() => {
+    for (const key of Object.keys(runner.api.faults) as Array<keyof FakeVercelFaults>) delete runner.api.faults[key];
+  });
 
   function makeRepo(key: string): string {
     const repo = join(runRoot, "repos", key);
@@ -2655,6 +2659,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     mode: "remote" | "isolated" = "remote",
     graceMs = 30_000,
     ignored: Array<"INT" | "HUP"> = [],
+    apiUrl = runner.api.url,
   ): { child: ChildProcess; result: Promise<RunnerResult> } {
     const home = homeOf(repo);
     const state = stateOf(repo);
@@ -2693,7 +2698,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       "--",
       command,
     ];
-    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...runner.env };
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...runner.env, FX_TEST_VERCEL_API_URL: apiUrl };
     // A shell that ignores a signal and then execs fx hands fx the signal ignored, as nohup does.
     const child = ignored.length === 0
       ? spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] })
@@ -3028,6 +3033,141 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     } finally {
       runner.api.faults.idleCloseAfterBytes = undefined;
       runner.api.faults.failLogsAtKill = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  // A front between the runner and the fake API: it passes every connection through, and after `hold` it makes
+  // the next connect take about 1 s, as a slow network does. Its listener has a backlog of 0, so one connection it
+  // has not accepted fills the queue. A hold puts its own connection there, so Linux drops the next connect's SYN;
+  // as soon as /proc shows that connect waiting, the front frees the queue, and the client's resent SYN, after its
+  // first retransmit timeout of 1 s, connects. Linux only, as /proc/net/tcp and the dropped SYN are.
+  const SLOW_CONNECT_FRONT = [
+    "import select, socket, sys",
+    "upstream_port = int(sys.argv[1])",
+    "listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+    "listener.bind(('127.0.0.1', 0))",
+    "listener.listen(0)",
+    "port = listener.getsockname()[1]",
+    "peers = {}",
+    "held = None",
+    "def say(text):",
+    "    sys.stdout.write(text + '\\n')",
+    "    sys.stdout.flush()",
+    "def connect_waiting():",
+    "    with open('/proc/net/tcp') as table:",
+    "        for row in table.readlines()[1:]:",
+    "            fields = row.split()",
+    "            if fields[2].endswith(':%04X' % port) and fields[3] == '02':",
+    "                return True",
+    "    return False",
+    "def close_pair(sock):",
+    "    other = peers.pop(sock, None)",
+    "    sock.close()",
+    "    if other is not None:",
+    "        peers.pop(other, None)",
+    "        other.close()",
+    "say('port %d' % port)",
+    "while True:",
+    "    watched = [sys.stdin] + list(peers) + ([listener] if held is None else [])",
+    "    ready, _, _ = select.select(watched, [], [], None if held is None else 0.005)",
+    "    if held is not None and connect_waiting():",
+    "        listener.accept()[0].close()",
+    "        held.close()",
+    "        held = None",
+    "        say('released')",
+    "        continue",
+    "    for sock in ready:",
+    "        if sock is sys.stdin:",
+    "            line = sys.stdin.readline()",
+    "            if not line:",
+    "                sys.exit(0)",
+    "            if line.strip() == 'hold':",
+    "                held = socket.create_connection(('127.0.0.1', port), timeout=5)",
+    "                say('holding')",
+    "        elif sock is listener:",
+    "            client = listener.accept()[0]",
+    "            server = socket.create_connection(('127.0.0.1', upstream_port), timeout=5)",
+    "            server.settimeout(None)",
+    "            peers[client] = server",
+    "            peers[server] = client",
+    "        elif sock in peers:",
+    "            try:",
+    "                data = sock.recv(65536)",
+    "                if data:",
+    "                    peers[sock].sendall(data)",
+    "                    continue",
+    "            except OSError:",
+    "                pass",
+    "            close_pair(sock)",
+  ].join("\n");
+
+  async function startSlowConnectFront(upstream: string) {
+    const front = Bun.spawn(["python3", "-c", SLOW_CONNECT_FRONT, new URL(upstream).port], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    const lines: string[] = [];
+    const waiters: Array<{ prefix: string; found: (line: string) => void }> = [];
+    void (async () => {
+      const decoder = new TextDecoder();
+      let text = "";
+      for await (const chunk of front.stdout) {
+        text += decoder.decode(chunk, { stream: true });
+        for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n")) {
+          const line = text.slice(0, end);
+          text = text.slice(end + 1);
+          lines.push(line);
+          for (const waiter of waiters.splice(0)) {
+            if (line.startsWith(waiter.prefix)) waiter.found(line);
+            else waiters.push(waiter);
+          }
+        }
+      }
+    })();
+    const lineFrom = (prefix: string) =>
+      new Promise<string>((found) => {
+        const line = lines.find((item) => item.startsWith(prefix));
+        if (line === undefined) waiters.push({ prefix, found });
+        else found(line);
+      });
+    const port = (await lineFrom("port ")).slice("port ".length);
+    return {
+      url: `http://127.0.0.1:${port}`,
+      async hold(): Promise<void> {
+        front.stdin.write("hold\n");
+        front.stdin.flush();
+        await lineFrom("holding");
+      },
+      released: () => lineFrom("released"),
+      stop: () => front.kill(),
+    };
+  }
+
+  test.skipIf(process.platform !== "linux" || !Bun.which("python3"))("a SIGTERM whose kill 15 connects slowly and whose kills get no answer still stops within the default grace: exit 143, kills 15 then 9 (V10, V11)", async () => {
+    // The default grace gives each kill a quarter of 1,200 ms, its connect included. Kill 15's connect takes
+    // about 1 s of it, and no kill is answered, so each call ends only at its own limit.
+    runner.api.faults.slowKillMs = 30_000;
+    const front = await startSlowConnectFront(runner.api.url);
+    try {
+      const graceMs = 5_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-slow-kill-connect"), "trap '' TERM; printf a; exec sleep 30", [], [], [], "remote", graceMs, [], front.url);
+      await new Promise<void>((ready) => run.child.stdout?.on("data", () => ready()));
+      await front.hold();
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await run.result;
+      const elapsed = Date.now() - stoppedAt;
+      await front.released();
+      const later = runner.api.log.slice(before);
+      const kills = later.filter((entry) => entry.route === "kill");
+      // The slow connect is the case under test: kill 15 reached the fake only after about 1 s.
+      expect(runner.api.startedAt + kills[0]!.at - stoppedAt).toBeGreaterThanOrEqual(800);
+      expect(killSignals(later)).toEqual([15, 9]);
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result.code).toBe(143);
+      expect(result.stdout).toBe("a");
+      expect(result.stderr).toBe("fx: stopped; fx could not confirm that the remote command stopped\n");
+    } finally {
+      front.stop();
+      runner.api.faults.slowKillMs = undefined;
     }
   }, TIMEOUT * 2);
 

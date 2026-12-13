@@ -324,7 +324,7 @@ fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
         shared.session_id,
         id,
         signal,
-        .{ .connect_ms = @min(stream.connect_limit_ms, total_ms), .total_ms = total_ms },
+        .{ .total_ms = total_ms },
     ) catch |err| {
         debug_trace.logf("remote run", "event=kill_failed signal={d} reason={s}", .{ signal, @errorName(err) });
         return;
