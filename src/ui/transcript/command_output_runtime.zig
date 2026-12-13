@@ -2044,7 +2044,22 @@ pub fn renderFullDetailCommandOutputRecordInterruptible(
     cols: u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
-    const wrapped = try assistant_wrap.wrapLiteralToolOutputInterruptible(alloc, text, cols, checkpoint);
+    return renderFullDetailCommandRowsInterruptible(alloc, styles, text, cols, checkpoint, false);
+}
+
+/// `renderFullDetailCommandOutputRecordInterruptible` for the last rows of
+/// a record's line, whose first row goes on from a row with the line's word
+/// on it when `first_row_has_word` is set
+/// (`assistant_wrap.wrapLiteralToolOutputFromRowInterruptible`).
+pub fn renderFullDetailCommandRowsInterruptible(
+    alloc: Allocator,
+    styles: Styles,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    first_row_has_word: bool,
+) ![]u8 {
+    const wrapped = try assistant_wrap.wrapLiteralToolOutputFromRowInterruptible(alloc, text, cols, checkpoint, first_row_has_word);
     defer alloc.free(wrapped);
 
     var out: std.ArrayList(u8) = .empty;

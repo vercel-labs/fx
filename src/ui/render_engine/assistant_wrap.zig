@@ -254,6 +254,27 @@ fn wrapAssistantTextWithBaseGutter(
     last_line: LastLine,
     row_limit: ?usize,
 ) ![]u8 {
+    return wrapAssistantTextFromRow(alloc, text, requested_cols, base_gutter, too_wide, literal, checkpoint, finalized_prefix_bytes, source_map, last_line, row_limit, false);
+}
+
+/// `wrapAssistantTextWithBaseGutter`, where `first_row_has_word` says that
+/// the first row goes on from a row of the same line with a word on it, as
+/// one that the zero-width bound starts does, so a space on it is a break
+/// from its start.
+fn wrapAssistantTextFromRow(
+    alloc: Allocator,
+    text: []const u8,
+    requested_cols: u16,
+    base_gutter: u16,
+    too_wide: TooWide,
+    literal: Literal,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    finalized_prefix_bytes: ?*usize,
+    source_map: ?*RetentionSourceMap,
+    last_line: LastLine,
+    row_limit: ?usize,
+    first_row_has_word: bool,
+) ![]u8 {
     const cols = @min(requested_cols, max_wrap_cols);
     const literal_command = literal != .prose;
     // Held words are cut from the output, which a source map does not follow.
@@ -305,7 +326,7 @@ fn wrapAssistantTextWithBaseGutter(
     var word_breaks: WordBreaks = .{};
     var row_tabs: RowTabs = .{};
     defer row_tabs.deinit(alloc);
-    var has_word_on_row = false;
+    var has_word_on_row = first_row_has_word;
     var row_has_content = false;
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
@@ -981,10 +1002,24 @@ pub fn wrapLiteralToolOutputInterruptible(
     cols: u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
+    return wrapLiteralToolOutputFromRowInterruptible(alloc, text, cols, checkpoint, false);
+}
+
+/// `wrapLiteralToolOutputInterruptible` for the last rows of a longer line,
+/// as a paged command record hands them on: `first_row_has_word` says that
+/// the first of them goes on from a row with the line's word on it, as one
+/// that the zero-width bound starts does (FXC-4327).
+pub fn wrapLiteralToolOutputFromRowInterruptible(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    first_row_has_word: bool,
+) ![]u8 {
     if (cols == 0) return alloc.alloc(u8, 0);
     // A screen too narrow for the indent and some text drops it.
     const gutter: u16 = if (cols > full_detail_indent + 1) full_detail_indent else 0;
-    return wrapAssistantTextWithBaseGutter(
+    return wrapAssistantTextFromRow(
         alloc,
         text,
         cols,
@@ -996,6 +1031,7 @@ pub fn wrapLiteralToolOutputInterruptible(
         null,
         .closed,
         null,
+        first_row_has_word,
     );
 }
 
