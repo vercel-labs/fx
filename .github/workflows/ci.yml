@@ -111,7 +111,11 @@ jobs:
             step="test"
           fi
           printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all
+          # The test binary prints nothing until it ends, so --test-timeout
+          # names a test that hangs, stops it, and runs the rest, instead of
+          # leaving the job silent until TEST_TIMEOUT_SECONDS. The slowest test
+          # takes about a minute.
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
