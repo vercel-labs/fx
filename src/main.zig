@@ -606,8 +606,8 @@ const App = struct {
     }
 
     /// The worker's part of a cooperative pulse: drains the agent's events,
-    /// and while a compaction's save waits for a finished turn's commit
-    /// (`WorkerRuntime.compactionSaveHeld`), reveals paced text as the loop
+    /// and while a save on the turn's stack waits for a finished turn's
+    /// commit (`WorkerRuntime.saveHeld`), reveals paced text as the loop
     /// does between work items. That text's boundary can hold the commit,
     /// and only the loop reveals it otherwise, so the save would wait until
     /// a stop (`tests/tla/subagent/MainMail.tla` PacerAdvances). A prompt
@@ -619,7 +619,7 @@ const App = struct {
             agent,
             app_callbacks.Bindings(App).workerEventHandlers(agent),
         );
-        if (!agent.worker.compactionSaveHeld()) return;
+        if (!agent.worker.saveHeld()) return;
         const now_ns = io_mod.nanoTimestamp();
         if (app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent)) {
             self.pacer.pause(now_ns);
@@ -11163,7 +11163,7 @@ test "a compaction held behind a finished turn is saved once the pulse reveals t
     try std.testing.expectEqual(@as(usize, 1), pulse_host.commits);
     try std.testing.expect(pulse_host.pulses <= Host.max_pulses);
     try std.testing.expect(!agent.worker.hasPendingEvents());
-    try std.testing.expect(!agent.worker.compactionSaveHeld());
+    try std.testing.expect(!agent.worker.saveHeld());
 }
 
 test "the shown tail stays until the committed text replaces it in the same tick" {
