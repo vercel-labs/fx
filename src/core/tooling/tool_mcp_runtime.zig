@@ -18,6 +18,10 @@ const Allocator = std.mem.Allocator;
 /// Whether the tool alias `name` names is one `Access` may use. A list it
 /// reads stops when the cancel flag is set, and the tool counts as missing.
 pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
+/// Whether a name is the current alias of a tool of server `server`, the
+/// second argument, on a list the catalog has loaded now
+/// (`tool_names.Registry.liveOwner`). Reads no list and starts no server.
+pub const AliasOwnedByFn = *const fn (*anyopaque, []const u8, []const u8) bool;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
@@ -303,10 +307,14 @@ pub const CallResult = struct {
     model_output: []const u8,
     images: []types.ToolImage = &.{},
     status: CallStatus = .success,
+    /// Pre-cut cause computed from the full server error when `model_output`
+    /// was truncated to fit `max_tool_result_bytes`. Owned.
+    status_detail: ?[]const u8 = null,
 
     pub fn deinit(self: *CallResult, alloc: Allocator) void {
         alloc.free(self.model_output);
         types.freeToolImages(alloc, self.images);
+        if (self.status_detail) |detail| alloc.free(detail);
         self.* = undefined;
     }
 
@@ -316,9 +324,16 @@ pub const CallResult = struct {
         return images;
     }
 
+    pub fn takeStatusDetail(self: *CallResult) ?[]u8 {
+        const detail = self.status_detail orelse return null;
+        self.status_detail = null;
+        return @constCast(detail);
+    }
+
     pub fn takeModelOutput(self: *CallResult, alloc: Allocator) []const u8 {
         const model_output = self.model_output;
         types.freeToolImages(alloc, self.images);
+        if (self.status_detail) |detail| alloc.free(detail);
         self.* = undefined;
         return model_output;
     }
@@ -384,6 +399,7 @@ pub const ToolSchemaResult = union(enum) {
 pub const RuntimeCapabilities = struct {
     context: ?*anyopaque = null,
     has_tool: ?HasToolFn = null,
+    alias_owned_by: ?AliasOwnedByFn = null,
     tool_name: ?ToolNameFn = null,
     permission: ?PermissionFn = null,
     validate_tool: ?ValidateToolFn = null,
@@ -404,6 +420,15 @@ pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.
     const context = runtime.context orelse return null;
     const tool_name = runtime.tool_name orelse return null;
     return tool_name(context, arena, alias);
+}
+
+/// Whether `name` is the current alias of a tool of `server` on a list
+/// `runtime`'s catalog has loaded now (`AliasOwnedByFn`); false with no
+/// catalog.
+pub fn aliasOwnedBy(runtime: RuntimeCapabilities, name: []const u8, server: []const u8) bool {
+    const context = runtime.context orelse return false;
+    const alias_owned_by = runtime.alias_owned_by orelse return false;
+    return alias_owned_by(context, name, server);
 }
 
 /// What `runtime`'s catalog knows of MCP tool `alias` (`PermissionLookup`).

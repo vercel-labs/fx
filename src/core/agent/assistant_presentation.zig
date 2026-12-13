@@ -160,7 +160,7 @@ fn eventWordCount(event: Event) usize {
 fn textWordCount(text: []const u8) usize {
     var count: usize = 0;
     var pos: usize = 0;
-    while (pos < text.len) : (count += 1) pos = display_width.nextWordPieceEnd(text, pos, true);
+    while (pos < text.len) : (count += 1) pos = display_width.nextWordPieceEndIgnoringAnsi(text, pos);
     return count;
 }
 
@@ -201,7 +201,7 @@ const sgr_reset = "\x1b[0m";
 /// opener after its last cell, and closes the link still open at its end.
 fn cutText(alloc: Allocator, text: []const u8, words: usize) Allocator.Error![]u8 {
     var end: usize = 0;
-    for (0..words) |_| end = display_width.nextWordPieceEnd(text, end, true);
+    for (0..words) |_| end = display_width.nextWordPieceEndIgnoringAnsi(text, end);
     const kept = text[0..end];
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);

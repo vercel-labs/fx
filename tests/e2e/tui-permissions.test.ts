@@ -32,7 +32,7 @@ import {
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stopBusyReader } from "./busy-terminal";
-import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
 
@@ -194,19 +194,10 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
   return rows;
 }
 
+/// The screen clears on the tape, counted over the joined writes, so a clear
+/// that two writes split counts once (FXC-4009).
 async function fullDisplayClearCount(tapePath: string): Promise<number> {
-  const clear = Buffer.from("\x1b[2J");
-  let count = 0;
-  for (const frame of await readWholeStdoutFrames(tapePath, TIMEOUT)) {
-    let offset = 0;
-    while (offset < frame.payload.length) {
-      const next = frame.payload.indexOf(clear, offset);
-      if (next < 0) break;
-      count += 1;
-      offset = next + clear.length;
-    }
-  }
-  return count;
+  return sequenceOffsets(joinStdout(await readWholeStdoutFrames(tapePath, TIMEOUT)), "\x1b[2J").length;
 }
 
 /// The approval screen closes inside one synchronized update: the update
@@ -3228,4 +3219,20 @@ describe("expectAtomicApprovalExit over the joined writes", () => {
     // A reset in a later update is that update's own.
     await expectAtomicApprovalExit(tapeOf([update, `\x1b[?2026h${reset}more\x1b[?2026l`]), 0);
   });
+});
+
+// FXC-4009: the count matched each write on its own, so a clear that a write
+// cut was not counted.
+test("fullDisplayClearCount counts a screen clear that two writes split once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-clear-count-joined-"));
+  try {
+    const text = "a\x1b[2Jb\x1b[2Jc";
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: text.slice(cut) }]));
+      expect({ cut, clears: await fullDisplayClearCount(tapePath) }).toEqual({ cut, clears: 2 });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

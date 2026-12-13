@@ -42,9 +42,9 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
+import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { processRuns } from "../../../e2e/tmux-helpers";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
@@ -251,7 +251,7 @@ function within<T>(event: Promise<T>, label: string): Promise<T> {
 // creation and no event for a write right after it.
 async function waitForFile(path: string): Promise<void> {
   if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
-    throw new Error(`timed out after ${TIMEOUT} ms waiting for ${path} (exists=${existsSync(path)})`);
+    throw new Error(`Timed out after ${TIMEOUT} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
 }
 
