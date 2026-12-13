@@ -385,6 +385,26 @@ test "line start delete clears the sticky vertical column" {
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical_navigation.preferredColumn());
 }
 
+test "line end delete, of the rest of the line or of a selection, clears the sticky vertical column" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |selected| {
+        var fixture: Fixture = .{};
+        defer fixture.deinit(alloc);
+        try fixture.edit.setText(alloc, "alpha\nbeta");
+        if (selected) {
+            _ = fixture.edit.beginSelection(0);
+            _ = fixture.edit.extendSelection("alp".len);
+        } else {
+            fixture.edit.cursor = "al".len;
+        }
+        fixture.vertical_navigation.preferred_column = 3;
+
+        try std.testing.expect(try fixture.state().delete(alloc, .line_end));
+        try std.testing.expectEqualStrings(if (selected) "ha\nbeta" else "al\nbeta", fixture.edit.input.items);
+        try std.testing.expectEqual(@as(?usize, null), fixture.vertical_navigation.preferredColumn());
+    }
+}
+
 test "plain kill and yank each record one edit history delta" {
     const alloc = std.testing.allocator;
     var fixture: Fixture = .{};
