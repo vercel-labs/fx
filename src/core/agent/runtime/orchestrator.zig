@@ -8350,13 +8350,47 @@ fn renewRejectedCredentialForJob(
 
 const ProviderAdmission = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
+    deps: *const AgentRuntimeDeps,
+    turn_id: u64,
+    cancel_flag: *std.atomic.Value(bool),
 
     /// The request is on its way, and its model has done nothing yet: only
     /// the provider's own signal says that it thinks
     /// (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
+    /// A host that refuses it (`admit_model_request`) cancels the turn
+    /// before anything leaves.
     fn admit(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.admit_model_request) |admit_request| {
+            if (!admit_request(self.deps.ctx, self.turn_id)) {
+                self.cancel_flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
+        }
         runtime_assistant_stream.publishTurnPhase(self.stream, .working);
+    }
+
+    /// The request is about to send its first byte (`DeliveryCertainty.beginDelivery`). A host that refuses it
+    /// (`deliver_model_request`) cancels the turn, and the request sends nothing.
+    fn mayDeliver(raw: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const deliver = self.deps.deliver_model_request orelse return true;
+        if (deliver(self.deps.ctx, self.turn_id)) return true;
+        self.cancel_flag.store(true, .seq_cst);
+        return false;
+    }
+
+    /// The client judged that the attempt never reached the provider and sends it again
+    /// (`DeliveryCertainty.withdrawDelivery`).
+    fn withdraw(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.withdraw_model_request) |withdraw_request| withdraw_request(self.deps.ctx, self.turn_id);
+    }
+
+    /// A response byte came back (`DeliveryCertainty.confirmDelivery`).
+    fn confirm(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.deps.confirm_model_request) |confirm_request| confirm_request(self.deps.ctx, self.turn_id);
     }
 };
 
@@ -12747,7 +12781,11 @@ fn processQueuedPromptLoop(
             };
             var provider_admission = ProviderAdmission{
                 .stream = &stream_ctx,
+                .deps = deps,
+                .turn_id = turn_id,
+                .cancel_flag = config.cancel_flag,
             };
+            gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
                 .starts_user_turn = step == 0 and config.origin == .root,
