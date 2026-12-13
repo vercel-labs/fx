@@ -2487,15 +2487,19 @@ for (const { provider, status, keeps } of refreshRefusals) {
         expect(fake.modelRequests).toEqual([]);
         expect(gateway.requests).toHaveLength(0);
         const trace = readFileSync(tracePath, "utf8");
+        // Grok decides through src/core/auth/plan.zig, whose trace names the
+        // plan; Codex does not yet, and says it retires the login.
+        const retired = provider === "grok" ? "saved_login=clear" : "retiring terminal";
         if (keeps) {
           expect(readFileSync(authPath, "utf8")).toBe(seeded);
           const answer = status < 400 ? "redirected" : "rejected";
           expect(trace).toContain(`refresh request ${answer} status=${status}`);
           expect(trace).not.toContain("retiring terminal");
+          expect(trace).not.toContain("saved_login=clear");
           expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
         } else {
           expect(existsSync(authPath)).toBe(false);
-          expect(trace).toContain("retiring terminal");
+          expect(trace).toContain(retired);
         }
       } finally {
         gateway.stop();
@@ -2629,13 +2633,15 @@ for (const { endpoint, status, keeps } of fxLoginRefusals) {
       );
       expect(gateway.requests).toHaveLength(0);
       const trace = readFileSync(tracePath, "utf8");
+      // The fx login decides through src/core/auth/plan.zig, whose trace names the plan.
       if (keeps) {
         expect(readFileSync(authPath, "utf8")).toBe(seeded);
         expect(trace).not.toContain("retiring terminal");
+        expect(trace).not.toContain("saved_login=clear");
         expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
       } else {
         expect(existsSync(authPath)).toBe(false);
-        expect(trace).toContain("retiring terminal");
+        expect(trace).toContain("saved_login=clear");
       }
     },
     TIMEOUT,
