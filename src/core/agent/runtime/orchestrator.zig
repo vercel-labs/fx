@@ -4813,8 +4813,8 @@ fn checkRuleFiles(
     if (rules.instructions == null) return .{};
     var held: std.ArrayList(context_contract.HeldRule) = .empty;
     for (try rules.held(arena)) |copy| {
-        const stale_note = copy.text == null and containsString(replaced_sources.items, copy.path);
-        try held.append(arena, if (stale_note) .{ .path = copy.path, .stamp = noteStamp(note_stamps, copy.path), .text = null } else copy);
+        const stale_note_stamp: ?u64 = if (containsString(replaced_sources.items, copy.path)) noteStamp(note_stamps, copy.path) else null;
+        try held.append(arena, heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp));
     }
     for (session_start_stamps) |entry| {
         if (!rules.holds(entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = 0, .text = null });
@@ -4854,6 +4854,33 @@ fn checkRuleFiles(
     });
     debug_trace.logf("context", "rule updates queued files={d} bytes={d}", .{ sources.len, content.len });
     return .{ .files = held.items.len, .notes = sources.len };
+}
+
+/// The copy a turn checks a file against. `stale_note_stamp` is the stamp of
+/// the newest saved note that covers the file, when the file changed since.
+/// A copy the gather made (`seeded`) holds the file as the instructions do
+/// now, so such a note contradicts them: the file goes whole, whether the
+/// gather kept its stamp or, for a host, its text.
+fn heldForCheck(copy: context_contract.HeldRule, seeded: bool, stale_note_stamp: ?u64) context_contract.HeldRule {
+    const stamp = stale_note_stamp orelse return copy;
+    if (!seeded) return copy;
+    return .{ .path = copy.path, .stamp = stamp, .text = null };
+}
+
+test "a file the gather took that a stale saved note covers is checked against the note, host text or not" {
+    const note_stamp: u64 = 41;
+    // A host gather keeps the text it sent; a local gather keeps the stamp.
+    const host_seed = context_contract.HeldRule{ .path = "/w/AGENTS.md", .stamp = 0, .text = "current rules" };
+    const local_seed = context_contract.HeldRule{ .path = "/w/AGENTS.md", .stamp = 7, .text = null };
+    for ([_]context_contract.HeldRule{ host_seed, local_seed }) |seed| {
+        const checked = heldForCheck(seed, true, note_stamp);
+        try std.testing.expectEqual(note_stamp, checked.stamp);
+        try std.testing.expectEqual(@as(?[]const u8, null), checked.text);
+    }
+    // A copy a note of this process sent keeps its text, so a later edit is a diff.
+    const sent = context_contract.HeldRule{ .path = "/w/AGENTS.md", .stamp = 9, .text = "sent rules" };
+    try std.testing.expectEqualStrings("sent rules", heldForCheck(sent, false, note_stamp).text.?);
+    try std.testing.expectEqual(@as(u64, 7), heldForCheck(local_seed, true, null).stamp);
 }
 
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {

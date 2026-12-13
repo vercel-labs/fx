@@ -1729,7 +1729,12 @@ rewriting a cached prompt prefix):
     instructions again, and a file that a saved note covers and that
     changed since goes whole, so no older note contradicts the
     instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
-    p6-mutant-edit-in-instructions.cfg).
+    p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
+    outside-read policy before it stats a file, so nothing about a file it
+    may not read reaches the model; a file it cannot stat keeps its copy, and
+    only a missing or empty file counts as deleted. A file the total limit
+    left out of the instructions holds no copy, and updates that do not fit
+    in `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
