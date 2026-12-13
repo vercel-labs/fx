@@ -551,8 +551,11 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("Escape");
       await waitForCondition(() => held.cancelled, "gateway stream cancellation");
       await waitForTrace(tracePath, "event=interrupt_persisted", TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
-      const cancelledGrid = await session.capturePaneGrid();
+      // fx first writes "▪ Cancelling…" with the same question and then
+      // rewrites it to "▪ Cancelled", so the test waits for the rewritten row
+      // and checks that same pane (FXC-4346).
+      const cancelledPane = await session.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const cancelledGrid = cancelledPane.replace(/\n$/, "").split("\n");
       const footer = findFooterBlocks(cancelledGrid).at(-1);
       const cancelledRow = cancelledGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(footer).toBeDefined();
