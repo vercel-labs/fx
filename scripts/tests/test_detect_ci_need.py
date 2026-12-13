@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -12,15 +13,21 @@ from scripts.tests.workflow_text import workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-ci-need.sh"
-CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 GATED_STEP = re.compile(r"needs\.ci-need\.outputs\.([a-z_]+) == 'true'")
-RUN_FILE = re.compile(r"(?:^|[\s\"'=])(?:\./)?((?:scripts|sdk|tests)/[\w./-]+\.(?:sh|py|ts|mjs))")
 CHECK_OUTPUTS = frozenset({"acp", "libfx", "managed_execution", "mcp", "subagent", "transcript_window"})
+# A path a step or a shell script names: from the repository root, or from the
+# script's folder with ./ or ../. It may be a file, a folder, or a glob.
+PATH_TOKEN = re.compile(r"""(?:^|[\s"'=(])((?:\.\.?/|(?:scripts|sdk|tests)/)[\w./*-]*[\w*])""")
+SCRIPT_BESIDE = re.compile(r"""\$\(dirname\b[^)]*\)/([\w.-]+\.sh)""")
+BUN_RUN = re.compile(r"""\bbun\s+run\s+([\w:-]+)""")
 # Only relative specifiers: a package such as bun:test or node:fs is not a
 # file of this repository.
 RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"']+)["']""")
-SCRIPT_BESIDE = re.compile(r"""\$\(dirname\b[^)]*\)/([\w.-]+\.sh)""")
+# tests/tla/drivers/lib/context.ts loads these from tests/e2e/ by name.
+E2E_MODULE = re.compile(r"""\btargetModule\(\s*["']([^"']+)["']\s*\)""")
+E2E_HELPERS = re.compile(r"""\btargetHelpers\(\s*\)""")
 IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
+LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
 
 
 def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
@@ -32,10 +39,50 @@ def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
     return str(relative) if candidate.is_file() else None
 
 
+def files_a_path_names(root: pathlib.Path, base: pathlib.Path, token: str) -> set[str]:
+    """The files of the repository at `root` that `token`, read from `base`,
+    names: the file itself, every loadable file under a folder, or the files
+    a glob matches."""
+    try:
+        target = (base / token).resolve()
+        target.relative_to(root.resolve())
+    except ValueError:
+        return set()
+    if "*" in token:
+        matches = [path for path in base.glob(token) if path.is_file()]
+    elif target.is_dir():
+        matches = [path for path in target.rglob("*") if path.suffix in LOADABLE_SUFFIXES and path.is_file()]
+    else:
+        matches = [target]
+    return {found for path in matches if (found := repository_file(root, path))}
+
+
+def files_shell_text_names(root: pathlib.Path, folder: pathlib.Path, text: str) -> set[str]:
+    """The files that shell `text` run from `folder` names: paths from the
+    repository root or from `folder`, scripts beside it through
+    `$(dirname "$0")`, and the `package.json` scripts it starts with
+    `bun run`."""
+    named: set[str] = set()
+    for token in PATH_TOKEN.findall(text):
+        base = folder if token.startswith(".") else root
+        named |= files_a_path_names(root, base, token)
+    for name in SCRIPT_BESIDE.findall(text):
+        if found := repository_file(root, folder / name):
+            named.add(found)
+    package = folder / "package.json"
+    if package.is_file():
+        scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
+        for name in BUN_RUN.findall(text):
+            if name in scripts:
+                named |= files_shell_text_names(root, folder, scripts[name])
+    return named
+
+
 def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
-    """The files of the repository at `root` that `path` loads itself: its
-    relative TS and JS imports, and the scripts beside it that a shell script
-    runs through `$(dirname "$0")`. Comment lines are left out."""
+    """The files of the repository at `root` that `path` loads itself: a TS
+    or JS file's relative imports and the tests/e2e/ helpers it loads by name,
+    and what a shell script names (`files_shell_text_names`). Comment lines
+    are left out."""
     source = root / path
     lines = [line for line in source.read_text(encoding="utf-8", errors="replace").splitlines()
              if not line.lstrip().startswith(("#", "//", "*"))]
@@ -48,11 +95,11 @@ def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
                 if found:
                     loaded.add(found)
                     break
+        e2e = root / "tests" / "e2e"
+        names = E2E_MODULE.findall(text) + (["tmux-helpers.ts"] if E2E_HELPERS.search(text) else [])
+        loaded |= {found for name in names if (found := repository_file(root, e2e / name))}
     if path.endswith(".sh"):
-        for name in SCRIPT_BESIDE.findall(text):
-            found = repository_file(root, source.parent / name)
-            if found:
-                loaded.add(found)
+        loaded |= files_shell_text_names(root, source.parent, text)
     return loaded
 
 
@@ -70,16 +117,14 @@ def files_and_what_they_load(root: pathlib.Path, named: set[str]) -> set[str]:
 
 def files_each_gated_job_runs(root: pathlib.Path = REPO_ROOT) -> dict[str, set[str]]:
     """Map each ci-need output to the files of the repository at `root` that
-    the jobs it gates run: the files their steps name, comment lines left
-    out, and every file those load (`files_one_file_loads`)."""
+    the jobs it gates run: the files and folders their steps name, comment
+    lines left out, and every file those load (`files_one_file_loads`)."""
     named: dict[str, set[str]] = {}
     workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     for body in workflow_jobs(workflow).values():
         text = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
         for output in set(GATED_STEP.findall(text)):
-            for path in RUN_FILE.findall(text):
-                if (root / path).is_file():
-                    named.setdefault(output, set()).add(path)
+            named.setdefault(output, set()).update(files_shell_text_names(root, root, text))
     return {output: files_and_what_they_load(root, paths) for output, paths in named.items()}
 
 
@@ -251,6 +296,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_mcp_rules_helpers_need_only_the_mcp_check(self) -> None:
         self.commit_each((
             "tests/e2e/mcp-rules-paths.ts",
+            "tests/e2e/fx-spawn.ts",
             "tests/e2e/conditional-guidance-oracle.ts",
         ), libfx=False, mcp=True)
 
@@ -408,6 +454,53 @@ jobs:
                 "tests/tla/drivers/a/y.test.ts",
                 "tests/tla/drivers/a/z.mjs",
                 "tests/e2e/fixtures/helper.ts",
+            }},
+            files_each_gated_job_runs(self.root),
+        )
+
+    def test_gated_job_folders_globs_named_helpers_and_package_scripts_are_followed(self) -> None:
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.mcp == 'true'
+        run: |
+          dir=./tests/tla/drivers/m
+          tests/tla/m/check.sh
+""")
+        self.write("tests/tla/drivers/m/one.test.ts", "\n".join((
+            'const { spawn } = await targetModule("rules-paths.ts");',
+            "const helpers = await targetHelpers();",
+            "",
+        )))
+        self.write("tests/tla/drivers/m/notes.md", "not loaded\n")
+        self.write("tests/e2e/rules-paths.ts", 'import { bunSpawnFx } from "./fx-spawn";\n')
+        self.write("tests/e2e/fx-spawn.ts", "export const bunSpawnFx = 1;\n")
+        self.write("tests/e2e/tmux-helpers.ts", "export {};\n")
+        self.write("tests/tla/m/check.sh", "\n".join((
+            'for driver in ../drivers/m2/*/driver.ts; do bun "$driver"; done',
+            "bun tests/tla/drivers/root.mjs",
+            "bun run verify",
+            "",
+        )))
+        self.write("tests/tla/m/package.json", '{"scripts": {"verify": "bun ../drivers/m3/verify.ts"}}\n')
+        self.write("tests/tla/drivers/m2/a/driver.ts", "export {};\n")
+        self.write("tests/tla/drivers/m2/a/other.ts", "export {};\n")
+        self.write("tests/tla/drivers/root.mjs", "export {};\n")
+        self.write("tests/tla/drivers/m3/verify.ts", "export {};\n")
+
+        self.assertEqual(
+            {"mcp": {
+                "tests/tla/m/check.sh",
+                "tests/tla/drivers/m/one.test.ts",
+                "tests/e2e/rules-paths.ts",
+                "tests/e2e/fx-spawn.ts",
+                "tests/e2e/tmux-helpers.ts",
+                "tests/tla/drivers/m2/a/driver.ts",
+                "tests/tla/drivers/root.mjs",
+                "tests/tla/drivers/m3/verify.ts",
             }},
             files_each_gated_job_runs(self.root),
         )
