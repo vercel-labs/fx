@@ -13,6 +13,7 @@ import gc
 import io
 import os
 import pathlib
+import re
 import select
 import signal
 import subprocess
@@ -609,6 +610,26 @@ class SignalTests(Scratch):
             yield
         self.assertEqual([], pending, "a step never came")
 
+    @contextlib.contextmanager
+    def stops_within_grace(self):
+        """Fails unless a stop that the block starts ends before
+        STOP_GRACE_SECONDS, timed from its SIGTERM: a child that ignored
+        SIGTERM ran on until the SIGKILL after the grace, and the test still
+        passed (FXC-4334)."""
+        sent: list[float] = []
+        terminate = child_process.Child._terminate
+
+        def timed(child: child_process.Child) -> None:
+            sent.append(time.monotonic())
+            terminate(child)
+
+        with mock.patch.object(child_process.Child, "_terminate", timed):
+            try:
+                yield
+            finally:
+                if sent:
+                    self.assertLess(time.monotonic() - sent[0], child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
+
     def block(self, pid_file: pathlib.Path) -> None:
         """A child that only a signal ends, with every pipe, as a script
         uses one: its output read while the block waits, and its input
@@ -659,7 +680,7 @@ class SignalTests(Scratch):
                     began = time.monotonic()
                     raised = None
                     try:
-                        with self.signals_at((step, signum)):
+                        with self.signals_at((step, signum)), self.stops_within_grace():
                             self.block(pid_file)
                     except (KeyboardInterrupt, Stopped) as error:
                         raised = type(error)
@@ -675,7 +696,7 @@ class SignalTests(Scratch):
                 pid_file = self.folder / step
                 script = self.script(
                     """
-                    import os, signal, subprocess, sys
+                    import os, signal, subprocess, sys, time
                     from scripts import child_process
                     # A run that starts with a signal ignored, as `cmd &`
                     # ignores SIGINT and nohup SIGHUP, passes it on ignored,
@@ -684,10 +705,13 @@ class SignalTests(Scratch):
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
                     signal.signal(signal.SIGINT, signal.default_int_handler)
                     signal.signal(signal.SIGHUP, signal.SIG_DFL)
+                    child_process.STOP_GRACE_SECONDS = float(sys.argv[4])
                     sent = []
                     def hook(step):
                         if step == sys.argv[1] and not sent:
                             sent.append(step)
+                            # The test times the stop from here.
+                            print("SIGTERM at", time.monotonic(), flush=True)
                             os.kill(os.getpid(), signal.SIGTERM)
                     child_process._step_hook = hook
                     with child_process.started(["sh", "-c", sys.argv[2], "sh", sys.argv[3]], stdout=subprocess.PIPE) as child:
@@ -698,9 +722,16 @@ class SignalTests(Scratch):
                     step,
                     GRANDCHILD,
                     str(pid_file),
+                    str(child_process.STOP_GRACE_SECONDS),
                 )
                 output, _ = script.communicate(timeout=END_SECONDS)
+                ended = time.monotonic()
                 self.assertEqual(-signal.SIGTERM, script.returncode, output)
+                # The clock is the system's, so the script's time and this
+                # one compare.
+                sent = re.search(r"^SIGTERM at (\S+)$", output, re.M)
+                self.assertIsNotNone(sent, output)
+                self.assertLess(ended - float(sent.group(1)), child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
                 if pid_file.exists() and pid_file.read_text().strip():
                     self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
 
@@ -749,7 +780,7 @@ class SignalTests(Scratch):
         self.originals = {number: signal.getsignal(number) for number in self.originals}
         pid_file = self.folder / "pid"
         fds = set(os.listdir("/dev/fd"))
-        with self.signals_at(("waiting", signal.SIGHUP), ("restoring SIGTERM", signal.SIGINT)):
+        with self.signals_at(("waiting", signal.SIGHUP), ("restoring SIGTERM", signal.SIGINT)), self.stops_within_grace():
             self.block(pid_file)
         self.assertEqual([signal.SIGHUP, signal.SIGINT], calls)
         self.assert_nothing_left(pid_file, fds)
@@ -771,7 +802,7 @@ class SignalTests(Scratch):
         fds = set(os.listdir("/dev/fd"))
         raised = None
         try:
-            with self.signals_at(("draining", signal.SIGTERM), ("closing", signal.SIGINT)):
+            with self.signals_at(("draining", signal.SIGTERM), ("closing", signal.SIGINT)), self.stops_within_grace():
                 self.quiet_block(pid_file, self.WAIT_SECONDS)
         except (Stopped, KeyboardInterrupt) as error:
             # Caught here, so a SIGINT raised first fails this test alone.
@@ -811,7 +842,7 @@ class SignalTests(Scratch):
                         calls.clear()
                         pid_file = self.folder / f"{first_step}-{second_step}-{first.name}"
                         fds = set(os.listdir("/dev/fd"))
-                        with self.signals_at((first_step, first), (second_step, second)):
+                        with self.signals_at((first_step, first), (second_step, second)), self.stops_within_grace():
                             self.quiet_block(pid_file, 0.2)
                         held = any(first_step in steps and second_step in steps for steps in self.HELD_TOGETHER)
                         expected = sorted((first, second)) if held else [first, second]
@@ -1001,13 +1032,17 @@ class SnapshotTests(Scratch):
     def test_a_snapshot_whose_git_never_ends_fails_at_its_limit(self) -> None:
         self.fake("git", "exec sleep 30")
         began = time.monotonic()
-        script = self.script(self.CODE.replace("try:", "repository_copy.GIT_TIMEOUT_S = 0.5\n        try:"), str(self.folder), "1")
+        # git starts with SIGTERM's default action and the stop's whole
+        # grace, so a git that ignored SIGTERM, which only the SIGKILL after
+        # the grace ends, fails the time check below.
+        with default_sigterm():
+            script = self.script(self.CODE.replace("try:", "repository_copy.GIT_TIMEOUT_S = 0.5\n        try:"), str(self.folder), str(child_process.STOP_GRACE_SECONDS))
         try:
             output, _ = script.communicate(timeout=END_SECONDS)
         except subprocess.TimeoutExpired:
             self.fail(f"the snapshot still read after {END_SECONDS} s")
         self.assertIn("did not end within its time limit", output)
-        self.assertLess(time.monotonic() - began, 0.5 + 1 + 3)
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
 
 class TimeLimitTests(Scratch):
