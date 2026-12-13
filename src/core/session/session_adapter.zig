@@ -13214,7 +13214,7 @@ test "on a full disk, the cancel's mark goes alone into the log's reserve, and c
     const large = try a.alloc(u8, 100 * 1024);
     @memset(large, 'x');
     const steps = try a.dupe(types.ToolExecutionStep, &.{.{ .assistant = large }});
-    _ = s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = steps }, .{}) catch {};
+    try testing.expectError(error.NoSpaceLeft, s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = steps }, .{}));
     try testing.expect(s.handle.failedCause() != null);
     try testing.expect(s.turn_open);
 

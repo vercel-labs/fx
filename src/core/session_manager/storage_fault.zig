@@ -278,6 +278,10 @@ pub const Fault = struct {
             held.end = @max(held.end, end);
             return;
         }
+        // Test-only: with no memory to note the reserve, a later reserve on
+        // this file is refused as though the disk held only its length. That
+        // refuses more, never less, so a test that needs the reserve fails
+        // and none passes by it.
         f.held.append(f.gpa, .{ .inode = st.inode, .end = end }) catch {};
     }
 

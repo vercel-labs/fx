@@ -14,9 +14,12 @@
 //
 // A probe launch first learns where the log's end sits while the request
 // waits, so the real launch pads its prompt to leave the end a few bytes
-// short of a block's end: the mark then needs a new block, which the full
-// disk refuses. fx before the reserve tears the mark there, marks the
-// session failed (D40), and never says "Cancelled".
+// short of the reserve's edge: the log asks for its blocks 64 KiB at a time
+// and keeps 4 KiB past its end, so a mark that ends past 60 KiB needs the
+// next step, which the full disk refuses. The mark then lands in the 4 KiB
+// that the log already holds. The edge is also a block's end, so fx before
+// the reserve, whose mark needs a new block there, tears the mark, marks
+// the session failed (D40), and never says "Cancelled".
 //
 //   bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
 //
@@ -103,11 +106,18 @@ if (!ready && process.env.CI) {
   });
 }
 
-// The block size the mark must cross: tmpfs pages, and ext4's blocks.
+// The block size: tmpfs pages, and ext4's blocks.
 const BLOCK = 4096;
-// Where the log's end goes before the mark: this many bytes short of a
-// block's end, fewer than a `turn_cancelling` line takes.
-const SHORT_OF_BLOCK = [24, 48];
+// The reserve's edge, `src/core/session_manager/log.zig`: the log asks for
+// blocks in steps of `reserve_step` (64 KiB) and keeps `reserve_bytes`
+// (4 KiB) past its end, so a batch that ends past this edge needs the next
+// step. The edge is a block's end too.
+const RESERVE_EDGE = 64 * 1024 - 4096;
+// Where the log's end goes before the mark: this many bytes short of the
+// reserve's edge, fewer than a `turn_cancelling` line takes.
+const SHORT_OF_EDGE = [24, 48];
+// The most text one tmux `send-keys` call takes here.
+const SEND_CHUNK = 4000;
 
 type Launch = {
   app: any;
@@ -164,7 +174,8 @@ async function launch(root: string, name: string, env: Record<string, string>, p
   // fails here ends its own.
   try {
     await app.waitForComposer(TIMEOUT);
-    await app.sendText(prompt);
+    for (let at = 0; at < prompt.length; at += SEND_CHUNK) await app.sendLiteralText(prompt.slice(at, at + SEND_CHUNK));
+    await app.sendKeys("Enter");
     await Promise.race([
       requested,
       Bun.sleep(TIMEOUT).then(() => {
@@ -217,13 +228,13 @@ test.skipIf(!ready)("the app: a cancel whose mark needs a new block after the di
     await probe.app.kill();
     launches.pop();
 
-    // The real launch pads its prompt so the log's end sits just short of a
-    // block's end: the cancel's mark needs a new block.
+    // The real launch pads its prompt so the log's end sits just short of
+    // the reserve's edge: the cancel's mark needs the log's next step.
     const probeEnd = Buffer.byteLength(probeLog);
     let pad = probePad.length;
     const endFor = (n: number) => probeEnd + copies * (n - probePad.length);
-    const short = (end: number) => BLOCK - (end % BLOCK);
-    while (!(short(endFor(pad)) >= SHORT_OF_BLOCK[0] && short(endFor(pad)) <= SHORT_OF_BLOCK[1])) pad += 1;
+    const short = (end: number) => RESERVE_EDGE - end;
+    while (!(short(endFor(pad)) >= SHORT_OF_EDGE[0] && short(endFor(pad)) <= SHORT_OF_EDGE[1])) pad += 1;
     requested = nextRequest();
     const run = await launch(root, "run", env, `${base} ${"a".repeat(pad)}.`, requested);
     launches.push(run);
@@ -247,11 +258,19 @@ test.skipIf(!ready)("the app: a cancel whose mark needs a new block after the di
 
     // Crash: fx dies by `kill -9`.
     spawnSync("kill", ["-KILL", run.pid()]);
-    expect({ step: "MarkSync", cancelled, marked: kinds(log).includes("turn_cancelling"), torn: kinds(log).includes("torn") }).toEqual({
+    // The mark ends past the reserve's edge, so it landed in the reserve.
+    expect({
+      step: "MarkSync",
+      cancelled,
+      marked: kinds(log).includes("turn_cancelling"),
+      torn: kinds(log).includes("torn"),
+      inReserve: Buffer.byteLength(log) > RESERVE_EDGE,
+    }).toEqual({
       step: "MarkSync",
       cancelled: true,
       marked: true,
       torn: false,
+      inReserve: true,
     });
 
     // The next launch, on a disk with room, takes a new prompt and does not
