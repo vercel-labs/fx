@@ -1674,8 +1674,11 @@ const StaleCatalog = struct {
         const self: *StaleCatalog = @ptrCast(@alignCast(raw.?));
         const cancel_flag = input.cancel_flag orelse return .{ .failure = .{ .category = .runtime } };
         self.started.store(true, .seq_cst);
-        while (!cancel_flag.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
-        self.observed_cancel.store(true, .seq_cst);
+        // Bounded, so a load that is never cancelled fails its test instead
+        // of hanging it.
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+        while (!cancel_flag.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) io_mod.sleep(std.time.ns_per_ms);
+        self.observed_cancel.store(cancel_flag.load(.seq_cst), .seq_cst);
         return .{ .catalog = try testCatalog(alloc, "public/stale") };
     }
 
