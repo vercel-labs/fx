@@ -81,6 +81,7 @@ const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
+const link_rows = @import("../core/shared/link_rows.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const command_output_text = @import("command_output_text.zig");
 const CommandOutputText = command_output_text.CommandOutputText;
@@ -492,7 +493,7 @@ const ModelRoute = struct {
     resolver: gateway_provider.CapabilityResolver,
 
     /// Copies the active session's route. Call with `subagent_authority_mutex` held.
-    fn take(alloc: Allocator, state: *const server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
+    fn take(alloc: Allocator, state: *server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
         const model = try alloc.dupe(u8, active.model);
         errdefer alloc.free(model);
         const api_key = try alloc.dupe(u8, active.api_key);
@@ -1478,6 +1479,24 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+test "an ACP server's end collects the fx mcp call bridge's stop, so no task of the bridge's is left" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = try initTestAcpState(arena_state.allocator(), "/tmp/workspace", .ask);
+    // The open session's command still runs after its shell call returned, as
+    // a background terminal's does, so the session's end at the server's end
+    // ends the bridge's last registration (`endMcpCallAgent`).
+    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", null);
+    mcp_call_bridge.unfollow(registration);
+
+    state.deinit();
+    const left = mcp_call_bridge.closerLeftForTest();
+    // Collects what a failing end left, so the next test starts clean.
+    _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000);
+    try std.testing.expect(!left);
+}
+
 /// Stands in for a client that answers a host tool request and sends
 /// `session/cancel` before the prompt thread wakes, in the order it names.
 const AnswerAndCancel = struct {
@@ -1801,29 +1820,6 @@ const AcpElicitationResponderContext = struct {
     }
 };
 
-const Osc8Link = struct {
-    uri: []const u8,
-    end: usize,
-};
-
-/// Parses an OSC-8 hyperlink sequence (`ESC ]8;params;uri ST`) starting at
-/// `index`. An empty uri marks the end of a hyperlink span.
-fn parseOsc8Link(text: []const u8, index: usize) ?Osc8Link {
-    if (!std.mem.startsWith(u8, text[index..], "\x1b]8;")) return null;
-    const end = display_width.ansiSequenceEnd(text, index);
-    var body_end = end;
-    if (body_end > index and text[body_end - 1] == 0x07) {
-        body_end -= 1;
-    } else if (body_end >= index + 2 and text[body_end - 2] == 0x1b and text[body_end - 1] == '\\') {
-        body_end -= 2;
-    }
-    const body_start = index + "\x1b]8;".len;
-    if (body_end < body_start) return null;
-    const body = text[body_start..body_end];
-    const separator = std.mem.findScalar(u8, body, ';') orelse return null;
-    return .{ .uri = body[separator + 1 ..], .end = end };
-}
-
 /// Removes ANSI escape sequences so ACP clients receive Markdown-compatible
 /// text. OSC-8 hyperlinks become Markdown links so their targets survive the
 /// conversion. Returns the original slice when no escape byte is present;
@@ -1836,20 +1832,21 @@ fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
-            if (parseOsc8Link(text, index)) |link| {
-                if (link.uri.len > 0) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            // An OSC 8 is read as the terminal reads it (`link_rows`): one
+            // that never ends or has no second `;` links nothing.
+            if (link_rows.linkAddress(text[index..end])) |address| {
+                if (address.len > 0) {
                     if (open_link_uri == null) {
                         try out.append(alloc, '[');
-                        open_link_uri = link.uri;
+                        open_link_uri = address;
                     }
                 } else if (open_link_uri) |uri| {
                     try appendMarkdownLinkClose(alloc, &out, uri);
                     open_link_uri = null;
                 }
-                index = link.end;
-            } else {
-                index = display_width.ansiSequenceEnd(text, index);
             }
+            index = end;
         } else {
             try out.append(alloc, text[index]);
             index += 1;
@@ -2467,20 +2464,9 @@ pub fn handlePromptWithInputId(
         .unused_v2_input_id = v2_input_id,
     };
     defer scope.release();
-    const selected = server.selectCredentialForProvider(state, session.provider) catch |err| {
-        const message = switch (err) {
-            error.GoogleSignInRequired => credentials.google_sign_in_required_message,
-            error.GoogleSessionDamaged => credentials.google_session_damaged_message,
-            else => return err,
-        };
-        return .{ .rpc_error = .{ .code = ErrorCode.invalid_request, .message = message } };
-    };
-    if (!selected) {
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = server.missingCredentialMessage(session.provider),
-        } };
-    }
+    const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
+        return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
+    if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
     if (!ultrafastPromptAllowed(state, session)) {
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
@@ -2708,7 +2694,7 @@ pub fn handlePromptWithInputId(
             if (found.yielded) .yielded else .interrupted,
         );
         // The log holds the turn's own pieces; the continuation writes only the
-        // notice, or the whole turn when it asks an open question again (D116).
+        // notice, or the whole turn when it asks an open question again (D118).
         try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
@@ -3796,7 +3782,6 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .mcp_permission_for_call = mcpPermissionForCall,
-        .mcp_alias_owned_by = mcpAliasOwnedBy,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -4248,7 +4233,7 @@ fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.state.active_session) |session| {
+    if (ctx.state.active_session) |*session| {
         const mode = ctx.captured_mode orelse session.mode;
         if (try ctx.state.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.state), mode, call.name)) |reason| {
             return .{ .result = .{ .failure = reason } };
@@ -4671,17 +4656,6 @@ fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, a
         advertised_dynamic_tool_names,
     );
     return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
-}
-
-fn mcpAliasOwnedBy(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, owner: []const u8) bool {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = ctx.toolContext(arena) catch |err| {
-        // With no tool context fx cannot ask the catalog, so the name counts as no listed tool's, as before
-        // fx asked: the hooks still deny or ask for every tool it could name.
-        debug_trace.logf("hooks", "could not ask the MCP catalog about a hook's tool name: {s}", .{@errorName(err)});
-        return false;
-    };
-    return tool_runtime.mcpAliasOwnedBy(tool_ctx, name, owner);
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -8562,6 +8536,19 @@ test "stripAnsiAlloc converts OSC-8 hyperlinks with params and BEL terminators" 
     try std.testing.expectEqualStrings("[split chunk](https://example.com)", unterminated);
 }
 
+// From #5970's review (FXC-4269): the hand-written parser took an OSC 8 that
+// never ends for a link's opener, which no terminal does (`link_rows`).
+test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
+    const alloc = std.testing.allocator;
+    const cut = try stripAnsiAlloc(alloc, "see \x1b]8;;https://example.com");
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings("see ", cut);
+
+    const no_separator = try stripAnsiAlloc(alloc, "\x1b]8;https://example.com\x1b\\docs");
+    defer alloc.free(no_separator);
+    try std.testing.expectEqualStrings("docs", no_separator);
+}
+
 test "ACP pending tool_call updates keep provider ids stable and dedupe" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -9665,7 +9652,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
     })).result;
-    const session = state.active_session orelse return error.TestExpectedEqual;
+    const session = if (state.active_session) |*active| active else return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,

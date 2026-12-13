@@ -51,6 +51,11 @@
 # own message. p6-mutant-attach-in-instructions.cfg puts them in the instructions for
 # that turn, as fx did, which MidSessionKeepsHistory catches.
 #
+# p6-edit.cfg and p6-openai-edit.cfg add a user turn after the person edited a rule
+# file the instructions hold: the change rides on that turn's own message.
+# p6-mutant-edit-in-instructions.cfg gathers the rules into the instructions again,
+# as fx did, which MidSessionKeepsHistory catches.
+#
 # The openai-*.cfg configs check the same designs under OpenAI GPT-5.6 and later
 # rules (Family = "openai"). openai-mutant-explicit-only.cfg is the agent request
 # in explicit-only cache mode, which drops in-session reuse.
@@ -108,6 +113,9 @@ MCPromptCache p6-mutant-stale-in-instructions MidSessionKeepsHistory -deadlock
 MCPromptCache p6-attach - -deadlock
 MCPromptCache p6-openai-attach - -deadlock
 MCPromptCache p6-mutant-attach-in-instructions MidSessionKeepsHistory -deadlock
+MCPromptCache p6-edit - -deadlock
+MCPromptCache p6-openai-edit - -deadlock
+MCPromptCache p6-mutant-edit-in-instructions MidSessionKeepsHistory -deadlock
 MCPromptCache p6-overlay - -deadlock
 MCPromptCache p6-openai-overlay - -deadlock
 MCPromptCache p6-mutant-overlay-rebuilt MidSessionKeepsHistory -deadlock

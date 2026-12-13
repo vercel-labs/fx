@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { committedRootTurns, endedLogLines, holdChildAnswer, parseCompleteJsonlLines, waitForRootTurnCommitted } from "./saved-sessions";
+import { committedRootTurns, endedLogLines, holdChildAnswer, holdChildAnswerInOrder, parseCompleteJsonlLines, waitForRootTurnCommitted } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { pidWrittenTo } from "./process-alive";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -937,13 +938,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
           expect(id).not.toBeNull();
           closedId = id!;
-          const pidFile = join(workspace, "close-pid.txt");
-          const pidDeadline = Date.now() + 15_000;
-          while (!existsSync(pidFile)) {
-            if (Date.now() > pidDeadline) throw new Error(`no pid file at ${pidFile}`);
-            await Bun.sleep(50);
-          }
-          const pid = Number(readFileSync(pidFile, "utf8").trim());
+          const pid = await pidWrittenTo(join(workspace, "close-pid.txt"));
           await session.sendText("/close");
           await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
           await session.waitForComposer(15_000);
@@ -991,13 +986,6 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   test(
     "two instances start independent mon-1 monitors, isolate events, track footer counts per screen, and keep running across switches",
     async () => {
-      const waitFile = async (path: string, timeoutMs = 15_000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!existsSync(path)) {
-          if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
-          await Bun.sleep(50);
-        }
-      };
       const alive = (pid: number) => {
         try {
           process.kill(pid, 0);
@@ -1031,8 +1019,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         // Instance 1 starts mon-1 and shows 1 monitor in its footer.
         await session.sendText("START_INST_1");
         await session.waitForReplyAndTurnEnd("INST1_MONITOR_READY", 30_000);
-        await waitFile(join(workspace, "pid1.txt"));
-        const pid1 = Number(readFileSync(join(workspace, "pid1.txt"), "utf8").trim());
+        const pid1 = await pidWrittenTo(join(workspace, "pid1.txt"));
         await session.waitForPane((pane) => pane.includes("1 monitor"), 10_000);
 
         // Switching to Instance 2 clears Instance 1's footer count without stopping Instance 1's monitor.
@@ -1043,8 +1030,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         // Instance 2 starts its own mon-1 and shows 1 monitor in its footer.
         await session.sendText("START_INST_2");
         await session.waitForReplyAndTurnEnd("INST2_MONITOR_READY", 30_000);
-        await waitFile(join(workspace, "pid2.txt"));
-        const pid2 = Number(readFileSync(join(workspace, "pid2.txt"), "utf8").trim());
+        const pid2 = await pidWrittenTo(join(workspace, "pid2.txt"));
         expect(pid2).not.toBe(pid1);
         expect(alive(pid1)).toBe(true);
         expect(alive(pid2)).toBe(true);
@@ -1075,13 +1061,6 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
       const reuse = {
         home: createIsolatedTestHome(),
         workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-close2-"))),
-      };
-      const waitFile = async (path: string, timeoutMs = 15_000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!existsSync(path)) {
-          if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
-          await Bun.sleep(50);
-        }
       };
       const alive = (pid: number) => {
         try {
@@ -1114,15 +1093,13 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         }, async ({ home, workspace, session }) => {
           await session.sendText("CLOSE2_FIRST");
           await session.waitForReplyAndTurnEnd("CLOSE2_FIRST_STARTED", 30_000);
-          await waitFile(join(workspace, "c1-pid.txt"));
-          const pid1 = Number(readFileSync(join(workspace, "c1-pid.txt"), "utf8").trim());
+          const pid1 = await pidWrittenTo(join(workspace, "c1-pid.txt"));
 
           await switchAgent(session, 2);
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.sendText("CLOSE2_SECOND");
           await session.waitForReplyAndTurnEnd("CLOSE2_SECOND_STARTED", 30_000);
-          await waitFile(join(workspace, "c2-pid.txt"));
-          const pid2 = Number(readFileSync(join(workspace, "c2-pid.txt"), "utf8").trim());
+          const pid2 = await pidWrittenTo(join(workspace, "c2-pid.txt"));
           const id2 = sessionHolding(home, "CLOSE2_SECOND_STARTED");
           expect(id2).not.toBeNull();
           secondId = id2!;
@@ -1240,16 +1217,14 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         }, async ({ home, workspace, session }) => {
           await session.sendText("CRASH_BOTH_1");
           await session.waitForReplyAndTurnEnd("CRASH_BOTH_1_STARTED", 30_000);
-          await waitFile(join(workspace, "cb1-pid.txt"));
-          pid1 = Number(readFileSync(join(workspace, "cb1-pid.txt"), "utf8").trim());
+          pid1 = await pidWrittenTo(join(workspace, "cb1-pid.txt"));
           id1 = sessionHolding(home, "CRASH_BOTH_1_STARTED")!;
 
           await switchAgent(session, 2);
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.sendText("CRASH_BOTH_2");
           await session.waitForReplyAndTurnEnd("CRASH_BOTH_2_STARTED", 30_000);
-          await waitFile(join(workspace, "cb2-pid.txt"));
-          pid2 = Number(readFileSync(join(workspace, "cb2-pid.txt"), "utf8").trim());
+          pid2 = await pidWrittenTo(join(workspace, "cb2-pid.txt"));
           id2 = sessionHolding(home, "CRASH_BOTH_2_STARTED")!;
 
           // Wait for periodic saves of both records before crashing fx.
@@ -1307,18 +1282,21 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
     async () => {
       // The helper's turn answers only once fx 2 has saved the turn that sent
       // its task, so its report starts a turn of its own (FXC-3832).
-      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const respond = async (body: string): Promise<Response> => {
         if (!body.includes("LAUNCH_SUB_FROM_2") && body.includes("SUBAGENT_CHECK_MON")) {
           // Only the helper's turn carries tools; its title request answers at once.
-          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
           return refused ?? text("sub_ok", "SUBAGENT_CHECK_DONE");
         }
         if (reportTurn(body)) return text("p2_reported", "PARENT_2_REPORTED");
         if (body.includes("LAUNCH_SUB_FROM_2")) {
-          return answered(body)
-            ? text("p2_ok", "PARENT_2_DONE")
-            : call("sub_from_2", "subagent", { request: { action: "message", agent: "helper", message: "SUBAGENT_CHECK_MON" } });
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("p2_ok", "PARENT_2_DONE");
+          }
+          hold?.message();
+          return call("sub_from_2", "subagent", { request: { action: "message", agent: "helper", message: "SUBAGENT_CHECK_MON" } });
         }
         return text("fallback", "FALLBACK");
       };
@@ -1327,16 +1305,17 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         settings: { experimental: { monitor: true } },
         env: { FX_PERMISSION_MODE: "full-access" },
       }, async ({ home, session }) => {
-        hold = holdChildAnswer(home);
+        hold = holdChildAnswerInOrder(home);
         await switchAgent(session, 2);
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
-        hold.mark();
         await session.sendText("LAUNCH_SUB_FROM_2");
         await session.waitForReplyAndTurnEnd("PARENT_2_DONE", 30_000);
-        // fx 2's turn can end before the helper sends its turn's request; its
-        // report's own turn shows that the helper's turn ran.
+        // fx 2's reply waits for the helper's request, but the helper's answer
+        // still waits for that turn's save; its report's own turn shows that
+        // the answer went out.
         await session.waitForReplyAndTurnEnd("PARENT_2_REPORTED", 30_000);
-      }).finally(() => hold?.check());
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
       const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
       expect(subReq).toBeDefined();
       expect(toolNames(subReq!)).not.toContain("monitor");
@@ -1459,6 +1438,28 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
           expect(second).toMatch(/\bask · /);
           await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a --profile whose tools name a tool fx no longer uses or no tool at all says so when it starts",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-profile-names-")));
+      try {
+        writeProfile(home, "worker", { description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool"] });
+        await withHost(touchOrLetter, { args: "--profile worker", reuse: { home, workspace } }, async ({ session }) => {
+          const flat = (pane: string) => pane.replace(/\s+/g, " ");
+          const shown = await session.waitForPane((pane) => flat(pane).includes("Profile worker lists toolbx") && flat(pane).includes("Profile worker lists mcp_select_tool"), 15_000);
+          expect(flat(shown)).toContain("Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?");
+          expect(flat(shown)).toContain("Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
+          expect(flat(shown)).not.toContain("lists read_file");
         });
       } finally {
         cleanupIsolatedTestHome(home);
@@ -1680,7 +1681,8 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           }
           if (letter === "S") {
             if (body.includes("hold_s")) return answerByLetter(body);
-            return shellRun("hold_s", `: > ${JSON.stringify(alphaStarted)}; trap ': > ${alphaTerm}' TERM; end=$(( $(date +%s) + 30 )); while [ $(date +%s) -lt $end ]; do sleep 0.05; done`);
+            // It counts its own rounds: a SIGTERM that killed a `date` it ran would end the loop, and the command.
+            return shellRun("hold_s", `: > ${JSON.stringify(alphaStarted)}; trap ': > ${alphaTerm}' TERM; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done`);
           }
           if (letter === "T") {
             if (body.includes("wait_t")) return answerByLetter(body);
@@ -1937,6 +1939,104 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     },
     TIMEOUT,
   );
+
+  // The exit's last words for an unsaved session whose launched instance holds a queued prompt behind its running
+  // turn. No session log keeps that prompt, so the exit says it was not sent and cannot come back, once (R3.8).
+  const UNSAVED_QUEUED_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
+
+  async function withUnsavedQueuedInstance(env: Record<string, string>, run: (host: Host) => Promise<void>): Promise<void> {
+    const home = createIsolatedTestHome();
+    const fxHome = join(home, "profile");
+    mkdirSync(fxHome, { mode: 0o700 });
+    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fxHome, "sessions"), "not a folder");
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-exit-")));
+    const respond = (body: string) => {
+      const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+      if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+      return answerByLetter(body);
+    };
+    try {
+      await withHost(
+        respond,
+        { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access", ...env }, reuse: { home, workspace }, remainOnExit: true },
+        async (host) => {
+          const { session } = host;
+          await session.waitForText("Sessions are not saved", 30_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C unsaved queued");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C unsaved queued") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+          await run(host);
+        },
+      );
+    } finally {
+      cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function exitWords(session: TmuxSession): Promise<string> {
+    return (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  }
+
+  test(
+    "/quit says a launched instance's queued prompt that its unsaved session could not keep was not sent",
+    async () => {
+      await withUnsavedQueuedInstance({}, async ({ session }) => {
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(0);
+        const printed = await exitWords(session);
+        expect(printed.split(UNSAVED_QUEUED_EXIT_LINE).length - 1).toBe(1);
+        expect(printed).not.toContain("had not started");
+        expect(printed).not.toContain("Resume this session with");
+      });
+    },
+    TIMEOUT,
+  );
+
+  for (const cut of ["deadline", "SIGINT", "SIGTERM"] as const) {
+    test(
+      `a ${cut} cut of the exit still says a launched instance's queued prompt that no session kept was not sent`,
+      async () => {
+        // The exit holds while it gives the terminal back. A signal cuts it there, as a third Ctrl+C sends SIGINT
+        // once the terminal is back; with no signal, the closer cuts it at its deadline. The cut writes the line the
+        // exit kept when it began (R3.8).
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-exit-cut-"));
+        const heldPath = join(markers, "shutdown.held");
+        const releasePath = join(markers, "shutdown.release");
+        try {
+          await withUnsavedQueuedInstance(
+            { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath },
+            async ({ session }) => {
+              const fxPid = session.processPid();
+              await session.sendText("/quit");
+              expect(await waitForCondition(() => existsSync(heldPath), 15_000)).toBe(true);
+              if (cut !== "deadline") process.kill(fxPid, cut);
+              expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+              expect(session.paneStatus().status).toBe(cut === "SIGTERM" ? 143 : cut === "SIGINT" ? 130 : 0);
+              const printed = await exitWords(session);
+              expect(printed.split(UNSAVED_QUEUED_EXIT_LINE).length - 1).toBe(1);
+              expect(printed).not.toContain("had not started");
+            },
+          );
+        } finally {
+          writeFileSync(releasePath, "go");
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
@@ -3249,7 +3349,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       // one before its receipt (FXC-3806). The hold is checked even when the
       // run fails, so a failed hold names itself, not the pane timeout it
       // leads to (FXC-3832).
-      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body);
         // The subagent's report starts the instance's next turn.
@@ -3258,31 +3358,35 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         }
         if (texts.join("\n").includes("TREE_TASK")) {
           if (answered(body)) {
-            const refused = await hold?.wait();
+            const refused = await hold?.answer();
             if (refused) return refused;
             return text("tree_child_done", "TREE_CHILD_DONE");
           }
           return call("tree_touch", "shell", { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: "touch tree-marker" } });
         }
         if (texts.join("\n").includes("TREE_USER")) {
-          if (answered(body)) return text("tree_main_final", "TREE_MAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("tree_main_final", "TREE_MAIN_FINAL");
+          }
+          hold?.message();
           return call("tree_sub", "subagent", { request });
         }
         return answerByLetter(body);
       }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, workspace, session }) => {
-        hold = holdChildAnswer(home);
+        hold = holdChildAnswerInOrder(home);
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
-        hold.mark();
         await session.sendText("TREE_USER start a helper");
         await session.waitForText("TREE_MAIN_FINAL", 45_000);
         // The report comes once the subagent's command ran, under fx 2's
         // authority rather than none.
         await session.waitForText("TREE_MAIN_REPORTED", 45_000);
         expect(existsSync(join(workspace, "tree-marker"))).toBe(true);
-      }).finally(() => hold?.check());
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
       const child = bodies.filter((body) => userTexts(body).join("\n").includes("TREE_TASK"));
       expect(child.length).toBeGreaterThan(0);
       expect(toolNames(child[0])).toContain("shell");
@@ -3427,7 +3531,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-restore-tree-")));
       // The keeper's turn answers only once fx 2 has saved the turn that sent
       // its task, so its report starts a turn of its own.
-      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const respond = async (body: string): Promise<Response> => {
         const texts = userTexts(body);
         if (reportTurn(body)) {
@@ -3435,35 +3539,39 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         }
         if (texts.join("\n").includes("KEEP_TASK")) {
           // Only the keeper's turn carries tools; its title request answers at once.
-          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
           return refused ?? text("keep_child", "KEEP_CHILD_DONE");
         }
         if (texts.at(-1)?.includes("KEEP_USER")) {
-          if (answered(body)) return text("keep_final", "KEEP_MAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("keep_final", "KEEP_MAIN_FINAL");
+          }
+          hold?.message();
           return call("keep_sub", "subagent", { request: { action: "message", agent: "keeper", message: "KEEP_TASK note it" } });
         }
         return answerByLetter(body);
       };
       try {
         await withHost(respond, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
-          hold = holdChildAnswer(home);
+          hold = holdChildAnswerInOrder(home);
           await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("HOST_A saved");
-          // fx 1's turn must be saved before the mark, since the hold counts
-          // every root session's turns.
+          // fx 1's turn must be saved before fx 2 sends its message, since
+          // the hold counts every root session's turns.
           await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await switchAgent(session, "next");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
-          hold.mark();
           await session.sendText("KEEP_USER start a keeper");
           await session.waitForReplyAndTurnEnd("KEEP_MAIN_REPORTED", 45_000);
           // The report came in a turn of its own, after fx 2's reply.
           expect(await session.capturePane()).toContain("KEEP_MAIN_FINAL");
           await session.sendText("/exit");
           await session.waitForSessionEnd(15_000);
-        }).finally(() => hold?.check());
+        }).finally(() => hold?.checkWait());
+        hold!.check(1);
         const group = hostRecords(home).find((ids) => ids.length === 2);
         expect(group).toBeDefined();
 
@@ -3489,44 +3597,48 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a subagent without a profile copies its instance, and one with a profile gets what the profile says",
     async () => {
       let home = "";
-      let builderAsked = false;
       // Each child answers only once fx 2 has saved the turn that sent its
       // message, as in "a launched instance's subagents work under that
       // instance" (FXC-3806).
-      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
+        // Only a child's turn carries tools; its title request answers at once.
         if (texts.includes("TREE_PLAIN_TASK")) {
-          const refused = await hold?.wait();
-          if (refused) return refused;
-          return text("plain_done", "TREE_PLAIN_DONE");
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
+          return refused ?? text("plain_done", "TREE_PLAIN_DONE");
         }
         if (texts.includes("TREE_BUILDER_TASK")) {
-          builderAsked = true;
-          const refused = await hold?.wait();
-          if (refused) return refused;
-          return text("builder_done", "TREE_BUILDER_DONE");
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
+          return refused ?? text("builder_done", "TREE_BUILDER_DONE");
         }
         const last = userTexts(body).at(-1) ?? "";
         if (last.includes("TREE_USER_PLAIN")) {
-          if (answered(body)) return text("plain_final", "TREE_PLAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("plain_final", "TREE_PLAIN_FINAL");
+          }
+          hold?.message();
           return call("plain_sub", "subagent", { request: { action: "message", agent: "plain", message: "TREE_PLAIN_TASK" } });
         }
         if (last.includes("TREE_USER_BUILDER")) {
-          if (answered(body)) return text("builder_final", "TREE_BUILDER_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("builder_final", "TREE_BUILDER_FINAL");
+          }
+          hold?.message();
           return call("builder_sub", "subagent", { request: { action: "message", agent: "builder", profile: "builder", message: "TREE_BUILDER_TASK" } });
         }
         return answerByLetter(body);
       }, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home: testHome, session }) => {
         home = testHome;
-        hold = holdChildAnswer(home);
+        hold = holdChildAnswerInOrder(home);
         writeProfile(home, "noshell", { description: "Everything but the shell", tools: ["*", "!shell"] });
         writeProfile(home, "builder", { description: "Builds things with every tool", tools: ["*"] });
         await session.sendText("/launch noshell");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
         const savedBeforePlain = committedRootTurns(home);
-        hold.mark();
         await session.sendText("TREE_USER_PLAIN start a plain helper");
         await session.waitForReplyAndTurnEnd("TREE_PLAIN_FINAL", 45_000);
         // The plain helper's report starts fx 2's next turn. The builder's
@@ -3534,14 +3646,16 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // the builder answer early.
         await waitForRootTurnCommitted(home, savedBeforePlain + 1, 15_000);
         await session.waitForComposer(15_000);
-        hold.mark();
         await session.sendText("TREE_USER_BUILDER start a builder");
+        // Main's reply waits for the builder's request, so the builder has
+        // asked once it shows.
         await session.waitForReplyAndTurnEnd("TREE_BUILDER_FINAL", 45_000);
-        // Main answers as soon as its call returns, which can be before the
-        // builder's own request is out.
-        const deadline = Date.now() + 15_000;
-        while (!builderAsked && Date.now() < deadline) await Bun.sleep(25);
-      }).finally(() => hold?.check());
+        // The builder's answer still waits for that turn's save. Its report
+        // starts fx 2's next turn, so once that turn is saved the answer went
+        // out, before withHost stops the gateway and removes the home.
+        await waitForRootTurnCommitted(home, savedBeforePlain + 3, 15_000);
+      }).finally(() => hold?.checkWait());
+      hold!.check(2);
       const holding = (marker: string) => bodies.filter((body) => userTexts(body).join("\n").includes(marker));
       // fx 2 runs in its profile, without the shell.
       const instance = holding("TREE_USER_PLAIN").filter((body) => !userTexts(body).join("\n").includes("TREE_PLAIN_TASK"));

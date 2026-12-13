@@ -2670,13 +2670,14 @@ class CappedJoinTests(unittest.TestCase):
         # safe only while no rule looks for a name that long.
         source = zig_text.read(ROOT / "scripts" / "zig_facts.zig")
         limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
-        names = [
-            name
-            for rules in check_boundaries.RULES.values()
-            for rule in rules
-            if isinstance(rule, check_boundaries.FieldSwitchScan)
-            for name in rule.fields
-        ]
+        names = []
+        for rules in check_boundaries.RULES.values():
+            for rule in rules:
+                if isinstance(rule, check_boundaries.FieldSwitchScan):
+                    names += rule.fields
+                elif isinstance(rule, check_boundaries.TargetPickScan):
+                    # #5889's review, item 4: its names come from the same reader.
+                    names += [*rule.picks, *rule.store_calls, *(name for pair in rule.store_fields for name in pair)]
         self.assertTrue(names)
         for name in names:
             self.assertLess(len(name.encode()), limit, name)
@@ -2889,14 +2890,24 @@ class ResolveEdgeTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
 
 
+# Starts the command it is given and prints its exit code and peak memory.
+PEAK_SCRIPT = """
+import os, subprocess, sys
+child = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+_pid, status, usage = os.wait4(child.pid, 0)
+print(os.waitstatus_to_exitcode(status), usage.ru_maxrss)
+"""
+
+
 def peak_kilobytes(command: list[str]) -> int:
-    """The most memory the child `command` held, in KB."""
-    child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _pid, status, usage = os.wait4(child.pid, 0)
-    child.returncode = os.waitstatus_to_exitcode(status)
-    assert child.returncode == 0, command
+    """The most memory the child `command` held, in KB. A small Python
+    process starts it: a child started from this one can count this
+    process's own peak from before its exec, which hides the child's."""
+    result = subprocess.run([sys.executable, "-c", PEAK_SCRIPT, *command], capture_output=True, text=True, check=True)
+    code, peak = map(int, result.stdout.split())
+    assert code == 0, command
     # Linux counts KB, macOS bytes.
-    return usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+    return peak // 1024 if sys.platform == "darwin" else peak
 
 
 class ResolveMemoryTests(unittest.TestCase):
@@ -2916,6 +2927,584 @@ class ResolveMemoryTests(unittest.TestCase):
                 listing.write_bytes(path.name.encode() + b"\0")
                 peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"calls_{calls}.out")]))
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
+
+
+# The cases of the check that was session_sink.zig's targetPicksBesideStore
+# (#5215, #5704, #5812, #5814), as it read them: a pick in a function, a
+# member, by an alias, an architecture check, or an @field name, but not in
+# the allowed one, a test, a comment, or a string.
+TARGET_PICK_FIXTURE = (
+    'fn save(session: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try sessions.commitWasmSessionLocked(session);\n'
+    '}\n'
+    'fn dispatch(method: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n'
+    '}\n'
+    'fn hostKind() bool {\n'
+    '    return host_target.is_wasm;\n'
+    '}\n'
+    'fn store(sink: anytype) !void {\n'
+    '    // host_target.is_wasm\n'
+    '    _ = "is_wasm";\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'test "x" {\n'
+    '    if (host_target.is_wasm) try sink.createSnapshot(undefined, undefined, undefined);\n'
+    '}\n'
+    'const Nested = struct {\n'
+    '    fn openStore(alloc: anytype) void {\n'
+    '        if (comptime !host_target.is_wasm) _ = session_adapter.Store.open(alloc, "/h");\n'
+    '    }\n'
+    '};\n'
+    'const gate_on_wasm = host_target.is_wasm;\n'
+    'const no_logs = !gate_on_wasm;\n'
+    'fn flush(state: anytype) !void {\n'
+    '    if (comptime no_logs) return state.cfg.journal_flush.?();\n'
+    '}\n'
+    'fn arch(state: anytype) void {\n'
+    '    if (comptime @import("builtin").target.cpu.arch.isWasm()) state.store = openLogStore(state.alloc, null);\n'
+    '}\n'
+    'const tools = if (host_target.is_wasm) @import("tools.zig") else struct {};\n'
+    'fn useTools(sink: anytype) !void {\n'
+    '    tools.run();\n'
+    '    try sink.preferenceChosen(undefined, undefined, undefined, undefined);\n'
+    '}\n'
+    'fn open(file: anytype) void {\n'
+    '    if (host_target.is_wasm) file.open();\n'
+    '}\n'
+    'fn byField(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, "is_wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const field_pick = @field(host_target, "isW\\x61sm");\n'
+    'fn byFieldAlias(state: anytype) !void {\n'
+    '    if (comptime field_pick) return state.cfg.journal_flush.?();\n'
+    '}\n'
+    'fn byOtherField(sink: anytype) !void {\n'
+    '    _ = @field(sink, "name");\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+# A quoted name and a store call named by @field, as Zig reads them.
+TARGET_PICK_QUOTED = (
+    'fn quoted(sink: anytype) !void {\n'
+    '    if (comptime host_target.@"is_wasm") try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn byFieldStore(sink: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try @field(sink, "wholeSessionChanged")(undefined, undefined);\n'
+    '}\n'
+    'const @"quoted_pick" = host_target.is_wasm;\n'
+    'fn quotedAlias(sink: anytype) !void {\n'
+    '    if (comptime quoted_pick) try sink.createSnapshot(undefined, undefined, undefined);\n'
+    '}\n'
+    'fn otherField(sink: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(sink, "name");\n'
+    '}\n'
+)
+# A builtin call is an alias only when it is an @field call.
+TARGET_PICK_ALIASES = (
+    'const Chosen = @as(type, if (host_target.is_wasm) struct {} else struct {});\n'
+    'fn useChosen(sink: anytype) !void {\n'
+    '    _ = Chosen;\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const PickType = @TypeOf(host_target.is_wasm);\n'
+    'fn useType(sink: anytype) !void {\n'
+    '    _ = PickType;\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const by_field = @field(host_target, "is_wasm");\n'
+    'fn useField(sink: anytype) !void {\n'
+    '    if (comptime by_field) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+# The forms the hand-made reader missed (#5812 review, FXC-4071): Store.open
+# named by @field four ways, an @field name as a multiline string, joined
+# with ++, through a constant, and from an if.
+TARGET_PICK_FORMS = (
+    'const c = true;\n'
+    'const pick_name = "is_wasm";\n'
+    'fn storeOpenByField(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(session_adapter.Store, "open")(alloc, "/h");\n'
+    '}\n'
+    'fn storeOpenByFieldPlain(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(Store, "open")(alloc, "/h");\n'
+    '}\n'
+    'fn storeByFieldThenOpen(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(session_adapter, "Store").open(alloc, "/h");\n'
+    '}\n'
+    'fn storeByFieldTwice(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(@field(session_adapter, "Store"), "open")(alloc, "/h");\n'
+    '}\n'
+    'fn multilinePick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target,\n'
+    '        \\\\is_wasm\n'
+    '    )) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn multilineStore(sink: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try @field(sink,\n'
+    '        \\\\wholeSessionChanged\n'
+    '    )(undefined, undefined);\n'
+    '}\n'
+    'fn joinedPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, "is_" ++ "wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn constantPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, pick_name)) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn branchPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, if (c) "wasm32" else "is_wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn noPick(sink: anytype) !void {\n'
+    '    _ = @field(host_target, "is_" ++ "native");\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    # A function and an alias that a test holds are not checked.
+    'test "t" {\n'
+    '    const S = struct {\n'
+    '        fn inTest(sink: anytype) !void {\n'
+    '            if (comptime host_target.is_wasm) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '        }\n'
+    '    };\n'
+    '    const test_pick = host_target.is_wasm;\n'
+    '    _ = .{ S, test_pick };\n'
+    '}\n'
+    'fn usesTestPick(sink: anytype) !void {\n'
+    '    if (comptime test_pick) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+TARGET_PICK_FORMS_FOUND = (
+    "storeOpenByField",
+    "storeOpenByFieldPlain",
+    "storeByFieldThenOpen",
+    "storeByFieldTwice",
+    "multilinePick",
+    "multilineStore",
+    "joinedPick",
+    "constantPick",
+    "branchPick",
+)
+SESSION_SINK_STUB = "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n"
+
+
+def function_lines(text: str, names: tuple[str, ...]) -> list[int]:
+    """The line of each function of `names` in `text`."""
+    return [number for number, line in enumerate(text.splitlines(), 1) for name in names if line.startswith(f"fn {name}(")]
+
+
+class TargetPickScanTests(unittest.TestCase):
+    """The session-store rule's TargetPickScan, on zig_facts' names: no
+    function in src/acp picks the build target beside store work, but the
+    session/* dispatch in server.zig (FXC-4071)."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        repo = Repo(self)
+        repo.write({"src/acp/server.zig": "fn dispatch() void {}\n", **files, "src/core/session/session_sink.zig": SESSION_SINK_STUB})
+        result = repo.check("session-store")
+        lines: dict[str, set[int]] = {}
+        for path, number in re.findall(rb"\n(src/acp/[\w.]+):(\d+): ", result.stderr):
+            lines.setdefault(path.decode(), set()).add(int(number))
+        self.assertEqual(1 if lines else 0, result.returncode, result.stderr)
+        return lines
+
+    def test_the_cases_of_the_old_check_give_the_same_lines(self) -> None:
+        lines = self.found({"src/acp/server.zig": TARGET_PICK_FIXTURE, "src/acp/quoted.zig": TARGET_PICK_QUOTED, "src/acp/aliases.zig": TARGET_PICK_ALIASES})
+        self.assertEqual({1, 19, 25, 28, 39, 43}, lines.get("src/acp/server.zig"))
+        self.assertEqual({1, 4, 8}, lines.get("src/acp/quoted.zig"))
+        self.assertEqual({12}, lines.get("src/acp/aliases.zig"))
+
+    def test_store_open_and_picks_named_by_field_in_any_form_are_found(self) -> None:
+        lines = self.found({"src/acp/forms.zig": TARGET_PICK_FORMS})
+        self.assertEqual(set(function_lines(TARGET_PICK_FORMS, TARGET_PICK_FORMS_FOUND)), lines.get("src/acp/forms.zig"))
+
+    def test_the_allowed_function_is_read_by_its_quoted_name_too(self) -> None:
+        self.assertEqual({}, self.found({"src/acp/server.zig": 'fn @"dispatch"(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n'}))
+
+    def test_the_allowed_function_is_allowed_only_in_its_own_file(self) -> None:
+        dispatch = "fn dispatch(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n"
+        self.assertEqual({"src/acp/other.zig": {1}}, self.found({"src/acp/server.zig": dispatch, "src/acp/other.zig": dispatch}))
+
+    def test_an_alias_declared_before_the_one_it_names_is_an_alias(self) -> None:
+        # Read in file order, last_pick names first_pick, which is not yet an
+        # alias when last_pick is read: aliases are read until none is added.
+        text = (
+            "const last_pick = !first_pick;\n"
+            "const first_pick = host_target.is_wasm;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (comptime last_pick) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/order.zig": {3}}, self.found({"src/acp/order.zig": text}))
+
+    def test_an_alias_through_orelse_or_catch_is_an_alias(self) -> None:
+        text = (
+            "const on = maybe orelse host_target.is_wasm;\n"
+            "const off = load() catch host_target.is_wasm;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (comptime on) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (comptime off) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/sides.zig": {3, 6}}, self.found({"src/acp/sides.zig": text}))
+
+    def test_a_wrapped_value_or_an_at_field_object_that_takes_a_pick_is_no_alias(self) -> None:
+        # #5814's review: `comptime` or parentheses around @as, @TypeOf, or an
+        # `if` that only takes the pick, and an @field call whose object takes
+        # it, are no alias; an @field call named by the pick still is.
+        text = (
+            'const Chosen = comptime @as(type, if (host_target.is_wasm) struct {} else struct {});\n'
+            'fn useChosen(sink: anytype) !void {\n'
+            '    _ = Chosen;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const PickType = (@TypeOf(host_target.is_wasm));\n'
+            'fn useType(sink: anytype) !void {\n'
+            '    _ = PickType;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const Tools = (if (host_target.is_wasm) struct {} else struct {});\n'
+            'fn useTools(sink: anytype) !void {\n'
+            '    _ = Tools;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const ChosenName = @field(if (host_target.is_wasm) struct { const name = 1; } else struct { const name = 2; }, "name");\n'
+            'fn useName(sink: anytype) !void {\n'
+            '    _ = ChosenName;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const still_pick = comptime @field(host_target, "is_wasm");\n'
+            'fn useStillPick(sink: anytype) !void {\n'
+            '    if (comptime still_pick) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+        )
+        self.assertEqual({"src/acp/wrapped.zig": {22}}, self.found({"src/acp/wrapped.zig": text}))
+
+    def test_a_switch_or_a_labeled_block_that_gives_the_pick_is_an_alias(self) -> None:
+        # The old check took these through their comptime or parentheses; a
+        # switch or a block can give the pick itself, so at any wrapping
+        # each is an alias.
+        text = (
+            "const by_arch = comptime switch (builtin.target.cpu.arch) {\n"
+            "    .wasm32 => true,\n"
+            "    else => false,\n"
+            "};\n"
+            "const by_block = comptime blk: {\n"
+            "    break :blk host_target.is_wasm;\n"
+            "};\n"
+            "const by_group = (blk: {\n"
+            "    break :blk host_target.is_wasm;\n"
+            "});\n"
+            "fn byArch(sink: anytype) !void {\n"
+            "    if (comptime by_arch) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn byBlock(sink: anytype) !void {\n"
+            "    if (comptime by_block) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn byGroup(sink: anytype) !void {\n"
+            "    if (comptime by_group) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {11, 14, 17}}, self.found({"src/acp/branches.zig": text}))
+
+    def test_a_wrapped_value_that_holds_a_pick_is_an_alias_as_in_the_old_check(self) -> None:
+        # The old check took any value in parentheses or `comptime` that held
+        # a pick; so does this one, but for #5814's `if` and type-only
+        # builtins. `@as(T, x)` is read as `x`.
+        text = (
+            'const by_compare = comptime @intFromBool(host_target.is_wasm) > 0;\n'
+            'const by_arch_order = (@intFromEnum(builtin.cpu.arch) >= @intFromEnum(Arch.wasm32));\n'
+            'const by_try = comptime (try detect(host_target.is_wasm));\n'
+            'const by_index = comptime table[@intFromBool(host_target.is_wasm)];\n'
+            'const by_as = comptime @as(bool, host_target.is_wasm);\n'
+            'const by_builtin = comptime @intFromBool(host_target.is_wasm);\n'
+            'fn use_by_compare(sink: anytype) !void {\n'
+            '    if (comptime by_compare) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_arch_order(sink: anytype) !void {\n'
+            '    if (comptime by_arch_order) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_try(sink: anytype) !void {\n'
+            '    if (comptime by_try) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_index(sink: anytype) !void {\n'
+            '    if (comptime by_index) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_as(sink: anytype) !void {\n'
+            '    if (comptime by_as) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_builtin(sink: anytype) !void {\n'
+            '    if (comptime by_builtin) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+        )
+        self.assertEqual({"src/acp/wrapped_picks.zig": {7, 10, 13, 16, 19, 22}}, self.found({"src/acp/wrapped_picks.zig": text}))
+
+    def test_each_allowed_function_still_picks_beside_store_work(self) -> None:
+        # As for DoorScan's entries (#5889's review, item 4): an entry whose
+        # function is gone, renamed, or no longer picks beside store work lets
+        # a later function of that name pass. So the rule, with only that
+        # entry left out, must find that function in its file.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for rule in check_boundaries.RULES["session-store"]:
+            if not isinstance(rule, check_boundaries.TargetPickScan):
+                continue
+            for index, (path, function) in enumerate(rule.picks_allowed_in):
+                with self.subTest(path=path, function=function):
+                    self.assertTrue((ROOT / path).is_file(), path)
+                    spans = tree.facts_of(path, names=True).fn_spans or ()
+                    lines = {span.line for span in spans if span.name == function and not span.in_test}
+                    self.assertTrue(lines, f"{path} has no function {function}")
+                    rest = tuple(entry for at, entry in enumerate(rule.picks_allowed_in) if at != index)
+                    found = check_boundaries.target_pick_scan(tree, dataclasses.replace(rule, sources=(path,), picks_allowed_in=rest))
+                    self.assertTrue(
+                        any(hit.startswith(f"{path}:{line}: ") for hit in found for line in lines),
+                        f"{path}: the rule finds no pick beside store work in {function}",
+                    )
+                    checked += 1
+        self.assertGreater(checked, 0)
+
+
+class FieldWalkMemoryTests(unittest.TestCase):
+    """The field name walks reuse their lists for a file (#5680's review), so
+    a file that names one long chain of branches in many @field calls holds
+    about as much memory as one that names it once."""
+
+    def test_a_long_branch_chain_named_by_many_fields_holds_no_more_memory(self) -> None:
+        tool = str(zig_facts.tool())
+        chain = "const c = true;\nconst b0 = 0;\n" + "".join(f"const b{i} = if (c) b{i - 1} else {i};\n" for i in range(1, 2000))
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for calls in (1, 6000):
+                path = pathlib.Path(folder) / f"fields_{calls}.zig"
+                path.write_text(chain + "fn f(w: anytype) void {\n" + "    _ = @field(w, b1999);\n" * calls + "}\n")
+                listing = pathlib.Path(folder) / f"fields_{calls}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"fields_{calls}.out")]))
+        self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
+
+
+class ResolveReuseTests(unittest.TestCase):
+    """Source.resolve clears the visited set and field list it reuses at each
+    name (#5680's review): a name read after a long chain, or after an early
+    `other`, gets its own value, and a file that names one chain many times
+    gets each of its facts."""
+
+    def test_a_chain_named_many_times_gives_each_process_start(self) -> None:
+        text = (
+            'const std = @import("std");\nconst p0 = std.process;\n'
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
+            + "fn f(io: std.Io) !void {\n"
+            + "    _ = try p1999.spawn(io, .{});\n" * 1000
+            + "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([("std", "process", "spawn")] * 1000, [start.path for start in facts.starts])
+
+    def test_a_short_field_chain_after_a_long_one_gets_its_own_fields(self) -> None:
+        fields = [f"a{i}" for i in range(200)]
+        text = (
+            'const std = @import("std");\n'
+            "fn f(n: []const u8) bool {\n"
+            f'    return std.mem.eql(u8, n, @import("x.zig").{".".join(fields)}) and\n'
+            '        std.mem.eql(u8, n, @import("x.zig").b);\n'
+            "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([3, 4], [call.line for call in facts.eql])
+        long, short = facts.eql
+        imports = [value for value in long.values if value[0] == "import"]
+        self.assertEqual([("import", "x.zig", *fields[:count]) for count in range(201)], imports)
+        self.assertIn(("import", "x.zig", "b"), short.values)
+
+    def test_a_field_name_after_an_early_other_in_the_same_file_is_found(self) -> None:
+        # `ts.len` reads ts's string, then gives other for the field; the
+        # next name reads the same string again.
+        text = (
+            'const ts = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, ts.len);\n"
+            "    _ = @field(w, ts);\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:4: ", result.stderr)
+        self.assertNotIn(b"src/core/session/speed.zig:3: ", result.stderr)
+
+
+class TargetPickBypassTests(unittest.TestCase):
+    """Forms that passed TargetPickScan and the check before it (#5889's
+    review, item 3): a store opened through a branch, a wrapping inside
+    @as, and an alias through `try` or `.?`."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        return TargetPickScanTests.found(self, files)  # type: ignore[arg-type]
+
+    def test_a_store_opened_through_a_branch_is_a_store_call(self) -> None:
+        text = (
+            "fn byIf(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) session_adapter.Store else session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byOrelse(maybe: ?type) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (maybe orelse session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byCatch() !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (pick() catch session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn notAStore(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) other.Shelf else other.Box).open(undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {1, 5, 9}}, self.found({"src/acp/branches.zig": text}))
+
+    def test_a_wrapping_inside_at_as_makes_a_wrapped_alias(self) -> None:
+        text = (
+            "const in_parens = @as(bool, (@intFromBool(host_target.is_wasm) > 0));\n"
+            "const in_comptime = @as(bool, comptime @intFromBool(host_target.is_wasm) > 0);\n"
+            "const a_type = @as(usize, comptime @sizeOf(@TypeOf(host_target.is_wasm)));\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (in_parens) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (in_comptime) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+            "fn size(sink: anytype) !void {\n"
+            "    if (a_type > 0) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/as.zig": {4, 7}}, self.found({"src/acp/as.zig": text}))
+
+    def test_an_alias_through_try_or_an_unwrapped_optional_is_an_alias(self) -> None:
+        text = (
+            "const by_try = try detect(host_target.is_wasm);\n"
+            "const maybe_wasm: ?bool = host_target.is_wasm;\n"
+            "const by_unwrap = maybe_wasm.?;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (by_try) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (by_unwrap) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/unwrap.zig": {4, 7}}, self.found({"src/acp/unwrap.zig": text}))
+
+
+class AllowedPickPairsTests(unittest.TestCase):
+    """TargetPickScan's picks_allowed_in names (file, function) pairs, so two
+    functions of one file can both be allowed (#5889's review, item 2)."""
+
+    def test_two_allowed_functions_of_one_file_are_both_allowed(self) -> None:
+        repo = Repo(self)
+        body = "(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n"
+        repo.write({"src/acp/server.zig": f"fn dispatchA{body}fn dispatchB{body}fn other{body}"})
+        rule = next(rule for rule in check_boundaries.RULES["session-store"] if isinstance(rule, check_boundaries.TargetPickScan))
+        both = dataclasses.replace(
+            rule,
+            sources=("src/acp",),
+            picks_allowed_in=(("src/acp/server.zig", "dispatchA"), ("src/acp/server.zig", "dispatchB")),
+        )
+        found = check_boundaries.target_pick_scan(check_boundaries.Tree(repo.path), both)
+        self.assertEqual(["src/acp/server.zig:7: fn other(method: anytype) void {"], found)
+
+
+class JoinScratchMemoryTests(unittest.TestCase):
+    """The `++` walks and the const string walk reuse their lists for a file
+    too (#5866's review), so a file holds about as much memory as the same
+    file with little or nothing for them to read."""
+
+    def growth(self, small: str, large: str) -> int:
+        tool = str(zig_facts.tool())
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in (("small", small), ("large", large)):
+                path = pathlib.Path(folder) / f"{name}.zig"
+                path.write_text(text)
+                listing = pathlib.Path(folder) / f"{name}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out")]))
+        return peaks[1] - peaks[0]
+
+    def test_a_long_join_of_many_names_holds_no_more_memory(self) -> None:
+        # Each part of a `++` built a new list of all the names so far.
+        names = "const c = true;\nconst v = " + "".join(f'if (c) "a{i}" else ' for i in range(199)) + '"a199";\n'
+        field = "fn f(w: anytype) void {{\n    _ = @field(w, v{});\n}}\n"
+        self.assertLess(self.growth(names + field.format(' ++ ""'), names + field.format(' ++ ""' * 4000)), 16 * 1024)
+
+    def test_members_of_a_cycle_that_stop_growing_hold_no_more_memory(self) -> None:
+        # Each pass over a cycle copied every member's names, grown or not.
+        # A ring of 100 `++` takes a pass for each member, while each hub
+        # holds every name from the first pass on.
+        def cycle(hubs: int) -> str:
+            names = "".join(f'if (c) "n{i}" else ' for i in range(100))
+            ring = "const j0 = if (c) \"n0\" else (if (c) j1 else h0) ++ \"\";\n"
+            ring += "".join(f'const j{i} = if (c) "n{i}" else j{(i + 1) % 100} ++ "";\n' for i in range(1, 100))
+            hub = "".join(f'const h{m} = ({names}if (c) j{m} else h{(m + 1) % hubs}) ++ "";\n' for m in range(hubs))
+            return "const c = true;\n" + ring + hub + "fn f(w: anytype) void {\n    _ = @field(w, j0);\n}\n"
+
+        self.assertLess(self.growth(cycle(1), cycle(100)), 16 * 1024)
+
+    def test_many_joins_hold_no_more_memory_than_their_output(self) -> None:
+        # Each `++` that a @field call names got its own Tarjan lists. The
+        # same lines in a plain call parse the same and read no `++`; about
+        # 300 bytes of names and memo stay for each call.
+        def calls(call: str) -> str:
+            lines = "".join(f'    _ = {call}"x{i}" ++ (if (c) "a" else "b") ++ "y");\n' for i in range(100000))
+            return "const c = true;\nfn g(_: anytype, _: anytype) void {}\nfn f(w: anytype) void {\n" + lines + "}\n"
+
+        self.assertLess(self.growth(calls("g(w, "), calls("@field(w, ")), 48 * 1024)
+
+    def test_many_const_strings_hold_no_more_memory_than_vars(self) -> None:
+        # constText got a new list for each top-level const; it skips a var,
+        # which parses the same.
+        def strings(kind: str) -> str:
+            return "".join(f'{kind} s{i} = "x{i}";\n' for i in range(200000))
+
+        self.assertLess(self.growth(strings("var"), strings("const")), 16 * 1024)
+
+
+class TreeViewTests(unittest.TestCase):
+    """Tree.load reads each view of a file once and keeps the views it read
+    before (#5889's review, item 4)."""
+
+    def test_a_later_load_reads_only_the_views_and_files_it_lacks(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a.zig": "const a = 1;\nfn f() void {}\n", "src/b.zig": "const b = 2;\n"})
+        tree = check_boundaries.Tree(repo.path)
+        asked: list[tuple[list[str], tuple[bool, ...]]] = []
+        real = zig_facts.read
+
+        def read(root: pathlib.Path, paths: list[str], *views: bool) -> dict[str, zig_facts.Facts]:
+            asked.append((list(paths), views))
+            return real(root, paths, *views)
+
+        with mock.patch.object(zig_facts, "read", read):
+            tree.load(["src/a.zig"], code=True)
+            tree.load(["src/a.zig", "src/b.zig"], names=True)
+            tree.load(["src/a.zig", "src/b.zig"], code=True, names=True)
+            tree.load(["src/a.zig"], names=True)
+        self.assertEqual(
+            [
+                (["src/a.zig"], (True, False, False, False)),
+                (["src/a.zig", "src/b.zig"], (False, False, False, True)),
+                (["src/b.zig"], (True, False, False, True)),
+            ],
+            asked,
+        )
+        a = tree.facts["src/a.zig"]
+        self.assertIsNotNone(a.code)
+        self.assertEqual(["f"], [span.name for span in a.fn_spans or ()])
+        self.assertEqual(["a"], [binding.name for binding in a.bindings or ()])
+        self.assertIsNone(a.calls)
+        self.assertIsNotNone(tree.facts["src/b.zig"].code)
 
 
 if __name__ == "__main__":

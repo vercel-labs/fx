@@ -215,6 +215,56 @@ pub const ConfigSources = struct {
     theme: ConfigSource = .compiled_default,
 };
 
+/// How the loader used one settings layer in a run, as it decided while
+/// merging (`mergeDetailedSettingsLayer`).
+pub const LayerUse = enum {
+    /// Not merged: absent, unreadable, or refused with nothing salvaged.
+    none,
+    /// Merged whole.
+    merged,
+    /// Refused, but its provider routing was salvaged (`salvageProviderRouting`):
+    /// only the keys in `salvaged_routing_keys` came from it.
+    routing_only,
+};
+
+/// The loader's decision for each settings layer of a run.
+pub const LayerUses = struct {
+    user_global: LayerUse = .none,
+    user_workspace: LayerUse = .none,
+    project: LayerUse = .none,
+
+    pub const all_merged: LayerUses = .{ .user_global = .merged, .user_workspace = .merged, .project = .merged };
+
+    fn record(self: *LayerUses, source: ConfigSource, use: LayerUse) void {
+        switch (source) {
+            .user_global => self.user_global = use,
+            .user_workspace => self.user_workspace = use,
+            .project => self.project = use,
+            .compiled_default, .process_override => {},
+        }
+    }
+
+    /// Whether the run took `key` from layer `source`'s file text, as the
+    /// loader merged it: a layer merged whole gives each key it reads, and a
+    /// salvaged one only its provider routing.
+    pub fn sets(self: LayerUses, source: ConfigSource, key: []const u8) bool {
+        const use = switch (source) {
+            .user_global => self.user_global,
+            .user_workspace => self.user_workspace,
+            .project => self.project,
+            .compiled_default, .process_override => return true,
+        };
+        if (source == .user_workspace and !workspaceEntrySets(key)) return false;
+        return switch (use) {
+            .none => false,
+            .merged => true,
+            .routing_only => for (salvaged_routing_keys) |salvaged| {
+                if (std.mem.eql(u8, key, salvaged)) break true;
+            } else false,
+        };
+    }
+};
+
 pub const ProviderModelSources = struct {
     const Entry = struct { provider: model_provider.NameKey, source: ConfigSource };
     entries: [model_preferences.max_preferences]?Entry = @splat(null),
@@ -454,6 +504,8 @@ pub const DetailedSettings = struct {
     diagnostics: []ConfigDiagnostic = &.{},
     model_source: ?ModelSource = null,
     sources: ConfigSources = .{},
+    /// How the loader used each settings layer.
+    layer_uses: LayerUses = .{},
     /// The provider the settings files name, bound to its connection, before
     /// `FX_PROVIDER`; null when they name none or one that does not bind.
     profile_provider: ?model_provider.ProviderId = null,
@@ -560,7 +612,7 @@ test "a run's model for a provider is its settings entry, else fx's default for 
 
 /// Why a run on `provider` has no model when nothing names one, or null when
 /// fx has a model of its own for it (`model_provider.hasDefaultModel`).
-pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
+fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
     if (model_provider.hasDefaultModel(provider)) return null;
     return switch (provider) {
         .codex => error.CodexModelNotSelected,
@@ -1095,7 +1147,7 @@ pub fn loadProjectMcpChoicesFromHome(
     return result;
 }
 
-pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
+fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
     var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
     return loadMergedSettingsFromPaths(alloc, paths);
@@ -1144,9 +1196,11 @@ pub fn loadMergedSettingsDetailedFor(
     errdefer if (additional_directories) |paths| freeStringSlice(alloc, paths);
     var additional_directory_sources: ?[][]u8 = null;
     errdefer if (additional_directory_sources) |paths| freeStringSlice(alloc, paths);
+    var layer_uses: LayerUses = .{};
     const detailed_merge_state: DetailedSettingsMergeState = .{
         .settings = &settings,
         .sources = &sources,
+        .layer_uses = &layer_uses,
         .permission_sources = &permission_sources,
         .diagnostics = &diagnostics,
         .prompt_history_store_allowed = &prompt_history_store_allowed,
@@ -1386,6 +1440,7 @@ pub fn loadMergedSettingsDetailedFor(
         .diagnostics = try diagnostics.toOwnedSlice(alloc),
         .model_source = sources.models.get(model_provider.NameKey.fromProvider(settings.provider orelse .gateway)),
         .sources = sources,
+        .layer_uses = layer_uses,
         .profile_provider = profile_provider,
         .ultrafast_mode_env_override = ultrafast_mode_env_override,
         .permission_sources = permission_sources,
@@ -1589,10 +1644,13 @@ fn appendIgnoredProjectProfileSettingDiagnostics(
 /// workspace override provider definitions stay ignored here too. Returns
 /// true when the layer declared routing that is now installed; errors when
 /// the routing fields themselves are broken.
+/// The keys `salvageProviderRouting` takes from a layer the loader refused.
+const salvaged_routing_keys = [_][]const u8{ "provider", "providers", "models" };
+
 fn salvageProviderRouting(alloc: Allocator, settings: *Settings, sources: *ConfigSources, value: std.json.Value, layer: SettingsLayer, source: ConfigSource) error{ OutOfMemory, InvalidProviderRouting }!bool {
     var routing_only: std.json.ObjectMap = .empty;
     defer routing_only.deinit(alloc);
-    for ([_][]const u8{ "provider", "providers", "models" }) |key| {
+    for (salvaged_routing_keys) |key| {
         const field = value.object.get(key) orelse continue;
         routing_only.put(alloc, key, field) catch return error.OutOfMemory;
     }
@@ -1656,6 +1714,7 @@ const DetailedPermissionSource = enum {
 const DetailedSettingsMergeState = struct {
     settings: *Settings,
     sources: *ConfigSources,
+    layer_uses: *LayerUses,
     permission_sources: *PermissionSourceViews,
     diagnostics: *std.ArrayList(ConfigDiagnostic),
     prompt_history_store_allowed: *bool,
@@ -1683,9 +1742,7 @@ fn mergeDetailedSettingsLayer(
             .user_workspace => .user_workspace,
             else => .compiled_default,
         });
-        if (source == .user_workspace) {
-            incoming.update_channel = null;
-        }
+        if (source == .user_workspace) dropWorkspaceEntryUnread(&incoming);
         updateConfigSources(state.sources, incoming, source);
         if (incoming.has_permission_rules) {
             switch (permission_source) {
@@ -1713,6 +1770,7 @@ fn mergeDetailedSettingsLayer(
             });
         }
         try mergeSettings(state.settings, &incoming, alloc);
+        state.layer_uses.record(source, .merged);
     } else |err| {
         if (err == error.OutOfMemory) return err;
         if (diagnostic_layer == .user and value == .object) {
@@ -1720,6 +1778,7 @@ fn mergeDetailedSettingsLayer(
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidProviderRouting => return err,
             };
+            if (salvaged) state.layer_uses.record(source, .routing_only);
             if (salvaged) if (state.settings.providers) |providers| {
                 try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
             };
@@ -1745,10 +1804,10 @@ fn appendOlderToolPlacementNote(
         if (diagnostic.layer == .user and diagnostic.ignoresFile()) return;
     }
     var entries: tool_placement.OlderEntries = .{};
-    if (root.object.get("tool_placement")) |value| entries.collect(value, false);
+    if (root.object.get("tool_placement")) |value| entries.collect(value, .top_level);
     if (root.object.get("workspaces")) |workspaces| if (workspaces == .object) {
         if (workspaces.object.get(workspace_root)) |folder| if (folder == .object) {
-            if (folder.object.get("tool_placement")) |value| entries.collect(value, true);
+            if (folder.object.get("tool_placement")) |value| entries.collect(value, .folder_entry);
         };
     };
     if (entries.len == 0) return;
@@ -1816,15 +1875,71 @@ fn diagnosticCauseForUserStoreError(err: anyerror) ConfigDiagnosticCause {
     };
 }
 
-pub fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
+fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
     var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
     return loadStartupStatusSettingsFromPaths(alloc, paths);
 }
 
-pub fn ensureStateLayout(paths: Paths) !void {
+fn ensureStateLayout(paths: Paths) !void {
     if (paths.home_fx_dir) |dir| try ensureAbsoluteDir(dir);
     if (paths.sessions_dir) |dir| try ensureAbsoluteDir(dir);
+}
+
+/// A `first_call_tool_choice` text as the settings reader takes it: trimmed,
+/// in any case. Null for text it ignores.
+fn readFirstCallToolChoice(text: []const u8) ?types.ToolChoice {
+    return types.ToolChoice.parse(trimSettingText(text));
+}
+
+/// A `review_model` text as the settings reader keeps it: trimmed.
+fn readReviewModel(text: []const u8) []const u8 {
+    return trimSettingText(text);
+}
+
+fn trimSettingText(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
+/// The value that a settings layer's `raw` value gives `key`, written as
+/// `fx config get` shows the value in use. It reads `raw` the way the
+/// readers in this file do, so another case, spaces around a word, an older
+/// word, or a null that means the default give the value they stand for.
+/// `raw` itself for a key whose value is read as written; null for a value
+/// the reader refuses or ignores. Strings borrow from `raw`.
+pub fn valueAsRead(key: []const u8, raw: std.json.Value) ?std.json.Value {
+    const eql = std.mem.eql;
+    if (eql(u8, key, "effort") and raw == .null) return .{ .string = auto_effort.label() };
+    if (raw != .string) return raw;
+    const text = raw.string;
+    if (eql(u8, key, "effort")) {
+        // A named effort keeps its text; only the words for auto change.
+        const effort = types.ReasoningEffort.parse(text) orelse return null;
+        return .{ .string = if (effort == .auto) auto_effort.label() else text };
+    }
+    if (eql(u8, key, "first_call_tool_choice")) return .{ .string = (readFirstCallToolChoice(text) orelse return null).label() };
+    if (eql(u8, key, "permission_mode")) return .{ .string = (parsePermissionMode(text) orelse return null).label() };
+    if (eql(u8, key, "provider")) {
+        const provider = model_provider.parse(text) orelse return null;
+        // A configured provider is named as written.
+        return .{ .string = if (provider == .configured) text else builtinProviderLabel(provider) };
+    }
+    if (eql(u8, key, "review_model")) {
+        const model = readReviewModel(text);
+        return if (model.len == 0) null else .{ .string = model };
+    }
+    if (eql(u8, key, "update_channel")) return .{ .string = (update_target.Channel.parse(text) orelse return null).label() };
+    if (tool_placement.toolOfKey(key) != null) return .{ .string = @tagName(tool_placement.Placement.parse(text) orelse return null) };
+    return raw;
+}
+
+const auto_effort: types.ReasoningEffort = .auto;
+
+fn builtinProviderLabel(provider: model_provider.ProviderId) []const u8 {
+    return switch (provider) {
+        .configured => unreachable,
+        else => provider.label(),
+    };
 }
 
 pub fn parsePermissionMode(raw: []const u8) ?types.PermissionMode {
@@ -1859,7 +1974,7 @@ pub fn resolvePermissionMode(configured: ?types.PermissionMode) types.Permission
     };
 }
 
-pub fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
+fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
     if (std.ascii.eqlIgnoreCase(raw, "allow")) return .allow;
     if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
     if (std.ascii.eqlIgnoreCase(raw, "deny")) return .deny;
@@ -1888,7 +2003,7 @@ fn ensureAbsoluteDir(path_abs: []const u8) !void {
     dir.close(zio);
 }
 
-pub fn userSettingsPath(alloc: Allocator) !?[]u8 {
+fn userSettingsPath(alloc: Allocator) !?[]u8 {
     const home = io_mod.homeDir() orelse return null;
     return try profile_paths.settingsPath(alloc, home);
 }
@@ -1905,6 +2020,8 @@ pub const LegacyCleanup = settings_store.LegacyCleanup;
 pub const CommitFailure = struct {
     err: anyerror,
     cleanup: LegacyCleanup = .{},
+    /// The path that failed, when the save got as far as fx's folder.
+    path: ?settings_store.SavePath = null,
 
     pub fn deinit(self: *CommitFailure, alloc: Allocator) void {
         self.cleanup.deinit(alloc);
@@ -1940,13 +2057,14 @@ pub fn attemptUserPreferencesInHome(
     patch: UserSettingsPatch,
 ) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
+        return .{ .failure = .{ .err = err, .path = .folder } };
     };
     defer store.deinit(alloc);
     const outcome = store.applyUserPatch(alloc, patch) catch |err| {
         return .{ .failure = .{
             .err = err,
             .cleanup = store.takeFailureCleanup(),
+            .path = store.failedPath(),
         } };
     };
     return .{ .outcome = outcome };
@@ -1969,7 +2087,7 @@ fn attemptProjectMcpMutationInHome(
     action: project_config.ProjectMcpAction,
 ) CommitAttempt {
     var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
+        return .{ .failure = .{ .err = err, .path = .folder } };
     };
     defer store.deinit(alloc);
     const outcome = store.applyProjectMcpMutation(alloc, .{
@@ -1978,6 +2096,7 @@ fn attemptProjectMcpMutationInHome(
     }) catch |err| return .{ .failure = .{
         .err = err,
         .cleanup = store.takeFailureCleanup(),
+        .path = store.failedPath(),
     } };
     return .{ .outcome = outcome };
 }
@@ -2002,7 +2121,7 @@ pub fn mutateWorkspaceDirectory(
     return store.applyWorkspaceDirectoryPatch(alloc, mutation);
 }
 
-pub fn mutatePermission(
+fn mutatePermission(
     alloc: Allocator,
     mutation: PermissionMutation,
 ) !CommitOutcome {
@@ -2091,7 +2210,7 @@ fn discoverPathsWithOptionalHome(alloc: Allocator, home_dir: ?[]const u8, worksp
     return paths;
 }
 
-pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
+fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
     return loadMergedSettingsFromPathsFor(alloc, paths, .resolve);
 }
 
@@ -2232,6 +2351,27 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
     if (incoming.max_agent_steps) |value| target.max_agent_steps = value;
 }
 
+/// The settings a profile's workspace entry may hold but never sets: the
+/// update channel is fx's own, for every folder, and the status line's
+/// workspace switch says whether to show the folder at all. The merge drops
+/// them (`dropWorkspaceEntryUnread`, and the workspace parse leaves out
+/// `status_line.workspace`), so `fx config` names no workspace entry as their
+/// origin.
+const workspace_entry_unread_keys = [_][]const u8{ "update_channel", "status_line.workspace" };
+
+/// Whether a profile's workspace entry sets `key`, as the merge reads it.
+fn workspaceEntrySets(key: []const u8) bool {
+    for (workspace_entry_unread_keys) |unread| {
+        if (std.mem.eql(u8, key, unread)) return false;
+    }
+    return true;
+}
+
+fn dropWorkspaceEntryUnread(settings: *Settings) void {
+    settings.update_channel = null;
+    settings.statusline_workspace = null;
+}
+
 fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_value: std.json.Value, workspace_root: []const u8) !void {
     if (root_value != .object) return error.InvalidSettingsShape;
 
@@ -2243,7 +2383,7 @@ fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_va
 
     var override_settings = try parseSettingsValueForLayer(alloc, override_val, .profile_workspace, false);
     defer override_settings.deinit(alloc);
-    override_settings.update_channel = null;
+    dropWorkspaceEntryUnread(&override_settings);
     override_settings.context_limits.retag(.user_workspace);
     try mergeSettings(target, &override_settings, alloc);
 }
@@ -2658,18 +2798,17 @@ fn parseProfileOnlyFields(
     if (root.object.get("first_call_tool_choice")) |first_call_tool_choice_value| {
         const value = first_call_tool_choice_value;
         if (value != .string) return error.InvalidFirstCallToolChoiceType;
-        const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
-        if (types.ToolChoice.parse(trimmed)) |choice| {
+        if (readFirstCallToolChoice(value.string)) |choice| {
             settings.first_call_tool_choice = choice;
-        } else if (trimmed.len > 0) {
-            debug_trace.logf("core", "ignoring invalid first_call_tool_choice value={s}", .{trimmed});
+        } else if (trimSettingText(value.string).len > 0) {
+            debug_trace.logf("core", "ignoring invalid first_call_tool_choice value={s}", .{trimSettingText(value.string)});
         }
     }
 
     if (root.object.get("review_model")) |review_model_value| {
         const value = review_model_value;
         if (value != .string) return error.InvalidReviewModelType;
-        const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
+        const trimmed = readReviewModel(value.string);
         if (trimmed.len > 0) {
             settings_store.validateModel(trimmed) catch {
                 debug_trace.logf("core", "ignoring invalid review_model value", .{});
@@ -4070,6 +4209,35 @@ test "a profile with older tool_placement words loads them as the new words, wit
     try std.testing.expect(std.mem.endsWith(u8, line.written(), "with the value \"always\" or \"on_demand\""));
 }
 
+test "valueAsRead gives the value each reader takes from a layer's text, or null for text it refuses" {
+    const Case = struct { key: []const u8, raw: std.json.Value, read: ?[]const u8 };
+    for ([_]Case{
+        .{ .key = "effort", .raw = .{ .string = "HIGH" }, .read = "HIGH" },
+        .{ .key = "effort", .raw = .{ .string = "Adaptive" }, .read = "auto" },
+        .{ .key = "effort", .raw = .null, .read = "auto" },
+        .{ .key = "first_call_tool_choice", .raw = .{ .string = " None\n" }, .read = "none" },
+        .{ .key = "first_call_tool_choice", .raw = .{ .string = "sometimes" }, .read = null },
+        .{ .key = "permission_mode", .raw = .{ .string = "yolo" }, .read = "full-access" },
+        .{ .key = "provider", .raw = .{ .string = "GATEWAY" }, .read = "gateway" },
+        .{ .key = "provider", .raw = .{ .string = "bad provider!" }, .read = null },
+        .{ .key = "review_model", .raw = .{ .string = "\topenai/gpt-5 " }, .read = "openai/gpt-5" },
+        .{ .key = "review_model", .raw = .{ .string = "  " }, .read = null },
+        .{ .key = "update_channel", .raw = .{ .string = "Dev" }, .read = "dev" },
+        .{ .key = "tool_placement.shell", .raw = .{ .string = "Direct" }, .read = "always" },
+        // Read as written.
+        .{ .key = "theme", .raw = .{ .string = "Light" }, .read = "Light" },
+        .{ .key = settings_keys.sandbox_team_key, .raw = .{ .string = "acme" }, .read = "acme" },
+    }) |case| {
+        const read = valueAsRead(case.key, case.raw);
+        if (case.read) |expected| {
+            try std.testing.expectEqualStrings(expected, read.?.string);
+        } else {
+            try std.testing.expect(read == null);
+        }
+    }
+    try std.testing.expectEqual(@as(i64, 8), valueAsRead("max_agent_steps", .{ .integer = 8 }).?.integer);
+}
+
 test "sandbox_team and sandbox_project parse, merge, and refuse what is not a Vercel name" {
     const alloc = std.testing.allocator;
     var absent = try parseSettingsJson(alloc, "{}");
@@ -5264,6 +5432,81 @@ test "workspace statusline is global only in ordinary and detailed loads" {
     defer detailed.deinit(std.testing.allocator);
     try std.testing.expectEqual(true, detailed.settings.statusline_workspace.?);
     try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+}
+
+test "a workspace entry never sets the keys workspaceEntrySets refuses, in ordinary and detailed loads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const user_settings = try alloc.print(
+        "{{\"workspaces\":{{\"{s}\":{{\"update_channel\":\"dev\",\"status_line\":{{\"workspace\":false}},\"provider\":\"codex\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer alloc.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+
+    for (workspace_entry_unread_keys) |key| try std.testing.expect(!workspaceEntrySets(key));
+    try std.testing.expect(workspaceEntrySets("provider"));
+
+    var ordinary = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    defer ordinary.deinit(alloc);
+    try std.testing.expect(ordinary.update_channel == null);
+    try std.testing.expect(ordinary.statusline_workspace == null);
+    try std.testing.expect(std.meta.activeTag(ordinary.provider.?) == .codex);
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    try std.testing.expect(detailed.settings.update_channel == null);
+    try std.testing.expect(detailed.settings.statusline_workspace == null);
+    try std.testing.expect(std.meta.activeTag(detailed.settings.provider.?) == .codex);
+}
+
+test "layer_uses records the loader's decision for the top level and the workspace entry apart" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const Case = struct { top: []const u8, entry: []const u8, uses: LayerUses };
+    for ([_]Case{
+        // A refused top level, nothing to salvage: its workspace entry is still merged.
+        .{ .top = "\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .none, .user_workspace = .merged } },
+        // A refused top level with a provider: the loader salvages its routing.
+        .{ .top = "\"provider\":\"codex\",\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .routing_only, .user_workspace = .merged } },
+        // A refused workspace entry beside a merged top level.
+        .{ .top = "\"effort\":\"high\"", .entry = "\"permission_mode\":\"bogus\"", .uses = .{ .user_global = .merged, .user_workspace = .none } },
+        .{ .top = "\"effort\":\"high\"", .entry = "\"effort\":\"low\"", .uses = .{ .user_global = .merged, .user_workspace = .merged } },
+    }) |case| {
+        const text = try alloc.print("{{{s},\"workspaces\":{{\"{s}\":{{{s}}}}}}}\n", .{ case.top, workspace_root, case.entry });
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(case.uses, detailed.layer_uses);
+    }
+
+    // A file fx cannot parse gives no layer at all.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{ not json\n");
+    var unreadable = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer unreadable.deinit(alloc);
+    try std.testing.expectEqual(LayerUses{}, unreadable.layer_uses);
+
+    const salvaged: LayerUses = .{ .user_global = .routing_only };
+    try std.testing.expect(salvaged.sets(.user_global, "provider"));
+    try std.testing.expect(!salvaged.sets(.user_global, "effort"));
+    try std.testing.expect(!LayerUses.all_merged.sets(.user_workspace, "update_channel"));
+    try std.testing.expect(LayerUses.all_merged.sets(.user_workspace, "effort"));
 }
 
 test "ordinary and detailed loads agree on workspace overrides with legacy statusline containers" {
@@ -6739,6 +6982,35 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     const workspaces = parsed.value.object.get("workspaces").?.object;
     const entry = workspaces.get(workspace).?.object;
     try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
+}
+
+test "a failed project MCP save says which path failed: fx's folder, the save's lock, or the settings file" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    try tmp.dir.createDirPath(zio, "lock/.fx/settings.lock");
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "lock", workspace, .lock);
+
+    try tmp.dir.createDirPath(zio, "file/.fx/settings.json");
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "file", workspace, .file);
+
+    try tmp.dir.createDirPath(zio, "folder");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "folder/.fx", .data = "" });
+    try expectProjectMcpSaveFails(alloc, tmp.dir, "folder", workspace, .folder);
+}
+
+fn expectProjectMcpSaveFails(alloc: Allocator, dir: std.Io.Dir, home_name: []const u8, workspace: []const u8, path: settings_store.SavePath) !void {
+    const home = try io_mod.dirRealpathAlloc(alloc, dir, home_name);
+    defer alloc.free(home);
+    var attempt = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer attempt.deinit(alloc);
+    try std.testing.expect(attempt == .failure);
+    try std.testing.expectEqual(@as(?settings_store.SavePath, path), attempt.failure.path);
 }
 
 test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an entry it leaves empty goes away" {

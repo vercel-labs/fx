@@ -76,7 +76,17 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "libfx_kernel", false);
     build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
 
-    const fuzz_corpora = readFuzzCorpora(b);
+    const fuzz_target = b.option(
+        []const u8,
+        "fuzz-target",
+        "Run only this fuzz target from " ++ fuzz_registry_path,
+    );
+    const fuzz_extra_input = b.option(
+        []const u8,
+        "fuzz-extra-input",
+        "Replay this file as one more saved input of the -Dfuzz-target target",
+    );
+    const fuzz_corpora = withFuzzExtraInput(b, readFuzzCorpora(b), fuzz_target, fuzz_extra_input);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
     // Encodes the fuzz tests' inline seeds the way they read them.
     const fuzz_seed = b.createModule(.{
@@ -240,11 +250,6 @@ pub fn build(b: *std.Build) void {
     const fuzz_step = b.step(
         "fuzz",
         "Replay the fuzz targets' saved inputs; add --fuzz=N to search N new inputs",
-    );
-    const fuzz_target = b.option(
-        []const u8,
-        "fuzz-target",
-        "Run only this fuzz target from " ++ fuzz_registry_path,
     );
     const fuzz_root = b.createModule(.{
         .root_source_file = b.path("src/fuzz_targets.zig"),
@@ -879,6 +884,38 @@ fn readFuzzCorpora(b: *std.Build) []const FuzzCorpus {
         corpus.* = .{ .target = fuzz_target, .inputs = readFuzzInputs(b, fuzz_target.name) };
     }
     rejectUnregisteredCorpusFolders(b, registry.targets);
+    return corpora;
+}
+
+/// `corpora` with the file at `path`, absolute or from the working folder,
+/// as one more saved input of the target that `selected` names, after its
+/// own. A caller such as scripts/fuzz_nightly.py replays an input this way
+/// without writing it into tests/fuzz/corpus/, where a run stopped before
+/// its cleanup would leave it for every later build to replay (FXC-4208).
+/// The file needs a selected target to join, and is held to a saved input's
+/// size limit.
+fn withFuzzExtraInput(
+    b: *std.Build,
+    corpora: []const FuzzCorpus,
+    selected: ?[]const u8,
+    path: ?[]const u8,
+) []const FuzzCorpus {
+    const extra_path = path orelse return corpora;
+    const name = selected orelse
+        std.process.fatal("-Dfuzz-extra-input needs -Dfuzz-target, the target whose saved inputs it joins", .{});
+    for (corpora, 0..) |corpus, index| {
+        if (!std.mem.eql(u8, corpus.target.name, name)) continue;
+        const input = std.Io.Dir.cwd().readFileAlloc(b.graph.io, extra_path, b.allocator, .limited(max_fuzz_input_bytes + 1)) catch |err| switch (err) {
+            error.StreamTooLong => std.process.fatal("{s} is larger than 1 MiB", .{extra_path}),
+            else => std.process.fatal("could not read {s}: {t}", .{ extra_path, err }),
+        };
+        const joined = b.allocator.dupe(FuzzCorpus, corpora) catch |err|
+            std.process.fatal("could not add {s} to {s}: {t}", .{ extra_path, name, err });
+        joined[index].inputs = std.mem.concat(b.allocator, []const u8, &.{ corpus.inputs, &.{input} }) catch |err|
+            std.process.fatal("could not add {s} to {s}: {t}", .{ extra_path, name, err });
+        return joined;
+    }
+    // An unknown target fails the fuzz step itself (`addFuzzStep`).
     return corpora;
 }
 

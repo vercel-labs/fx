@@ -23,6 +23,14 @@ pub const LinkSequence = union(enum) { open: []const u8, close };
 /// with no terminator or no second `;`. The one parser of OSC 8 for every
 /// writer (R1.8).
 pub fn linkSequence(sequence: []const u8) ?LinkSequence {
+    const address = linkAddress(sequence) orelse return null;
+    return if (address.len == 0) .close else .{ .open = sequence };
+}
+
+/// The address that `sequence`, one whole OSC 8 sequence, links to: what
+/// follows its second `;`, up to its terminator, and empty for a close.
+/// Null where `linkSequence` is null.
+pub fn linkAddress(sequence: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, sequence, osc8_prefix)) return null;
     const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
         1
@@ -33,7 +41,7 @@ pub fn linkSequence(sequence: []const u8) ?LinkSequence {
     if (sequence.len < osc8_prefix.len + terminator_len) return null;
     const payload = sequence[osc8_prefix.len .. sequence.len - terminator_len];
     const separator = std.mem.findScalar(u8, payload, ';') orelse return null;
-    return if (separator + 1 == payload.len) .close else .{ .open = sequence };
+    return payload[separator + 1 ..];
 }
 
 /// Sets `active` to the link open after `fragment`, from the one open

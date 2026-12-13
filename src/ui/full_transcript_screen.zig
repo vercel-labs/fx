@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -3204,6 +3205,116 @@ test "a pending key stops a bounded command source while it renders a record's m
     try std.testing.expectEqual(@as(usize, 1), probe.polls);
 }
 
+/// A saved command result with a body in each stream, which the merged
+/// command source reads with one reader for each stream.
+const MergedCommandResultFixture = struct {
+    tmp: std.testing.TmpDir,
+    result_dir: []u8,
+    capability: session_child_store.SessionChildCapability,
+    handle: []u8,
+
+    fn init(alloc: Allocator) !MergedCommandResultFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "results");
+        const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
+        errdefer alloc.free(result_dir);
+        var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+            alloc,
+            result_dir,
+            .tool_results,
+            .writable,
+        );
+        errdefer capability.deinit();
+
+        // Each body is longer than the checkpoint's work between two polls,
+        // so each reader's open polls while it finds the streams' ranges.
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(alloc);
+        try content.appendSlice(alloc, "exit_code=0\n");
+        for ([_][]const u8{ "stdout", "stderr" }) |stream| {
+            try content.print(alloc, "<{s}>\n", .{stream});
+            for (0..400) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
+            try content.print(alloc, "</{s}>\n", .{stream});
+        }
+        const handle = try result_store.storeLargeResultManaged(
+            alloc,
+            &capability,
+            "merged-command-result",
+            "shell",
+            content.items,
+        );
+        return .{ .tmp = tmp, .result_dir = result_dir, .capability = capability, .handle = handle };
+    }
+
+    fn deinit(self: *MergedCommandResultFixture, alloc: Allocator) void {
+        result_store.deleteManaged(&self.capability, self.handle) catch {};
+        alloc.free(self.handle);
+        self.capability.deinit();
+        alloc.free(self.result_dir);
+        self.tmp.cleanup();
+    }
+
+    fn stored(self: *const MergedCommandResultFixture) StoredResult {
+        return .{ .kind = .command_result, .handle = self.handle, .preview = null };
+    }
+
+    fn append(alloc: Allocator, self: *MergedCommandResultFixture, checkpoint: ?*BuildCheckpoint) !bool {
+        var walker = ProjectionRowWalker.initMeasure(80, checkpoint);
+        return appendMergedCommandSource(alloc, &walker, &self.capability, .{}, self.stored());
+    }
+
+    fn appendDiscardingResult(alloc: Allocator, self: *MergedCommandResultFixture) !void {
+        _ = try append(alloc, self, null);
+    }
+};
+
+/// A probe that reports a pending key at its `at`-th poll only.
+const PendingAtPollProbe = struct {
+    at: usize,
+    polls: usize = 0,
+
+    fn pending(context: *anyopaque) bool {
+        const self: *PendingAtPollProbe = @ptrCast(@alignCast(context));
+        self.polls += 1;
+        return self.polls == self.at;
+    }
+};
+
+// From #5835's deep review (FXC-4151): appendMergedCommandSource opened its
+// stdout and stderr readers in one array literal and took the defer that
+// closes them after it, so when the stderr reader's open failed, the stdout
+// reader kept its file open and its memory held.
+test "the merged command source frees each reader it opened when a later open fails for memory" {
+    const alloc = std.testing.allocator;
+    var fixture = try MergedCommandResultFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try std.testing.expect(try MergedCommandResultFixture.append(alloc, &fixture, null));
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        MergedCommandResultFixture.appendDiscardingResult,
+        .{&fixture},
+    );
+}
+
+test "the merged command source frees each reader it opened when a key is pending at any poll" {
+    const alloc = std.testing.allocator;
+    var fixture = try MergedCommandResultFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var at: usize = 1;
+    while (true) : (at += 1) {
+        var probe = PendingAtPollProbe{ .at = at };
+        var checkpoint = BuildCheckpoint.init(&probe, PendingAtPollProbe.pending);
+        if (MergedCommandResultFixture.append(alloc, &fixture, &checkpoint)) |_| {
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.InputPending, err);
+        }
+    }
+    // Five readers each poll while they find the ranges.
+    try std.testing.expect(at > 5);
+}
+
 test "oversized newline-free replay stays paged through measurement and tail rendering" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5207,6 +5318,11 @@ fn appendBoundedCommandSource(
     return true;
 }
 
+/// How many units `PagedLiteralCommandRecord.appendUnits` has stepped over in
+/// tests, so a test can pin how much work a record does without reading a
+/// clock (`RULES.md` R7.3).
+threadlocal var test_paged_record_steps: usize = 0;
+
 const PagedLiteralCommandRecord = struct {
     walker: *ProjectionRowWalker,
     styles: transcript_blocks.Styles,
@@ -5262,6 +5378,7 @@ const PagedLiteralCommandRecord = struct {
             try build_checkpoint.consume(self.walker.build_checkpoint, offset);
         }
         while (offset < text.len) {
+            if (builtin.is_test) test_paged_record_steps += 1;
             const byte = text[offset];
             if (byte == '\n') {
                 try self.finishLine(alloc);
@@ -5273,6 +5390,16 @@ const PagedLiteralCommandRecord = struct {
                 const next_col = display_width.nextTabStopColumn(absolute_col, self.walker.cols);
                 const spaces = next_col -| absolute_col;
                 self.zero_width_run_bytes = 0;
+                if (spaces == 0) {
+                    // At the row's last column a tab writes nothing and starts
+                    // no row, and so does each tab after it, as the tabs after
+                    // a `?` at one column do, so the record steps over the run
+                    // at once. Its bytes still count as work (R2.1).
+                    const run_end = std.mem.findNonePos(u8, text, offset, "\t") orelse text.len;
+                    try build_checkpoint.consume(self.walker.build_checkpoint, run_end - offset);
+                    offset = run_end;
+                    continue;
+                }
                 try self.row.appendNTimes(alloc, ' ', spaces);
                 self.row_width += spaces;
                 offset += 1;
@@ -5360,7 +5487,10 @@ const PagedLiteralCommandRecord = struct {
     }
 
     /// The rows the record holds, through the shared renderer. The caller
-    /// owns the bytes.
+    /// owns the bytes. A run of zero-width bytes in a row ends at
+    /// `literal_command_zero_width_row_byte_limit`, but each visible unit
+    /// starts a new run, so the two rows it can hold reach about 39 KiB at 80
+    /// columns, and their render counts as work (R2.1).
     fn renderHeldRows(self: *PagedLiteralCommandRecord, alloc: Allocator) ![]u8 {
         var tail: std.ArrayList(u8) = .empty;
         defer tail.deinit(alloc);
@@ -5369,11 +5499,12 @@ const PagedLiteralCommandRecord = struct {
             try tail.appendNTimes(alloc, ' ', self.pending_separator_spaces);
         }
         try tail.appendSlice(alloc, self.row.items);
-        return command_output_runtime.renderFullDetailCommandOutputRecord(
+        return command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
             alloc,
             self.styles,
             tail.items,
             self.walker.cols,
+            self.walker.build_checkpoint,
         );
     }
 
@@ -5771,6 +5902,173 @@ test "a pending key stops a paged command record while it drops the marks after 
     }
 }
 
+// FXC-4139: a record in memory, a retained command block of up to 1 MiB or a
+// result, rendered with no checkpoint, so a pending key waited for its whole
+// wrap.
+test "a pending key stops each Ctrl+O command record in memory while it renders" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More units than the checkpoint's work between two polls.
+    const record = try alloc.alloc(u8, 4 * 4096);
+    defer alloc.free(record);
+    @memset(record, 'x');
+    const result = try std.mem.concat(alloc, u8, &.{ "exit_code=0\n<stdout>\n", record, "\n</stdout>\n" });
+    defer alloc.free(result);
+    var blocks = [_]command_output_runtime.CommandOutputBlock{.{ .entry_id = 1 }};
+    defer blocks[0].deinit(alloc);
+    try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, record) });
+    blocks[0].total_lines = 1;
+    blocks[0].retained_text_bytes = record.len;
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = @constCast("│ compact\n"),
+        .class = .command_output,
+    } }};
+    const Site = enum { block_at_its_entry, marked_block, block, active_prefix, inline_result };
+    for (std.enums.values(Site)) |site| {
+        errdefer std.debug.print("site {t}\n", .{site});
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        var builder = ProjectionBuilder.init(alloc, plain, 80);
+        defer builder.deinit();
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const stopped: anyerror!void = switch (site) {
+            .block_at_its_entry => blk: {
+                var projection = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &blocks, plain, 80, null, null, &checkpoint) catch |err| break :blk err;
+                projection.deinit(alloc);
+                break :blk {};
+            },
+            .marked_block => if (appendCommandBlockMarked(&builder, 1, alloc, blocks[0], plain, 80, &checkpoint)) |_| {} else |err| err,
+            .block => if (appendCommandBlock(&out.writer, alloc, blocks[0], plain, 80, &checkpoint)) |_| {} else |err| err,
+            .active_prefix => appendStableActiveCommandPrefix(&builder, 1, alloc, blocks[0], plain, 80, &checkpoint),
+            .inline_result => if (appendInlineCommandResultRangeWithBuilder(&out.writer, null, 0, alloc, plain, result, 80, 0, std.math.maxInt(usize), &checkpoint)) |_| {} else |err| err,
+        };
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// FXC-4139: a run of zero-width bytes in a row ends at 256 bytes, but each
+// visible unit starts a new one, so the two rows a paged record holds can each
+// be nearly 20 KiB at 80 columns, and their render went on with no checkpoint.
+test "a pending key stops a paged command record while it renders the rows it holds" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    var walker = ProjectionRowWalker.initWindow(alloc, 80, 0, std.math.maxInt(u16), null);
+    defer walker.deinit();
+    var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+    defer projector.deinit(alloc);
+    // Past the exact limit, so the record walks its text and holds its rows.
+    const lead = try alloc.alloc(u8, command_record_exact_bytes + 1);
+    defer alloc.free(lead);
+    @memset(lead, 'a');
+    try projector.append(alloc, lead);
+    // Visible units that each take a full run of marks, more units in all
+    // than the checkpoint's work between two polls.
+    const marked = "a" ++ text_utils.repeat("\u{301}", assistant_wrap.literal_command_zero_width_row_byte_limit / "\u{301}".len);
+    for (0..70) |_| try projector.append(alloc, marked);
+    try std.testing.expect(projector.pending_valid);
+    // From here a key is pending, with a full quota of work before the first
+    // poll. The walker counts what it writes as work too, so the stop must
+    // come before any of the held rows reaches it.
+    var probe = PendingInputProbe{};
+    var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+    walker.build_checkpoint = &checkpoint;
+    const written = walker.window.?.writer.written().len;
+    try std.testing.expectError(error.InputPending, projector.finish(alloc));
+    try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    try std.testing.expectEqual(written, walker.window.?.writer.written().len);
+}
+
+// FXC-4139: a tab at the row's last column writes nothing, so a record's run
+// of them counted no work, also after a `?` at one column, whose marks it
+// drops.
+test "a pending key stops a paged command record in a long run of tabs past the row's end" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    for ([_][]const u8{ "x", "\u{65e5}" }) |lead| {
+        errdefer std.debug.print("lead {f}\n", .{std.zig.fmtString(lead)});
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        // At 1 column the lead fills the row, and the wide one draws as `?`.
+        var walker = ProjectionRowWalker.initMeasure(1, &checkpoint);
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+        defer projector.deinit(alloc);
+        // Past the exact limit, and more tabs than the checkpoint's work
+        // between two polls.
+        const text = try alloc.alloc(u8, command_record_exact_bytes + 1);
+        defer alloc.free(text);
+        @memset(text, '\t');
+        @memcpy(text[0..lead.len], lead);
+        try std.testing.expectError(error.InputPending, projector.append(alloc, text));
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// FXC-4139: a tab at the row's last column starts no row, so a record walked a
+// long run of them one step for each tab, as the shared wrap did before #5818.
+test "a paged command record steps over a run of tabs past the row's end at once" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // The run ends its line, and each tail starts a line of its own.
+    const tails = [_][]const u8{ "", "\nxyz", "\nxyz abc", "\nabc\n\tdef", "\n\u{65e5}\t\u{301}x" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "", "abc" }) |lead| for (tails) |tail| for ([_]u16{ 1, 2, 3, 4, 10, 20, 80 }) |cols| {
+        errdefer std.debug.print("lead {f}, tail {f}, {d} columns\n", .{ std.zig.fmtString(lead), std.zig.fmtString(tail), cols });
+        var steps: [2]usize = undefined;
+        // Past the exact limit both times, so the record walks its text.
+        for ([_]usize{ command_record_exact_bytes + 1, 10 * command_record_exact_bytes }, 0..) |tab_count, index| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(alloc, lead);
+            try text.appendNTimes(alloc, '\t', tab_count);
+            try text.appendSlice(alloc, tail);
+            var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+            defer walker.deinit();
+            var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+            defer projector.deinit(alloc);
+            const before = test_paged_record_steps;
+            try projector.append(alloc, text.items);
+            try projector.finish(alloc);
+            steps[index] = test_paged_record_steps - before;
+            // It draws what the shared wrap draws.
+            const actual = try walker.toOwnedSlice();
+            defer alloc.free(actual);
+            const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, plain, text.items, cols);
+            defer alloc.free(expected);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+        errdefer std.debug.print("{d} steps for the shorter run, {d} for the longer\n", .{ steps[0], steps[1] });
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
 const TaggedCommandByte = struct {
     stream: command_output_content.Stream,
     byte: u8,
@@ -6123,16 +6421,18 @@ fn appendMergedCommandSource(
 ) !bool {
     var order = try RecordOrderReader.init(alloc, capability, stored, walker.build_checkpoint);
     defer order.deinit(alloc);
-    var generations = [2]StreamGenerationReader{
-        try .init(alloc, capability, stored, .stdout, walker.build_checkpoint),
-        try .init(alloc, capability, stored, .stderr, walker.build_checkpoint),
-    };
-    defer for (&generations) |*reader| reader.deinit(alloc);
-    var projections = [2]StreamProjectionReader{
-        try .init(alloc, capability, stored, .stdout, walker, styles),
-        try .init(alloc, capability, stored, .stderr, walker, styles),
-    };
-    defer for (&projections) |*reader| reader.deinit(alloc);
+    // Each reader holds an open file, and the next one's open can fail, so
+    // each takes its own defer as soon as it opens (FXC-4151).
+    var stdout_generation = try StreamGenerationReader.init(alloc, capability, stored, .stdout, walker.build_checkpoint);
+    defer stdout_generation.deinit(alloc);
+    var stderr_generation = try StreamGenerationReader.init(alloc, capability, stored, .stderr, walker.build_checkpoint);
+    defer stderr_generation.deinit(alloc);
+    const generations = [2]*StreamGenerationReader{ &stdout_generation, &stderr_generation };
+    var stdout_projection = try StreamProjectionReader.init(alloc, capability, stored, .stdout, walker, styles);
+    defer stdout_projection.deinit(alloc);
+    var stderr_projection = try StreamProjectionReader.init(alloc, capability, stored, .stderr, walker, styles);
+    defer stderr_projection.deinit(alloc);
+    const projections = [2]*StreamProjectionReader{ &stdout_projection, &stderr_projection };
 
     var record_ordinal: usize = 0;
     while (try order.nextRecord(alloc)) |stream| {
@@ -7515,6 +7815,7 @@ fn appendDeferredCommandRange(
             context.cols,
             start_record,
             end_record,
+            context.checkpoint,
         );
         if (parsed) return true;
     }
@@ -7670,11 +7971,12 @@ fn appendCommandBlockAtEntry(
         if (detail) |command_detail| {
             try context.builder.markCommandLine(command_detail.entry_id, record_ordinal);
         }
-        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
             context.alloc,
             styles,
             line.text,
             context.cols,
+            context.checkpoint,
         );
         defer context.alloc.free(rendered);
         try out.writer.writeAll(rendered);
@@ -7742,16 +8044,18 @@ fn appendCommandBlockMarked(
     block: command_output_runtime.CommandOutputBlock,
     styles: transcript_blocks.Styles,
     cols: u16,
+    checkpoint: ?*BuildCheckpoint,
 ) !bool {
     var ends_with_newline = false;
     for (block.lines.items, 0..) |line, line_index| {
         if (!line.visible) continue;
         try builder.markCommandLine(owner_entry_id, commandLineRecordOrdinal(block, line_index));
-        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
             alloc,
             styles,
             line.text,
             cols,
+            checkpoint,
         );
         defer alloc.free(rendered);
         try builder.staticOut().writer.writeAll(rendered);
@@ -7766,15 +8070,17 @@ fn appendCommandBlock(
     block: command_output_runtime.CommandOutputBlock,
     styles: transcript_blocks.Styles,
     cols: u16,
+    checkpoint: ?*BuildCheckpoint,
 ) !bool {
     var ends_with_newline = false;
     for (block.lines.items) |line| {
         if (!line.visible) continue;
-        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
             alloc,
             styles,
             line.text,
             cols,
+            checkpoint,
         );
         defer alloc.free(rendered);
         try writer.writeAll(rendered);
@@ -7790,16 +8096,18 @@ fn appendStableActiveCommandPrefix(
     block: command_output_runtime.CommandOutputBlock,
     styles: transcript_blocks.Styles,
     cols: u16,
+    checkpoint: ?*BuildCheckpoint,
 ) !void {
     const stable_end = @min(block.overflow_line_index orelse block.lines.items.len, block.lines.items.len);
     for (block.lines.items[0..stable_end], 0..) |line, line_index| {
         if (!line.visible) continue;
         try builder.markCommandLine(owner_entry_id, commandLineRecordOrdinal(block, line_index));
-        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
             alloc,
             styles,
             line.text,
             cols,
+            checkpoint,
         );
         defer alloc.free(rendered);
         try builder.staticOut().writer.writeAll(rendered);
@@ -8270,6 +8578,7 @@ fn appendDetailContent(
                 owned_command_block_index,
                 styles,
                 builder.projection_cols,
+                checkpoint,
             );
         } else if (owned_command_block_index) |block_index| {
             stored.retained_command_fallback = try retainedCommandFallback(
@@ -8281,6 +8590,7 @@ fn appendDetailContent(
                 styles,
                 builder.projection_cols,
                 stored.required_replay_unavailable,
+                checkpoint,
             );
         }
         try builder.appendStoredResult(stored);
@@ -8295,6 +8605,7 @@ fn appendDetailContent(
             command_blocks[owned_command_block_index.?],
             styles,
             builder.projection_cols,
+            checkpoint,
         );
         ends_with_newline = true;
     } else if (retained_complete_command_block) {
@@ -8306,6 +8617,7 @@ fn appendDetailContent(
                 command_blocks[block_index],
                 styles,
                 builder.projection_cols,
+                checkpoint,
             );
         }
     } else if (detail.result) |result| {
@@ -8318,6 +8630,7 @@ fn appendDetailContent(
                 styles,
                 result,
                 builder.projection_cols,
+                checkpoint,
             );
             if (!parsed) {
                 if (command_block_index != null and
@@ -8330,6 +8643,7 @@ fn appendDetailContent(
                         command_blocks[command_block_index.?],
                         styles,
                         builder.projection_cols,
+                        checkpoint,
                     );
                 } else {
                     try appendTerminalSafeToolOutputInterruptible(
@@ -8364,6 +8678,7 @@ fn appendDetailContent(
                 command_blocks[block_index],
                 styles,
                 builder.projection_cols,
+                checkpoint,
             );
         }
     }
@@ -8395,11 +8710,12 @@ fn retainedCommandFallback(
     styles: transcript_blocks.Styles,
     cols: u16,
     required_replay_unavailable: bool,
+    checkpoint: ?*BuildCheckpoint,
 ) !?[]u8 {
     const block = command_blocks[block_index];
-    if (try retainedCommandBlockOutput(alloc, entries, block, styles, cols)) |output| return output;
+    if (try retainedCommandBlockOutput(alloc, entries, block, styles, cols, checkpoint)) |output| return output;
     if (!required_replay_unavailable) return null;
-    return try degradedInlineCommandFallback(alloc, entries, detail, command_blocks, block_index, styles, cols);
+    return try degradedInlineCommandFallback(alloc, entries, detail, command_blocks, block_index, styles, cols, checkpoint);
 }
 
 /// The block's retained output, or null when it has none. The caller owns
@@ -8410,11 +8726,12 @@ fn retainedCommandBlockOutput(
     block: command_output_runtime.CommandOutputBlock,
     styles: transcript_blocks.Styles,
     cols: u16,
+    checkpoint: ?*BuildCheckpoint,
 ) !?[]u8 {
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
     _ = if (block.canReconstructEntries() or block.tail_trimmed)
-        try appendCommandBlock(&output.writer, alloc, block, styles, cols)
+        try appendCommandBlock(&output.writer, alloc, block, styles, cols, checkpoint)
     else
         try appendRetainedCommandEntries(&output.writer, entries, block);
     if (output.written().len == 0) return null;
@@ -8429,6 +8746,7 @@ fn degradedInlineCommandFallback(
     owned_command_block_index: ?usize,
     styles: transcript_blocks.Styles,
     cols: u16,
+    checkpoint: ?*BuildCheckpoint,
 ) ![]u8 {
     var fallback: std.Io.Writer.Allocating = .init(alloc);
     errdefer fallback.deinit();
@@ -8436,7 +8754,7 @@ fn degradedInlineCommandFallback(
     if (owned_command_block_index) |block_index| {
         const block = command_blocks[block_index];
         if (commandBlockHasFullOutputInMemory(block)) {
-            _ = try appendCommandBlock(&fallback.writer, alloc, block, styles, cols);
+            _ = try appendCommandBlock(&fallback.writer, alloc, block, styles, cols, checkpoint);
             if (fallback.written().len > 0) return fallback.toOwnedSlice();
         }
     }
@@ -8448,13 +8766,14 @@ fn degradedInlineCommandFallback(
             styles,
             result,
             cols,
+            checkpoint,
         )) return fallback.toOwnedSlice();
     }
 
     if (owned_command_block_index) |block_index| {
         const block = command_blocks[block_index];
         _ = if (block.canReconstructEntries() or block.tail_trimmed)
-            try appendCommandBlock(&fallback.writer, alloc, block, styles, cols)
+            try appendCommandBlock(&fallback.writer, alloc, block, styles, cols, checkpoint)
         else
             try appendRetainedCommandEntries(&fallback.writer, entries, block);
         if (fallback.written().len > 0) return fallback.toOwnedSlice();
@@ -8501,6 +8820,7 @@ fn appendInlineCommandResult(
     styles: transcript_blocks.Styles,
     result: []const u8,
     cols: u16,
+    checkpoint: ?*BuildCheckpoint,
 ) !bool {
     return appendInlineCommandResultRangeWithBuilder(
         writer,
@@ -8512,6 +8832,7 @@ fn appendInlineCommandResult(
         cols,
         0,
         std.math.maxInt(usize),
+        checkpoint,
     );
 }
 
@@ -8522,6 +8843,7 @@ fn appendInlineCommandResultMarked(
     styles: transcript_blocks.Styles,
     result: []const u8,
     cols: u16,
+    checkpoint: ?*BuildCheckpoint,
 ) !bool {
     return appendInlineCommandResultRangeWithBuilder(
         &builder.staticOut().writer,
@@ -8533,6 +8855,7 @@ fn appendInlineCommandResultMarked(
         cols,
         0,
         std.math.maxInt(usize),
+        checkpoint,
     );
 }
 
@@ -8546,6 +8869,7 @@ fn appendInlineCommandResultRangeWithBuilder(
     cols: u16,
     start_record: usize,
     requested_end_record: usize,
+    checkpoint: ?*BuildCheckpoint,
 ) !bool {
     if (try command_output_content.canonicalizeForegroundResult(alloc, result)) |parsed_value| {
         var parsed = parsed_value;
@@ -8562,11 +8886,12 @@ fn appendInlineCommandResultRangeWithBuilder(
                 &active_builder.staticOut().writer
             else
                 writer;
-            const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+            const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
                 alloc,
                 styles,
                 record.text.items,
                 cols,
+                checkpoint,
             );
             defer alloc.free(rendered);
             try target_writer.writeAll(rendered);

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import comment_out, has_line, workflow_job, workflow_step
+from scripts.tests.workflow_text import comment_out, has_line, step_index, workflow_job, workflow_step
 
 from scripts.binary_size import (
     BinarySizeError,
@@ -402,7 +402,7 @@ MACOS_INPUT = "binary-size-input-${{ env.EVIDENCE_NAME }}"
 def action_step(action: str, name: str) -> str:
     """Returns the text of the composite action step named `name`, up to the
     next step. Composite steps sit at four spaces, not a workflow's six."""
-    start = action.index(f"    - name: {name}\n")
+    start = step_index(action, f"    - name: {name}\n")
     later = re.compile(r"^    - ", re.MULTILINE).search(action, start + 1)
     return action[start : len(action) if later is None else later.start()]
 
@@ -410,6 +410,15 @@ def action_step(action: str, name: str) -> str:
 def reads_contents(workflow: str) -> bool:
     """The workflow token gets read access to the repository contents."""
     return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
+
+
+class ActionStepTests(unittest.TestCase):
+    def test_a_deeper_copy_of_the_step_line_is_not_the_step(self) -> None:
+        # The deep review of #5976: a workflow-depth `- name:` line, as in a
+        # block scalar, holds the composite step's line as a substring.
+        doc = "    - name: Doc\n      run: |\n        - name: Smoke\n"
+        step = "    - name: Smoke\n      run: fx --version\n"
+        self.assertEqual(step, action_step(f"runs:\n  steps:\n{doc}{step}", "Smoke"))
 
 
 class BinarySizeWorkflowTests(unittest.TestCase):
@@ -517,7 +526,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         )
         self.assertNotIn("actions/cache", self.macos)
         self.assertNotIn("actions/cache", self.report)
-        keep = self.workflow.index("- name: Keep head binary for later pull requests")
+        keep = step_index(self.workflow, "      - name: Keep head binary for later pull requests\n")
         save = self.workflow.index("uses: actions/cache/save@v4")
         self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', self.workflow[keep:save])
 

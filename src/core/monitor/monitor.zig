@@ -36,6 +36,36 @@ pub const max_monitors: usize = 16;
 /// The most events one monitor emits before ending itself.
 pub const max_events: u32 = event_mod.max_events;
 
+/// A monitor's or its backing execution's id as a trace writes it. A trace
+/// (`debug_trace`: `FX_TRACE_LOG`, `FX_TRACE_STDERR`) can leave the machine in
+/// a person's report, so it holds no label, command, or prompt text: `mon-N`
+/// and `shell-N` show as they are, and any other id, such as one an older fx
+/// made from a label and a saved session still holds, shows as `mon-?`.
+pub fn traceId(id: []const u8) TraceId {
+    return .{ .id = id };
+}
+
+pub const TraceId = struct {
+    id: []const u8,
+
+    pub fn format(self: TraceId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const shown = if (isNumberedId(self.id, "mon-") or isNumberedId(self.id, "shell-")) self.id else masked_trace_id;
+        try writer.writeAll(shown);
+    }
+};
+
+/// What a trace writes for an id that is not `mon-N` or `shell-N`.
+pub const masked_trace_id = "mon-?";
+
+/// Whether `id` is `prefix` and then 1 to 20 decimal digits.
+fn isNumberedId(id: []const u8, prefix: []const u8) bool {
+    if (!std.mem.startsWith(u8, id, prefix)) return false;
+    const digits = id[prefix.len..];
+    if (digits.len == 0 or digits.len > 20) return false;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
 /// The output of a monitor's command that the loop has not read yet, at most.
 /// The loop reads about once a second, and a read can come two seconds late
 /// near an event, so this bounds how fast a command can print and still reach
@@ -593,7 +623,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.items.append(self.alloc, kept) catch |err| {
-            debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ kept.id, @errorName(err) });
+            debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ traceId(kept.id), @errorName(err) });
             freeItem(self.alloc, kept);
             return;
         };
@@ -1631,6 +1661,39 @@ test "the footer is drawn again only when the number of monitors changes" {
     try std.testing.expect(!registry.takeCountChange());
     _ = registry.remove(id2);
     try std.testing.expect(registry.takeCountChange());
+}
+
+test "a monitor's trace id holds no text of its label, command, or prompt" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const phone = "+1 415 867 5309 call back about the refund";
+    const command = "SECRET_TOKEN=sk_live_9f8e7d6c5b sleep 300";
+    // With no label the tool passes the prompt or the command as the label.
+    const reminder = try registry.addReminder(alloc, phone, phone, "1d", std.time.ms_per_day, 0, null);
+    defer alloc.free(reminder);
+    const stream = try registry.add(alloc, "shell-4", command, command, null);
+    defer alloc.free(stream);
+    try std.testing.expectEqualStrings("mon-1", reminder);
+    try std.testing.expectEqualStrings("mon-2", stream);
+
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    try line.writer.print("event=start id={f} event=start id={f} exec_id={f}", .{ traceId(reminder), traceId(stream), traceId("shell-4") });
+    try std.testing.expectEqualStrings("event=start id=mon-1 event=start id=mon-2 exec_id=shell-4", line.written());
+
+    // An id an older fx made from a label, as a saved session may still hold
+    // one, or any other text an id field can carry, shows only as mon-?.
+    for ([_][]const u8{ "1-415-867-5309-call-back", "secret-token-sk-live", "fx-main-ci", "mon-", "mon-1x", "shell-", "mon-123456789012345678901", "", "mon-1\x1b[31m" }) |id| {
+        line.clearRetainingCapacity();
+        try line.writer.print("{f}", .{traceId(id)});
+        try std.testing.expectEqualStrings(masked_trace_id, line.written());
+    }
+
+    // The label stays where the person's list shows it.
+    const listed = try registry.listText(alloc);
+    defer alloc.free(listed);
+    try std.testing.expect(std.mem.find(u8, listed, "+1 415 867 5309") != null);
 }
 
 test "a registry mints mon-N ids, maps exec_ids, and raises next_id past old ids" {

@@ -98,6 +98,7 @@ const input_full_transcript_runtime = @import("input_full_transcript_runtime.zig
 const input_selection_runtime = @import("input_selection_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 test {
     _ = file_picker_path;
@@ -344,9 +345,10 @@ pub fn Runtime(comptime App: type) type {
             // Test apps supply a fake reader so tests never read the real clipboard.
             if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
             if (comptime @hasDecl(App, "clipboard")) {
-                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn});
-                defer known.end();
-                return app.clipboard().readText(app.alloc);
+                const clipboard = app.clipboard();
+                const known = if (clipboard.starts_child) input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn}) else null;
+                defer if (known) |scope| scope.end();
+                return clipboard.readText(app.alloc);
             }
             return null;
         }
@@ -392,18 +394,18 @@ pub fn Runtime(comptime App: type) type {
         fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
             const maybe_text = readClipboardText(app) catch |err| {
                 debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .@"error",
                     .body = clipboardReadFailureBody(err),
-                }, true);
+                });
                 return false;
             };
             defer if (maybe_text) |owned| app.alloc.free(owned);
             const text: []const u8 = maybe_text orelse "";
             if (text.len == 0) {
                 debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
-                try app.writeDomainNotice(miss.notice(), true);
+                try status_note.showOn(app, miss.notice());
                 return false;
             }
             debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
@@ -460,6 +462,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "wait card dropped shortcut reason=card_holds_keys", .{});
                 return;
             }
+            if (action != .redraw and try dropKeyOverKeyField(app, "shortcut", input_paste_runtime.key_field_typing_notice)) return;
             switch (action) {
                 .move => |intent| {
                     const cursor_before = app.input_runtime.edit_state.cursor;
@@ -843,11 +846,11 @@ pub fn Runtime(comptime App: type) type {
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
                 .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.no_text_notice,
-            }, true);
+            });
         }
 
         fn terminalInputWaiting(app: *App) bool {
@@ -1209,35 +1212,47 @@ pub fn Runtime(comptime App: type) type {
         /// goes through, and for a scrollback handoff: a hidden agent's
         /// transcript must not be swapped onto the screen its rows still
         /// own, as `tickChildren` waits (`ClipboardRead.tla`
-        /// NoSwapDuringHandoff). A read that ends while a masked key field
-        /// takes keys is dropped with a notice, never held: held, Ctrl+V
-        /// would read the clipboard text once the field closes, when it may
-        /// hold the key just pasted there (`ClipboardRead.tla`
-        /// KeyFieldUntouched).
+        /// NoSwapDuringHandoff). A read that would attach or paste follows
+        /// the rule for late composer writes
+        /// (`provider_picker_runtime.Runtime.lateComposerWrite`): it is
+        /// dropped with a notice, never held, while a key entry holds the
+        /// composer, and so is one that a key field opened during, even once
+        /// the field has closed. Held, Ctrl+V would read the clipboard text
+        /// once the field closes, when it may hold the key just pasted there
+        /// (`ClipboardRead.tla` KeyFieldUntouched, NoWriteAfterKeyFieldOpened).
         pub fn collectClipboardImageFacts(app: *App) !void {
             if (comptime !@hasField(App, "clipboard_read")) return;
+            const key_rules = provider_picker_runtime.Runtime(App);
+            app.clipboard_read.noteKeyEntriesOpened(key_rules.keyEntriesOpened(app));
             if (app.shell.sessionScrollbackHandoffPending()) return;
-            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return dropClipboardOverKeyField(app);
-            if (paste_rt.composerBorrowedAsQuery(app)) return;
-            if (app.input_runtime.paste.owner != .none) return;
+            const key_entry_holds = key_rules.keyEntryHoldsComposer(app);
+            if (!key_entry_holds) {
+                if (paste_rt.composerBorrowedAsQuery(app)) return;
+                if (app.input_runtime.paste.owner != .none) return;
+            }
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             const images = image_commands.Commands(App);
             const requester = finished.requester orelse return images.dropClipboard(app, &finished.outcome);
+            if (finished.outcome == .image or pastesClipboardText(&finished)) {
+                const late = key_rules.lateComposerWrite(app, finished.key_field_opened);
+                if (late != .lands) return dropClipboardOverKeyField(app, &finished, late);
+            } else if (key_entry_holds) {
+                // Only a notice, which no key field stops.
+                return images.finishClipboard(app, &finished.outcome);
+            }
             if (!try app_agents_runtime.Runtime(App).withAgentDraft(app, requester, &finished, finishClipboardIn)) {
                 try images.dropClipboard(app, &finished.outcome);
             }
         }
 
-        fn dropClipboardOverKeyField(app: *App) !void {
-            var finished = app.clipboard_read.take() orelse return;
-            defer finished.outcome.deinit(app.alloc);
-            debug_trace.logf("images", "event=clipboard_read_dropped reason=key_field_takes_keys outcome={s}", .{@tagName(finished.outcome)});
-            try app.writeDomainNotice(.{
+        fn dropClipboardOverKeyField(app: *App, finished: *const clipboard_read.Finished, late: provider_picker_runtime.LateComposerWrite) !void {
+            debug_trace.logf("images", "event=clipboard_read_dropped reason={t} outcome={s}", .{ late, @tagName(finished.outcome) });
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
-                .body = if (finished.outcome == .image) input_paste_runtime.key_field_image_notice else input_paste_runtime.key_field_paste_notice,
-            }, true);
+                .body = if (finished.outcome == .image) input_paste_runtime.keyFieldImageNotice(late) else input_paste_runtime.keyFieldPasteNotice(late),
+            });
         }
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
@@ -1415,16 +1430,23 @@ pub fn Runtime(comptime App: type) type {
             }
             if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
-            if (byte >= 0x80) {
-                try handleTextByte(app, agent, .composer, byte, max_input_len);
-                return;
-            }
             if (try routeUpgradeShortcut(app, agent, byte)) return;
             // A byte that a prompt lets through, such as Ctrl+U past `/fork`'s
             // question or a wait card, moves no picker and closes no menu
             // or sign-in behind it, as the sign-in picker took none of it
             // above; `routeComposerShortcutAction` drops the edit.
             const prompt_holds_keys = modalPromptShows(app, agent);
+            // Every byte left is the composer's. Ctrl+L only redraws. A
+            // prompt or the folder question keeps the bytes it lets through,
+            // such as Ctrl+C, from a key field behind it, in the order
+            // `routeComposerShortcutAction` keeps for shortcuts (R1.8).
+            const redraws = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
+            if (!redraws and !prompt_holds_keys and !folderQuestionShows(agent) and
+                try dropKeyOverKeyField(app, "byte", keyFieldNoteForByte(byte))) return;
+            if (byte >= 0x80) {
+                try handleTextByte(app, agent, .composer, byte, max_input_len);
+                return;
+            }
             if (!prompt_holds_keys and try routePickerControlByte(app, agent, byte)) return;
 
             // The sign-in picker or the fork menu over a menu that holds the
@@ -1485,10 +1507,10 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            // A prompt over the sign-in or key picker hides it, and so does a
-            // running turn that does not wait for the sign-in, so the picker
-            // sees none of its keys. A paste is never the picker's keys: the
-            // paste start below captures it whole.
+            // A prompt over the sign-in or key picker hides it, and so do the
+            // full transcript and a running turn that does not wait for the
+            // sign-in, so the picker sees none of its keys. A paste is never
+            // the picker's keys: the paste start below captures it whole.
             if (authPickerTakesAction(app, resolved)) return .done;
 
             if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
@@ -2398,8 +2420,7 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.gestures = transition.next;
             if (transition.result == .activated) {
                 debug_trace.logf("shutdown", "ctrl_c_exit_activated", .{});
-                app_session_runtime.Runtime(App).requestResumeHandoff(agent);
-                app.should_exit = true;
+                app_agents_runtime.Runtime(App).decideExit(app, agent);
                 return;
             }
 
@@ -2483,8 +2504,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (agent.stream.active) return;
-            app_session_runtime.Runtime(App).requestResumeHandoff(agent);
-            app.should_exit = true;
+            app_agents_runtime.Runtime(App).decideExit(app, agent);
         }
 
         fn isComposerEditingByte(
@@ -2941,6 +2961,31 @@ pub fn Runtime(comptime App: type) type {
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
+        /// Drops a key bound for the composer while a key field takes keys:
+        /// the field's line holds the composer, and only the field may change
+        /// it (`provider_picker_runtime.keyFieldTakesKeys`). The field takes
+        /// its own keys while it shows (`routeAuthPickerByte`), so a key gets
+        /// here only while something hides the field, such as the full
+        /// transcript. The key goes nowhere, as a paste does then
+        /// (`input_paste_runtime.finishPaste`), and the field keeps what it
+        /// holds for when it shows again. Each dropped key shows the status
+        /// note again (`status_note.showOn`), so it stays on screen while the
+        /// person keeps typing; a newer note takes the older one's place. The
+        /// trace names the kind of key, never the key, which may be part of
+        /// the secret (R4.8). `note` says what went nowhere: typing, or a
+        /// paste for Ctrl+V.
+        fn dropKeyOverKeyField(app: *App, kind: []const u8, note: []const u8) !bool {
+            if (!provider_picker_rt.keyFieldTakesKeys(app)) return false;
+            debug_trace.logf("input", "composer key dropped kind={s} reason=key_field_takes_keys", .{kind});
+            try paste_rt.noticeKeyFieldHoldsComposer(app, note);
+            return true;
+        }
+
+        /// The note for a byte a key field drops: Ctrl+V is a paste.
+        fn keyFieldNoteForByte(byte: u8) []const u8 {
+            return if (byte == ctrl_v_byte) input_paste_runtime.key_field_paste_notice else input_paste_runtime.key_field_typing_notice;
+        }
+
         /// Whether the sign-in or key picker takes `action` as its key. A
         /// paste marker is never its key (`routeAuthPickerEscapeAction`).
         fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
@@ -2950,8 +2995,9 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether the sign-in or key picker shows on `agent`'s screen, so
         /// it takes the keys and pastes. A prompt over it hides it, and so
-        /// does a turn that does not wait for it (`composer_menu.SignInPicker.place`);
-        /// the composer takes them then.
+        /// do the full transcript and a turn that does not wait for it
+        /// (`composer_menu.SignInPicker.place`); the transcript or the
+        /// composer takes them then.
         pub fn authPickerShows(app: *App, agent: *AppAgent) bool {
             return !modalPromptShows(app, agent) and composer_menus.signInPlace(app, agent) != .hidden;
         }
@@ -2962,7 +3008,7 @@ pub fn Runtime(comptime App: type) type {
         /// before the picker does. The open agent list covers the first
         /// three, as in `routeActiveModalInput`, and `/fork`'s question is
         /// on top of the footer's menu block (`composer_menu.Surface`).
-        pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
+        fn modalPromptShows(app: *App, agent: *AppAgent) bool {
             return decisionPromptShows(app, agent) or waitCardHoldsKeys(app, agent) or
                 composer_menus.top(app, agent) == .fork_question;
         }
@@ -3705,11 +3751,11 @@ pub fn Runtime(comptime App: type) type {
             // gives the draft back.
             if (app.input_runtime.help_menu_draft != null) {
                 _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft");
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "help",
                     .tone = .warning,
                     .body = "nothing ran: help keeps your draft; run a command from help with an empty composer",
-                }, true);
+                });
                 app.shell.render_requests.request(.footer);
                 return true;
             }
@@ -14830,6 +14876,263 @@ test "a clipboard read whose agent closed is dropped without touching the compos
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
 }
 
+/// An osascript that runs until the test lets it end, then finds no image.
+const HeldClipboardRead = struct {
+    release: std.Io.Event = .unset,
+
+    fn loader(self: *HeldClipboardRead) clipboard_read.Loader {
+        return .{ .ctx = self, .load = load };
+    }
+
+    fn load(ctx: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
+        const self: *HeldClipboardRead = @ptrCast(@alignCast(ctx.?));
+        self.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.TestReadNeverReleased;
+        return error.NoClipboardImage;
+    }
+};
+
+/// The API key entries a test opens: the inline `/provider` field, and the
+/// sign-in picker's staged field, which takes the composer's place.
+const TestKeyEntry = enum {
+    inline_field,
+    staged_field,
+
+    fn open(entry: TestKeyEntry, app: *RoutingFakeApp) void {
+        switch (entry) {
+            .inline_field => app.auth.openApiKeyPickerInline(app.alloc),
+            .staged_field => app.auth.openApiKeyPickerFromRoot(app.alloc),
+        }
+        std.debug.assert(app.auth.apiKeyEntryActive());
+    }
+};
+
+test "a Ctrl+V clipboard read that a key field opened during never reads the clipboard text, even after the field closes" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(TestKeyEntry)) |entry| {
+        // Whether fx collected its facts while the field was open, or the
+        // field opened and closed within one read of input.
+        for ([_]bool{ true, false }) |collect_while_open| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            defer app.auth.closePicker(alloc);
+            var held: HeldClipboardRead = .{};
+            app.clipboard_read.loader = held.loader();
+            app.clipboard_text = "sk-copied-key";
+            try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+
+            try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+            try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
+            entry.open(&app);
+            if (collect_while_open) try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+            app.auth.closePicker(alloc);
+            try std.testing.expect(!app.auth.apiKeyEntryActive());
+            held.release.set(std.testing.io);
+            try waitClipboardReadDone(&app.clipboard_read);
+
+            try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+            try std.testing.expect(app.clipboard_read.phase == .idle);
+            try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+            try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqualStrings(input_paste_runtime.key_field_opened_paste_notice, app.notice_body.items);
+        }
+    }
+}
+
+test "a Ctrl+V clipboard read that ends while the sign-in picker's staged key field is open is dropped with a notice and reads no clipboard text" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.auth.closePicker(alloc);
+    app.clipboard_read.loader = .{ .load = noClipboardImage };
+    app.clipboard_text = "sk-copied-key";
+    try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try waitClipboardReadDone(&app.clipboard_read);
+    TestKeyEntry.staged_field.open(&app);
+    try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+    try std.testing.expect(app.clipboard_read.phase == .idle);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+    try std.testing.expect(app.auth.apiKeyEntryActive());
+}
+
+fn timedOutClipboardRead(_: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
+    return error.TimedOut;
+}
+
+fn failedClipboardRead(_: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
+    return error.AccessDenied;
+}
+
+test "a clipboard read that writes nothing and ends while a key field is open says how it ended, not that a paste was dropped" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        load: *const fn (?*anyopaque, std.mem.Allocator, image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment,
+        notice: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .load = noClipboardImage, .notice = "no image found on clipboard" },
+        .{ .load = timedOutClipboardRead, .notice = "clipboard read timed out" },
+        .{ .load = failedClipboardRead, .notice = "failed to paste clipboard image: AccessDenied" },
+    };
+    for (std.enums.values(TestKeyEntry)) |entry| {
+        for (cases) |case| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            defer app.auth.closePicker(alloc);
+            app.clipboard_read.loader = .{ .load = case.load };
+            app.clipboard_text = "sk-copied-key";
+            try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+
+            // `/paste` started the read before the field opened.
+            try std.testing.expectEqual(clipboard_read.Start.started, try app.clipboard_read.start(alloc, (&app).agent(), .notice));
+            try waitClipboardReadDone(&app.clipboard_read);
+            entry.open(&app);
+            try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+            try std.testing.expect(app.clipboard_read.phase == .idle);
+            try std.testing.expectEqualStrings(case.notice, app.notice_body.items);
+            try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+            try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.auth.apiKeyEntryActive());
+        }
+    }
+}
+
+test "a clipboard read whose agent closed and that ends while a key field is open is dropped as for a closed agent" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(TestKeyEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        app.clipboard_read.loader = .{ .load = noClipboardImage };
+        try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+
+        try std.testing.expectEqual(clipboard_read.Start.started, try app.clipboard_read.start(alloc, (&app).agent(), .paste_text));
+        app.clipboard_read.forget((&app).agent());
+        try waitClipboardReadDone(&app.clipboard_read);
+        entry.open(&app);
+        const notices_before = app.notice_write_count;
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        // Only an image tells the user; a read with nothing to attach is logged.
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try std.testing.expectEqual(notices_before, app.notice_write_count);
+        try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+        try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+    }
+}
+
+/// The sign-in picker's staged key fields, each opened under a running turn
+/// that does not wait for it, so the turn hides it and the composer takes
+/// the person's keys and pastes (`composer_menu.SignInPicker.place`).
+const HiddenStagedKeyField = enum {
+    vercel,
+    vercel_from_root,
+    google,
+
+    fn open(field: HiddenStagedKeyField, app: *RoutingFakeApp) !void {
+        switch (field) {
+            .vercel => app.auth.openApiKeyPicker(app.alloc),
+            .vercel_from_root => app.auth.openApiKeyPickerFromRoot(app.alloc),
+            .google => app.auth.openGoogleApiKeyPicker(app.alloc),
+        }
+        app.agent().stream.active = true;
+        try std.testing.expectEqual(composer_menu.SignInPicker.Place.hidden, composer_menu.Menus(RoutingFakeApp).signInPlace(app, app.agent()));
+    }
+};
+
+test "a Ctrl+V the person presses while a turn hides the sign-in picker's staged key field pastes the clipboard text into the composer they see" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenStagedKeyField)) |field| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        app.clipboard_read.loader = .{ .load = noClipboardImage };
+        app.clipboard_text = "clip text";
+        try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+        try field.open(&app);
+        // fx collected its facts once after the field opened.
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try waitClipboardReadDone(&app.clipboard_read);
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
+        try std.testing.expectEqualStrings("draft clip text", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.auth.apiKeyEntryActive());
+        try std.testing.expectEqualStrings("", app.auth.api_key_input.items);
+    }
+}
+
+test "a Ctrl+V the person presses in the same read of input as a hidden staged key field opens still pastes the clipboard text" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.auth.closePicker(alloc);
+    app.clipboard_read.loader = .{ .load = noClipboardImage };
+    app.clipboard_text = "clip text";
+    try HiddenStagedKeyField.vercel.open(&app);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try waitClipboardReadDone(&app.clipboard_read);
+    try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+    try std.testing.expectEqualStrings("clip text", app.input_runtime.edit_state.input.items);
+}
+
+test "a Ctrl+V clipboard read that began before a staged key field opened pastes no text while a turn hides the field" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenStagedKeyField)) |field| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        var held: HeldClipboardRead = .{};
+        app.clipboard_read.loader = held.loader();
+        app.clipboard_text = "sk-copied-key";
+        try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try field.open(&app);
+        held.release.set(std.testing.io);
+        try waitClipboardReadDone(&app.clipboard_read);
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+        try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_opened_paste_notice, app.notice_body.items);
+    }
+}
+
+test "a bracketed paste that began before a staged key field opened is dropped when it ends while a turn hides the field" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenStagedKeyField)) |field| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+
+        // The field opens while the paste's bytes still arrive, as a
+        // worker's provider switch opens it.
+        for ("\x1b[200~late") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(app.input_runtime.paste.owner == .composer);
+        try field.open(&app);
+        try feedRoutingBytes(&app, "\x1b[201~");
+
+        try std.testing.expect(app.input_runtime.paste.owner == .none);
+        try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_opened_paste_notice, app.notice_body.items);
+        try std.testing.expect(app.auth.apiKeyEntryActive());
+    }
+}
+
 /// Hands back a PNG in a temp folder, as osascript leaves one, and counts
 /// each export on the read's task like `countClipboardRead`.
 fn loadClipboardPng(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
@@ -15343,7 +15646,9 @@ test "app_input_runtime ctrl+j and ctrl+k preserve editor fallback behind full t
 
         try std.testing.expectEqualStrings(case.expected_input, app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
-        try std.testing.expect(!app.auth.pickerView().active);
+        // The transcript hides the picker (`composer_menu.SignInPicker.place`),
+        // so an edit it never saw leaves it open.
+        try std.testing.expect(app.auth.pickerView().active);
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
     }
 }
@@ -15794,13 +16099,16 @@ test "app_input_runtime a long key-field paste whose reads come with no settle b
     try std.testing.expectEqual(@as(usize, 6), app.auth.pickerView().api_key_mask_count);
 }
 
-/// The entries of the sign-in picker that take typed text, none of them the
-/// composer's key field, so each hides under a turn that does not wait for
-/// the sign-in (`composer_menu.SignInPicker.place`).
+/// The entries of the sign-in picker that take typed text. All but the
+/// composer's key field hide under a turn that does not wait for the
+/// sign-in, and the full transcript hides every one
+/// (`composer_menu.SignInPicker.place`).
 const HiddenPickerEntry = enum {
     sign_in_code,
     team_search,
     key_entry,
+    /// The composer's key field, as a worker's Gemini key prompt opens it.
+    key_field,
 
     fn open(entry: HiddenPickerEntry, app: *RoutingFakeApp, alloc: std.mem.Allocator) !void {
         switch (entry) {
@@ -15813,7 +16121,16 @@ const HiddenPickerEntry = enum {
                 app.auth.picker_stage = .change_team;
             },
             .key_entry => app.auth.openApiKeyPicker(alloc),
+            .key_field => try provider_picker_runtime.Runtime(RoutingFakeApp).openGoogleApiKeyPrompt(app),
         }
+    }
+
+    /// Whether the entry's own line holds the composer, so no key or paste
+    /// may change the line while the entry takes keys
+    /// (`provider_picker_runtime.keyFieldTakesKeys`). Such an entry shows
+    /// under any turn.
+    fn holdsComposer(entry: HiddenPickerEntry) bool {
+        return entry == .key_field;
     }
 
     /// The text the entry holds.
@@ -15821,7 +16138,7 @@ const HiddenPickerEntry = enum {
         return switch (entry) {
             .sign_in_code => app.auth.sign_in_code_input.items,
             .team_search => app.auth.team_query.items,
-            .key_entry => app.auth.api_key_input.items,
+            .key_entry, .key_field => app.auth.api_key_input.items,
         };
     }
 
@@ -15830,13 +16147,21 @@ const HiddenPickerEntry = enum {
             .sign_in_code => app.auth.signInCodeEntryActive(),
             .team_search => app.auth.teamPickerActive(),
             .key_entry => app.auth.apiKeyEntryActive(),
+            .key_field => app.auth.apiKeyInlineActive() and app.input_runtime.picker.key_field_open,
         };
     }
 };
 
+/// Settles the key column as the loop does after every key
+/// (`provider_picker_runtime.settleKeyColumn`).
+fn settleKeyColumnForTest(app: *RoutingFakeApp) void {
+    provider_picker_runtime.Runtime(RoutingFakeApp).settleKeyColumn(app);
+}
+
 test "app_input_runtime a typed key goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
     const alloc = std.testing.allocator;
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try entry.open(&app, alloc);
@@ -15858,6 +16183,7 @@ test "app_input_runtime a typed key goes to the composer while a turn hides the 
     // Ctrl+C and Ctrl+D cancel an entry that shows. A hidden one keeps
     // them from it: Ctrl+C goes to the turn, and Ctrl+D to the composer.
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         for ([_]u8{ 3, 4 }) |byte| {
             var app = try RoutingFakeApp.init(alloc);
             defer app.deinit();
@@ -15884,6 +16210,7 @@ test "app_input_runtime a typed key goes to the composer while a turn hides the 
 test "app_input_runtime a key action goes to the composer while a turn hides the sign-in picker" {
     const alloc = std.testing.allocator;
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try app.input_runtime.edit_state.input.appendSlice(alloc, "ab");
@@ -15904,6 +16231,7 @@ test "app_input_runtime a key action goes to the composer while a turn hides the
 test "app_input_runtime a paste goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
     const alloc = std.testing.allocator;
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try entry.open(&app, alloc);
@@ -15932,6 +16260,317 @@ test "app_input_runtime a paste goes to the composer while a turn hides the sign
     try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
     try std.testing.expect(!app.auth.signInCodeEntryActive());
     try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+}
+
+/// Opens the Ctrl+O full transcript, which `sink` takes the screen of.
+fn openFullTranscriptForTest(app: *RoutingFakeApp, sink: std.Io.File) !void {
+    app.shell.stdout_file = sink;
+    try feedRoutingBytes(app, &.{ctrl_o_byte});
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+}
+
+/// The status note for each key that a hidden key field drops.
+const hidden_key_field_typing_notice = "typing not added while the key field is open";
+
+/// What a key or a paste that the full transcript keeps from `entry` does
+/// to the composer, which held `line`: it adds `text`, unless the entry's
+/// own line holds the composer. Then the composer keeps the line, and fx
+/// says why the input went nowhere with `notice`.
+fn expectComposerPastHiddenEntry(app: *const RoutingFakeApp, entry: HiddenPickerEntry, line: []const u8, text: []const u8, notice: []const u8) !void {
+    if (entry.holdsComposer()) {
+        try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(notice, app.notice_body.items);
+    } else {
+        try std.testing.expectEqualStrings(text, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "app_input_runtime a typed key or Ctrl+C under the full transcript never reaches the sign-in entry it hides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-hides-sign-in.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openFullTranscriptForTest(&app, sink);
+        try entry.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
+
+        try feedRoutingBytes(&app, "z");
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try expectComposerPastHiddenEntry(&app, entry, line, "z", hidden_key_field_typing_notice);
+        try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+
+        // Ctrl+C closes the transcript and leaves the entry open.
+        try feedRoutingBytes(&app, &.{3});
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("", entry.field(&app));
+
+        // The entry shows again and takes the next key.
+        try feedRoutingBytes(&app, "b");
+        settleKeyColumnForTest(&app);
+        try std.testing.expectEqualStrings("b", entry.field(&app));
+        try expectComposerPastHiddenEntry(&app, entry, line, "z", hidden_key_field_typing_notice);
+    }
+}
+
+test "app_input_runtime Ctrl+O and the scroll keys reach the full transcript over a sign-in entry it hides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-keys-over-sign-in.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openFullTranscriptForTest(&app, sink);
+        try entry.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
+
+        app.shell.render_requests.clearReason(.modal);
+        try feedRoutingBytes(&app, "\x1b[5~");
+
+        try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(entry.stillOpen(&app));
+
+        // Alt+Backspace, an edit the transcript does not take, goes past
+        // the entry too.
+        try feedRoutingBytes(&app, "\x1b\x7f");
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expect(entry.stillOpen(&app));
+        try expectComposerPastHiddenEntry(&app, entry, line, "", hidden_key_field_typing_notice);
+
+        try feedRoutingBytes(&app, &.{ctrl_o_byte});
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("", entry.field(&app));
+    }
+}
+
+test "app_input_runtime a paste under the full transcript never reaches the sign-in entry it hides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-paste-over-sign-in.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openFullTranscriptForTest(&app, sink);
+        try entry.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
+
+        try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try expectComposerPastHiddenEntry(&app, entry, line, "xyz", input_paste_runtime.key_field_paste_notice);
+    }
+    // A sign-in that takes a code opens no code entry for a paste under the
+    // transcript.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try enterPendingTestSignIn(&app, alloc, true);
+    try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+    try std.testing.expect(!app.auth.signInCodeEntryActive());
+    try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime a key typed under the full transcript over a key field reaches no composer, trace, or notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-secret.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+    defer alloc.free(line);
+
+    const secret = "AIzaSECRETKEY";
+    try feedRoutingBytes(&app, secret);
+    settleKeyColumnForTest(&app);
+
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(hidden_key_field_typing_notice, app.notice_body.items);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "SECRET") == null);
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=key_field_takes_keys") != null);
+}
+
+test "app_input_runtime every key a key field hidden under the full transcript drops shows the typing note" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-note-per-key.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+    defer alloc.free(line);
+    // `RoutingFakeApp` has no status line, so it records each status note
+    // (`status_note.showOn`) as a notice.
+    const notes_before = app.notice_write_count;
+
+    // Three typed keys and a composer shortcut (Alt+Backspace).
+    try feedRoutingBytes(&app, "abc\x1b\x7f");
+    settleKeyColumnForTest(&app);
+
+    try std.testing.expectEqual(notes_before + 4, app.notice_write_count);
+    try std.testing.expectEqualStrings(hidden_key_field_typing_notice, app.notice_body.items);
+    try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+}
+
+test "app_input_runtime a key a hidden key field drops after the last note went still shows the note" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-note-after-expiry.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+
+    // The status line, fed with each note fx shows, as `showStatusNote` does.
+    var status_line: status_note.Note = .{};
+    var notes_shown = app.notice_write_count;
+    const typeAt = struct {
+        fn at(test_app: *RoutingFakeApp, note: *status_note.Note, shown: *usize, key: []const u8, now_ms: i64) !void {
+            try feedRoutingBytes(test_app, key);
+            settleKeyColumnForTest(test_app);
+            while (shown.* < test_app.notice_write_count) : (shown.* += 1) {
+                note.show(.{ .topic = "input", .tone = .neutral, .body = test_app.notice_body.items }, now_ms);
+            }
+        }
+    }.at;
+
+    try typeAt(&app, &status_line, &notes_shown, "a", 0);
+    try std.testing.expectEqualStrings(hidden_key_field_typing_notice, status_line.text(0));
+    // The note's time passes with the field still hidden.
+    try std.testing.expectEqualStrings("", status_line.text(status_note.show_ms));
+
+    try typeAt(&app, &status_line, &notes_shown, "b", status_note.show_ms);
+    try std.testing.expectEqualStrings(hidden_key_field_typing_notice, status_line.text(status_note.show_ms));
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+}
+
+test "app_input_runtime Ctrl+V a hidden key field drops under the full transcript shows the paste note" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-ctrl-v.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+    defer alloc.free(line);
+    app.clipboard_text = "AIzaCLIPBOARDKEY";
+
+    try feedRoutingBytes(&app, &.{ctrl_v_byte});
+    settleKeyColumnForTest(&app);
+
+    try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+}
+
+/// The control bytes that a wait card lets through (`waitCardKey`) and that
+/// carry a composer edit or move: Ctrl+A, Ctrl+E, Ctrl+J, Ctrl+K, Ctrl+R,
+/// Ctrl+U, and Ctrl+W.
+const wait_card_pass_through_edit_bytes = [_]u8{ 0x01, 0x05, 0x0a, 0x0b, ctrl_r_byte, 0x15, 0x17 };
+
+test "app_input_runtime a control key a wait card lets through over a key field goes to the card, not the key field's drop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    for (wait_card_pass_through_edit_bytes) |byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try HiddenPickerEntry.key_field.open(&app, alloc);
+        app.agent().wait_card_prompt.active = true;
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
+        const notes_before = app.notice_write_count;
+
+        try feedRoutingBytes(&app, &.{byte});
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expectEqual(notes_before, app.notice_write_count);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+        try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+    }
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=key_field_takes_keys") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=card_holds_keys") != null);
+}
+
+test "app_input_runtime Ctrl+C under /fork's question over a key field reaches the Ctrl+C handler" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    try askRoutingForkQuestion(&app);
+    const notes_before = app.notice_write_count;
+
+    try feedRoutingBytes(&app, &.{3});
+
+    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expectEqual(notes_before, app.notice_write_count);
+    try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {
@@ -16586,13 +17225,14 @@ test "app_input_runtime keeps a paste but not a same-epoch enter after it" {
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
 }
 
-test "app_input_runtime a cursor answer that waited behind a paste which filled the launch hold follows it with no notice" {
+test "app_input_runtime a cursor answer that waits behind a paste follows it with no notice, owed or not" {
     const alloc = std.testing.allocator;
     for ([_]bool{ true, false }) |owed| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         // The launch cursor wait stopped because a paste filled its hold, so the terminal's answer came right after the
-        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer.
+        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer, so fx drops the
+        // answers, but they are terminal reports, not input the person typed, so no note says input was ignored.
         const launch = &app.terminal_input_runtime.terminal_launch_cursor;
         launch.noteAsked(0);
         launch.giveUp(if (owed) .hold_full else .no_answer);
@@ -16601,7 +17241,7 @@ test "app_input_runtime a cursor answer that waited behind a paste which filled 
 
         try std.testing.expectEqualStrings("pasted", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-        try std.testing.expectEqual(@as(usize, if (owed) 0 else 1), app.notice_write_count);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
         try std.testing.expect(!launch.owed.any());
     }
 }
@@ -21680,7 +22320,7 @@ test "app_input_runtime submits one prompt carrying every image attached by repe
     try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
 
-    try app.input_runtime.insertionState().insertSlice(alloc, " describe both");
+    for (" describe both") |byte| try app.input_runtime.insertionState().insertByte(alloc, byte);
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.queue_accept_count);
@@ -23109,7 +23749,7 @@ test "app_input_runtime keeps a typed image lookalike literal beside a real imag
         image_path,
         FakeSubmitApp.input_byte_limit,
     );
-    try app.input_runtime.insertionState().insertSlice(alloc, " [Image #1]");
+    for (" [Image #1]") |byte| try app.input_runtime.insertionState().insertByte(alloc, byte);
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
@@ -23507,6 +24147,202 @@ test "app_input_runtime small paste replaces selection within the existing byte 
     try std.testing.expect(app.input_runtime.edit_state.selectionRange() == null);
     try std.testing.expect(try app.input_runtime.undoState().undo(alloc));
     try std.testing.expectEqualStrings("abcde", app.input_runtime.edit_state.input.items);
+}
+
+/// A draft that holds an image pasted at its end, with the space fx added
+/// after it, as `[Image #1] `.
+fn stageImageWithItsSeparator(app: *FakeSubmitApp) !void {
+    try appendOwnedPendingImage(app, 1, "/tmp/image-1.png");
+    app.next_image_id_counter = 2;
+    try app.input_runtime.textReplacementState().replace(app.alloc, "[Image #1] ");
+    try app.input_runtime.entities.image_tokens.append(app.alloc, .{
+        .id = 1,
+        .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len },
+        .owns_trailing_separator = true,
+    });
+    app.input_runtime.historyBoundary(app.alloc);
+}
+
+fn expectValidImageTokens(app: *FakeSubmitApp, count: usize) !void {
+    try std.testing.expectEqual(count, app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(count, app.agent().pending_images.items.len);
+    for (app.input_runtime.entities.image_tokens.items) |token| {
+        try std.testing.expect(app.input_runtime.entities.isValidImageToken(app.input_runtime.edit_state.input.items, token));
+    }
+}
+
+test "app_input_runtime an image path pasted with a leading space after a pasted image keeps both images" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "second.png");
+    const path = try realTmpPath(alloc, &tmp, "second.png");
+    defer alloc.free(path);
+
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    try app.input_runtime.paste.buffer.append(alloc, ' ');
+    try app.input_runtime.paste.buffer.appendSlice(alloc, path);
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), FakeSubmitApp.input_byte_limit);
+
+    try std.testing.expectEqualStrings("[Image #1] [Image #2] ", app.input_runtime.edit_state.input.items);
+    try expectValidImageTokens(&app, 2);
+}
+
+test "app_input_runtime a paste that starts with a space after a pasted image needs room only for the rest" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    try app.input_runtime.paste.buffer.appendSlice(alloc, " hello");
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), "[Image #1] hello".len);
+
+    try std.testing.expectEqualStrings("[Image #1] hello", app.input_runtime.edit_state.input.items);
+    try expectValidImageTokens(&app, 1);
+}
+
+test "app_input_runtime after an undone paste that started with a space, a typed space is still the image's" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    try app.input_runtime.paste.buffer.appendSlice(alloc, " pasted");
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), FakeSubmitApp.input_byte_limit);
+    try std.testing.expectEqualStrings("[Image #1] pasted", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try app.input_runtime.undoState().undo(alloc));
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+
+    try app.input_runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime an image path one byte longer than the room after an image is refused, as anywhere else" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "second.png");
+    const path = try realTmpPath(alloc, &tmp, "second.png");
+    defer alloc.free(path);
+
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    // The capture holds one byte more than the room after an image's own
+    // separator, for a leading space; this path has none.
+    try app.input_runtime.paste.buffer.appendSlice(alloc, path);
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), "[Image #1] ".len + path.len - 1);
+
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try expectValidImageTokens(&app, 1);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.paste.buffer.items.len);
+    try std.testing.expectEqualStrings("input", app.notice_topic.items);
+}
+
+/// A routing app whose draft is `draft` with `[Image #1]` and the space fx
+/// added after it, and the cursor right after that space.
+fn stageRoutingImageWithItsSeparator(app: *RoutingFakeApp, draft: []const u8) !void {
+    try stageRoutingImageDraft(app, draft);
+    app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator = true;
+    _ = app.input_runtime.edit_state.setCursor(app.input_runtime.entities.image_tokens.items[0].span.raw_end + 1);
+}
+
+fn pasteIntoRouting(app: *RoutingFakeApp, text: []const u8) !void {
+    const bracketed = try std.mem.concat(app.alloc, u8, &.{ "\x1b[200~", text, "\x1b[201~" });
+    defer app.alloc.free(bracketed);
+    try feedRoutingBytes(app, bracketed);
+}
+
+const routing_review_skill = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_shared }};
+
+test "app_input_runtime a paste of two spaces after an image keeps the second space and opens no skill menu" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "[Image #1] ", "[Image #1] $review" }) |draft| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        app.skills.items = @constCast(&routing_review_skill);
+        try stageRoutingImageWithItsSeparator(&app, draft);
+
+        try pasteIntoRouting(&app, "  ");
+
+        const after = try std.mem.concat(alloc, u8, &.{ "[Image #1]  ", draft["[Image #1] ".len..] });
+        defer alloc.free(after);
+        try std.testing.expectEqualStrings(after, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(!app.skills.menu.active);
+    }
+}
+
+test "app_input_runtime a pasted space after an image is the person's first space, once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.clearPendingImages(app.agent());
+    try stageRoutingImageWithItsSeparator(&app, "[Image #1] ");
+
+    try pasteIntoRouting(&app, " ");
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator);
+
+    try pasteIntoRouting(&app, " ");
+    try std.testing.expectEqualStrings("[Image #1]  ", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime Backspace after a pasted space removes only the space, not the image" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.clearPendingImages(app.agent());
+    try stageRoutingImageWithItsSeparator(&app, "[Image #1] ");
+
+    try pasteIntoRouting(&app, " ");
+    try std.testing.expect(app.input_runtime.deletionState(&app.agent().pending_images).delete(alloc, .character_left));
+
+    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime a pasted space after a file completion lands as a space and opens no skill menu" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&routing_review_skill);
+    try app.input_runtime.textReplacementState().replace(alloc, "@target.txt $review");
+    _ = app.input_runtime.edit_state.setCursor("@target.txt ".len);
+    app.input_runtime.entities.markFileCompletionSeparator(app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor, "@target.txt".len);
+
+    try pasteIntoRouting(&app, " ");
+
+    try std.testing.expectEqualStrings("@target.txt  $review", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.skills.menu.active);
+}
+
+test "app_input_runtime a bracketed paste that starts with a space after an image fits at the exact limit, and one byte past it does not" {
+    const alloc = std.testing.allocator;
+    const limit = "[Image #1] hello".len;
+    for ([_]struct { paste: []const u8, after: []const u8 }{
+        .{ .paste = " hello", .after = "[Image #1] hello" },
+        .{ .paste = " hello!", .after = "[Image #1] " },
+    }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try stageRoutingImageDraft(&app, "[Image #1] ");
+        app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator = true;
+        _ = app.input_runtime.edit_state.setCursor("[Image #1] ".len);
+        const bracketed = try std.mem.concat(alloc, u8, &.{ "\x1b[200~", case.paste, "\x1b[201~" });
+        defer alloc.free(bracketed);
+
+        try feedRoutingBytesWithLimit(&app, bracketed, limit);
+
+        try std.testing.expectEqualStrings(case.after, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    }
 }
 
 test "app_input_runtime bracketed composer paste normalizes CRLF once" {

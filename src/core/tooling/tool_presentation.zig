@@ -250,7 +250,7 @@ pub fn streamedRunLabelValue(kind: tool_dispatch.LabelArgKind, json: []const u8)
 /// kinds whose value is not such a string.
 fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
     return switch (kind) {
-        .none, .action, .command, .session_id, .open, .run, .search => null,
+        .none, .action, .command, .session_id, .id, .open, .run, .search => null,
         .name, .path, .pattern, .url, .description, .source, .resource, .query, .server, .selector => @tagName(kind),
     };
 }
@@ -1639,7 +1639,7 @@ fn capturedCommandRow(
     call: ToolCall,
     args: std.json.ObjectMap,
 ) StartedCommandRow {
-    const command = tool_args.optionalStringArg(args, "command") orelse {
+    const command = capturedCommand(args) orelse {
         debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
         return .unnamed;
     };
@@ -1699,7 +1699,7 @@ pub fn formatRunCommandActivity(
 
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const detail = (try formatRunCommandDetailBounded(
         alloc,
         command,
@@ -2252,7 +2252,7 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
         return try alloc.dupe(u8, call.name);
     };
     if (isCapturedCommandCall(registry, call, args)) {
-        const command = tool_args.optionalStringArg(args, "command") orelse
+        const command = capturedCommand(args) orelse
             return try alloc.dupe(u8, call.name);
         return formatRunCommandPermissionLabel(alloc, command);
     }
@@ -2263,9 +2263,17 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
             .{ call.name, spec.label_arg_default },
         );
     }
-    const value = tool_dispatch.toolLabelValue(spec.*, args) orelse return try alloc.dupe(u8, call.name);
+    // A monitor call that runs no command, such as a reminder, a list, or a
+    // stop, names what its row names (`monitor.presentation`), never a
+    // `command` it carries that the tool does not run.
+    const presentation = if (std.mem.eql(u8, call.name, "monitor"))
+        tool_dispatch.presentationForArgs(spec.*, args)
+    else
+        tool_dispatch.staticPresentation(spec.*);
+    const label_kind = presentation.label_arg_kind;
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return try alloc.dupe(u8, call.name);
 
-    if (spec.label_arg_kind == .command) {
+    if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
         if (tool_args.optionalStringArg(args, "cwd")) |cwd| {
             return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
@@ -2374,9 +2382,16 @@ fn runCommandCompatibilitySource(
 ) !?RunCommandCompatibilitySource {
     const args = tool_args.parseToolArgsObject(alloc, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const matched = (try tool_dispatch.matchRunCommandCompatibility(registry, command)) orelse return null;
     return .{ .tool = matched.tool, .command = command };
+}
+
+/// The command a call that `isCapturedCommandCall` names runs, as its tool
+/// reads it: the shell drops a null placeholder such as "null" before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields), so such a call names none.
+fn capturedCommand(args: std.json.ObjectMap) ?[]const u8 {
+    return tool_args.nullablePlaceholderStringArg(args, "command");
 }
 
 /// Whether `call` runs a command, such as a shell `run`, which can start a
@@ -2829,6 +2844,22 @@ test "tool presentation bounds a large multiline run command activity" {
     try std.testing.expect(std.mem.endsWith(u8, label, "..."));
 }
 
+test "a monitor call that runs no command never names a command in its permission label" {
+    const alloc = std.testing.allocator;
+    const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{test_builtin_tools.monitor} };
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"command\":\"rm -rf /tmp/x\",\"session_id\":\"shell-1\"}", .label = "monitor m1" },
+        .{ .arguments_json = "{\"action\":\"list\",\"command\":\"rm -rf /tmp/x\"}", .label = "monitor list" },
+        .{ .arguments_json = "{\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
+    };
+    for (cases) |case| {
+        const label = try formatPermissionLabel(alloc, registry, .{ .id = "m", .name = "monitor", .arguments_json = case.arguments_json });
+        defer alloc.free(label);
+        errdefer std.debug.print("{s} => {s}\n", .{ case.arguments_json, label });
+        try std.testing.expectEqualStrings(case.label, label);
+    }
+}
+
 test "tool presentation formats permission labels" {
     const alloc = std.testing.allocator;
     const cwd = try formatPermissionLabel(alloc, test_tool_registry, .{
@@ -3090,7 +3121,8 @@ test "a call acts on the session its presentation names, whatever session_id its
     const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
         .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
         .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
-        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"monitor-1\"}", .expected = "monitor-1" },
+        // A monitor stop names its monitor by `id`, and the tool reads no `session_id`.
+        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}", .expected = null },
         // A run takes no session id, and a read acts on no session.
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"null\"}", .expected = null },
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"shell-1\"}", .expected = null },

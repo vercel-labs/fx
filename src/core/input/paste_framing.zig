@@ -1,6 +1,7 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const suffix_shape = @import("suffix_shape.zig");
 
 const Allocator = std.mem.Allocator;
 const paste_start_marker = "\x1b[200~";
@@ -120,6 +121,8 @@ pub const State = struct {
     /// The suffix bytes that were whole replies the terminal owed fx
     /// (`noteSuffixReply`), counted in `unsafe_suffix_bytes` too.
     reply_suffix_bytes: usize = 0,
+    /// What the suffix bytes were, by kind, for the trace (`suffix_shape.zig`).
+    suffix: suffix_shape.Shape = .{},
     /// How much of a start marker came right after the end marker.
     continuation_match_len: usize = 0,
     end_match_len: usize = 0,
@@ -137,6 +140,9 @@ pub const State = struct {
     seen_bytes_at_last: usize = 0,
     /// Every byte the paste has seen, its end marker included.
     seen_bytes: usize = 0,
+    /// How many key fields had opened when the paste began, which its owner
+    /// gives (`input_paste_runtime.PasteCaptureTarget`) and reads at its end.
+    key_entries_opened: u32 = 0,
     buffer: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
@@ -289,6 +295,13 @@ pub const State = struct {
         self.reply_suffix_bytes += len;
     }
 
+    /// What the bytes after the end marker were, by kind: whole terminal reports, or other bytes such as keys.
+    pub fn suffixShape(self: *const State) suffix_shape.Shape {
+        var shape = self.suffix;
+        shape.finish();
+        return shape;
+    }
+
     /// Whether the open paste's end marker came, so each byte it takes now is
     /// part of its suffix, or the start of its next block.
     pub fn afterEndMarker(self: *const State) bool {
@@ -433,6 +446,7 @@ pub const State = struct {
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
         self.reply_suffix_bytes = 0;
+        self.suffix = .{};
         self.continuation_match_len = 0;
         self.end_match_len = 0;
         self.end_candidate_buffer_len = 0;
@@ -486,6 +500,7 @@ pub const State = struct {
     fn advanceContinuationMatcher(self: *State, byte: u8) bool {
         const opens_suffix = self.unsafe_suffix_bytes == self.continuation_match_len;
         self.unsafe_suffix_bytes +|= 1;
+        self.suffix.feed(byte);
         if (!opens_suffix or byte != paste_start_marker[self.continuation_match_len]) {
             self.continuation_match_len = 0;
             return false;
@@ -507,6 +522,7 @@ pub const State = struct {
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
         self.reply_suffix_bytes = 0;
+        self.suffix = .{};
         self.continuation_match_len = 0;
     }
 
