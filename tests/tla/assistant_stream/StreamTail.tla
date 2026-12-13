@@ -56,9 +56,14 @@
 \* display by cells, so it, not the worker, reveals word by word):
 \*   "design_chunked"             Q holds one step per chunk; Reveal shows the first m cells
 \*                                of a step's committed rows and tail, never fewer cells than
-\*                                the screen showed when the step began (its "from").
+\*                                the screen showed when the step began (its "from"). A backlog
+\*                                that needs more rows than ScreenRows is shown whole at once.
 \*   "mutant_cut_replays"         design_chunked, but a step's cut may start below its "from",
 \*                                so words already on screen vanish (breaks RevealNeverShrinks).
+\*   "mutant_burst_when_fits"     design_chunked, but every backlog is shown whole at once,
+\*                                also one that fits on the screen (breaks SmoothReveal).
+\*   "mutant_burst_paced"         design_chunked, but a backlog that needs more rows than the
+\*                                screen is still paced, as fx did before (breaks BurstShowsAtOnce).
 \*
 \* ScrollLag 0: the terminal scrolls as soon as rows overflow. 1: one row later.
 \* ChunkMax: maximum tokens per received chunk. W: reveal smoothing window in frames.
@@ -83,12 +88,13 @@ VARIABLES
     lastRevealCount,   \* steps shown by the immediately preceding Reveal (or flush)
     lastRevealQueue,   \* Len(Q) before that Reveal (or flush)
     lastRevealExpired, \* queued steps with age >= W - 1 before that Reveal
+    lastRevealRows,    \* rows the backlog needed before that Reveal (chunked reveal only)
     lastBoundaryQueue, \* Len(Q) when Boundary ran (must be 0)
     lastBoundaryLen    \* Len(src) at the last Boundary, to avoid redundant boundary stutters
 
 vars == << fullSrc, src, committed, tail, history, spec, Q, shown, stalled, gate,
            finished, cancelled, stagedIds, lastRevealCount, lastRevealQueue,
-           lastRevealExpired, lastBoundaryQueue, lastBoundaryLen >>
+           lastRevealExpired, lastRevealRows, lastBoundaryQueue, lastBoundaryLen >>
 
 Toks == {"w", "o", "c", "nl", "u"}
 
@@ -101,10 +107,12 @@ PacedVariants == {
     "mutant_reject_commits",
     "mutant_no_age_cap",
     "design_chunked",
-    "mutant_cut_replays"
+    "mutant_cut_replays",
+    "mutant_burst_when_fits",
+    "mutant_burst_paced"
 }
 IsPaced(V) == V \in PacedVariants
-IsChunked(V) == V \in {"design_chunked", "mutant_cut_replays"}
+IsChunked(V) == V \in {"design_chunked", "mutant_cut_replays", "mutant_burst_when_fits", "mutant_burst_paced"}
 
 Min(a, b) == IF a <= b THEN a ELSE b
 Max(a, b) == IF a >= b THEN a ELSE b
@@ -398,6 +406,7 @@ Init ==
     /\ lastRevealCount = 0
     /\ lastRevealQueue = 0
     /\ lastRevealExpired = 0
+    /\ lastRevealRows = 0
     /\ lastBoundaryQueue = 0
     /\ lastBoundaryLen = 0
 
@@ -421,7 +430,7 @@ ReceiveUnpaced ==
           /\ shown' = [rows |-> comm2 \o tail2, len |-> Len(s2)]
           /\ spec' = IF Variant = "design_b" THEN step.sp ELSE FALSE
     /\ UNCHANGED << fullSrc, history, Q, stalled, gate, finished, cancelled, stagedIds,
-                  lastRevealCount, lastRevealQueue, lastRevealExpired, lastBoundaryQueue, lastBoundaryLen >>
+                  lastRevealCount, lastRevealQueue, lastRevealExpired, lastRevealRows, lastBoundaryQueue, lastBoundaryLen >>
 
 \* Paced Receive: one chunk of 1..ChunkMax tokens arrives; worker produces 1 step per token.
 ReceivePaced ==
@@ -435,18 +444,20 @@ ReceivePaced ==
                            ELSE stagedIds
            /\ IF Variant = "current_gate" /\ gate = "staging"
               THEN /\ Q' = Q
-                   /\ UNCHANGED << lastRevealCount, lastRevealQueue, lastRevealExpired, lastBoundaryQueue >>
+                   /\ UNCHANGED << lastRevealCount, lastRevealQueue, lastRevealExpired, lastRevealRows, lastBoundaryQueue >>
               ELSE IF IsChunked(Variant)
               THEN /\ Q' = Append(Q, ChunkStep(s2, gate, Variant,
                                                IF Q = <<>> THEN NCells(shown.rows) ELSE NCells(Disp(Q[Len(Q)]))))
                    /\ lastRevealCount' = 0
                    /\ lastRevealQueue' = 0
                    /\ lastRevealExpired' = 0
+                   /\ lastRevealRows' = 0
                    /\ lastBoundaryQueue' = 0
               ELSE /\ Q' = Q \o [j \in 1..c |-> StepFor(SubSeq(fullSrc, 1, Len(src) + j), gate, Variant)]
                    /\ lastRevealCount' = 0
                    /\ lastRevealQueue' = 0
                    /\ lastRevealExpired' = 0
+                   /\ lastRevealRows' = 0
                    /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, committed, tail, history, spec, shown, stalled, gate,
                   finished, cancelled, lastBoundaryLen >>
@@ -477,12 +488,15 @@ RevealPaced ==
                /\ lastRevealCount' = k
                /\ lastRevealQueue' = Len(Q)
                /\ lastRevealExpired' = IF Variant = "mutant_no_age_cap" THEN 0 ELSE expired
+               /\ lastRevealRows' = 0
                /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, gate, finished, cancelled, stagedIds, lastBoundaryLen >>
 
 \* Chunked reveal: shows the oldest j steps whole (at least the expired ones), then
 \* optionally the first m cells of the next one. A cut starts at the step's "from", so
 \* the words on screen stay; one Reveal adds at most max(ceil(backlog / W), expired) cells.
+\* A backlog that needs more rows than the screen shows is shown whole in one Reveal:
+\* its first rows would scroll off while they reveal, where nobody reads them move.
 RevealChunked ==
     /\ IsChunked(Variant)
     /\ ~finished /\ ~cancelled /\ gate /= "rejected"
@@ -491,8 +505,12 @@ RevealChunked ==
            shownCells == NCells(shown.rows)
            backlog == Max(0, NCells(Disp(Q[Len(Q)])) - shownCells)
            expiredCells == IF e = 0 THEN 0 ELSE Max(0, NCells(Disp(Q[e])) - shownCells)
-           cap == Max(PaceCap(backlog), expiredCells)
-       IN \E j \in e..Len(Q) :
+           rows == Max(0, Len(Disp(Q[Len(Q)])) - Len(shown.rows))
+           burst == CASE Variant = "mutant_burst_when_fits" -> TRUE
+                      [] Variant = "mutant_burst_paced" -> FALSE
+                      [] OTHER -> rows > ScreenRows
+           cap == IF burst THEN backlog ELSE Max(PaceCap(backlog), expiredCells)
+       IN \E j \in (IF burst THEN {Len(Q)} ELSE e..Len(Q)) :
           \E m \in 0..(IF j < Len(Q) THEN NCells(Disp(Q[j + 1])) ELSE 0) :
             LET partial == j < Len(Q) /\ m > 0
                 step == IF partial THEN Q[j + 1] ELSE Q[Max(j, 1)]
@@ -514,6 +532,7 @@ RevealChunked ==
                /\ lastRevealCount' = Max(count, 0)
                /\ lastRevealQueue' = backlog
                /\ lastRevealExpired' = expiredCells
+               /\ lastRevealRows' = rows
                /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, gate, finished, cancelled, stagedIds, lastBoundaryLen >>
 
@@ -537,11 +556,13 @@ Boundary ==
                /\ lastRevealCount' = Len(Q)
                /\ lastRevealQueue' = Len(Q)
                /\ lastRevealExpired' = 0
+               /\ lastRevealRows' = 0
                /\ lastBoundaryQueue' = Len(Q)
                /\ lastBoundaryLen' = Len(src)
        ELSE /\ lastRevealCount' = 0
             /\ lastRevealQueue' = 0
             /\ lastRevealExpired' = 0
+            /\ lastRevealRows' = 0
             /\ lastBoundaryQueue' = 0
             /\ lastBoundaryLen' = Len(src)
             /\ UNCHANGED << committed, tail, shown, Q, stalled >>
@@ -570,6 +591,7 @@ Finish ==
     /\ lastRevealCount' = 0
     /\ lastRevealQueue' = 0
     /\ lastRevealExpired' = 0
+    /\ lastRevealRows' = 0
     /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, Q, stalled, gate, cancelled, stagedIds, lastBoundaryLen >>
 
@@ -589,6 +611,7 @@ GateAccept ==
                /\ lastRevealCount' = Len(src)
                /\ lastRevealQueue' = Len(src)
                /\ lastRevealExpired' = 0
+               /\ lastRevealRows' = 0
                /\ lastBoundaryQueue' = 0
                /\ UNCHANGED << Q >>
        ELSE LET comm2 == IF shown.len = 0 THEN <<>> ELSE Rendered(SubSeq(src, 1, shown.len), FALSE, Variant)
@@ -607,6 +630,7 @@ GateAccept ==
                /\ lastRevealCount' = 0
                /\ lastRevealQueue' = 0
                /\ lastRevealExpired' = 0
+               /\ lastRevealRows' = 0
                /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, stalled, finished, cancelled, stagedIds, lastBoundaryLen >>
 
@@ -630,6 +654,7 @@ GateReject ==
     /\ lastRevealCount' = 0
     /\ lastRevealQueue' = 0
     /\ lastRevealExpired' = 0
+    /\ lastRevealRows' = 0
     /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, finished, cancelled, stagedIds, lastBoundaryLen >>
 
@@ -648,6 +673,7 @@ Cancel ==
     /\ lastRevealCount' = 0
     /\ lastRevealQueue' = 0
     /\ lastRevealExpired' = 0
+    /\ lastRevealRows' = 0
     /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, gate, finished, stagedIds, lastBoundaryLen >>
 
@@ -658,7 +684,7 @@ ScrollToHistory ==
     /\ history' = history + 1
     /\ UNCHANGED << fullSrc, src, committed, tail, spec, Q, shown, stalled, gate,
                   finished, cancelled, stagedIds, lastRevealCount, lastRevealQueue,
-                  lastRevealExpired, lastBoundaryQueue, lastBoundaryLen >>
+                  lastRevealExpired, lastRevealRows, lastBoundaryQueue, lastBoundaryLen >>
 
 Done ==
     /\ IF IsPaced(Variant)
@@ -687,6 +713,7 @@ TypeOK ==
     /\ lastRevealCount \in Nat
     /\ lastRevealQueue \in Nat
     /\ lastRevealExpired \in Nat
+    /\ lastRevealRows \in Nat
     /\ lastBoundaryQueue \in Nat
     /\ lastBoundaryLen \in 0..Len(src)
 
@@ -759,9 +786,15 @@ ShownIsPrefix ==
     /\ shown.len \in 0..Len(src)
     /\ shown.rows = Presentation(SubSeq(src, 1, shown.len), finished, gate, Variant)
 
-\* 7. One Reveal shows at most max(1, ceil(Len(Q) / W)) steps, unless draining expired steps (age >= W - 1).
+\* 7. One Reveal shows at most max(1, ceil(Len(Q) / W)) steps, unless draining expired steps (age >= W - 1),
+\* or unless its backlog needed more rows than the screen shows (BurstShowsAtOnce).
 SmoothReveal ==
-    lastRevealCount > 0 => lastRevealCount <= Max(PaceCap(lastRevealQueue), lastRevealExpired)
+    (lastRevealCount > 0 /\ lastRevealRows <= ScreenRows) =>
+        lastRevealCount <= Max(PaceCap(lastRevealQueue), lastRevealExpired)
+
+\* 7b. A Reveal whose backlog needed more rows than the screen shows showed all of it.
+BurstShowsAtOnce ==
+    (lastRevealCount > 0 /\ lastRevealRows > ScreenRows) => lastRevealCount = lastRevealQueue
 
 \* 8. While Q is non-empty, stalled <= W (the backlog clears within W reveals).
 BoundedStall ==

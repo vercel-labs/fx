@@ -10414,9 +10414,9 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
 
         fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.grants.append(self.alloc, .{
-                .tool_name = try self.alloc.dupe(u8, tool_name),
-                .target_path = try self.alloc.dupe(u8, target_path),
+            try types.appendPermissionGrantCopy(self.alloc, &self.grants, .{
+                .tool_name = @constCast(tool_name),
+                .target_path = @constCast(target_path),
                 .shell_epoch = shell_epoch,
             });
         }
