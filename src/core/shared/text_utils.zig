@@ -4628,6 +4628,38 @@ pub fn isSecretKey(key: []const u8) bool {
 const secret_key_names = [_][]const u8{ "passwd", "database_url" };
 const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
 
+/// Whether `word` holds a name or a part of the one key rule (`isSecretKey`),
+/// also written with `-` or with no separator in place of `_`, such as
+/// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
+/// free text before the first line that holds such a word.
+pub fn hasSecretKeyPart(word: []const u8) bool {
+    inline for (secret_key_words) |part| {
+        if (containsIgnoreCase(word, part)) return true;
+    }
+    return false;
+}
+
+const secret_key_words: []const []const u8 = blk: {
+    var words: []const []const u8 = &.{};
+    for (secret_key_names ++ secret_key_parts) |name| {
+        words = words ++ &[_][]const u8{ name, replaceUnderscores(name, "-"), replaceUnderscores(name, "") };
+    }
+    break :blk words;
+};
+
+fn replaceUnderscores(comptime name: []const u8, comptime separator: []const u8) []const u8 {
+    comptime var out: []const u8 = "";
+    inline for (name) |byte| out = out ++ if (byte == '_') separator else &[_]u8{byte};
+    return out;
+}
+
+test "hasSecretKeyPart finds the key rule's names and parts with any separator and in any case" {
+    const secret = [_][]const u8{ "client_secret", "API_TOKEN", "x-api-key", "privateKey", "Access-Key", "db_passwd", "DATABASE_URL", "databaseUrl", "max_tokens" };
+    for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
+    const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
+    for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
+}
+
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
     var index = start;
     while (index < text.len) : (index += 1) {

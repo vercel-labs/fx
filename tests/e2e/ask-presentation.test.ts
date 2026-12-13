@@ -36,7 +36,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { withoutCallDetails } from "./ask-tool-calls";
+import { expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
 import { PtySession } from "./pty-session";
 
 const TIMEOUT = 30_000;
@@ -3930,7 +3930,8 @@ describe("fx ask web_fetch URLs", () => {
       const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
       for (const call of calls) {
         const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
-        expect(start?.target, call.id).toBe(call.shown);
+        // The target is free text, so a URL that names a secret word, such as `token=`, is cut.
+        expectShownFreeText(start?.target, call.shown, call.id);
         const end = events.find((event) => event.type === "tool_end" && event.call_id === call.id);
         expect(end, call.id).toBeDefined();
         if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(call.shown);

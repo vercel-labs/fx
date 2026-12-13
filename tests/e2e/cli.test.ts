@@ -72,7 +72,7 @@ import {
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
-import { ISO_UTC_MS, withoutCallDetails } from "./ask-tool-calls";
+import { ISO_UTC_MS, SECRET_CUT_MARKER, expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -543,7 +543,7 @@ TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw
 Operational progress and diagnostics are written to stderr. JSON \`output\` keeps accumulated assistant Markdown; \`final_output\` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, \`partial\` is \`true\`.
 JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.
 JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.
-Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after 4096 bytes, started_at and ended_at in UTC, and duration_ms. result holds the first 4096 bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.
+Each JSON tool_calls entry has its call_id, its arguments with secret-named keys masked and each string cut after 4096 bytes, started_at and ended_at in UTC, and duration_ms. result holds the first 4096 bytes of what the model read, masked, with its full size in bytes and whether it was truncated. Free text, such as result.text, a string argument, command_result.command, and a tool_start target, stops before its first line that names a secret, such as a line with api_key or token, and ends with a cut marker. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.
 --system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.
 With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.
 `;
@@ -16190,11 +16190,12 @@ describe("cli: ask stream events", () => {
         withoutCallDetails(calls);
         const [shell, write, read] = calls;
         for (const value of opaqueValues) expect(jsonRun.stdout).not.toContain(value);
-        expect(read.result.text).toContain("api_key: [redacted]");
-        expect(read.result.text).toContain('client_secret: "[redacted]"');
-        expect(read.result.text).toContain("access_token = [redacted]");
-        expect(read.result.text).toContain("name: demo");
-        expect(shell.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
+        // The file's first line names a secret, so the preview stops before it.
+        expect(read.result.text).toContain("<content>\n" + SECRET_CUT_MARKER);
+        expect(read.result.text).not.toContain("name: demo");
+        expect(read.result.truncated).toBe(true);
+        expect(shell.arguments.action).toBe("run");
+        expectShownFreeText(shell.arguments.command, "API_KEY=[redacted] printf done");
         expect(shell.result.text).toContain("done");
         expect(shell.result.truncated).toBe(false);
         expect(write.arguments.path).toBe("big.txt");
@@ -16211,7 +16212,7 @@ describe("cli: ask stream events", () => {
         expect(events.map((event) => event.type)).toEqual(["turn_start", "tool_start", "tool_end", "tool_start", "tool_end", "tool_start", "tool_end", "result"]);
         for (const value of opaqueValues) expect(streamRun.stdout).not.toContain(value);
         const [, shellStart, shellEnd, writeStart, writeEnd, , , result] = events;
-        expect(shellStart.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
+        expectShownFreeText(shellStart.arguments.command, "API_KEY=[redacted] printf done");
         expect(writeStart.arguments.content).toBe(`${"x".repeat(4096)}…[904 more bytes]`);
         const streamCalls = result.tool_calls;
         for (const [start, end, call] of [
@@ -16238,7 +16239,7 @@ describe("cli: ask stream events", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
-      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b"];
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b", "opaque-cut-a", "opaque-cut-b", "opaque-cmd-a"];
       writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
       // A YAML double-quoted value whose whole secret sits on a backslash-continued line.
       writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nclient_secret: "\\\n  ${opaque[4]}"\nsecret_path: 'C:\\${opaque[5]}\\'\napi_key: '${opaque[6]}'\nregion: us-east-1\n`, "utf8");
@@ -16262,19 +16263,23 @@ describe("cli: ask stream events", () => {
       // A secret array whose element ends in a literal backslash, then an element holding "], ", then a secret.
       const paths = (value: string) => `secrets: ['C:\\', 'x], y', ${value}]\nowner: demo\n`;
       writeFileSync(join(workspace, "paths.yaml"), paths(opaque[23]), "utf8");
+      // A multi-line single-quoted secret cut before its closing quote, its second line ending in a backslash and a doubled quote (/165).
+      const cut = (value: string) => `client_secret: 'part-one\n  part-two\\''\n  ${value}\nowner: demo\n`;
+      writeFileSync(join(workspace, "cut.yaml"), cut(opaque[25]), "utf8");
+      const secretCommand = `printf '%s\\n' "client_secret: ${opaque[27]}"`;
       writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
 
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
         step += 1;
-        const turn = step % 12;
+        const turn = step % 14;
         if (turn === 1) {
           return fakeGatewaySse([
             {
               type: "tool-call",
               toolCallId: "call_args",
               toolName: "read_file",
-              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]) },
+              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]), cut: cut(opaque[26]) },
             },
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
@@ -16339,6 +16344,18 @@ describe("cli: ask stream events", () => {
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
+        if (turn === 12) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_cut", toolName: "read_file", input: { path: "cut.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 13) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_cmd", toolName: "shell", input: { command: secretCommand } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
         return fakeGatewayFinalText("DONE_SECRET_FIELDS");
       });
 
@@ -16363,24 +16380,26 @@ describe("cli: ask stream events", () => {
           const byId = (id: string) => calls.find((call: { call_id: string }) => call.call_id === id);
           expect(byId("call_args").arguments.api_token).toBe("[redacted]");
           expect(byId("call_args").arguments.env).toEqual({ AWS_SECRET_ACCESS_KEY: "[redacted]", REGION: "us-east-1" });
-          expect(byId("call_json").result.text).toContain('"name": "demo"');
-          expect(byId("call_yaml").result.text).toContain("region: us-east-1");
-          expect(byId("call_multi").result.text).toContain("owner: demo");
-          expect(byId("call_args").arguments.note).toContain('"owner": "demo"');
-          expect(byId("call_nested").result.text).toContain('"owner": "demo"');
-          expect(byId("call_args").arguments.script).toContain("owner: demo");
-          expect(byId("call_comment").result.text).toContain("owner: demo");
-          expect(byId("call_toml").result.text).toContain('owner = "demo"');
-          expect(byId("call_shell").status).toBe("success");
-          expect(byId("call_shell").result.text).toContain("owner = 'demo'");
+          // Each file and string argument is cut before its first line with a secret-named word.
+          expect(byId("call_json").result.text).toContain("<content>\n1\t{\n" + SECRET_CUT_MARKER);
+          for (const id of ["call_yaml", "call_multi", "call_nested", "call_comment", "call_toml", "call_shell", "call_python", "call_paths", "call_cut", "call_cmd"]) {
+            expect(byId(id).status, id).toBe("success");
+            expect(byId(id).result.text, id).toContain(SECRET_CUT_MARKER);
+            expect(byId(id).result.truncated, id).toBe(true);
+          }
           expect(byId("call_deep").status).toBe("success");
-          expect(byId("call_python").result.text).toContain("owner = 'demo'");
-          expect(byId("call_args").arguments.source).toContain("owner = 'demo'");
-          expect(byId("call_paths").result.text).toContain("owner: demo");
-          expect(byId("call_args").arguments.paths).toContain("owner: demo");
+          for (const name of ["note", "script", "source", "paths", "cut"]) {
+            expect(byId("call_args").arguments[name].startsWith(SECRET_CUT_MARKER), name).toBe(true);
+          }
+          // A command that names a secret shows none of itself, in arguments and in command_result.
+          expectShownFreeText(byId("call_cmd").arguments.command, secretCommand);
+          expectShownFreeText(byId("call_cmd").command_result.command, secretCommand);
+          expect(byId("call_cmd").command_result.exit_code).toBe(0);
           if (mode === "--stream-events") {
             const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_args");
             expect(start.arguments.api_token).toBe("[redacted]");
+            const commandStart = lines.find((line) => line.type === "tool_start" && line.call_id === "call_cmd");
+            expectShownFreeText(commandStart.target, secretCommand);
           }
         }
       } finally {
@@ -16441,7 +16460,7 @@ describe("cli: ask stream events", () => {
           const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
           const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "call_big");
           expect(call.result.text).toContain("name_0: value");
-          expect(call.result.text).toContain("deploy_token:[redacted]");
+          expect(call.result.text).toContain(SECRET_CUT_MARKER);
           expect(call.result.bytes).toBeGreaterThan(4096);
         }
       } finally {

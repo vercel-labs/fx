@@ -232,7 +232,7 @@ pub const hook_log_default_limit = 20;
 /// result, in bytes.
 pub const ask_tool_call_text_max_bytes = 4096;
 const ask_tool_call_detail = std.fmt.comptimePrint(
-    "Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
+    "Each JSON tool_calls entry has its call_id, its arguments with secret-named keys masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. Free text, such as result.text, a string argument, command_result.command, and a tool_start target, stops before its first line that names a secret, such as a line with api_key or token, and ends with a cut marker. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
     .{ ask_tool_call_text_max_bytes, ask_tool_call_text_max_bytes },
 );
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
