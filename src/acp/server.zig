@@ -3301,7 +3301,9 @@ fn startPromptWithInputId(
 }
 
 fn parsedSessionTargetDecision(state: *const ServerState, root: std.json.Value) SessionTargetDecision {
-    const active_id = if (state.active_session) |session| session.session_id else null;
+    // Only the id: a request answered while a turn runs must not copy the
+    // session, whose fields the turn's thread writes.
+    const active_id = if (state.active_session) |*session| session.session_id else null;
     const supplied = if (root == .object) root.object.get("sessionId") else null;
     return decideSessionTarget(active_id, supplied);
 }
@@ -5935,7 +5937,13 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     if (!during_turn) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
-    try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
+    {
+        // A turn's thread may adopt a catalog while this mode reply reads it
+        // (`tests/tla/acp_eof/CatalogUpdate.tla` ReplyNeverReadsAdoption).
+        state.capability_resolver.lockAdoption();
+        defer state.capability_resolver.unlockAdoption();
+        try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
+    }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
