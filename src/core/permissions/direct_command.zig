@@ -2154,29 +2154,42 @@ test "direct executor notifies process start and exit around child collection on
         try probe.assertVerified();
     }
 
-    // 5. Timeout path.
+    // 5. Timeout path. The executor checks its control before it spawns, so
+    // a run that stalls past its timeout before then starts nothing and
+    // checks nothing (`testing_timeout`). The 10 s sleep outlasts every
+    // timeout it gets.
     {
-        var probe = ProcessObserverProbe{};
         const argv = [_][]const u8{ "/bin/sleep", "10" };
         const stages = [_]command_effect.DirectStage{.{
             .executable = "/bin/sleep",
             .argv = &argv,
             .environment_profile = .basic_read_only,
         }};
-        try std.testing.expectError(
-            error.TimeoutExpired,
-            executeDirectReadOnlyWithLimitAndTestControls(.{
-                .max_command_output_bytes = 1024,
-                .timeout_ms = 25,
-                .timeout_started_ms = io_mod.milliTimestamp(),
-                .process_observer_ctx = &probe,
-                .on_process_started = ProcessObserverProbe.onStarted,
-                .on_process_exited = ProcessObserverProbe.onExited,
-            }, std.testing.allocator, injectedPlan("/tmp", &stages), direct_output_limit_bytes, .{
-                .context = &probe,
-                .after_spawn = ProcessObserverProbe.afterSpawn,
-            }),
-        );
-        try probe.assertVerified();
+        const Run = struct {
+            stages: []const command_effect.DirectStage,
+
+            fn attempt(self: *@This(), timeout_ms: usize) !bool {
+                var probe = ProcessObserverProbe{};
+                try std.testing.expectError(
+                    error.TimeoutExpired,
+                    executeDirectReadOnlyWithLimitAndTestControls(.{
+                        .max_command_output_bytes = 1024,
+                        .timeout_ms = timeout_ms,
+                        .timeout_started_ms = io_mod.milliTimestamp(),
+                        .process_observer_ctx = &probe,
+                        .on_process_started = ProcessObserverProbe.onStarted,
+                        .on_process_exited = ProcessObserverProbe.onExited,
+                    }, std.testing.allocator, injectedPlan("/tmp", self.stages), direct_output_limit_bytes, .{
+                        .context = &probe,
+                        .after_spawn = ProcessObserverProbe.afterSpawn,
+                    }),
+                );
+                if (probe.started_count == 0) return false;
+                try probe.assertVerified();
+                return true;
+            }
+        };
+        var run: Run = .{ .stages = &stages };
+        _ = try testing_timeout.doubleUntilStarted(25, 3200, &run, Run.attempt);
     }
 }
