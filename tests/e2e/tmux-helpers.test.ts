@@ -76,19 +76,25 @@ import { waitForCondition } from "./fixtures/shared-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
 
-/// Kills `sessions`, then the test's own tmux server `socketName`, which goes
-/// also when a kill throws, so a failing kill leaves no server behind (R3.9,
-/// FXC-4338). A server that is gone already fails kill-server, which leaves
+/// Kills each of `sessions`, then the test's own tmux server `socketName`,
+/// and then throws the first kill's error, if one threw: a failing kill skips
+/// no later session's kill and leaves no server behind (R3.9, FXC-4338,
+/// FXC-4389). A server that is gone already fails kill-server, which leaves
 /// nothing to stop. A caller puts the rest of its cleanup in a finally around
 /// this call, so it runs too.
 async function stopSessionsAndServer(socketName: string, ...sessions: (TmuxSession | null | undefined)[]): Promise<void> {
-  try {
-    for (const session of sessions) await session?.kill();
-  } finally {
+  let failure: { error: unknown } | undefined;
+  for (const session of sessions) {
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+      await session?.kill();
+    } catch (error) {
+      failure ??= { error };
+    }
   }
+  try {
+    tmux(["kill-server"], { stdio: "pipe", server: socketName });
+  } catch {}
+  if (failure) throw failure.error;
 }
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
   "FX_TEST_SKIP_ONBOARDING",
@@ -159,6 +165,67 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
     expect(ended.paneStatus()).toEqual({ dead: true, status: 3 });
   } finally {
     await stopSessionsAndServer(socketName, ended, keeper);
+  }
+});
+
+// FXC-4389: a kill that throws skips no later kill, the server still goes,
+// and the caller gets the first kill's own error.
+tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws the first kill's error", async () => {
+  const serverGone = (socketName: string) => {
+    try {
+      tmux(["list-sessions"], { stdio: "pipe", server: socketName });
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const failingKill = (session: TmuxSession, error: Error) => {
+    session.kill = async () => {
+      throw error;
+    };
+  };
+  // The real kill, for a session whose kill the test made fail.
+  const realKill = (session: TmuxSession) => TmuxSession.prototype.kill.call(session);
+
+  const lone = `fx-stop-lone-${process.pid}-${Date.now().toString(36)}`;
+  const only = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: lone });
+  const onlyError = new Error("ONLY_KILL_ERROR");
+  try {
+    failingKill(only, onlyError);
+    expect(await stopSessionsAndServer(lone, only).then(() => null, (error: unknown) => error)).toBe(onlyError);
+    expect(serverGone(lone)).toBe(true);
+  } finally {
+    await realKill(only);
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: lone });
+    } catch {}
+  }
+
+  const pair = `fx-stop-pair-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  let third: TmuxSession | undefined;
+  try {
+    first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: pair });
+    second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: pair });
+    third = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: pair });
+    const firstError = new Error("FIRST_KILL_ERROR");
+    failingKill(first, firstError);
+    failingKill(third, new Error("THIRD_KILL_ERROR"));
+    const secondScript = second["launchScriptPath"];
+    expect(existsSync(secondScript)).toBe(true);
+    expect(await stopSessionsAndServer(pair, first, second, third).then(() => null, (error: unknown) => error)).toBe(firstError);
+    expect(existsSync(secondScript)).toBe(false);
+    expect(serverGone(pair)).toBe(true);
+
+    // Nothing to stop: no session, and a server that is already gone.
+    await stopSessionsAndServer(pair, null, undefined);
+    expect(serverGone(pair)).toBe(true);
+  } finally {
+    for (const session of [first, second, third]) if (session) await realKill(session);
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: pair });
+    } catch {}
   }
 });
 
@@ -2873,15 +2940,14 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
   } finally {
     // The seed session keeps the server up for 60 s, so it goes also when
     // the kill fails, and the folder goes also then.
+    // The file checks come after the stop, so a kill that throws shows its
+    // own error, not a script file it had no chance to remove.
     try {
       await stopSessionsAndServer(socketName, session);
+      if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+      if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
     } finally {
-      try {
-        if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
-        if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
+      rmSync(root, { recursive: true, force: true });
     }
   }
 });
