@@ -2620,13 +2620,17 @@ const notice_link_underline_off = "\x1b[24m";
 /// after the row's last cell, which would write an empty link (FXC-3845).
 /// A style reset in the link's text turns the underline off, so it comes
 /// back right after one (FXC-4036). `underline` is whether the row has the
-/// underline on before the text, from the styles it opened again. A close
+/// underline on before the text, from the styles it opened again. `open` is
+/// the link open before the text, whether or not the row holds it. A close
 /// that the row leaves out, since it holds no link, still ends an underline
-/// the link's text turned on, as a close it writes does (FXC-4098).
-fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, underline: bool) !void {
+/// the link's text turned on, as a close it writes does (FXC-4098), but only
+/// when it closes that link: a close that closes nothing changes no cell, as
+/// `trackNoticeTextStyle` keeps the underline then too (FXC-4189).
+fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, open: ?[]const u8, underline: bool) !void {
     if (held.* != null) try out.appendSlice(alloc, notice_link_underline);
     const cells_end = link_rows.rowCellsEnd(text);
     var style: assistant_pacer.SgrState = .{ .underline = underline or held.* != null };
+    var link = open;
     var copied: usize = 0;
     var next: usize = 0;
     while (std.mem.findScalarPos(u8, text, next, 0x1b)) |start| {
@@ -2644,14 +2648,16 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
             continue;
         }
         const was = held.* != null;
+        const link_was_open = link != null;
+        link_rows.updateLink(text[start..end], &link);
         const effect = link_rows.linkSequence(text[start..end]);
-        const left_out = if (effect) |link| switch (link) {
+        const left_out = if (effect) |sequence| switch (sequence) {
             .close => !was,
             .open => start >= cells_end,
         } else false;
         if (left_out) {
             try out.appendSlice(alloc, text[copied..start]);
-            if (effect.? == .close and style.underline) {
+            if (effect.? == .close and link_was_open and style.underline) {
                 try out.appendSlice(alloc, notice_link_underline_off);
                 style.underline = false;
             }
@@ -3066,8 +3072,11 @@ fn appendNoticeRow(
         }
         // The text goes on in the link only when this row opened it again,
         // so a row that does not, such as a blank line or one that resets
-        // and opens another link first, turns no underline on for it.
-        try appendNoticeText(out, alloc, text, &on_row, carried.underline);
+        // and opens another link first, turns no underline on for it. The
+        // label ends the links its topic opens (FXC-3836), so the text after
+        // it starts in none, as `trackNoticeTextStyle` reads it.
+        const open_before_text = if (start < label_end) null else active_hyperlink.*;
+        try appendNoticeText(out, alloc, text, &on_row, open_before_text, carried.underline);
         try out.appendSlice(alloc, noticeReset(styles, styles.system_notice_text_style.len > 0 or carried.isActive() or containsSgr(text)));
     }
     followNoticeTextLink(logical, label_end, start, end, active_hyperlink);
@@ -5287,6 +5296,53 @@ test "a notice's rows after a link's close take back no underline its text turne
         errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
         try link_rows.expectRowsLinkTheirOwnText(notice);
         try link_rows.expectCellsLinkedAsTheirText(alloc, notice, cols, .{ .underlined = true, .linked_spaces = true });
+    };
+}
+
+// From #5865's deep review (FXC-4189): a close that closes no link, such as
+// a second close or one after the link that the topic's label ended, turned
+// off an underline that the text turned on itself, but only on its own row,
+// and the next row turned it on again. A close that closes nothing changes no
+// cell (`link_rows.updateLink`).
+test "a notice's close that closes no link leaves the text's own underline on" {
+    const alloc = std.testing.allocator;
+    const a = link_rows.test_link_a;
+    const close = link_rows.link_close;
+    const Case = struct {
+        topic: []const u8 = "",
+        body: []const u8,
+        cols: u16,
+        /// The letters of the body, all underlined.
+        letters: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .body = "\x1b[4mhello" ++ close ++ " world oooo oooo", .cols = 14, .letters = "helowrd" },
+        .{ .body = a ++ "aa" ++ close ++ " \x1b[4mhello" ++ close ++ " world oooo", .cols = 16, .letters = "ahelowrd" },
+        .{ .body = a ++ "aaa\n" ++ close ++ "\x1b[4mbbb" ++ close ++ "ccc oooo", .cols = 12, .letters = "abco" },
+        .{ .topic = "t" ++ a ++ "x", .body = "\x1b[4mhello" ++ close ++ " world oooo", .cols = 18, .letters = "helowrd" },
+    };
+    for (cases) |case| for (notice_link_test_styles) |styles| for ([_]u16{ case.cols, 9, 12, 40 }) |cols| {
+        errdefer std.debug.print("topic {f} body {f} at {d} columns\n", .{ std.zig.fmtString(case.topic), std.zig.fmtString(case.body), cols });
+        const notice = try renderSemanticNotice(alloc, .{ .topic = case.topic, .tone = .warning, .body = case.body }, styles, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        try link_rows.expectRowsLinkTheirOwnText(notice);
+        const fed = try std.mem.replaceOwned(u8, alloc, notice, "\n", "\r\n");
+        defer alloc.free(fed);
+        const rows: u16 = @intCast(std.mem.count(u8, notice, "\n") + 2);
+        var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            errdefer std.debug.print("cell {d}:{d} '{u}'\n", .{ row, col, cell.codepoint });
+            // The glyph and the indent before the text take no underline.
+            if (col <= 2) try std.testing.expect(!cell.style.flags.underline);
+            if (cell.codepoint > 0x7f or std.mem.findScalar(u8, case.letters, @intCast(cell.codepoint)) == null) continue;
+            try std.testing.expect(cell.style.flags.underline);
+            const want: []const u8 = if (cell.codepoint == 'a') "https://a.example" else "no link";
+            try std.testing.expectEqualStrings(want, grid.hyperlinkUrl(cell.style.hyperlink_id) orelse "no link");
+        };
     };
 }
 
