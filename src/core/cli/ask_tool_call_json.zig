@@ -178,13 +178,14 @@ fn tabLenAt(text: []const u8, at: usize) usize {
 }
 
 /// The length of the line number `read_file` writes at a line's start, such
-/// as `12<tab>`; zero for none.
+/// as `12<tab>` or, padded to the widest number, `7  <tab>`; zero for none.
 fn lineNumberLenAt(text: []const u8, start: usize) usize {
     var at = start;
     while (at < text.len and text[at] == ' ') at += 1;
     const digits_start = at;
     while (at < text.len and std.ascii.isDigit(text[at])) at += 1;
     if (at == digits_start) return 0;
+    while (at < text.len and text[at] == ' ') at += 1;
     const tab_len = tabLenAt(text, at);
     if (tab_len == 0) return 0;
     return at + tab_len - start;
@@ -639,6 +640,7 @@ test "maskSecretFields hides the indented block under a secret key" {
         "api_key: |\n  opaque-5\n  opaque-6\nname: demo\n",
         "deploy_token:\n  value: opaque-7\n  more: opaque-8\nname: demo\n",
         "1\tsecret: >-\n2\t  opaque-9\n3\tname: demo\n",
+        "8  \tname: demo\n9  \tdeploy_token:\n10 \t  opaque-10\n11 \t  opaque-11\n",
     };
     for (cases) |text| {
         const masked = try maskSecretFields(alloc, text);

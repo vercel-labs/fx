@@ -15986,6 +15986,67 @@ describe("cli: ask stream events", () => {
   );
 
   test(
+    "fx ask JSON keeps a secret masked when the tool-result budget cuts its key away, in both modes",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      // A key in the middle that a 4096-byte budget leaves out, with its
+      // block running on into the tail the model reads.
+      const head = Array.from({ length: 150 }, (_, index) => `name_${index}: value`).join("\n");
+      const block = Array.from({ length: 300 }, (_, index) => `  opaque-tail-${index}`).join("\n");
+      writeFileSync(join(workspace, "big.yaml"), `${head}\ndeploy_token:\n${block}\n`, "utf8");
+
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step % 2 === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_big", toolName: "read_file", input: { path: "big.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_BUDGET");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-budget-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(
+            ["ask", mode, "--no-save", "--full-access", "--config", "max_tool_result_bytes=4096", "--model", FAKE_GATEWAY_MODEL, "Read big.yaml"],
+            { cwd: workspace, env, timeoutMs: TIMEOUT },
+          );
+          expect(run.code, run.stderr).toBe(0);
+          // The model read the cut output: block lines, and not their key.
+          const modelRead = String(gateway.requests.at(-1)!.body);
+          expect(modelRead).toContain("opaque-tail-248");
+          expect(modelRead).not.toContain("deploy_token");
+          expect(run.stdout).not.toContain("opaque-tail");
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "call_big");
+          expect(call.result.text).toContain("name_0: value");
+          expect(call.result.text).toContain("deploy_token:[redacted]");
+          expect(call.result.bytes).toBeGreaterThan(4096);
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask --stream-events keeps turn_start and tool_start on stdout and exits 143 on SIGTERM during a slow tool",
     async () => {
       const home = createIsolatedTestHome();

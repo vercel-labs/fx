@@ -87,6 +87,7 @@ pub fn appendToolResultContent(
     if (accounting.increment_error) batch.step_error_count += 1;
     var content = model_output;
     var result_memory = memory;
+    var hook_replaced = false;
     const result_status: types.PersistedToolStatus = accounting.status orelse
         if (accounting.increment_error) .failure else .success;
     // A post-tool hook sees the tool's own output and may replace it, before escalation.
@@ -98,6 +99,7 @@ pub fn appendToolResultContent(
                 debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
                 content = applied.output;
                 result_memory = null;
+                hook_replaced = true;
             }
         }
     }
@@ -136,6 +138,7 @@ pub fn appendToolResultContent(
         .call = tool_call,
         .output = content,
         .status = result_status,
+        .hook_replaced = hook_replaced,
     } });
 }
 
