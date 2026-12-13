@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -1086,14 +1086,13 @@ describe("cli: closed terminal", () => {
     "    buf = bytearray()",
     "    sent_11 = False",
     "    sent_6n = False",
+    "    # The test asked for the close, or the needle showed: the test hears when the terminal is closed.",
+    "    tell_closed = False",
     `    deadline = time.monotonic() + ${NEEDLE_BOUND_S}`,
     "    while time.monotonic() < deadline:",
     "        r, _, _ = select.select([watch_fd] + ([0] if close_on_stdin else []), [], [], 0.1)",
     "        if close_on_stdin and 0 in r:",
-    "            # The test asked to close the terminal now; it hears when it is closed.",
-    "            os.close(master)",
-    "            sys.stdout.write('PTY_CLOSED\\n')",
-    "            sys.stdout.flush()",
+    "            tell_closed = True",
     "            break",
     "        if r:",
     "            try: chunk = os.read(watch_fd, 4096)",
@@ -1109,15 +1108,16 @@ describe("cli: closed terminal", () => {
     "                    os.write(master, b'\\x1b[1;1R')",
     "            if needle:",
     "                if needle in buf:",
-    "                    os.close(master)",
-    "                    sys.stdout.write('PTY_CLOSED\\n')",
-    "                    sys.stdout.flush()",
+    "                    tell_closed = True",
     "                    break",
     "            elif len(buf) > 0:",
-    "                os.close(master)",
     "                break",
-    "    else:",
-    "        os.close(master)",
+    "    # Every way out of the wait closes the terminal, so fx that waits on it sees the hang-up:",
+    "    # also a watched stderr that closed or failed before the needle.",
+    "    os.close(master)",
+    "    if tell_closed:",
+    "        sys.stdout.write('PTY_CLOSED\\n')",
+    "        sys.stdout.flush()",
     "closed_at = time.monotonic()",
     "killed = False",
     "try:",
@@ -1164,6 +1164,8 @@ describe("cli: closed terminal", () => {
      * terminal that closes. `stderr` then holds only what fx wrote before the close.
      */
     stdoutFile?: boolean;
+    /** Runs this program in place of fx, for a test of the helper itself. */
+    bin?: string;
   }): Promise<{ status: number; stderr: string; stdout?: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
@@ -1183,7 +1185,7 @@ describe("cli: closed terminal", () => {
           ...(opts.closeWhen ? ["close_on_stdin"] : []),
           ...(opts.stdoutFile ? ["stdout_file"] : []),
         ].join("+"),
-        FX_BIN,
+        opts.bin ?? FX_BIN,
         opts.cwd,
         stderrPath,
         opts.needle ?? "",
@@ -1223,12 +1225,45 @@ describe("cli: closed terminal", () => {
       // The helper says when it killed fx: with a controlling terminal it reports a signal as 128 plus its
       // number, and a wait can also hold time before the bound started.
       const killed = wasKilled ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
-      console.log(`cli: closed terminal: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
+      const command = [opts.bin ? basename(opts.bin) : "fx", ...opts.argv].join(" ");
+      console.log(`cli: closed terminal: ${command} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
       return observed;
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }
+
+  // The helper's own wait: a watched stderr that closes before the needle ends
+  // the wait, and the terminal closes then too, so the program ends on the
+  // hang-up, not by the helper's kill CHILD_EXIT_BOUND_S later.
+  test.skipIf(!Bun.which("python3"))(
+    "the helper closes the terminal when the stderr it watches closes before the needle",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-planted-")));
+      try {
+        // Its stderr has a terminal of its own, so closing it ends the wait. Only the closed stdin terminal ends its read.
+        // macOS's /bin/sh, bash 3.2, takes the terminal as its controlling terminal, so the hang-up would end it
+        // with SIGHUP before its read ends. It ignores SIGHUP, so only the closed terminal ends its read.
+        const planted = join(root, "closes-stderr-then-reads");
+        writeFileSync(planted, "#!/bin/sh\ntrap '' HUP\nexec 2>&-\nwhile read -r _; do :; done\nexit 3\n", { mode: 0o700 });
+        let told = false;
+        const result = await runInPty({
+          mode: "separate_err",
+          bin: planted,
+          argv: [],
+          cwd: root,
+          env: {},
+          needle: "READY",
+          onPtyClosed: () => (told = true),
+        });
+        // PTY_CLOSED is only for a close the test asked for or a needle that showed.
+        expect({ ...result, told }).toEqual({ status: 3, stderr: "", told: false });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   function writeSampleReplayTape(path: string) {
     const magic = Buffer.from("FXTP\x01", "latin1");
