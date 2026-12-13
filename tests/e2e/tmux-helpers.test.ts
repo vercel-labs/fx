@@ -191,6 +191,27 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
   }
 });
 
+// A kill() that throws must not stop the end-of-run hook: it still ends that
+// session by name, and every later one, and the server exits with its last
+// session (FXC-4349).
+tmuxTest("killLiveTmuxSessions ends every session and its server when one kill throws", async () => {
+  const socketName = `fx-run-end-throw-${process.pid}-${Date.now().toString(36)}`;
+  const failing = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  try {
+    failing.kill = async () => {
+      throw new Error("planted kill failure");
+    };
+    const stopped = await killLiveTmuxSessions().then(() => null, (error: unknown) => error);
+    expect(failing.isAlive()).toBe(false);
+    expect(later.isAlive()).toBe(false);
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+    expect(String((stopped as AggregateError).errors)).toContain("planted kill failure");
+  } finally {
+    await stopSessionsAndServer(socketName, later);
+  }
+});
+
 // A tmux error from list-sessions other than "no server" says nothing about the
 // server's sessions, so the end-of-run hook closes each one as kill() does.
 // Bun's execFileSync keeps the PATH it started with, so the fake tmux is the
