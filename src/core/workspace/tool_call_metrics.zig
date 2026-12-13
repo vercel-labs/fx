@@ -146,7 +146,7 @@ pub const KeptText = struct {
 
     /// Copies the head and tail that `kept` found. It reads no more than
     /// those bytes, so it may run under the rings' lock.
-    pub fn set(self: *KeptText, kept: KeptCut) void {
+    fn set(self: *KeptText, kept: KeptCut) void {
         const value = kept.value;
         const cut = kept.cut;
         @memcpy(self.buf[0..cut.head_len], value[0..cut.head_len]);
