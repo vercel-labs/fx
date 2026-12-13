@@ -6,6 +6,7 @@ import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../eval
 import { committedRootTurns, endedLogLines, holdChildAnswer, holdChildAnswerInOrder, parseCompleteJsonlLines, waitForRootTurnCommitted } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { pidWrittenTo } from "./process-alive";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -937,13 +938,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
           expect(id).not.toBeNull();
           closedId = id!;
-          const pidFile = join(workspace, "close-pid.txt");
-          const pidDeadline = Date.now() + 15_000;
-          while (!existsSync(pidFile)) {
-            if (Date.now() > pidDeadline) throw new Error(`no pid file at ${pidFile}`);
-            await Bun.sleep(50);
-          }
-          const pid = Number(readFileSync(pidFile, "utf8").trim());
+          const pid = await pidWrittenTo(join(workspace, "close-pid.txt"));
           await session.sendText("/close");
           await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
           await session.waitForComposer(15_000);
@@ -991,13 +986,6 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   test(
     "two instances start independent mon-1 monitors, isolate events, track footer counts per screen, and keep running across switches",
     async () => {
-      const waitFile = async (path: string, timeoutMs = 15_000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!existsSync(path)) {
-          if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
-          await Bun.sleep(50);
-        }
-      };
       const alive = (pid: number) => {
         try {
           process.kill(pid, 0);
@@ -1031,8 +1019,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         // Instance 1 starts mon-1 and shows 1 monitor in its footer.
         await session.sendText("START_INST_1");
         await session.waitForReplyAndTurnEnd("INST1_MONITOR_READY", 30_000);
-        await waitFile(join(workspace, "pid1.txt"));
-        const pid1 = Number(readFileSync(join(workspace, "pid1.txt"), "utf8").trim());
+        const pid1 = await pidWrittenTo(join(workspace, "pid1.txt"));
         await session.waitForPane((pane) => pane.includes("1 monitor"), 10_000);
 
         // Switching to Instance 2 clears Instance 1's footer count without stopping Instance 1's monitor.
@@ -1043,8 +1030,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         // Instance 2 starts its own mon-1 and shows 1 monitor in its footer.
         await session.sendText("START_INST_2");
         await session.waitForReplyAndTurnEnd("INST2_MONITOR_READY", 30_000);
-        await waitFile(join(workspace, "pid2.txt"));
-        const pid2 = Number(readFileSync(join(workspace, "pid2.txt"), "utf8").trim());
+        const pid2 = await pidWrittenTo(join(workspace, "pid2.txt"));
         expect(pid2).not.toBe(pid1);
         expect(alive(pid1)).toBe(true);
         expect(alive(pid2)).toBe(true);
@@ -1075,13 +1061,6 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
       const reuse = {
         home: createIsolatedTestHome(),
         workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-close2-"))),
-      };
-      const waitFile = async (path: string, timeoutMs = 15_000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!existsSync(path)) {
-          if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
-          await Bun.sleep(50);
-        }
       };
       const alive = (pid: number) => {
         try {
@@ -1114,15 +1093,13 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         }, async ({ home, workspace, session }) => {
           await session.sendText("CLOSE2_FIRST");
           await session.waitForReplyAndTurnEnd("CLOSE2_FIRST_STARTED", 30_000);
-          await waitFile(join(workspace, "c1-pid.txt"));
-          const pid1 = Number(readFileSync(join(workspace, "c1-pid.txt"), "utf8").trim());
+          const pid1 = await pidWrittenTo(join(workspace, "c1-pid.txt"));
 
           await switchAgent(session, 2);
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.sendText("CLOSE2_SECOND");
           await session.waitForReplyAndTurnEnd("CLOSE2_SECOND_STARTED", 30_000);
-          await waitFile(join(workspace, "c2-pid.txt"));
-          const pid2 = Number(readFileSync(join(workspace, "c2-pid.txt"), "utf8").trim());
+          const pid2 = await pidWrittenTo(join(workspace, "c2-pid.txt"));
           const id2 = sessionHolding(home, "CLOSE2_SECOND_STARTED");
           expect(id2).not.toBeNull();
           secondId = id2!;
@@ -1240,16 +1217,14 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         }, async ({ home, workspace, session }) => {
           await session.sendText("CRASH_BOTH_1");
           await session.waitForReplyAndTurnEnd("CRASH_BOTH_1_STARTED", 30_000);
-          await waitFile(join(workspace, "cb1-pid.txt"));
-          pid1 = Number(readFileSync(join(workspace, "cb1-pid.txt"), "utf8").trim());
+          pid1 = await pidWrittenTo(join(workspace, "cb1-pid.txt"));
           id1 = sessionHolding(home, "CRASH_BOTH_1_STARTED")!;
 
           await switchAgent(session, 2);
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.sendText("CRASH_BOTH_2");
           await session.waitForReplyAndTurnEnd("CRASH_BOTH_2_STARTED", 30_000);
-          await waitFile(join(workspace, "cb2-pid.txt"));
-          pid2 = Number(readFileSync(join(workspace, "cb2-pid.txt"), "utf8").trim());
+          pid2 = await pidWrittenTo(join(workspace, "cb2-pid.txt"));
           id2 = sessionHolding(home, "CRASH_BOTH_2_STARTED")!;
 
           // Wait for periodic saves of both records before crashing fx.
