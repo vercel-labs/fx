@@ -22314,17 +22314,22 @@ fn pickInWorkerModelPicker(app: *App, asker: *agents.Agent, screen: *agents.Agen
     try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, screen, model, .auto, false, false);
 }
 
-/// Fails, printing the notices the screen holds, unless one of them says
-/// `body`. It reads the notices, not the drawn lines, which wrap at the
-/// screen's width.
+/// Fails unless one of the notices the screen holds says `body`, and the
+/// failure shows them all. It reads the notices, not the drawn lines, which
+/// wrap at the screen's width.
 fn expectScreenNotice(app: *App, body: []const u8) !void {
+    var notices: std.ArrayList(u8) = .empty;
+    defer notices.deinit(app.alloc);
     for (app.shell.notebook.entries.items) |entry| {
-        if (entry == .semantic_notice and std.mem.eql(u8, entry.semantic_notice.body, body)) return;
+        if (entry != .semantic_notice) continue;
+        if (std.mem.eql(u8, entry.semantic_notice.body, body)) return;
+        if (notices.items.len > 0) try notices.append(app.alloc, '\n');
+        try notices.appendSlice(app.alloc, entry.semantic_notice.body);
     }
-    std.debug.print("no notice says \"{s}\"; the screen's notices:\n", .{body});
-    for (app.shell.notebook.entries.items) |entry| {
-        if (entry == .semantic_notice) std.debug.print("  {s}\n", .{entry.semantic_notice.body});
-    }
+    // No notice says `body`: the comparison shows it beside every notice
+    // the screen holds, one per line.
+    try std.testing.expectEqualStrings(body, notices.items);
+    // Several notices that join to `body` are still not one that says it.
     return error.TestExpectedEqual;
 }
 
