@@ -3311,9 +3311,9 @@ for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
 // `docs` alone gives its `prod_delete_2` the plain alias `mcp_docs_prod_delete_2`,
 // the name an older fx gave `docs_prod`'s `delete`. Once `docs_prod` joins in the
 // same session, docs' tools get hashed aliases, and the plain one is kept only as a
-// reservation. It is no tool's current alias, so a PostToolUse hook written with
-// that legacy name still runs for `docs_prod.delete` and replaces its output: one
-// server never narrows another server's hooks (F1 of the #5825 gate).
+// reservation. A PostToolUse hook written with that legacy name still runs for
+// `docs_prod.delete` and replaces its output: no server's list ever stops a hook
+// the person trusted (F1 of the #5825 gate, #130).
 test.skipIf(!tmuxAvailable())(
   "a legacy PostToolUse hook still runs for docs_prod.delete after docs_prod joins a session where docs held that name",
   async () => {
