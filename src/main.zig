@@ -2171,6 +2171,7 @@ const App = struct {
             null,
             draft.images,
             draft.turn_id,
+            draft.input_id,
             true,
         )) return error.PendingPromptQueueRejected;
         WorkerAppRuntime.syncState(
@@ -2195,7 +2196,7 @@ const App = struct {
             draft.skill_display_spans,
         );
         defer if (skill_tokens.len > 0) self.alloc.free(skill_tokens);
-        const queued = try self.snapshotPrompt(
+        var queued = try self.snapshotPrompt(
             agent,
             draft.prompt,
             .user,
@@ -2205,6 +2206,8 @@ const App = struct {
             draft.turn_id,
             false,
         );
+        // The record the submit gate wrote goes on with the prompt.
+        queued.input_id = draft.input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
@@ -2477,10 +2480,12 @@ const App = struct {
         recovery_checkpoint: ?*const session_codec.RecoveryCheckpoint,
         prompt_images: ?[]const types.ImageAttachment,
         turn_id: u64,
+        /// The record the submit gate wrote when the prompt left the composer, which goes on with it.
+        input_id: ?u64,
         user_prompt_already_presented: bool,
     ) !bool {
         // The user submitted it: `finalizePendingSubmission` is its only caller.
-        const queued = try self.snapshotPrompt(
+        var queued = try self.snapshotPrompt(
             agent,
             prompt,
             .user,
@@ -2490,6 +2495,7 @@ const App = struct {
             turn_id,
             user_prompt_already_presented,
         );
+        queued.input_id = input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;

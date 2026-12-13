@@ -185,6 +185,11 @@ const RowStarts = struct {
 /// much work a wrap does without reading a clock (`RULES.md` R7.3).
 threadlocal var test_wrap_steps: usize = 0;
 
+/// Tests turn this off to wrap a run of tabs past a row's end one tab at a
+/// time, as the wrap did before it stepped over the run (FXC-4034), so a test
+/// can compare the two.
+threadlocal var test_skip_tab_runs: bool = true;
+
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
 /// `row_limit` rows are those of the whole wrap: a wrap changes only the row
@@ -364,7 +369,7 @@ fn wrapAssistantTextWithBaseGutter(
             // over the run at once (FXC-4034). Its bytes still count as work
             // (R2.1). A source map would record each of them, so a wrap with
             // one, which only prose has, steps one by one.
-            if (literal_command and source_map == null and col >= cols) {
+            if (literal_command and source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
                 const run_end = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
                 try build_checkpoint.consume(checkpoint, run_end - i);
                 i = run_end;
@@ -3001,6 +3006,91 @@ test "a pending key stops a literal wrap in a long run of tabs past the row's en
         return error.TestExpectedError;
     } else |err| try std.testing.expectEqual(error.InputPending, err);
     try std.testing.expectEqual(@as(usize, 1), probe.polls);
+}
+
+/// Fails unless each literal wrap of `text` at `cols` columns gives the same
+/// bytes, and the prefix the same `has_more`, with the tab-run skip as one
+/// tab at a time.
+fn expectTabRunSkipKeepsWraps(alloc: Allocator, text: []const u8, cols: u16) !void {
+    const Wrap = enum { command, tool, prefix_1, prefix_2, prefix_5 };
+    for (std.enums.values(Wrap)) |wrap| {
+        var outputs: [2][]u8 = undefined;
+        var has_more: [2]bool = .{ false, false };
+        var made: usize = 0;
+        defer for (outputs[0..made]) |out| alloc.free(out);
+        for ([_]bool{ true, false }, 0..) |skip, index| {
+            test_skip_tab_runs = skip;
+            defer test_skip_tab_runs = true;
+            outputs[index] = switch (wrap) {
+                .command => try wrapLiteralCommandOutput(alloc, text, cols),
+                .tool => try wrapLiteralToolOutput(alloc, text, cols),
+                .prefix_1, .prefix_2, .prefix_5 => prefix: {
+                    const rows: usize = switch (wrap) {
+                        .prefix_1 => 1,
+                        .prefix_2 => 2,
+                        else => 5,
+                    };
+                    const prefix = try wrapLiteralCommandOutputPrefix(alloc, text, cols, rows);
+                    has_more[index] = prefix.has_more;
+                    break :prefix prefix.bytes;
+                },
+            };
+            made += 1;
+        }
+        errdefer std.debug.print("{t} wrap at {d} columns of {f}\nwith the skip {f}\ntab by tab    {f}\n", .{
+            wrap, cols, std.zig.fmtString(text), std.zig.fmtString(outputs[0]), std.zig.fmtString(outputs[1]),
+        });
+        try std.testing.expectEqualStrings(outputs[1], outputs[0]);
+        try std.testing.expectEqual(has_more[1], has_more[0]);
+    }
+}
+
+// From gate2's check of #5818 (FXC-4102): a skip that starts one column early,
+// or that skips with no column check, dropped the end of rows, and no test
+// compared its rows with the wrap's one tab at a time. The runs here start at
+// each column near the row's end and reach and pass it.
+test "a literal wrap gives the same rows with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const tails = [_][]const u8{ "", "xyz abc", "\u{65e5}\u{301}", "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\nabc\t\tdef" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // Every width up to 18, and wider ones. A tab stop falls on the row's
+    // last but one column at 2, 10, 18, 26, 34, and 82 columns.
+    var widths: [22]u16 = undefined;
+    for (widths[0..18], 1..) |*width, value| width.* = @intCast(value);
+    widths[18..].* = .{ 26, 34, 82, 121 };
+    for (widths) |cols| {
+        // Leads that put the run's first tab at every column from 10 before
+        // the row's end to one row on, and at the row's start.
+        var lead: usize = 0;
+        while (lead <= @as(usize, cols) + 2) : (lead += 1) {
+            if (lead > 2 and lead + 10 < cols) continue;
+            // Enough tabs to reach the row's end from the lead, and two more.
+            const reach = (@as(usize, cols) -| lead) / 8 + 1;
+            for (1..reach + 3) |tab_count| for (tails) |tail| {
+                text.clearRetainingCapacity();
+                try text.appendNTimes(alloc, 'a', lead);
+                try text.appendNTimes(alloc, '\t', tab_count);
+                try text.appendSlice(alloc, tail);
+                try expectTabRunSkipKeepsWraps(alloc, text.items, cols);
+            };
+        }
+    }
+}
+
+test "seeded texts with tab runs wrap the same with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const long_run = @import("../../core/shared/text_utils.zig").repeat("\t", 12);
+    const pieces = [_][]const u8{ "a", "xyz", "abcdefghijk", " ", "\t", "\t\t\t", long_run, "\n", "\r", "\u{65e5}", "\u{301}", "\x1b[31m", "\x1b[0m", "\x1b]8;;https://e.com\x1b\\", "\x1b]8;;\x1b\\", "\x07" };
+    var prng = std.Random.DefaultPrng.init(0x5818);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..2000) |_| {
+        text.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 24)) |_| try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        try expectTabRunSkipKeepsWraps(alloc, text.items, random.intRangeAtMost(u16, 1, 48));
+    }
 }
 
 // From #5531's deep review (FXC-3858): its probe's cases at their own widths.
