@@ -2390,7 +2390,7 @@ test "the step after a tool step starts out of the tools phase, before its compa
     try std.testing.expectEqual(@as(?bool, false), hooks.tools_phase_at_admit[0]);
     try std.testing.expectEqual(@as(?bool, false), hooks.tools_phase_at_admit[1]);
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
-    try std.testing.expect(std.mem.indexOfScalar(types.TurnPhase, hooks.turn_phases.items, .running) != null);
+    try std.testing.expect(std.mem.findScalar(types.TurnPhase, hooks.turn_phases.items, .running) != null);
 }
 
 /// A prompt the worker owns, allocated the way its queue frees it.
