@@ -94,6 +94,19 @@ STARTED_TEST = COMPILED + (
     "info(verbose): TMUX_TMPDIR=.zig-cache ./.zig-cache/o/c7d613a6385ea2bc8f00fed55d8e6529/fuzz "
     "--cache-dir=./.zig-cache --seed=0x7418ce78 --listen=-\n"
 )
+# With --fuzz, the build then compiles the instrumented test binary, after the
+# plain one ran (Zig 0.17.1 `lib/compiler/Maker/Fuzz.zig`), and starts it.
+INSTRUMENTED_COMPILE = STARTED_TEST + (
+    "info(verbose): /opt/zig/zig test -fllvm -ffuzz -Osafe ... -Mroot=src/fuzz_targets.zig ... --name fuzz "
+    "--zig-lib-dir /opt/zig/lib/ --listen=-\n"
+)
+STARTED_INSTRUMENTED_TEST = INSTRUMENTED_COMPILE + (
+    "info(verbose): TMUX_TMPDIR=.zig-cache ./.zig-cache/o/94464e8154f6e2435815ab1de543d017/fuzz "
+    "--cache-dir=./.zig-cache --seed=0xb611626e --listen=-\n"
+)
+# What Zig 0.17.1 writes in front of each command under CLICOLOR_FORCE=1, even
+# into a pipe.
+COLORED_PREFIX = "\x1b[32m\x1b[1minfo\x1b[0m\x1b[2m\x1b[1m(verbose): \x1b[0m"
 
 
 def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> None:
@@ -473,6 +486,30 @@ class FuzzTargetTests(unittest.TestCase):
 
             self.assertEqual(("build-error", 0), (result["status"], result["rounds"]))
 
+    def test_a_build_that_runs_out_of_time_in_the_instrumented_compile_is_a_build_error(self) -> None:
+        # The plain test binary's line comes first, so only the last command
+        # says what the build was doing when its limit stopped it (FXC-4270).
+        for output, status in ((INSTRUMENTED_COMPILE, "build-error"), (STARTED_INSTRUMENTED_TEST, "hang")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                runner = FakeRunner([Outcome(output, None)])
+
+                result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+                self.assertEqual((status, 0), (result["status"], result["rounds"]))
+
+    def test_a_colored_test_line_still_says_the_test_started(self) -> None:
+        # Under CLICOLOR_FORCE, Zig colors `info` and `(verbose): ` even into
+        # a pipe, and a saved input that hung the replay read as build-error.
+        colored = STARTED_TEST.replace("info(verbose): ", COLORED_PREFIX)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([Outcome(colored, None)])
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual(("hang", 0), (result["status"], result["rounds"]))
+
     def build_that_hangs(self, root: pathlib.Path) -> tuple[dict, list[list[str]], str]:
         """`fuzz_target` with a build that starts its test, which then hangs
         on an input it replays until the build's limit stops it. Returns the
@@ -810,6 +847,17 @@ class ToolStartTests(unittest.TestCase):
             with self.assertRaises(FuzzNightlyError) as raised:
                 fuzz_nightly.run_process([str(tool)], pathlib.Path(tmp), 5)
         self.assertIn(f"cannot run {tool}: ", str(raised.exception))
+
+    def test_a_fuzzer_command_runs_without_color_even_under_clicolor_force(self) -> None:
+        # Zig reads NO_COLOR before CLICOLOR_FORCE, so its commands print
+        # without the escapes that would hide them from `test_started`.
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = pathlib.Path(tmp) / "tool"
+            tool.write_text('#!/bin/sh\nprintf "NO_COLOR=%s CLICOLOR_FORCE=%s" "$NO_COLOR" "$CLICOLOR_FORCE"\n')
+            tool.chmod(0o755)
+            with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}):
+                outcome = fuzz_nightly.run_process([str(tool)], pathlib.Path(tmp), 5)
+        self.assertEqual(("NO_COLOR=1 CLICOLOR_FORCE=1", 0), (outcome.output, outcome.returncode))
 
     def test_a_gh_that_cannot_start_fails_with_the_reason(self) -> None:
         with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=PermissionError(13, "Permission denied")):

@@ -61,6 +61,12 @@ COVERAGE_HEADER = struct.Struct("<QQQ")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 # The line `zig build --verbose` prints for the test binary it runs.
 TEST_START_LINE = re.compile(r"^info\(verbose\): .* --seed=0x[0-9a-f]+ --listen=-$")
+# The prefix of every command line `zig build --verbose` prints.
+VERBOSE_PREFIX = "info(verbose): "
+# An SGR escape. Under CLICOLOR_FORCE, Zig colors `info` and `(verbose): ` even
+# when its output is a pipe (Zig 0.17 `std.Io.Terminal.detect`), so the lines
+# are read with these taken out.
+SGR_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 DEFAULT_CHECK_ITERATIONS = 1000
@@ -172,9 +178,12 @@ def fuzz_command(
 def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Outcome:
     """Runs `command` in its own process group, so a timeout, Ctrl-C, or
     SIGTERM also stops the fuzzer processes the build runner started."""
+    # NO_COLOR wins over CLICOLOR_FORCE in Zig, so the lines that
+    # `test_started` reads come without color.
+    env = {**os.environ, "NO_COLOR": "1"}
     try:
         done = child_process.run(
-            list(command), timeout_s=timeout, cwd=cwd, stderr=subprocess.STDOUT, text=True, errors="replace"
+            list(command), timeout_s=timeout, cwd=cwd, stderr=subprocess.STDOUT, text=True, errors="replace", env=env
         )
     except subprocess.TimeoutExpired as late:
         return Outcome(late.output or "", None)
@@ -320,12 +329,20 @@ def recover_inputs(cache: pathlib.Path) -> list[bytes]:
 
 
 def test_started(output: str) -> bool:
-    """Whether the `zig build --verbose` run that printed `output` built its
-    test binary and started it. The build prints each command before it runs
-    it, and only the test binary's carries the test runner's seed: the
+    """Whether the `zig build --verbose` run that printed `output` was running
+    its test binary when it ended. The build prints each command before it
+    runs it, and only the test binary's carries the test runner's seed: the
     compiler's commands end in `--listen=-` too (Zig 0.17
-    `lib/compiler/Maker/Step/Run.zig`, the `zig_test` arguments)."""
-    return any(TEST_START_LINE.match(line) for line in output.splitlines())
+    `lib/compiler/Maker/Step/Run.zig`, the `zig_test` arguments). With
+    `--fuzz`, the build runs the plain test binary first and only then
+    compiles the instrumented one (`lib/compiler/Maker/Fuzz.zig`), so only
+    the last command it printed says what was running."""
+    last = None
+    for line in output.splitlines():
+        line = SGR_ESCAPE.sub("", line)
+        if line.startswith(VERBOSE_PREFIX):
+            last = line
+    return last is not None and TEST_START_LINE.match(last) is not None
 
 
 def input_digest(data: bytes) -> str:

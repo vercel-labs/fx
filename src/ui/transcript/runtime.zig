@@ -6343,10 +6343,12 @@ pub const TranscriptRuntime = struct {
     /// `viewport_top_row`.
     has_painted_transcript: bool = false,
     /// No row of the flow is on this terminal yet: the viewport just started
-    /// on it (`initViewportWithReservedRows`, at launch), or a resumed flow
-    /// was installed (startup, the picker, a session switch, the relaunch
-    /// after an update), since a switch's reset cleared the screen and its
-    /// scrollback. The flow's first frame paints the live view and owes every
+    /// on it (`initViewportWithReservedRows`, at launch), a resumed flow was
+    /// installed (startup, the picker, a session switch, the relaunch after
+    /// an update), since a switch's reset cleared the screen and its
+    /// scrollback, or the transcript was cleared for a fresh session
+    /// (`transcript_store.clearTranscript`, `/new`), whose old rows went to
+    /// scrollback first. The flow's first frame paints the live view and owes every
     /// row above it; later frames write those rows a slice at a time
     /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
     /// SessionSwitch).
@@ -9342,7 +9344,7 @@ pub const TranscriptRuntime = struct {
 
     /// The screen is about to be cleared and replayed from the entries: the
     /// drops held for rows on screen can go, so the replay starts at the
-    /// held cycle. A resumed flow with none of its rows written yet is the
+    /// held cycle. A flow with none of its rows written yet is the
     /// exception: its first frame writes no replay and owes every row, which
     /// still shows the cycle before the newest compaction, so those entries
     /// stay until the history replay has written them.
@@ -9350,7 +9352,7 @@ pub const TranscriptRuntime = struct {
         const window = if (self.transcript_window) |*value| value else return;
         if (window.pending_drops.items.len == 0) return;
         if (self.flow_unwritten) {
-            debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=resumed_flow_unwritten", .{window.pending_drops.items.len});
+            debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=flow_unwritten", .{window.pending_drops.items.len});
             return;
         }
         const hold: TranscriptWindowDropHold = .none;
@@ -9382,7 +9384,7 @@ pub const TranscriptRuntime = struct {
     /// rows released into terminal history.
     fn transcriptWindowDropHold(self: *TranscriptRuntime, alloc: Allocator) !TranscriptWindowDropHold {
         if (self.fullTranscriptActive()) return .all;
-        // A resumed flow with none of its rows written yet owes all of them;
+        // A flow with none of its rows written yet owes all of them;
         // after its first frame the history offset says which rows are
         // written.
         if (self.flow_unwritten) return .all;
@@ -14177,7 +14179,7 @@ pub const TranscriptRuntime = struct {
                 self.flow_unwritten = false;
                 debug_trace.logf(
                     "session",
-                    "resumed history owed rows={d} viewport={d}",
+                    "unwritten flow owed rows={d} viewport={d}",
                     .{ transition.visual_offset -| transition.history_visual_offset, transition.visual_offset },
                 );
             }
@@ -17369,7 +17371,7 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     try std.testing.expect(std.mem.find(
         u8,
         trace,
-        "resumed history owed rows=3 viewport=3",
+        "unwritten flow owed rows=3 viewport=3",
     ) != null);
 }
 

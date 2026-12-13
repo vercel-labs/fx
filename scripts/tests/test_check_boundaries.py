@@ -3368,5 +3368,23 @@ class TargetPickBypassTests(unittest.TestCase):
         self.assertEqual({"src/acp/unwrap.zig": {4, 7}}, self.found({"src/acp/unwrap.zig": text}))
 
 
+class AllowedPickPairsTests(unittest.TestCase):
+    """TargetPickScan's picks_allowed_in names (file, function) pairs, so two
+    functions of one file can both be allowed (#5889's review, item 2)."""
+
+    def test_two_allowed_functions_of_one_file_are_both_allowed(self) -> None:
+        repo = Repo(self)
+        body = "(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n"
+        repo.write({"src/acp/server.zig": f"fn dispatchA{body}fn dispatchB{body}fn other{body}"})
+        rule = next(rule for rule in check_boundaries.RULES["session-store"] if isinstance(rule, check_boundaries.TargetPickScan))
+        both = dataclasses.replace(
+            rule,
+            sources=("src/acp",),
+            picks_allowed_in=(("src/acp/server.zig", "dispatchA"), ("src/acp/server.zig", "dispatchB")),
+        )
+        found = check_boundaries.target_pick_scan(check_boundaries.Tree(repo.path), both)
+        self.assertEqual(["src/acp/server.zig:7: fn other(method: anytype) void {"], found)
+
+
 if __name__ == "__main__":
     unittest.main()
