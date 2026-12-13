@@ -2988,9 +2988,15 @@ fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
     const line_start = cursor > 0 and (text[cursor - 1] == '\n' or text[cursor - 1] == '\r');
     if (line_start and (std.mem.startsWith(u8, text[cursor..], "├ ") or std.mem.startsWith(u8, text[cursor..], "└ "))) return 0;
     // A row can start with the sequences before its first character, which
-    // `scanNoticeLine` leaves to the next row, so the indent is measured on
-    // that character.
-    const at = leadingSequencesEnd(text, cursor, text.len);
+    // `scanNoticeLine` leaves to the next row, and with zero-width marks,
+    // which draw no cell, so the indent is measured on that character
+    // (FXC-4306).
+    var at = leadingSequencesEnd(text, cursor, text.len);
+    while (at < text.len) {
+        const marks_end = display_width.nonAsciiMarksEnd(text, at);
+        if (marks_end == at) break;
+        at = leadingSequencesEnd(text, marks_end, text.len);
+    }
     if (at >= text.len or text[at] == '\n' or text[at] == '\r') return 2;
     const unit = display_width.displayUnitAt(text, at);
     return if (unit.cell_width <= cols - 2) 2 else 0;
@@ -5930,11 +5936,21 @@ test "an end after an opener in the run before a notice row cut goes with the op
 test "a notice row that starts with the sequences before a wide character fits 3 columns" {
     // From #4701's ship gate: the continuation indent measured the escape at
     // the row's start, 0 columns, so it kept its 2 columns, and the wide
-    // character after the sequences took the row to 4 columns at 3.
+    // character after the sequences took the row to 4 columns at 3. From
+    // #6026's deep review (FXC-4306): a zero-width mark at the row's start,
+    // after a break's space, did the same.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://x.example\x1b\\";
     const close = "\x1b]8;;\x1b\\";
-    for ([_][]const u8{ "a\x1b[1m\u{6f22}", "abc\x1b[22m\u{1f468}", "aaaa\x1b[7m\u{754c}x", "a" ++ link ++ "\u{6f22}\u{5b57}" ++ close }) |body| {
+    for ([_][]const u8{
+        "a\x1b[1m\u{6f22}",
+        "abc\x1b[22m\u{1f468}",
+        "aaaa\x1b[7m\u{754c}x",
+        "a" ++ link ++ "\u{6f22}\u{5b57}" ++ close,
+        "a \u{301}\u{6f22}",
+        "ab \u{301}\u{302}\u{6f22}",
+        "a \x1b[1m\u{301}\x1b[22m\u{301}\u{6f22}",
+    }) |body| {
         for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
             const rendered = try renderSemanticNoticeForPresentation(alloc, .{ .topic = "", .tone = .warning, .body = body }, .{}, 3, presentation);
             defer alloc.free(rendered);
