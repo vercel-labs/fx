@@ -13230,23 +13230,24 @@ test "after a session switch, a late cancel of the ended session writes no mark 
     const old = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const old_id = try testing.allocator.dupe(u8, old.id());
     defer testing.allocator.free(old_id);
-    var old_cancelled = std.atomic.Value(bool).init(false);
-    old.watchCancel(&old_cancelled);
+    var old_marks: TurnMarks = .{};
+    old.watchTurns(&old_marks);
+    old.turnBegins(1);
     try old.appendProgress(.{ .text = @constCast("old work") }, .{}, .{});
     // `/new`: the old session ends on the input loop, which only asks its marker to stop, and the next one starts
     // a marker of its own.
     old.close();
     const next = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer next.close();
-    var next_cancelled = std.atomic.Value(bool).init(false);
-    next.watchCancel(&next_cancelled);
+    var next_marks: TurnMarks = .{};
+    next.watchTurns(&next_marks);
+    next.turnBegins(1);
     try next.appendProgress(.{ .text = @constCast("next work") }, .{}, .{});
 
-    // A cancel the old session's host set late, then the person's cancel of the next turn.
-    old_cancelled.store(true, .seq_cst);
-    wakeCancelMarker();
-    next_cancelled.store(true, .seq_cst);
-    wakeCancelMarker();
+    // A cancel the old session's host asked for late, then the person's cancel of the next turn. Each request
+    // wakes the marker.
+    old_marks.request(1);
+    next_marks.request(1);
     try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, next.id(), .turn_cancelling));
     // The old session left the registry before its end stopped the marker, so no scan reached it, also once every
@@ -13343,10 +13344,12 @@ test "a close waits for a cancel scan that holds the registry, and no mark lands
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
+    s.turnBegins(1);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
     // No marker runs, so only the held scan sees the cancel.
-    var cancelled = std.atomic.Value(bool).init(true);
-    s.cancel_intent.store(&cancelled, .release);
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    marks.request(1);
     ScanHold.reset();
     HeldScanCloser.done.store(0, .seq_cst);
     write_test_controls.test_cancel_scan_hold = ScanHold.hold;
