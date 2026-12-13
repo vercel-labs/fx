@@ -1594,6 +1594,9 @@ pub const PersistedToolResult = struct {
     /// Plain human-facing output when it differs from the scalar-encoded
     /// model `output`, saved as a separate v2 `tool_display_output` item. Owned.
     display_output: ?[]u8 = null,
+    /// Inline view cap the store used when it cut this result above the 4 KiB
+    /// saved preview, saved as a separate v2 `tool_result_view_cap` item.
+    view_cap_bytes: ?usize = null,
 };
 
 /// What the saved tool call a `read_tool_result` call reopened by its record
@@ -1850,6 +1853,9 @@ pub const ToolResultMemory = struct {
     output_bytes: usize = 0,
     stored_output_bytes: usize = 0,
     truncated: bool = false,
+    /// Inline view cap used when the store cut this result above the 4 KiB
+    /// saved preview. Null when the saved preview already matches the live view.
+    view_cap_bytes: ?usize = null,
     model_view_covers_full_file: ?bool = null,
     committed_file_presentation: ?CommittedFilePresentation = null,
     command_output_replay: ?CommandOutputReplay = null,

@@ -196,6 +196,7 @@ fn prepareStoredResult(
             .output_bytes = output_bytes,
             .stored_output_bytes = durable_output.len,
             .truncated = true,
+            .view_cap_bytes = if (model_preview.len > summary_preview_bytes) inline_cap else null,
         },
     };
 }
