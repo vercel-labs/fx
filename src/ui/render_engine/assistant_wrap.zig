@@ -2479,6 +2479,10 @@ test "a mark among a line's leading blanks does not change its prose indent" {
         .{ .text = "  \u{301} ab cd\tef gh", .cols = 10, .indent = 3 },
         .{ .text = "  \x1b[31m\u{302}\x1b[39m a\u{6f22}x", .cols = 6, .indent = 3 },
         .{ .text = "\u{301}\u{302} ab cd ef gh", .cols = 7, .indent = 1 },
+        // A space inside a link's opener is no blank of the line: the drop
+        // of the marks and the opener between them leaves the indent
+        // (FXC-4306).
+        .{ .text = "\u{301}\x1b]8;id=a b;https://a.example\x1b\\\u{302}  ab cd ef gh\x1b]8;;\x1b\\", .cols = 8, .indent = 2 },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         try std.testing.expectEqual(case.indent, proseIndent(case.text, 0));
@@ -3901,6 +3905,17 @@ test "a pending key stops a prose wrap after one scan of a long marker or run of
     try text.appendNTimes(alloc, '\t', run_len);
     checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
     try std.testing.expectError(error.InputPending, droppedBlanksEnd(text.items, 0, .{ .from = 0, .until = run_len }, true, .{}, &checkpoint));
+
+    // Tabs and a mark that start a line, which its start drops, count as
+    // the work of the line's start, so the wrap stops before its loop takes
+    // a step (FXC-4306).
+    text.clearRetainingCapacity();
+    try text.appendNTimes(alloc, '\t', run_len);
+    try text.appendSlice(alloc, "\u{301}xyz");
+    checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const steps_before = test_wrap_steps;
+    try std.testing.expectError(error.InputPending, wrapTranscriptAssistantTextInterruptible(alloc, text.items, 20, &checkpoint));
+    try std.testing.expectEqual(@as(usize, 0), test_wrap_steps - steps_before);
 }
 
 /// Fails unless each prose wrap of `text` at `cols` columns that has no
