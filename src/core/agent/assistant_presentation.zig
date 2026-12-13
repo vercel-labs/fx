@@ -1699,6 +1699,42 @@ test "table payload measures markdown images by their visible label" {
     );
 }
 
+test "a table cell shows a link label's code, bold, and italic as styles and measures the label as shown" {
+    const alloc = std.testing.allocator;
+    const input =
+        "| Link | Note |\n" ++
+        "|------|------|\n" ++
+        "| [`fx ask --json` tool calls](https://example.com/a) | code |\n" ++
+        "| [**bold label**](https://example.com/b) | bold |\n" ++
+        "| [*italic label*](https://example.com/c) | italic |\n";
+    const shown_labels = [_][]const u8{ "fx ask --json tool calls", "bold label", "italic label" };
+    // The widest label as shown, a separator, and the widest note, `italic`.
+    const row_width = shown_labels[0].len + display_width.visibleWidthIgnoringAnsi(ansi.table_column_sep) + "italic".len;
+
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try processor.push(alloc, input, &out);
+    try processor.flush(alloc, &out);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.items, "\n"), '\n');
+    while (lines.next()) |line| {
+        try std.testing.expectEqual(row_width, display_width.visibleWidthIgnoringAnsi(line));
+        try std.testing.expect(std.mem.findAny(u8, line, "`*") == null);
+    }
+
+    var table = try parseTablePayload(alloc, input);
+    defer table.deinit(alloc);
+    for (shown_labels, table.rows[1..]) |label, row| {
+        const cell = row.cells[0];
+        try std.testing.expect(std.mem.findAny(u8, cell, "`*") == null);
+        try std.testing.expectEqual(label.len, display_width.visibleWidthIgnoringAnsi(cell));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cell, "\x1b]8;id="));
+    }
+    try std.testing.expect(std.mem.find(u8, table.rows[2].cells[0], ansi.bold_open ++ "bold label" ++ ansi.bold_close) != null);
+    try std.testing.expect(std.mem.find(u8, table.rows[3].cells[0], ansi.italic_open ++ "italic label" ++ ansi.italic_close) != null);
+}
+
 test "table payload links use the shared OSC 8 identifier sequence" {
     const alloc = std.testing.allocator;
     const id_before = link_id_counter;
