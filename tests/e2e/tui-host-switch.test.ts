@@ -2735,6 +2735,49 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a warning status note shows on an 80-column screen while a subagent works: the subagents' count gives way",
+    async () => {
+      const helper = held();
+      let helperAsked = false;
+      // The pane's last row with text: the footer's status line.
+      const statusRow = (pane: string) => pane.trimEnd().split("\n").at(-1) ?? "";
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            helperAsked = true;
+            await helper.promise;
+            return text("helper", "NOTE_HELPER_DONE");
+          }
+          if (body.includes("NOTE_HELPER_DONE")) return text("main_after", "NOTE_MAIN_SAW_HELPER");
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", {
+              request: { action: "message", agent: "helper", message: "NOTE_HELPER_TASK" },
+            });
+          }
+          return text("main_idle", "NOTE_MAIN_IDLE");
+        }, async (session) => {
+          await session.sendText("SWITCH_USER note");
+          await session.waitForReplyAndTurnEnd("NOTE_MAIN_IDLE", 30_000);
+          await until("the helper's request", () => helperAsked);
+          await session.resizeWindow(80, 40);
+          await session.waitForPane((pane) => statusRow(pane).includes("1 subagent working"), 15_000);
+          // A copy target that does not exist: a warning note, which shows for 8 seconds.
+          await session.sendText("/copy missing");
+          const shown = await session.waitForPane((pane) => statusRow(pane).includes("Copy target not found"), 5_000);
+          expect(statusRow(shown)).toContain("main \u2193");
+          expect(statusRow(shown)).not.toContain("subagent working");
+          expect(shown.trimEnd().split("\n").slice(0, -1).join("\n")).not.toContain("Copy target not found");
+          helper.release();
+          await session.waitForText("NOTE_MAIN_SAW_HELPER", 30_000);
+        });
+      } finally {
+        helper.release();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "main's stop ends a turn typed on a subagent's screen, which then owes no report",
     async () => {
       const typed = held();
