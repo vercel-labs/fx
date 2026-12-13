@@ -2842,7 +2842,7 @@ const FakeApp = struct {
         try self.transcript.appendSlice(self.alloc, text);
     }
 
-    fn writeDomainNotice(self: *FakeApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *FakeApp, notice: types.SemanticNotice, _: bool) !void {
         try self.transcript.appendSlice(self.alloc, notice.topic);
         try self.transcript.appendSlice(self.alloc, ":");
         try self.transcript.appendSlice(self.alloc, notice.body);

@@ -1270,7 +1270,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText(`/image ${imagePath}`);
     await session.waitForText("attached image: held-image.png", TIMEOUT);
     await session.sendText("image held prompt");
-    await session.waitForText("┋ [Image #1]image held prompt", 3_000);
+    await session.waitForText("┋ [Image #1] image held prompt", 3_000);
 
     const copy = makeFixture();
     cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
@@ -2249,11 +2249,11 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("Checking hooks for the setting change", 5_000);
     await session.sendLiteralText("typed while the statusline check runs");
     await session.waitForText("typed while the statusline check runs", 3_000);
-    expect(await session.capturePane()).not.toContain("* statusline: session:");
+    expect(await session.capturePane()).not.toContain("statusline: session:");
 
-    // The hook allows the change once its gate file exists, and the item then reports its new value.
+    // The hook allows the change once its gate file exists, and the status line then says the item's new value.
     writeFileSync(gate, "");
-    await session.waitForText("* statusline: session:", 10_000);
+    await session.waitForText("statusline: session:", 10_000);
   },
   TEST_TIMEOUT,
 );

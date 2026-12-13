@@ -213,6 +213,7 @@
     {"name": "mod_json", "module": "fx", "test": "mod.json decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "mod_source_record", "module": "fx", "test": "a source record decodes or is refused on fuzzed bytes, and its fields obey their limits", "iterations": 1000000},
     {"name": "terminal_clipboard_reply", "module": "fx", "test": "the clipboard reader stays bounded and gives one outcome per request on fuzzed terminal input", "iterations": 700000},
+    {"name": "terminal_image_reply", "module": "fx", "test": "the theme monitor takes an image answer only whole, and holds no byte past a pause, on fuzzed terminal input", "iterations": 300000},
     {"name": "launch_terminal_input", "module": "fx", "test": "the launch reads keep every byte that is not a reply, in order, and end the last delivery, on fuzzed terminal input", "iterations": 500000},
     {"name": "owed_replies", "module": "fx", "test": "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes", "iterations": 200000},
     {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000},
@@ -227,6 +228,7 @@
     {"name": "regex_compile", "module": "fx", "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes", "iterations": 200000},
     {"name": "sgr_state", "module": "fx", "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip", "iterations": 100000},
     {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states", "iterations": 1000000},
-    {"name": "theme_retint_rewrite", "module": "fx", "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans", "iterations": 200000}
+    {"name": "theme_retint_rewrite", "module": "fx", "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans", "iterations": 200000},
+    {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000}
   ]
 }

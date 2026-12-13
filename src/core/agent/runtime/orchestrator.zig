@@ -15411,6 +15411,7 @@ fn processQueuedPromptLoop(
                             .format_ctx = &parallel_exec_ctx,
                             .format_error = runtime_parallel_execution.parallelHookFormatError,
                             .cancel_flag = config.cancel_flag,
+                            .cooperative_pulse = deps.cooperative_transport_pulse,
                             .attempt_observer = attempt_observer,
                         });
                     } else {
@@ -16293,10 +16294,12 @@ fn processQueuedPromptLoop(
                         config.workspace_root,
                         step_ctx,
                     )) catch |err| blk: {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    // A one-thread host learns of a cancel that came during
+                    // the wait only in its pulse.
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     break :blk null;
                 };
-            if (maybe_permission == null or config.cancel_flag.load(.seq_cst)) {
+            if (maybe_permission == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
                     status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
@@ -16422,10 +16425,10 @@ fn processQueuedPromptLoop(
                     config.workspace_root,
                     step_ctx,
                 ) catch |err| blk: {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     break :blk null;
                 };
-                if (maybe_revalidated == null or config.cancel_flag.load(.seq_cst)) {
+                if (maybe_revalidated == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
                     if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
                         status_started = try runtime_tool_presentation.startToolVisibleLifecycle(

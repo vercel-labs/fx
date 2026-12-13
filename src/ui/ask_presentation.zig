@@ -2038,6 +2038,71 @@ test "fx ask under no_color proves the rows its neutral frames write, bold, dim 
     try runtime.finish();
 }
 
+/// Fails when `bytes` open a style or a link: an SGR with a parameter other
+/// than a reset, or an OSC 8 with a URI.
+fn expectNoStyleOpens(bytes: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
+        const rest = bytes[escape..];
+        if (std.mem.startsWith(u8, rest, "\x1b]8;")) {
+            const params_end = std.mem.findScalarPos(u8, rest, 4, ';') orelse return error.TestUnexpectedResult;
+            const uri = rest[params_end + 1 ..];
+            if (!std.mem.startsWith(u8, uri, "\x1b\\") and !std.mem.startsWith(u8, uri, "\x07")) {
+                std.debug.print("link opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0..@min(rest.len, 40)]) });
+                return error.TestUnexpectedResult;
+            }
+            continue;
+        }
+        if (rest.len < 2 or rest[1] != '[') continue;
+        var end: usize = 2;
+        while (end < rest.len and (std.ascii.isDigit(rest[end]) or rest[end] == ';' or rest[end] == ':')) end += 1;
+        if (end >= rest.len or rest[end] != 'm') continue;
+        const params = rest[2..end];
+        if (params.len == 0 or std.mem.eql(u8, params, "0")) continue;
+        std.debug.print("style opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0 .. end + 1]) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "fx ask under no_color appends a reply taller than the screen with no style, and proves its rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-neutral-append.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5", .effort = "high" }, true, output, askTestLayout(12, 64), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    // Rows with the bold, italic, 256-color and link bytes fx's markdown
+    // renderer writes, in a first chunk taller than the screen: its first
+    // rows reach scrollback through the document append, which writes the
+    // flow's raw bytes.
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (1..31) |row| {
+        var line_buf: [160]u8 = undefined;
+        try reply.appendSlice(alloc, try std.mem.print(
+            &line_buf,
+            "\x1b[1mbold-row-{d:0>2}\x1b[0m some \x1b[3mem\x1b[0m and \x1b[38;5;255mcode\x1b[39m \x1b]8;;https://example.com/{d}\x1b\\link\x1b]8;;\x1b\\\n",
+            .{ row, row },
+        ));
+    }
+    const first_chunk_end = std.mem.findPos(u8, reply.items, 0, "\x1b[1mbold-row-26").?;
+    try runtime.pushText(reply.items[0..first_chunk_end]);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    try runtime.pushText(reply.items[first_chunk_end..]);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    for (runtime.shell.shadow_vt.?.cells) |cell| try std.testing.expect(cell.style.eql(.{}));
+    try runtime.finish();
+
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 1 << 20);
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "bold-row-01") != null);
+    try expectNoStyleOpens(bytes);
+}
+
 test "ask presentation neutralizes thinking row styling under no_color" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -115,6 +115,9 @@ pub const State = struct {
     host_status_buf: [120]u8 = undefined,
     host_status_len: usize = 0,
     host_status_at_ms: i64 = 0,
+    /// When the status line's MCP text last changed to say something, so a status note shown before it gives way
+    /// (`App.statusNoteText`).
+    host_status_said_ms: i64 = 0,
     /// When the host loaded or `startHostServers` last started its servers;
     /// the status line waits for them to finish starting from then.
     host_started_ms: i64 = 0,
@@ -375,11 +378,16 @@ pub const State = struct {
         return self.host_status_buf[0..self.host_status_len];
     }
 
+    /// When the status line's MCP text last changed to say something, in milliseconds.
+    pub fn hostStatusSaidMs(self: *const State) i64 {
+        return self.host_status_said_ms;
+    }
+
     /// Rebuilds the status line's MCP text, at most every 250 ms since
     /// servers change on their own; true when it changed. The text lives in
     /// the hint row, which is one row whatever it says, so a change never
     /// moves the footer (`src/ui/resize_tests.zig` "the MCP status line that
-    /// counts the servers fx connects goes from a full screen and leaves the
+    /// names a server needing attention goes from a full screen and leaves the
     /// composer on the bottom row").
     fn refreshHostStatus(self: *State, now_ms: i64) bool {
         if (self.host_status_at_ms != 0 and now_ms - self.host_status_at_ms < 250) return false;
@@ -389,12 +397,14 @@ pub const State = struct {
         if (std.mem.eql(u8, text, self.hostStatusText())) return false;
         @memcpy(self.host_status_buf[0..text.len], text);
         self.host_status_len = text.len;
+        if (text.len > 0) self.host_status_said_ms = now_ms;
         return true;
     }
 
     /// The status line's MCP text, from the servers' statuses now: what
-    /// needs the user, else how many servers fx is connecting in their first
-    /// attempt (`status_words.connecting`).
+    /// needs the user. A server that only connects needs nothing, so the line
+    /// says nothing of it (`tests/tla/mcp_host/HostLifecycle.tla`
+    /// `RefreshQuietWhileConnecting`).
     fn hostStatusLine(self: *State, buf: []u8, now_ms: i64) []const u8 {
         const sink = self.host_sink orelse return "";
         const lease = self.leaseHost() orelse return "";
@@ -404,7 +414,6 @@ pub const State = struct {
         const a = arena.allocator();
         // The status line never shows sign-in state, so it doesn't wait for it.
         const statuses = lease.host.runtime.statusesNow(a) catch return "";
-        const connecting = mcp_status_words.connectingCount(statuses);
         sink.mutex.lockUncancelable(io_mod.getIo());
         const news: ?[]const u8 = if (sink.news) |text|
             (if (now_ms - sink.news_at_ms < mcp_menu.news_ms) a.dupe(u8, text) catch null else null)
@@ -418,7 +427,7 @@ pub const State = struct {
         // While servers start, what needs the user waits so the count shows
         // once, not climbing; sign-in news still shows at once.
         if (self.host_started_ms != 0 and !mcp_menu.startupSettled(statuses, now_ms - self.host_started_ms))
-            return mcp_menu.statusLine(buf, &.{}, signing_in, news, 0, connecting);
+            return mcp_menu.statusLine(buf, &.{}, signing_in, news, 0);
         if (self.host_status_dismiss_requested) {
             var seen: mcp_menu.Seen = .{};
             seen.record(statuses);
@@ -428,9 +437,9 @@ pub const State = struct {
         // After a prompt, what the user already saw stays in /mcp.
         if (self.host_status_seen) |*seen| {
             const fresh = a.alloc(std.meta.Elem(@TypeOf(statuses)), statuses.len) catch return "";
-            return mcp_menu.statusLine(buf, mcp_menu.unseen(statuses, seen, fresh), signing_in, news, 0, connecting);
+            return mcp_menu.statusLine(buf, mcp_menu.unseen(statuses, seen, fresh), signing_in, news, 0);
         }
-        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notesCount(), connecting);
+        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notesCount());
     }
 
     /// The user sent a prompt: what needs attention has been seen, so the
