@@ -3598,5 +3598,25 @@ class AllowedPickOrderTests(unittest.TestCase):
             check_boundaries.target_pick_scan(check_boundaries.Tree(repo.path), self.rule(missing))
 
 
+class ObjectScratchMemoryTests(unittest.TestCase):
+    """objectNames reuses one work list for a file (#6008's review), so
+    fields whose object is a branch hold no more memory than fields whose
+    object is a name, in a file of the same tokens and names."""
+
+    def test_many_branch_objects_hold_no_more_memory_than_name_objects(self) -> None:
+        # `(a orelse a).x` and `(a).x orelse a` parse to the same nodes and
+        # give the same names; only the first walks a branch for x's object.
+        tool = str(zig_facts.tool())
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for name, line in (("names", "    _ = (a).x orelse a;\n"), ("branches", "    _ = (a orelse a).x;\n")):
+                path = pathlib.Path(folder) / f"{name}.zig"
+                path.write_text("fn f(a: anytype) void {\n" + line * 150000 + "}\n")
+                listing = pathlib.Path(folder) / f"{name}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out"), "--names"]))
+        self.assertLess(peaks[1] - peaks[0], 8 * 1024, peaks)
+
+
 if __name__ == "__main__":
     unittest.main()

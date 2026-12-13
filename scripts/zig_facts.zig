@@ -1023,16 +1023,19 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
     }
 
     var names: std.ArrayList(NameAt) = .empty;
+    // objectNames' work list, cleared at each object, so a file of many
+    // objects keeps one.
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
     for (0..tree.tokens.len) |index| {
         const token: Ast.TokenIndex = @intCast(index);
         if (tree.tokenTag(token) != .identifier) continue;
-        const of: []const []const u8 = if (objects.get(token)) |object| try objectNames(source, &field_names, object) else &.{};
+        const of: []const []const u8 = if (objects.get(token)) |object| try objectNames(source, &field_names, &pending, object) else &.{};
         try names.append(gpa, .{ .start = tree.tokenStart(token), .name = try source.name(token), .objects = of });
     }
     for (fields) |fact| {
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, fact.node).?;
-        const of: []const []const u8 = if (params.len == 2) try objectNames(source, &field_names, params[0]) else &.{};
+        const of: []const []const u8 = if (params.len == 2) try objectNames(source, &field_names, &pending, params[0]) else &.{};
         const start = tree.tokenStart(tree.nodeMainToken(fact.node));
         for (fact.names) |name| try names.append(gpa, .{ .start = start, .name = name, .objects = of });
     }
@@ -1094,13 +1097,18 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
 /// Each name `node`, the object of a field, ends in: a plain name, a
 /// field's name, or an @field call's names, through parentheses,
 /// `comptime`, and each side of an `if`, `orelse`, or `catch`, as
-/// `operandNames` reads them; none for anything else.
-fn objectNames(source: *const Source, field_names: *const std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8), node: Ast.Node.Index) Allocator.Error![]const []const u8 {
+/// `operandNames` reads them; none for anything else. `pending` is the
+/// caller's work list, cleared here.
+fn objectNames(
+    source: *const Source,
+    field_names: *const std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8),
+    pending: *std.ArrayList(Ast.Node.Index),
+    node: Ast.Node.Index,
+) Allocator.Error![]const []const u8 {
     const tree = &source.tree;
     const gpa = source.gpa;
     var names: std.ArrayList([]const u8) = .empty;
-    var pending: std.ArrayList(Ast.Node.Index) = .empty;
-    defer pending.deinit(gpa);
+    pending.clearRetainingCapacity();
     var next: ?Ast.Node.Index = node;
     while (next) |at| : (next = pending.pop()) {
         const inner = withoutComptime(tree, at);
@@ -1341,12 +1349,14 @@ fn joinedNames(walk: *FieldWalk, root: Ast.Node.Index) FieldError![]const []cons
         }
         if (done.low != done.index) continue;
         const first = std.mem.findScalarLast(Ast.Node.Index, unread.items, done.join).?;
-        const members = try gpa.dupe(Ast.Node.Index, unread.items[first..]);
-        unread.shrinkRetainingCapacity(first);
+        // The group is the end of `unread`, read in place: readCycle sorts
+        // it, and nothing it calls touches `unread`.
+        const members = unread.items[first..];
         for (members) |member| _ = open.remove(member);
         if (members.len == 1 and std.mem.findScalar(Ast.Node.Index, done.next, done.join) == null) {
             try walk.joins.put(gpa, done.join, try gpa.dupe([]const u8, try joinOnce(walk, done.join)));
         } else try readCycle(walk, members);
+        unread.shrinkRetainingCapacity(first);
     }
     return walk.joins.get(root).?;
 }
