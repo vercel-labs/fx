@@ -3409,7 +3409,6 @@ class AllowedPickPairsTests(unittest.TestCase):
         rule = next(rule for rule in check_boundaries.RULES["session-store"] if isinstance(rule, check_boundaries.TargetPickScan))
         both = dataclasses.replace(
             rule,
-            sources=("src/acp",),
             picks_allowed_in=(("src/acp/server.zig", "dispatchA"), ("src/acp/server.zig", "dispatchB")),
         )
         found = check_boundaries.target_pick_scan(check_boundaries.Tree(repo.path), both)
@@ -3564,6 +3563,39 @@ class FieldWalkReuseTests(unittest.TestCase):
         facts = zig_facts.read_text(text)
         self.assertIsNone(facts.error)
         self.assertEqual([("a", "A"), ("b", "A"), ("c", "C"), ("d", "A"), ("e", "C")], [(name, value) for _line, _public, name, value in facts.const_strings])
+
+
+class AllowedPickOrderTests(unittest.TestCase):
+    """TargetPickScan needs each file that picks_allowed_in names once, in
+    the rule's order, so a missing file is named the same way on every run
+    (#5988's review)."""
+
+    def rule(self, pairs: tuple[tuple[str, str], ...]) -> check_boundaries.TargetPickScan:
+        rule = next(rule for rule in check_boundaries.RULES["session-store"] if isinstance(rule, check_boundaries.TargetPickScan))
+        return dataclasses.replace(rule, picks_allowed_in=pairs)
+
+    def test_each_allowed_file_is_needed_once_in_the_rule_order(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/acp/a.zig": "fn x() void {}\nfn z() void {}\n", "src/acp/b.zig": "fn y() void {}\n"})
+        tree = check_boundaries.Tree(repo.path)
+        needed: list[str] = []
+        real = tree.need
+
+        def need(path: str, folder: bool = False) -> None:
+            if not folder:
+                needed.append(path)
+            real(path, folder)
+
+        with mock.patch.object(tree, "need", need):
+            check_boundaries.target_pick_scan(tree, self.rule((("src/acp/b.zig", "y"), ("src/acp/a.zig", "x"), ("src/acp/b.zig", "z"), ("src/acp/a.zig", "z"))))
+        self.assertEqual(["src/acp/b.zig", "src/acp/a.zig"], needed)
+
+    def test_the_first_missing_allowed_file_is_the_one_named(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/acp/c.zig": "fn c() void {}\n"})
+        missing = tuple((f"src/acp/missing_{n}.zig", "f") for n in range(8))
+        with self.assertRaisesRegex(check_boundaries.CheckError, "^src/acp/missing_0.zig is named in a boundary rule"):
+            check_boundaries.target_pick_scan(check_boundaries.Tree(repo.path), self.rule(missing))
 
 
 if __name__ == "__main__":

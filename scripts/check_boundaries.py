@@ -203,7 +203,7 @@ class FieldSwitchScan:
 class TargetPickScan:
     """No function in the files of `sources`, outside a test, that picks the
     build target beside store work: the sink picks the store by the build
-    target once. The function `picks_allowed_in` names in its file may, as it
+    target once. Each function `picks_allowed_in` names in its file may, as it
     picks far more than the store by the target. A pick is a name in
     `picks`, or the name of a `const` or `var` outside a test whose value
     holds a pick and, read through parentheses, `comptime`, and `@as`, is one
@@ -1535,7 +1535,9 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.sources)
     allowed = set(rule.picks_allowed_in)
-    for place, _function in allowed:
+    # Each file once, in the rule's order, so a missing one is named the
+    # same way on every run.
+    for place in dict.fromkeys(place for place, _function in rule.picks_allowed_in):
         tree.need(place)
     tree.load(sources, names=True)
     for source in sources:
