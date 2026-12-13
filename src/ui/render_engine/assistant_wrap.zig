@@ -262,6 +262,12 @@ fn wrapAssistantTextWithBaseGutter(
     var drop_blank: BlankDrop = .{};
     // Where the text of a line whose marker wraps starts (`ProseLineStart`).
     var marker_text_start: ?usize = null;
+    // Whether only escapes came before `i` on its line. MarkdownProcessor
+    // writes a footnote or definition marker only at a line's start, so the
+    // same bytes after a tab, a space, a mark, or a control byte of the
+    // line's own are its text and draw, though the row holds no cell yet,
+    // as when the line's start drops its blanks (FXC-4069).
+    var at_line_marker = true;
     var rest_scans: RestOfLineScans = .{};
     if (!literal_command) {
         const line = proseLineStart(text, 0, col, cols, content_cols, too_wide);
@@ -274,9 +280,10 @@ fn wrapAssistantTextWithBaseGutter(
         if (builtin.is_test) test_wrap_steps += 1;
         if (row_limit) |limit| if (row_starts.count > limit) break;
         try build_checkpoint.tick(checkpoint);
-        if (!row_has_content and !literal_command) {
+        if (!row_has_content and !literal_command and at_line_marker) {
             if (infeasibleMarkerEnd(text, i, base_gutter, cols)) |marker_end| {
                 i = marker_end;
+                at_line_marker = false;
                 // The row draws no marker, so its text starts the row, and
                 // the blanks that start it make no row (FXC-3993). When the
                 // text there finds none, as for a tab that the row holds
@@ -301,6 +308,7 @@ fn wrapAssistantTextWithBaseGutter(
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
         const ch = text[i];
+        if (ch != 0x1b) at_line_marker = false;
         const in_open_line = if (open_line_start) |line_start| i >= line_start else false;
 
         if (ch == 0x1b) {
@@ -341,6 +349,7 @@ fn wrapAssistantTextWithBaseGutter(
             word_breaks = .{};
             has_word_on_row = false;
             row_has_content = false;
+            at_line_marker = true;
             zero_width_run_bytes = 0;
             if (!literal_command) {
                 const line = proseLineStart(text, i, col, cols, content_cols, too_wide);
@@ -3882,5 +3891,82 @@ test "the retention map's points stay in order when a row's last run with marks 
         try std.testing.expect(point.source >= previous.source);
         try std.testing.expect(point.rendered >= previous.rendered);
         previous = point;
+    }
+}
+
+/// Fails unless the characters that `wrapped` draws, other than spaces and
+/// line breaks, are `want`.
+fn expectDrawsText(wrapped: []const u8, want: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var drawn: std.ArrayList(u8) = .empty;
+    defer drawn.deinit(alloc);
+    var i: usize = 0;
+    while (i < wrapped.len) {
+        if (wrapped[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(wrapped, i);
+            if (end <= i) return error.TestUnexpectedResult;
+            i = end;
+            continue;
+        }
+        if (wrapped[i] != ' ' and wrapped[i] != '\n') try drawn.append(alloc, wrapped[i]);
+        i += 1;
+    }
+    try std.testing.expectEqualStrings(want, drawn.items);
+}
+
+// From #5749's gate (FXC-4069): MarkdownProcessor writes a footnote or
+// definition marker only at a line's start, but the wrap read one wherever
+// the row held no cell yet: after the tab and mark that the line's start
+// drops, or after a tab, a space, or a mark of the line's own. A marker too
+// wide for the row then went with its text, so `\t\u{301}` before fx's dim
+// footnote prefix drew nothing at 2 to 4 columns.
+test "a footnote prefix after a line's own blanks and marks keeps its text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, plain: []const u8, prose: []const u8 };
+    for ([_]Case{
+        // The tab and the mark still go, so no mark draws on a blank.
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 2, .plain = "\x1b[2m[1\x1b[0m\n\x1b[2m] \x1b[22m", .prose = " \x1b[2m[\x1b[0m\n \x1b[2m1\x1b[0m\n \x1b[2m]\x1b[0m\n \x1b[2m\x1b[22m" },
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 3, .plain = "\x1b[2m[1]\x1b[0m\n\x1b[2m\x1b[22m", .prose = "  \x1b[2m[\x1b[0m\n  \x1b[2m1\x1b[0m\n  \x1b[2m]\x1b[0m\n  \x1b[2m\x1b[22m" },
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 4, .plain = "\x1b[2m[1] \x1b[22m", .prose = "  \x1b[2m[1\x1b[0m\n  \x1b[2m] \x1b[22m" },
+        .{ .text = "a\n\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 4, .plain = "a\n\x1b[2m[1] \x1b[22m", .prose = "  a\n  \x1b[2m[1\x1b[0m\n  \x1b[2m] \x1b[22m" },
+        // Escapes alone before a marker leave it at the line's start, and a
+        // marker at the next line's start still goes when it does not fit.
+        .{ .text = "\x1b[1m\x1b[2m[1] \x1b[22mab", .cols = 4, .plain = "\x1b[1mab", .prose = "  \x1b[1mab" },
+        .{ .text = "a\n\x1b[2m[1] \x1b[22mbc", .cols = 4, .plain = "a\nbc", .prose = "  a\n  bc" },
+        // A line has one marker: after the wrap leaves one out, the same
+        // bytes again are the line's text.
+        .{ .text = "\x1b[2m[1] \x1b[22m\x1b[2m[2] \x1b[22m", .cols = 4, .plain = "\x1b[2m[2] \x1b[22m", .prose = "  \x1b[2m[2\x1b[0m\n  \x1b[2m] \x1b[22m" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const plain = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(plain);
+        try std.testing.expectEqualStrings(case.plain, plain);
+        const prose = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
+        defer alloc.free(prose);
+        try std.testing.expectEqualStrings(case.prose, prose);
+    }
+    // No visible character goes, in either wrap, at any width.
+    // An open line holds back its last word, which a later byte could still
+    // change, so a line with a word after the prefix draws less while open.
+    for ([_]struct { text: []const u8, want: []const u8, open_holds_word: bool = false }{
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .want = "[1]" },
+        .{ .text = "a\n\t\u{301}\x1b[2m[1] \x1b[22m", .want = "a[1]" },
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22mab", .want = "[1]ab", .open_holds_word = true },
+        .{ .text = "\u{301}   \x1b[2m[1] \x1b[22m", .want = "[1]" },
+        .{ .text = "\t\x1b[2m[1] \x1b[22m", .want = "[1]" },
+        .{ .text = "   \x1b[2m[1] \x1b[22m", .want = "[1]" },
+    }) |case| {
+        var cols: u16 = 1;
+        while (cols <= 12) : (cols += 1) {
+            errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
+            const plain = try wrapAssistantText(alloc, case.text, cols);
+            defer alloc.free(plain);
+            try expectDrawsText(plain, case.want);
+            const prose = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, cols, null);
+            defer alloc.free(prose);
+            try expectDrawsText(prose, case.want);
+            try expectNoMarkOnRowBlanks(prose, cols);
+            if (!case.open_holds_word) try expectOpenDrawsAsClosed(case.text, cols);
+        }
     }
 }
