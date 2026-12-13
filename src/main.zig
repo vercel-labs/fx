@@ -61,6 +61,8 @@ const app_entry_runtime = @import("core/app/app_entry_runtime.zig");
 const crash_panic = @import("core/app/crash_panic.zig");
 const acp_runner = @import("core/cli/acp_runner.zig");
 const closer = @import("core/agent/runtime/closer.zig");
+const mcp_call_bridge = @import("core/tool_bridge/tool_bridge.zig").bridge;
+const cache_warmer = @import("core/agent/runtime/cache_warmer.zig");
 const acp_server = @import("acp/server.zig");
 const app_input_runtime = @import("core/app/app_input_runtime.zig");
 const input_full_transcript_runtime = @import("core/app/input_full_transcript_runtime.zig");
@@ -130,6 +132,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
+const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
@@ -840,6 +843,8 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    /// The short note the footer's status line shows for a few seconds (`showStatusNote`).
+    status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
@@ -1598,6 +1603,13 @@ const App = struct {
         // is left (`closer.stopEveryChild`).
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
+        // The tasks agents' closes left end here, by the handover: the agents'
+        // ends above can end the `fx mcp call` bridge's last command, whose
+        // own task stops it and removes the socket, and a closed agent's
+        // cache warmer task ends once its cancelled ping returns.
+        shutdown_trace.begin("left_tasks_end");
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(handover_ms);
+        cache_warmer.finishLeftForExit(handover_ms);
         // The `/mods` jobs' commands and every other child stop here by how
         // each stops (`process_group.stopEvery`), and the tool images the
         // terminal drew go (`closer.setRemoveFiles`).
@@ -1657,7 +1669,8 @@ const App = struct {
         shutdown_trace.begin("cache_warmer_close");
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
-        // agent's session closed its own warmer with it.
+        // agent's close left its own warmer's task, which `left_tasks_end`
+        // awaits below.
         main_agent.session.closeCacheWarmer();
         shutdown_trace.begin("finished_prompts_settle");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
@@ -1682,6 +1695,13 @@ const App = struct {
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
+        // The agents' closes left tasks that this teardown, which the
+        // process outlives, awaits: the `fx mcp call` bridge's stop, whose
+        // socket goes with it, and each closed agent's cache warmer, whose
+        // ping must end before the providers go below.
+        shutdown_trace.begin("left_tasks_end");
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
+        cache_warmer.awaitLeft();
         shutdown_trace.begin("session_close");
         SessionAppRuntime.finalizePersistence(self, main_agent);
         main_agent.worker.deinit(std.heap.c_allocator);
@@ -1706,6 +1726,7 @@ const App = struct {
         main_agent.session_title.deinit(self.alloc);
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistence(self, main_agent);
+        SessionAppRuntime.finishCaptureMaintenance(self, main_agent);
         self.provider_selection.deinit();
         if (self.requested_resume) |*target| {
             target.deinit(self.alloc);
@@ -1982,6 +2003,7 @@ const App = struct {
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
+            .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3871,6 +3893,14 @@ const App = struct {
         if (record and notice.visibility != .full_only) self.owed_notices.note(agents.screenAgentOf(self).screen_id, notice.body);
     }
 
+    /// Shows `notice` in the footer's status line for a few seconds. The transcript and the session log never hold
+    /// it: it tells of something the person just did or waits on, not of the conversation (`status_note.zig`).
+    pub fn showStatusNote(self: *App, notice: types.SemanticNotice) void {
+        self.status_note.show(notice, io_mod.milliTimestamp());
+        debug_trace.logf("ui", "status note topic={s} tone={s} body={s}", .{ notice.topic, @tagName(notice.tone), notice.body });
+        self.shell.render_requests.request(.footer);
+    }
+
     pub fn writeCommandOutputChunk(self: *App, stream: command_output_content.Stream, text: []const u8, record: bool) !void {
         try self.shell.writeCommandOutputChunk(self.alloc, &self.metrics, RenderAppRuntime.shellStyles(), stream, text, record);
     }
@@ -4426,6 +4456,7 @@ const App = struct {
 
         try self.collectThemeFacts();
         self.collectBracketedPasteFacts();
+        if (self.status_note.expire(io_mod.milliTimestamp())) self.shell.render_requests.request(.footer);
         if (comptime !host_target.is_wasm) try TerminalClipboardAppRuntime.collectFacts(self);
 
         if (comptime !host_target.is_wasm) {
@@ -4790,6 +4821,7 @@ const App = struct {
         if (comptime host_profile.tools) {
             try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
+            try ProfileAppRuntime.noticeProfileWarnings(self, agent);
         }
     }
 
@@ -6800,6 +6832,11 @@ test "session reset traces and clears active paste state" {
 
 /// The `shutdown` trace that `run` writes for an app with no terminal and no session. Caller owns the text.
 fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
+    return shutdownTraceWithScopes(alloc, "shutdown", run);
+}
+
+/// `shutdownTraceOf` with the trace scopes `scopes` names.
+fn shutdownTraceWithScopes(alloc: Allocator, scopes: []const u8, comptime run: fn (*App) void) ![]const u8 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -6808,7 +6845,7 @@ fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, scopes);
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -6858,10 +6895,44 @@ test "app teardown names each step that can wait when it starts" {
     try expectStageBeginsInOrder(alloc, trace, &.{
         "stream_stop",        "background_stops",        "children_stop",           "worker_join",
         "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
-        "session_close",      "transcript_loads_stop",   "persistence_finalize",    "hook_job_join",
-        "trace_job_join",     "folder_trust_stop",       "mcp_children_terminate",  "mods_stop",
-        "file_index_join",    "hook_runtimes_stop",      "credentials_save",        "workspace_stop",
+        "left_tasks_end",     "session_close",           "transcript_loads_stop",   "persistence_finalize",
+        "hook_job_join",      "trace_job_join",          "folder_trust_stop",       "mcp_children_terminate",
+        "mods_stop",          "file_index_join",         "hook_runtimes_stop",      "credentials_save",
+        "workspace_stop",
     });
+}
+
+test "app teardown waits for a closed agent's warmer whose ping is on the wire before it frees the providers" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // An agent's close left its warmer while its ping is on the wire.
+    var held: cache_warmer.LeftHeldPingForTest = .{};
+    try held.start();
+    const Releaser = struct {
+        /// Lets the ping return once the teardown waits for it, or once the
+        /// teardown returned without waiting.
+        fn run(ping: *cache_warmer.LeftHeldPingForTest, awaits: u32, teardown_returned: *std.atomic.Value(bool)) void {
+            while (cache_warmer.leftAwaitsForTest() == awaits and !teardown_returned.load(.acquire)) std.atomic.spinLoopHint();
+            ping.release();
+        }
+    };
+    var teardown_returned: std.atomic.Value(bool) = .init(false);
+    var releaser = try io.concurrent(Releaser.run, .{ &held, cache_warmer.leftAwaitsForTest(), &teardown_returned });
+    const traced = shutdownTraceWithScopes(alloc, "shutdown,cache_warming", App.deinit);
+    teardown_returned.store(true, .release);
+    releaser.await(io);
+    // A teardown that did not wait left the warmer; collected here, so the
+    // next test starts with nothing of this one.
+    cache_warmer.awaitLeft();
+    const trace = try traced;
+    defer alloc.free(trace);
+    // The ping returned inside the step that ends what the agents' closes
+    // left, which comes before the providers go (`persistence_finalize`).
+    const returned_at = std.mem.find(u8, trace, "event=held_ping_returned") orelse return error.TestExpectedPingReturned;
+    const step_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=left_tasks_end ") orelse return error.TestExpectedStageBegin;
+    const next_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=session_close ") orelse return error.TestExpectedStageBegin;
+    try std.testing.expect(step_at < returned_at and returned_at < next_at);
 }
 
 /// Fails unless the `stage_begin` lines in `trace` name exactly `steps`, in this order.
@@ -7294,6 +7365,27 @@ test "a held /exit that the theme monitor's forwarded Esc overflows traces the r
     // The Esc overflows the probe and its held `/exit` ends fx; the `[` and
     // the `x` after it are dropped.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "theme monitor forwarded input dropped bytes=2 reason=quit"));
+}
+
+test "a resize cursor report for row 55 reaches the cursor probe and types nothing" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+
+    try probe.begin(.private, std.math.maxInt(i64));
+    for ("\x1b[?55;1R\x1b[?55;2R") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(probe.canBegin());
+
+    // With a page after the column, the report is not the probe's, and it is
+    // no key either.
+    try probe.begin(.private, std.math.maxInt(i64));
+    for ("\x1b[?55;1;1R\x1b[?55;2;1R") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
@@ -8125,6 +8217,7 @@ test {
     _ = @import("core/tooling/tool_projection.zig");
     _ = @import("core/tooling/tool_dispatch.zig");
     _ = @import("core/tooling/tool_set.zig");
+    _ = @import("core/tooling/control_names.zig");
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
@@ -8847,6 +8940,23 @@ test "a screen switch advances the provider choice generation" {
     try App.AgentsAppRuntime.show(&app, second);
     try std.testing.expect(app.provider_selection.choice_generation != before);
     try App.AgentsAppRuntime.show(&app, null);
+}
+
+test "a fork's submission advances the provider choice generation before the fork opens" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+
+    // A fork may first ask about its subagents, and a key save that lands
+    // while it asks only stores its key (`auth_runtime.Runtime.takeApiKeySaveResult`).
+    // This app has no session to fork, so the fork itself fails after the count.
+    const before = app.provider_selection.choice_generation;
+    try std.testing.expectError(error.SessionStoreUnavailable, App.SessionAppRuntime.submitForkMenu(&app, &app.main_agent, null));
+    try std.testing.expect(app.provider_selection.choice_generation != before);
 }
 
 test "closing a subagent frees its waiting prompt and the prompts held behind it, and drops their image snapshots" {
@@ -9883,8 +9993,8 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &child.agent, .notice));
     try waitClipboardReadDoneForTest(&app.clipboard_read);
 
-    // Its notice goes on the hidden child's transcript, which would be
-    // swapped onto the screen the handoff's rows still own.
+    // The read lands on the hidden child's draft, which would be swapped
+    // onto the screen the handoff's rows still own.
     app.shell.pending_session_scrollback_handoff = .{ .remaining_rows = 1, .total_rows = 2, .terminal_cols = 80, .terminal_rows = 24 };
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .done);
@@ -9893,7 +10003,9 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     app.shell.pending_session_scrollback_handoff = null;
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
-    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") != null);
+    // Its note shows in the status line, and no transcript holds it.
+    try std.testing.expectEqualStrings("no image found on clipboard", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") == null);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "no image found on clipboard") == null);
 }
 
@@ -9939,7 +10051,8 @@ test "closing the first instance makes its clipboard read finish without it and 
     try waitClipboardReadDoneForTest(&app.clipboard_read);
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") != null);
+    try std.testing.expectEqualStrings("clipboard image not attached: the agent that asked has closed", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") == null);
     try std.testing.expectEqual(@as(usize, 0), app.main_screen.draft.edit.input.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
 }
@@ -14487,7 +14600,9 @@ test "a second /trace while one runs says it is still running, and starts nothin
 
     try app.handleCommand("/trace");
 
-    try std.testing.expect(testNoticeShown(app, "/trace is still running. Wait for it to finish."));
+    // The answer shows in the status line, where "Preparing trace…" shows, and not in the transcript.
+    try std.testing.expectEqualStrings("/trace is still running. Wait for it to finish.", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(!testNoticeShown(app, "/trace is still running. Wait for it to finish."));
     try std.testing.expect(app.trace_job.job == running);
 }
 
@@ -20362,7 +20477,8 @@ fn expectKeyFieldKeptOverClipboard(app: *App, field: OpenKeyField, notice: []con
     try sendTerminalBytes(app, "more");
     try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("sk-testmore", app.auth.api_key_input.items);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) != null);
+    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
 
     try sendTerminalBytes(app, "\x1b[27u");
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
@@ -21057,7 +21173,7 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     try std.testing.expect(persistence.fork_menu.active());
     try sendTerminalBytes(&app, "\r");
     try std.testing.expect(!app.model_cache.fetch_in_flight);
-    try std.testing.expect(app.model_cache.thread == null);
+    try std.testing.expect(app.model_cache.fetch == null);
 
     errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
     try std.testing.expect(!persistence.fork_menu.active());

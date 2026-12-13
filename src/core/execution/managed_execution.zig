@@ -1960,8 +1960,12 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
         }
         self.mutex.unlock(zio);
+        // Read once: the same token decides the listed wait and the await.
+        // `Group.await` would read it again, and a group that drained since
+        // would return without the wait the listed site counts on.
+        const background = self.background.token.load(.acquire);
         // Only a stop that has something to wait for is the listed wait.
-        const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or self.background.token.load(.acquire) != null)
+        const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or background != null)
             input_loop_guard.beginKnownWait(.command_threads_stop, &.{ .group_await, .thread_join })
         else
             null;
@@ -1971,8 +1975,9 @@ pub const Runtime = struct {
         }
         // After the commands are told to end, so a background stop that
         // waits on one returns soon, and before the joins and the caller's
-        // teardown, which the tasks still use.
-        self.background.await(zio) catch |err| debug_trace.logf(
+        // teardown, which the tasks still use. A group that drained since
+        // the read returns at once.
+        if (background) |token| zio.vtable.groupAwait(zio.userdata, &self.background, token) catch |err| debug_trace.logf(
             "shell",
             "background command work awaited at shutdown err={s}",
             .{@errorName(err)},
@@ -2597,7 +2602,7 @@ fn expectStopBeforeStartReportsStopped(route: GatedRoute, mode: Runtime.StopMode
     defer requested.deinit(alloc);
     try runtime.commitDelivery(requested.snapshot.execution_id, requested.reservation_id);
     entry.start_gate.set(io_mod.getIo());
-    var settled = try runtime.wait(alloc, gated_execution_id, 5_000, null);
+    var settled = try runtime.wait(alloc, gated_execution_id, state_wait_ms, null);
     defer settled.deinit(alloc);
     try runtime.commitDelivery(settled.snapshot.execution_id, settled.reservation_id);
 
@@ -2818,7 +2823,7 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     // join that races the first one's completion reuses a released handle.
     cancel.store(true, .seq_cst);
     try join_entered.waitTimeout(io_mod.getIo(), .{ .duration = .{
-        .raw = .fromMilliseconds(first_output_wait_ms),
+        .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
     } });
 
@@ -3701,6 +3706,46 @@ test "a shutdown holds each command it stops until it joined it, so a call's las
 
     try std.testing.expectEqual(@as(?bool, true), call.kept_through_release);
     try std.testing.expect(runtime.acquireEntry("managed-shutdown-hold") == null);
+}
+
+test "a stop on the input loop whose background work drains before its await waits as its listed site, never as a stale one" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const Work = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            self.release.waitUncancelable(io_mod.getIo());
+        }
+    };
+    var work: Work = .{};
+    try runtime.startBackground(Work.run, .{&work});
+    // In the window after the stop read the group's token, the work ends
+    // and the group drains, as a background stop that ends then does.
+    const Drain = struct {
+        runtime: *Runtime,
+        work: *Work,
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.work.release.set(io_mod.getIo());
+            var spins: u64 = 0;
+            while (self.runtime.background.token.load(.acquire) != null and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+        }
+    };
+    var drain: Drain = .{ .runtime = &runtime, .work = &work };
+    test_stop_window_hook = .{ .context = &drain, .run = Drain.run };
+    defer test_stop_window_hook = null;
+
+    input_loop_guard.enter();
+    defer input_loop_guard.leave();
+    const reports = input_loop_guard.reportCountForTest();
+    const stale = input_loop_guard.staleReportCountForTest();
+    runtime.shutdown();
+    try std.testing.expectEqual(stale, input_loop_guard.staleReportCountForTest());
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
 test "a cancel takes only the running commands steering detached in its turn" {

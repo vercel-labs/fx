@@ -7479,7 +7479,7 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
-test "the MCP status line that counts the servers fx connects goes from a full screen and leaves the composer on the bottom row" {
+test "the MCP status line that names a server needing attention goes from a full screen and leaves the composer on the bottom row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
     defer h.deinit();
@@ -7496,11 +7496,11 @@ test "the MCP status line that counts the servers fx connects goes from a full s
     try h.flush();
     try expectFooterBottomRow(&h, 20);
 
-    // The launch's count, then a server that keeps failing, then nothing: the
-    // hint row says each, and the footer keeps its rows. Before, an activity
-    // row above the composer said the count, and its removal left the footer
-    // two rows up with blank rows under it.
-    for ([_][]const u8{ "MCP: connecting 1", "broken keeps failing · /mcp", "" }) |status| {
+    // A server that needs a login, then one that keeps failing, then nothing:
+    // the hint row says each, and the footer keeps its rows. Before, an
+    // activity row above the composer said the servers fx connected, and its
+    // removal left the footer two rows up with blank rows under it.
+    for ([_][]const u8{ "plain needs login · /mcp", "broken keeps failing · /mcp", "" }) |status| {
         var ctx = defaultFooterContext(&input);
         ctx.transcript_depth = h.shell.transcriptPresentationDepth();
         ctx.mcp_status = status;
@@ -16162,6 +16162,11 @@ test "a reset that the terminal takes no byte of, then part of, leaves the histo
     try expectResetLeavesHistoryAtView(&.{ .none, .part });
 }
 
+const chain_resize_sizes = [_][2]u16{ .{ 30, 12 }, .{ 40, 12 }, .{ 50, 12 }, .{ 40, 10 }, .{ 40, 14 }, .{ 34, 11 }, .{ 46, 13 } };
+/// Short screens, where an append's rows scroll into history before a paint
+/// can draw them again.
+const small_chain_resize_sizes = [_][2]u16{ .{ 40, 5 }, .{ 40, 6 }, .{ 30, 7 }, .{ 50, 8 }, .{ 40, 9 }, .{ 25, 6 }, .{ 60, 5 }, .{ 40, 12 }, .{ 20, 10 }, .{ 33, 11 } };
+
 /// One step of a random chain. `depth` does nothing; it stays so that a
 /// seed keeps the chain it names.
 const ChainOp = enum { rows, long_row, cut, cut_zero, cut_cleanup_refused, resize, rewrite, footer_grow, footer_clear, busy, idle, depth };
@@ -16181,6 +16186,8 @@ const Chain = struct {
     notice: u32 = 0,
     pinned: bool = true,
     cols: u16 = 40,
+    /// The sizes a `resize` step picks from.
+    resize_sizes: []const [2]u16 = &chain_resize_sizes,
 
     fn start(self: *Chain, rnd: std.Random) !void {
         const h = self.h;
@@ -16269,8 +16276,7 @@ const Chain = struct {
                 try self.frame();
             },
             .resize => {
-                const sizes = [_][2]u16{ .{ 30, 12 }, .{ 40, 12 }, .{ 50, 12 }, .{ 40, 10 }, .{ 40, 14 }, .{ 34, 11 }, .{ 46, 13 } };
-                const size = sizes[rnd.uintLessThan(usize, sizes.len)];
+                const size = self.resize_sizes[rnd.uintLessThan(usize, self.resize_sizes.len)];
                 try self.resize(size[0], size[1]);
             },
             // Rows in scrollback cannot change, so a rewrite comes only while
@@ -16493,4 +16499,67 @@ test "a reset before the first stable commit owes the rows above the view, and l
     try std.testing.expect(h.shell.historyCatchupPending());
     try std.testing.expectEqual(@as(usize, h.shell.transcriptCommitDiagnostic().history_visual_offset), screen.rows.items.len);
     try chain.settleAndCheck();
+}
+
+/// A chain at 40x12 with command output shown in full, resized to `size`,
+/// then `rows` rows that land in one frame, then its settle and check.
+fn expectRowsInOneFrameAfterResizeLandOnce(size: [2]u16, rows: usize) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true };
+    try chain.start(prng.random());
+    try chain.resize(size[0], size[1]);
+    for (0..rows) |_| try chain.row(prng.random(), false);
+    try chain.frame();
+    try chain.settleAndCheck();
+}
+
+test "rows that land in one frame after a resize to 60x5 keep their blank rows and land once" {
+    // The view's last row is the area's last and ends with a line feed, so
+    // the cursor stays at the end of its text and still owes that line end.
+    // The append started after it, one line feed short: every row it wrote
+    // landed a row high, and on a 3-row area they scrolled into history that way
+    // (FXC-4077).
+    try expectRowsInOneFrameAfterResizeLandOnce(.{ 60, 5 }, 3);
+}
+
+test "four rows that land in one frame after a resize to 40x9 land once" {
+    try expectRowsInOneFrameAfterResizeLandOnce(.{ 40, 9 }, 4);
+}
+
+/// The chain `seed` names with the short screens in its resize list: its
+/// start, 24 random steps, a resize, then its settle and check.
+fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true, .resize_sizes = &small_chain_resize_sizes };
+    defer h.shell.test_tty = null;
+    errdefer std.debug.print("small-screen chain seed {d}\n", .{seed});
+    try chain.start(rnd);
+    for (0..24) |_| try chain.step(rnd, rnd.enumValue(ChainOp));
+    try chain.step(rnd, .resize);
+    try chain.settleAndCheck();
+}
+
+test "the small-screen chains that wrote a row twice keep every row once" {
+    // Seeds 20076, 20105, 20125 and 20253 of 300 such chains failed on main
+    // with a row shown twice (FXC-4077).
+    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed);
 }

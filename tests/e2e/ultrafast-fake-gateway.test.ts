@@ -23,7 +23,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { endedLogLines, holdChildAnswer } from "./saved-sessions";
+import { endedLogLines, holdChildAnswerInOrder } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 20_000;
@@ -321,23 +321,23 @@ function menuRow(pane: string, id: string): string {
 const CANNOT_CONFIRM_FAST = "fx cannot confirm that this model has a fast mode, so fast mode stays off.";
 
 /**
- * Sends `/fast on` until the newest fast notice is `notice`. A catalog that is
- * still retrying after a failure answers "still loading" first, so each try
- * waits for its own notice to show before it reads the answer.
+ * Sends `/fast on` until its note in the status line is `notice`. A catalog that is still retrying after a failure
+ * answers "still loading" first, so each try waits until no fast note shows, then reads its own. A note too long for
+ * the row is cut with "…", so the shown part must start the expected note.
  */
 async function fastOnUntilNotice(session: TmuxSession, notice: string): Promise<void> {
-  const fastNotices = async () =>
-    normalizeTerminalWhitespace(await session.captureFullScrollback()).match(/\* fast: [^*]*/g) ?? [];
+  const fastNote = (pane: string) => {
+    const status = normalizeTerminalWhitespace(pane.trimEnd().split("\n").at(-1) ?? "");
+    const at = status.indexOf("fast: ");
+    return at < 0 ? "" : status.slice(at).trimEnd().replace(/…$/, "");
+  };
+  const expected = `fast: ${notice}`;
   const deadline = Date.now() + TIMEOUT;
   while (Date.now() < deadline) {
-    const before = (await fastNotices()).length;
+    await session.waitForPane((pane) => fastNote(pane) === "", 10_000);
     await session.sendText("/fast on");
-    let latest = await fastNotices();
-    while (latest.length <= before && Date.now() < deadline) {
-      await Bun.sleep(25);
-      latest = await fastNotices();
-    }
-    if (latest.at(-1)?.includes(notice)) return;
+    const shown = fastNote(await session.waitForPane((pane) => fastNote(pane) !== "", 10_000));
+    if (shown.length > "fast: ".length + 10 && expected.startsWith(shown)) return;
   }
   throw new Error(`Timed out waiting for the fast notice: ${notice}`);
 }
@@ -942,15 +942,19 @@ describe("ultrafast fake Gateway", () => {
     "an allowed subagent child inherits ultrafast routing",
     async () => {
       const root = createIsolatedRoot();
-      const hold = holdChildAnswer(root.home);
+      const hold = holdChildAnswerInOrder(root.home);
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes('"name":"subagent"')) {
-          const refused = await hold.wait();
+          const refused = await hold.answer();
           if (refused) return refused;
           return finishWithServiceTier("child completed", "ultrafast");
         }
         if (latestUserIsReport(body)) return finishWithServiceTier("parent read the report", "ultrafast");
-        if (body.includes("subagent_1")) return finishWithServiceTier("parent observed the child", "ultrafast");
+        if (body.includes("subagent_1")) {
+          await hold.childAsked();
+          return finishWithServiceTier("parent observed the child", "ultrafast");
+        }
+        hold.message();
         return fakeGatewayToolCall(
           "subagent_1",
           "subagent",
@@ -964,7 +968,7 @@ describe("ultrafast fake Gateway", () => {
           // error is thrown, instead of Bun ending the test with fx still running.
           { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT - 5_000 },
         );
-        hold.check();
+        hold.check(1);
         expect(result.code, result.stderr).toBe(0);
         const output = JSON.parse(result.stdout).output;
         expect(output).toContain("parent observed the child");
@@ -988,12 +992,12 @@ describe("ultrafast fake Gateway", () => {
     async () => {
       const root = createIsolatedRoot({ ultrafast_mode: true, models: { gateway: ULTRA_MODEL } });
       const childBodies: string[] = [];
-      const hold = holdChildAnswer(root.home);
+      const hold = holdChildAnswerInOrder(root.home);
       let parentRequests = 0;
       let round = 1;
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes('"name":"subagent"')) {
-          const refused = await hold.wait();
+          const refused = await hold.answer();
           if (refused) return refused;
           childBodies.push(body);
           return finishWithServiceTier(
@@ -1007,6 +1011,7 @@ describe("ultrafast fake Gateway", () => {
         // The child's report starts the parent's next turn.
         if (latestUserIsReport(body)) return finishWithServiceTier(`ULTRA_REPORT_${round}`, tier);
         if (!body.includes(`named-ultra-${round}`)) {
+          hold.message();
           return fakeGatewayToolCall(`named-ultra-${round}`, "subagent", {
             request: {
               action: "message",
@@ -1016,6 +1021,7 @@ describe("ultrafast fake Gateway", () => {
             },
           });
         }
+        await hold.childAsked();
         return finishWithServiceTier(`ULTRA_PARENT_${round}`, tier);
       }, { models: [ultrafastCatalogModel()] });
       try {
@@ -1023,7 +1029,6 @@ describe("ultrafast fake Gateway", () => {
         let sessionId: string | undefined;
         for (const current of [1, 2, 3]) {
           round = current;
-          hold.mark();
           const result = await runFx(
             [
               "ask", "--full-access", "--json",
@@ -1034,7 +1039,7 @@ describe("ultrafast fake Gateway", () => {
             // Below the test's limit, as above.
             { cwd: root.workspace, env, timeoutMs: TIMEOUT - 5_000 },
           );
-          hold.check();
+          hold.check(round);
           expect(result.code, result.stderr).toBe(0);
           const payload = JSON.parse(result.stdout);
           expect(payload.output).toContain(`ULTRA_PARENT_${round}`);
@@ -1152,7 +1157,7 @@ describe("ultrafast fake Gateway", () => {
           expect(gateway.requests).toEqual([]);
           await session.sendKeys("Right");
           await session.waitForPane(
-            (pane) => /Ultrafast mode\s+off\s+on/.test(pane) && pane.includes("* ultrafast: requested on"),
+            (pane) => /Ultrafast mode\s+off\s+on/.test(pane) && pane.includes("ultrafast: requested on"),
             TIMEOUT,
           );
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
@@ -1187,7 +1192,7 @@ describe("ultrafast fake Gateway", () => {
             .toMatchObject({ ultrafast_mode: true });
           await session.sendKeys("Left");
           await session.waitForPane(
-            (pane) => /Ultrafast mode\s+off\s+on/.test(pane) && pane.includes("* ultrafast: requested off"),
+            (pane) => /Ultrafast mode\s+off\s+on/.test(pane) && pane.includes("ultrafast: requested off"),
             TIMEOUT,
           );
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
@@ -1353,12 +1358,12 @@ describe("ultrafast fake Gateway", () => {
           await waitForGatewayModelCatalog(gateway);
 
           await session.sendText("/ultrafast status");
-          await session.waitForText("* ultrafast: requested: on", TIMEOUT);
+          await session.waitForText("ultrafast: requested: on", TIMEOUT);
           await session.sendText("/ultrafast on");
-          await session.waitForText("* ultrafast: requested on", TIMEOUT);
+          await session.waitForText("ultrafast: requested on", TIMEOUT);
           expect(await session.captureFullScrollback()).not.toContain("does not come with");
           await session.sendText("/ultrafast off");
-          await session.waitForText("* ultrafast: requested off", TIMEOUT);
+          await session.waitForText("ultrafast: requested off", TIMEOUT);
           await session.sendText("/ultrafast");
           await session.waitForText("* ultrafast: This model does not come with an Ultrafast mode.", TIMEOUT);
           expect(gateway.requests).toEqual([]);
@@ -1439,7 +1444,7 @@ describe("ultrafast fake Gateway", () => {
           await waitForGatewayModelCatalog(gateway);
 
           await session.sendText("/ultrafast status");
-          await session.waitForText("* ultrafast: requested: off", TIMEOUT);
+          await session.waitForText("ultrafast: requested: off", TIMEOUT);
           await session.sendText("/ultrafast on");
           await session.waitForPane(
             (pane) => /Ultrafast availability for this model is still loading|fx cannot confirm that this model has an Ultrafast mode/.test(normalizeTerminalWhitespace(pane)),
