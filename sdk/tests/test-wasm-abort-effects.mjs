@@ -93,6 +93,7 @@ const imports = [
   ["fx", "fx_open_url", i32Params(2)],
   ["fx", "fx_clipboard_copy", i32Params(2)],
   ["fx", "fx_steering_state", []],
+  ["fx", "fx_steering_yield", []],
 ];
 const call = (importName) => [0x10, imports.findIndex(([, entry]) => entry === importName)];
 
@@ -116,6 +117,7 @@ const effects = [
   ["open_url", [...span("url"), ...call("fx_open_url")]],
   ["clipboard_copy", [...span("bytes"), ...call("fx_clipboard_copy")]],
   ["steering_state", call("fx_steering_state")],
+  ["steering_yield", call("fx_steering_yield")],
 ];
 const resultAt = (index, code) => [...i32(results + index * 4), ...code, 0x36, 0x02, 0x00];
 
@@ -151,8 +153,8 @@ function effectsModule() {
 }
 
 // Runs the module with hosts that count each effect. `release` ends the
-// module's wait on stdin.
-async function runEffects(release) {
+// module's wait on stdin; `respond` answers each request.
+async function runEffects(release, respond = () => new Response("ok", { status: 200 })) {
   const calls = {
     fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0,
     oauthCommit: 0, oauthRemove: 0, configSet: 0, historyAppend: 0, historyClear: 0,
@@ -163,9 +165,9 @@ async function runEffects(release) {
   const runtime = await instantiate({
     wasm: effectsModule(),
     env: {},
-    fetch: async () => {
+    fetch: async (_url, init) => {
       calls.fetch += 1;
-      return new Response("ok", { status: 200 });
+      return respond(init, runtime);
     },
     workspace: {
       info: { version: 1, root: "/workspace", cwd: "/workspace", home: "/home/visitor", gitAvailable: false, ephemeral: true },
@@ -240,10 +242,13 @@ async function runEffects(release) {
   }
 }
 
-// The control: a prompt opens steering and stdin gets a byte, so every effect
-// reaches its host and steering reads open.
+// The control: a prompt opens steering, the host asks for a handoff and a
+// yield, and stdin gets a byte, so every effect reaches its host and steering
+// reads open with both requests.
 const live = await runEffects((runtime) => {
   runtime.openSteering();
+  runtime.handOffSteering();
+  runtime.requestYield();
   runtime.write("x");
 });
 assert.deepEqual(live.calls, {
@@ -275,21 +280,31 @@ assert.deepEqual({
   open_url: 1,
   clipboard_copy: 1,
 }, "each live write, flush, open, and copy succeeds");
-assert.equal(live.statuses.steering_state, 0, "the live module reads steering open, with nothing queued");
+assert.equal(live.statuses.steering_state, 1, "the live module reads steering open, with nothing queued and a handoff waiting");
+assert.equal(live.statuses.steering_yield, 1, "the live module reads the host's yield request");
 assert.equal(live.code, 0, "the live module exits 0");
 
-// abort() during a prompt closes stdin and steering, and the module, which
-// still runs, calls each effect and reads steering.
+// abort() during a prompt closes stdin and steering, also after the host asked
+// for a handoff and a yield, and the module, which still runs, calls each
+// effect and reads steering. A prompt that opens steering after the abort
+// opens nothing, and a second abort keeps the first one's error.
 let afterAbort;
+const firstAbort = new Error("the first abort's reason");
 const aborted = await runEffects((runtime) => {
   runtime.openSteering();
+  runtime.handOffSteering();
+  runtime.requestYield();
+  runtime.abort(firstAbort);
+  runtime.abort(new Error("a later abort's reason"));
   runtime.abort();
+  runtime.openSteering();
   let steer = "queued";
   try { runtime.steer("too late", "in_late"); } catch (error) { steer = error.message; }
-  afterAbort = { steer, handoff: runtime.handOffSteering(), yield: runtime.requestYield() };
+  afterAbort = { steer, handoff: runtime.handOffSteering(), yield: runtime.requestYield(), error: runtime.error };
 });
 assert.equal(aborted.statuses.steering_state, -1, "the module reads steering closed after abort(); -1 is closed, 0 or more is open");
-assert.deepEqual(afterAbort, { steer: "no prompt is running", handoff: false, yield: false }, "after abort() a steer is refused and a handoff or yield finds no running turn");
+assert.equal(aborted.statuses.steering_yield, 0, "the module reads no yield request after abort()");
+assert.deepEqual(afterAbort, { steer: "no prompt is running", handoff: false, yield: false, error: firstAbort }, "after abort() steering stays closed, also when a prompt opens it, and the first abort's error stays");
 assert.equal(aborted.code, 130, "abort() settles exited with 130");
 assert.deepEqual(aborted.calls, {
   fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0,
@@ -313,6 +328,63 @@ assert.deepEqual(aborted.statuses, {
   open_url: 0,
   clipboard_copy: 0,
   steering_state: -1,
+  steering_yield: 0,
 }, "each refused effect gets the status an abort gives it, and steering reads closed");
 
-console.log("wasm abort effects passed: a running module reaches every host effect, and after abort() none runs, each gets an abort's status, and steering reads closed");
+// abort() closes steering and stdin before it stops the requests in flight,
+// so an abort listener of a request finds no running turn: its steer is
+// refused, its handoff and yield find no turn, it reads steering as closed,
+// and a prompt it opens opens nothing.
+let duringAbort = null;
+let abortSent = false;
+const listened = await runEffects((runtime) => {
+  runtime.openSteering();
+  runtime.write("x");
+}, (init, runtime) => {
+  init.signal.addEventListener("abort", () => {
+    if (duringAbort) return;
+    let steer = "queued";
+    try { runtime.steer("during the abort", "in_during"); } catch (error) { steer = error.message; }
+    const handoff = runtime.handOffSteering();
+    const yieldRequested = runtime.requestYield();
+    const steeringState = runtime.imports.fx.fx_steering_state();
+    runtime.openSteering();
+    duringAbort = { steer, handoff, yield: yieldRequested, steeringState, reopenedState: runtime.imports.fx.fx_steering_state() };
+  });
+  if (!abortSent) {
+    abortSent = true;
+    queueMicrotask(() => runtime.abort(new Error("abort with a request in flight")));
+  }
+  return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+});
+assert.deepEqual(duringAbort, {
+  steer: "no prompt is running",
+  handoff: false,
+  yield: false,
+  steeringState: -1,
+  reopenedState: -1,
+}, "an abort listener finds steering closed, and reopening it opens nothing");
+assert.equal(listened.code, 130, "the abort with a request in flight settles exited with 130");
+assert.equal(listened.statuses.steering_state, -1, "the module reads steering closed after that abort");
+
+// Every exit closes steering, as abort() does: here the runtime marks itself
+// exited as a normal end or `proc_exit` does, while a prompt holds steering
+// open with a handoff and a yield. A prompt after that opens nothing.
+let afterExit;
+const exitedEarly = await runEffects((runtime) => {
+  runtime.openSteering();
+  runtime.handOffSteering();
+  runtime.requestYield();
+  runtime.markExited(0);
+  runtime.openSteering();
+  let steer = "queued";
+  try { runtime.steer("too late", "in_late"); } catch (error) { steer = error.message; }
+  afterExit = { steer, handoff: runtime.handOffSteering(), yield: runtime.requestYield() };
+  runtime.write("x");
+});
+assert.equal(exitedEarly.code, 0, "the exit keeps its code");
+assert.equal(exitedEarly.statuses.steering_state, -1, "the module reads steering closed after the exit");
+assert.equal(exitedEarly.statuses.steering_yield, 0, "the module reads no yield request after the exit");
+assert.deepEqual(afterExit, { steer: "no prompt is running", handoff: false, yield: false }, "after the exit steering stays closed, also when a prompt opens it");
+
+console.log("wasm abort effects passed: a running module reaches every host effect, and after abort() none runs, each gets an abort's status, steering reads closed after abort() or an exit, stays closed when a prompt opens it, and a second abort keeps the first error");

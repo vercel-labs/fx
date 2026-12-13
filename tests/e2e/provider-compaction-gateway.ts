@@ -145,7 +145,7 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
  * refuses it with a 400 that fx does not send again; `length` spends its
  * output limit reasoning, with nothing to run or show, and reports
  * `inputTokens` as the request's size. */
-export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
+export type StepReply = { kind: "tool"; text?: string } | { kind: "read"; path: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
 
 /** The 400 the AI Gateway returns when the model's own provider fails and
  * a fallback that takes no effort update messages refuses the request. */
@@ -318,12 +318,18 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     const label = `s${request.index}`;
     if (binds) request.signatures.push(`SIG_${label}`);
-    const reasoning = signedReasoning(binds ? family : null, label, answer.kind === "tool" ? "Run the command." : "Answer now.");
+    const reasoning = signedReasoning(binds ? family : null, label, answer.kind === "final" ? "Answer now." : "Run the command.");
     const frames = answer.kind === "tool"
       ? [
           ...reasoning,
           ...(answer.text ? [{ type: "text-delta", id: `text_${label}`, delta: answer.text }] : []),
           { type: "tool-call", toolCallId: `call_${label}`, toolName: "shell", input: JSON.stringify({ request: { action: "run", command: "echo ok", yield_time_ms: 2000 } }) },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage(raw) },
+        ]
+      : answer.kind === "read"
+      ? [
+          ...reasoning,
+          { type: "tool-call", toolCallId: `call_${label}`, toolName: "read_file", input: JSON.stringify({ path: answer.path }) },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage(raw) },
         ]
       : [

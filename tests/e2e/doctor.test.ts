@@ -372,6 +372,19 @@ describe("fx doctor areas", () => {
     expect(s.requests()).toBe(asked);
   }, TIMEOUT);
 
+  test("the git check's gh gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const r = makeRoot();
+    gitRepo(r);
+    const seenPath = join(r.root, "gh-seen.txt");
+    writeScript(join(r.bin, "gh"), `printf 'socket=%s token=%s prompt=%s' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GH_PROMPT_DISABLED" > '${seenPath}'\nexit 0`);
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const result = await doctor(r, env(r, outer), ["git", "--json"]);
+    expect(JSON.parse(result.stdout).areas).toEqual(["git"]);
+    // gh still gets the rest of what doctor gives it, such as its prompts turned off.
+    expect(readFileSync(seenPath, "utf8")).toBe("socket= token= prompt=1");
+  }, TIMEOUT);
+
   test("a gateway and an MCP server that never answer cost nothing to a run that names neither", async () => {
     const s = markedSetup(() => new Promise<Response>(() => {}));
     const local = ["install", "config", "sessions", "git", "skills", "themes"];
@@ -556,6 +569,31 @@ describe("fx doctor exit code and output", () => {
     }
   }, TIMEOUT);
 
+  // From #5639's deep review (FXC-4027): a mark that the wrap left alone in a
+  // header value drew a line of only its indent.
+  test.skipIf(!tmuxAvailable())("a header value draws no line for a mark that the wrap leaves alone", async () => {
+    const r = makeRoot();
+    // The folder's name puts a mark between two spaces right where the
+    // Workspace value wraps: the value's column starts at 15, and the pane is
+    // as wide as the path up to the mark.
+    const before = join(r.workspace, "a");
+    const after = "b".repeat(before.length);
+    const folder = `${before} \u0301 ${after}`;
+    mkdirSync(folder);
+    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor config; echo DOCTOR-ENDED`)}`;
+    const session = await TmuxSession.create({ cmd, cwd: folder, env: env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), remainOnExit: true, width: 15 + before.length });
+    try {
+      await session.waitForText("DOCTOR-ENDED", 15_000);
+      const screen = await session.captureFullScrollback();
+      const lines = screen.split("\n").map((line) => line.trimEnd());
+      const workspace = lines.findIndex((line) => line.startsWith("  Workspace    "));
+      expect(lines[workspace], screen).toBe(`  Workspace    ${before}`);
+      expect(lines[workspace + 1], screen).toBe(`${" ".repeat(15)}${after}`);
+    } finally {
+      await session.kill();
+    }
+  }, TIMEOUT);
+
   // Needs Linux's procfs, where the kernel names a running binary whose file an update replaced.
   test.skipIf(!existsSync("/proc/self/exe"))("an fx that an update replaced on disk is named where it is installed, not as another fx on PATH", () => {
     const r = makeRoot();
@@ -617,6 +655,58 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
+  test("a rule, a profile, or a hook written with a name fx no longer uses, or naming no tool, is a warning with what to write", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true },
+      permission: { capability_search: "deny", read_fil: "deny", read_file: "allow", mcp_select_tool: { a: "deny" } },
+    }));
+    // Two servers whose tools' names can start the same way, so the advice for `a` names `a_b` too.
+    const server = { type: "local", command: ["true"], enabled: true };
+    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server, a_b: server } }));
+    mkdirSync(join(r.home, ".fx", "agents", "worker"), { recursive: true });
+    writeFileSync(join(r.home, ".fx", "agents", "worker", "profile.json"), JSON.stringify({ description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool", "!capability_search", "exa_search"] }));
+    writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
+    const { stdout, code } = await doctor(r, env(r), ["config"]);
+    expect(code).toBe(0);
+    const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+    expect(warnings).toEqual([
+      "config: The rule deny capability_search still stops the agent from searching skills and tools. fx no longer uses the name capability_search, but the rule keeps working, since no newer rule stops a search. To keep one MCP tool out of search, deny it by its name, such as mcp_files_*.",
+      "config: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
+      "config: The rule deny mcp_select_tool for a still stops the agent from opening server a, but fx no longer uses the name mcp_select_tool. To keep server a's tools from the agent, write deny mcp_a_*: that hides them from search and refuses to run them. Or set enabled to false for a in mcp.json. deny mcp_a_* may also match tools of server a_b.",
+      "profiles: Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?",
+      "profiles: Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.",
+      "profiles: Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before, so the agent still can't search skills and tools. No other entry keeps only searches from the agent. To keep MCP tools out of search, leave their servers out of mcp_servers. To keep the agent from searching and opening skills and tools, write !toolbox: that also keeps the main agent from running tools that way, but a subagent can still run the MCP tools of the servers its profile allows.",
+      "profiles: Profile worker lists exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.",
+      expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
+    ]);
+  });
+
+  // A profile reads whole tool names and * on its own, and never decides MCP tools, so it ignores patterns, !*, and
+  // mcp_ names. Each gets a warning, and advice for an entry written with ! keeps the !.
+  test("a profile entry fx ignores, a left-out provider or unknown name, and an empty mcp_select_tool pattern each warn truly", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_select_tool: { "": "deny" } } }));
+    mkdirSync(join(r.home, ".fx", "agents", "wilds"), { recursive: true });
+    writeFileSync(join(r.home, ".fx", "agents", "wilds", "profile.json"), JSON.stringify({
+      description: "Wild entries",
+      tools: ["*", "!exa_search", "!toolbx", "!*", "read_*", "!shell*", "mcp_linear_list", "!mcp_linear_delete"],
+    }));
+    const { stdout, code } = await doctor(r, env(r), ["config"]);
+    expect(code).toBe(0);
+    const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+    expect(warnings).toEqual([
+      "config: The rule deny mcp_select_tool with an empty pattern does nothing: it matches no server or tool. Remove the rule.",
+      "profiles: Profile wilds lists !exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write !web_search instead.",
+      "profiles: Profile wilds lists !toolbx, which is not a tool fx has, so fx ignores it. Did you mean !toolbox?",
+      "profiles: Profile wilds lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list.",
+      "profiles: Profile wilds lists read_*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it. List each tool by its name, such as read_file.",
+      "profiles: Profile wilds lists !shell*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it and leaves no tool out. Write ! and each tool's name, such as !shell.",
+      "profiles: Profile wilds lists mcp_linear_list, but a profile's tools never decide MCP tools, so fx ignores it. MCP tools follow mcp_servers: list a server there to let the agent use its tools.",
+      "profiles: Profile wilds lists !mcp_linear_delete, but a profile's tools never decide MCP tools, so fx ignores it and leaves no MCP tool out. To keep a server's tools from the agent, leave the server out of mcp_servers.",
+    ]);
+  });
+
   test("a malformed settings file fails with its path, and a refused env value fails with its rule", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");

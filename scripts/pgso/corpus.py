@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
@@ -36,7 +37,7 @@ from scripts.pgso.model import (
 )
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
-from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
+from scripts.pgso.runner import CommandFailed, CommandResult, PipelineCancelled, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -135,10 +136,30 @@ class CorpusResult:
     results: tuple[ScenarioResult, ...]
 
 
+CONTROL_PASSED = "passes on control: possible PGSO fault"
+CONTROL_FAILED = "fails on control too: not a PGSO fault"
+
+
+@dataclasses.dataclass(frozen=True)
+class ControlCheck:
+    """One more run, on the ReleaseSafe control binary, of the scenario that
+    failed on the candidate, to tell a PGSO fault from a plain failure. It
+    only explains the failure: the scenario has failed either way."""
+
+    scenario: str
+    # "passed" or "failed" on the control; "not_run" when the run could not
+    # start, such as a missing control binary; "cancelled" by a signal.
+    status: str
+    verdict: str
+    elapsed_seconds: float
+    error: str | None = None
+
+
 class CorpusRunError(PgsoError):
     def __init__(self, message: str, result: CorpusResult) -> None:
         super().__init__(message)
         self.result = result
+        self.control_check: ControlCheck | None = None
 
 
 def _mapping(value: object, label: str) -> Mapping[str, object]:
@@ -945,6 +966,7 @@ def _run_scenarios(
     failure_label: str,
     command_runner: Callable[..., CommandResult],
     repeat_profile_runs: bool = False,
+    retry_failed_tmux: bool = True,
 ) -> CorpusResult:
     results: list[ScenarioResult] = []
     merged_raw_profiles = 0
@@ -958,6 +980,7 @@ def _run_scenarios(
                 run_count = scenario.profile_runs if repeat_profile_runs else 1
                 for run_index in range(run_count):
                     attempts = 2 if (
+                        retry_failed_tmux and
                         scenario.test_file is not None and
                         scenario.requires_tmux and
                         run_count == 1
@@ -1125,13 +1148,15 @@ def run_corpus(
     )
 
 
-def run_behavior_corpus(
+def _run_behavior_scenarios(
     corpus: Corpus,
     binary: pathlib.Path,
+    scenarios: Sequence[Scenario],
     output_dir: pathlib.Path,
     *,
-    bun: pathlib.Path | str = "bun",
-    command_runner: Callable[..., CommandResult] = run_checked,
+    bun: pathlib.Path | str,
+    command_runner: Callable[..., CommandResult],
+    retry_failed_tmux: bool,
 ) -> CorpusResult:
     log_dir = output_dir / "logs"
     make_folder(log_dir, "behavior corpus log folder")
@@ -1155,7 +1180,7 @@ def run_behavior_corpus(
     return _run_scenarios(
         corpus,
         binary,
-        corpus.candidate_scenarios,
+        scenarios,
         bun=bun,
         runtime_home=runtime_home,
         log_dir=log_dir,
@@ -1163,7 +1188,135 @@ def run_behavior_corpus(
         finish=finish,
         failure_label="behavior corpus",
         command_runner=command_runner,
+        retry_failed_tmux=retry_failed_tmux,
     )
+
+
+def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
+    """Whether `error`, or an error it was raised from or while handling, is
+    a `kind`. A corpus error wraps the scenario's error, which can wrap the
+    OSError or the cancel under it."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _cancelled(scenario: Scenario, error: BaseException, started: float) -> ControlCheck:
+    return ControlCheck(scenario.name, "cancelled", "control check cancelled", time.monotonic() - started, str(error))
+
+
+def _not_run(scenario: Scenario, reason: BaseException | str, started: float) -> ControlCheck:
+    error = reason if isinstance(reason, str) else error_with_notes(reason)
+    return ControlCheck(
+        scenario.name,
+        "not_run",
+        f"control check could not run: {reason if isinstance(reason, str) else reason}",
+        time.monotonic() - started,
+        error,
+    )
+
+
+def _check_on_control(
+    corpus: Corpus,
+    scenario: Scenario,
+    control_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    *,
+    bun: pathlib.Path | str,
+    command_runner: Callable[..., CommandResult],
+) -> ControlCheck:
+    """Runs `scenario` once on `control_binary`, with the scenario's own time
+    limit and no retry, its logs and trace in `output_dir`. Only a run of the
+    scenario that ends in its own failure, a CommandFailed, counts as a
+    failure on the control; any other error, such as a control that cannot
+    start or a fault in the runner, is `not_run`, and a cancel is
+    `cancelled`."""
+    started = time.monotonic()
+    try:
+        runnable = checked_is_file(control_binary) and os.access(control_binary, os.X_OK)
+    except OSError as error:
+        return _not_run(scenario, error, started)
+    if not runnable:
+        return _not_run(scenario, f"{display(str(control_binary))} is not an executable file", started)
+    try:
+        _run_behavior_scenarios(
+            corpus,
+            control_binary,
+            (scenario,),
+            output_dir,
+            bun=bun,
+            command_runner=command_runner,
+            retry_failed_tmux=False,
+        )
+    except (PgsoError, OSError) as control_error:
+        # _run_scenarios wraps each scenario's error, whatever its type, a
+        # cancel's too, in a CorpusRunError raised from it.
+        if _caused_by(control_error, PipelineCancelled):
+            return _cancelled(scenario, control_error, started)
+        scenario_error = control_error.__cause__ if isinstance(control_error, CorpusRunError) else control_error
+        if isinstance(scenario_error, CommandFailed):
+            return ControlCheck(scenario.name, "failed", CONTROL_FAILED, time.monotonic() - started, error_with_notes(control_error))
+        return _not_run(scenario, control_error, started)
+    return ControlCheck(scenario.name, "passed", CONTROL_PASSED, time.monotonic() - started)
+
+
+def run_behavior_corpus(
+    corpus: Corpus,
+    binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    *,
+    bun: pathlib.Path | str = "bun",
+    command_runner: Callable[..., CommandResult] = run_checked,
+    control_binary: pathlib.Path | None = None,
+) -> CorpusResult:
+    """Runs the candidate scenarios on `binary`. With a `control_binary`, a
+    scenario that fails, after its retry, runs once more on the control
+    (`_check_on_control`), and the error that fails the run carries what
+    that run found as `control_check` and a note. The candidate's error is
+    raised either way: the control run never turns a failure into a pass,
+    and never replaces the error. A cancelled run starts no control run."""
+    try:
+        return _run_behavior_scenarios(
+            corpus,
+            binary,
+            corpus.candidate_scenarios,
+            output_dir,
+            bun=bun,
+            command_runner=command_runner,
+            retry_failed_tmux=True,
+        )
+    except CorpusRunError as error:
+        failed = next((item.name for item in error.result.results if item.status == "failed"), None)
+        scenario = next((item for item in corpus.candidate_scenarios if item.name == failed), None)
+        if control_binary is None or scenario is None or _caused_by(error, PipelineCancelled):
+            raise
+        started = time.monotonic()
+        try:
+            check = _check_on_control(
+                corpus,
+                scenario,
+                control_binary,
+                output_dir / "control-check",
+                bun=bun,
+                command_runner=command_runner,
+            )
+        except Exception as unexpected:
+            # The control run only explains the failure, so an error of its
+            # own, such as a bug in its setup or a cancel before its run,
+            # must not replace the candidate's error and the shard's failure
+            # records with it.
+            if _caused_by(unexpected, PipelineCancelled):
+                check = _cancelled(scenario, unexpected, started)
+            else:
+                check = _not_run(scenario, unexpected, started)
+        error.control_check = check
+        error.add_note(f"{check.scenario} on the ReleaseSafe control: {check.verdict}")
+        raise
 
 
 def _list_line(*fields: str) -> str:

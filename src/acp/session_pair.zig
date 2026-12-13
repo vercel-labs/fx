@@ -131,34 +131,11 @@ fn chooseModel(in: Inputs, provider: ProviderId, run_provider: ?ProviderId) conf
     }
 }
 
-pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
-
-/// What a new session's speeds come from: the settings', with the
-/// environment's ultrafast mode, and the speed flags of `fx acp` over them.
-pub const SpeedInputs = struct {
-    settings: Speeds,
-    /// `--fast` (true) or `--no-fast` (false); null for neither.
-    fast_flag: ?bool = null,
-    /// `--ultrafast` (true) or `--no-ultrafast` (false); null for neither.
-    ultrafast_flag: ?bool = null,
-};
-
-/// The speeds a new session runs at, as `fx ask` sets them: the settings',
-/// then each flag, and turning one speed on turns the other off. A session
-/// on the Token Pass default (`token_pass_start`) runs at standard speed,
-/// which is all Token Pass credit pays for, unless a flag set the speed.
-pub fn runSpeeds(in: SpeedInputs, token_pass_start: bool) Speeds {
-    var speeds: Speeds = if (token_pass_start) .{ .fast_mode = false, .ultrafast_mode = false } else in.settings;
-    if (in.fast_flag) |on| {
-        speeds.fast_mode = on;
-        if (on) speeds.ultrafast_mode = false;
-    }
-    if (in.ultrafast_flag) |on| {
-        speeds.ultrafast_mode = on;
-        if (on) speeds.fast_mode = false;
-    }
-    return speeds;
-}
+/// The speed rule a new session follows, the same as the terminal's start
+/// model (`token_pass.runSpeeds`).
+pub const Speeds = token_pass.Speeds;
+pub const SpeedInputs = token_pass.SpeedInputs;
+pub const runSpeeds = token_pass.runSpeeds;
 
 /// A session's model and speeds once the team's Token Pass answer is known.
 pub const Finished = struct { model: []const u8, speeds: Speeds };
@@ -202,6 +179,8 @@ const Row = struct {
 const fast: Speeds = .{ .fast_mode = true, .ultrafast_mode = false };
 const ultrafast: Speeds = .{ .fast_mode = false, .ultrafast_mode = true };
 const standard: Speeds = .{ .fast_mode = false, .ultrafast_mode = false };
+/// Settings that name both speeds, such as `fast_mode` with FX_ULTRAFAST.
+const both: Speeds = .{ .fast_mode = true, .ultrafast_mode = true };
 
 /// A speed flag of `fx acp`, as its parser sets the two flags
 /// (`cli_surface.zig`): `--fast` also sets `--no-ultrafast`, and
@@ -263,20 +242,6 @@ fn remote() ProviderId {
 
 fn local() ProviderId {
     return model_provider.parse("local").?;
-}
-
-test "runSpeeds: a flag that turns one speed on turns the other off, also over the settings and a Token Pass start model" {
-    // `fx acp`'s parser sets both flags, so the table never sets one alone.
-    try testing.expectEqual(fast, runSpeeds(.{ .settings = ultrafast, .fast_flag = true }, false));
-    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = fast, .ultrafast_flag = true }, false));
-    try testing.expectEqual(fast, runSpeeds(.{ .settings = ultrafast, .fast_flag = true }, true));
-    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = fast, .ultrafast_flag = true }, true));
-    // A flag that turns a speed off leaves the other to the settings, or to
-    // the Token Pass start model, which turns it off.
-    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = ultrafast, .fast_flag = false }, false));
-    try testing.expectEqual(standard, runSpeeds(.{ .settings = ultrafast, .fast_flag = false }, true));
-    try testing.expectEqual(fast, runSpeeds(.{ .settings = fast, .ultrafast_flag = false }, false));
-    try testing.expectEqual(standard, runSpeeds(.{ .settings = fast, .ultrafast_flag = false }, true));
 }
 
 test "the session pair rule, row by row" {
@@ -343,6 +308,10 @@ test "the session pair rule, row by row" {
         speedRow("S28 no flag, no Token Pass, launch start model", .none, false, .launch_start, fast),
         speedRow("S29 no flag, no Token Pass, other workspace's own model", .none, false, .other_own, fast),
         speedRow("S30 no flag, no Token Pass, other workspace's start model", .none, false, .other_start, fast),
+        // Fast and ultrafast never run together: ultrafast wins.
+        .{ .name = "S32 fast and ultrafast in the settings, chosen model", .profile = both, .models = &.{.{ .gateway, "openai/own" }}, .expect = .{ .pair = .{ .provider = .gateway, .model = "openai/own", .seed = "openai/own", .speeds = ultrafast } } },
+        .{ .name = "S33 fast and ultrafast in the settings, start model, no Token Pass", .profile = both, .expect = .{ .pair = .{ .provider = .gateway, .model = test_builtin, .seed = test_builtin, .speeds = ultrafast } } },
+        .{ .name = "S34 fast and ultrafast in the settings, start model, Token Pass", .profile = both, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
         .{ .name = "S31 ultrafast in the settings, Token Pass, start model", .profile = ultrafast, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
     };
     for (rows) |row| {

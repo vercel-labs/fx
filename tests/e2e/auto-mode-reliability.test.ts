@@ -32,6 +32,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { runGit } from "./fixtures/shared-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -562,13 +563,13 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(0);
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -636,7 +637,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -777,7 +778,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -1074,7 +1075,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "error" }),
       );
       const trace = readFileSync(tracePath, "utf8");
@@ -1149,7 +1150,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(readFileSync(tracePath, "utf8")).toContain(
@@ -2124,7 +2125,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(existsSync(rejectedMarker)).toBe(false);
       expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2433,7 +2434,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("noninteractive_permission_prompt_unavailable");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2626,7 +2627,7 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toBe("");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("NonInteractivePermissionRequired");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);

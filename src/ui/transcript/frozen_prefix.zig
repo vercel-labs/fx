@@ -140,10 +140,8 @@ pub const FrozenPrefix = struct {
 /// The entries before this index belong to finished turns or to finished
 /// steps of the running turn: it is the start of the running turn's newest
 /// reply, or just after the last turn summary when the turn has none yet. A
-/// long turn then renders only its newest step. No tool group spans it, since
-/// a group belongs to one step of one turn. An older step's row can still
-/// change, such as a tool row the turn's end marks cancelled; the key then
-/// differs, and that preparation renders every entry once.
+/// tool group can span the reply. Its projection then starts earlier, and
+/// a changed group header invalidates the prefix key.
 pub fn boundary(entries: []const TranscriptEntry) usize {
     const turn_start = lastTurnEnd(entries);
     var index = entries.len;

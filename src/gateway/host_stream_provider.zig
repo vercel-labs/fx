@@ -243,6 +243,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         request.content_capture_limit,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         request.credential.secret(),
+        request.model,
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -287,7 +288,7 @@ pub fn openPost(
 
     try refuseOnceCancelled(request.cancel_flag, request.cooperative_pulse);
     try request.admission.admit();
-    request.delivery.markPossiblySent();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
     const handle = try transport.open("POST", endpoint, headers_json.writer.buffered(), payload);
     if (handle < 0) return error.HostStreamFailed;
     errdefer transport.close(handle);
@@ -302,6 +303,7 @@ pub fn openPost(
         if (status_result < 0) return error.HostStreamFailed;
         try pulse(request.cooperative_pulse);
     }
+    request.delivery.confirmDelivery();
     const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
     const retry_after: ?u64 = if (transport.retry_after_fn) |read| blk: {
         const seconds = read(transport.context, handle);

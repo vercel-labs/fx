@@ -16,6 +16,8 @@ import threading
 import time
 import unittest
 
+from scripts.tests.sigterm import default_sigterm_in_child
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TLA = ROOT / "tests" / "tla"
 
@@ -168,16 +170,24 @@ class ShellPathTests(unittest.TestCase):
         (spool / "job-1.cmd").write_text("pwd > ../spool/job-1.out\n")
         errors = self.root / "daemon.err"
         with errors.open("w") as stderr:
+            # The daemon stops on SIGTERM. Under `trap '' TERM` it ignored
+            # the signal, the wait below timed out, and the daemon ran on
+            # (FXC-4267).
             daemon = subprocess.Popen(
                 ["sh", str(TLA / "drivers" / "sandbox" / "sandbox-daemon.sh"), str(spool)],
                 cwd=self.root, env={**self.env, "OLDPWD": str(self.root / "elsewhere")},
-                stdout=subprocess.DEVNULL, stderr=stderr,
+                stdout=subprocess.DEVNULL, stderr=stderr, preexec_fn=default_sigterm_in_child,
             )
         try:
             status = wait_for_content(spool / "job-1.status", time.monotonic() + 20)
         finally:
             daemon.terminate()
-            daemon.wait(timeout=10)
+            try:
+                daemon.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=10)
+                self.fail("sandbox-daemon.sh still ran 10 s after its SIGTERM")
         self.assertEqual("0", status.strip(), errors.read_text())
         self.assertEqual(os.path.realpath(self.root / "-"), os.path.realpath((spool / "job-1.out").read_text().strip()))
 

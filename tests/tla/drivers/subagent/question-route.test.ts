@@ -436,7 +436,10 @@ const closedChild: Walk = {
 };
 
 /** main asks the user in its own box, and answers c with what the user chose,
- * or itself once Esc ended main's turn. */
+ * or itself once Esc ended main's turn. Nothing of fx's has to start main's
+ * next turn after the Esc (`QuestionRoute.tla` gives `Start` no fairness):
+ * alpha's finish can reach main before its box opens. So once the cancel is
+ * saved, the user starts that turn, which reads the stopped box. */
 function userWalk(name: string, key: "1" | "Escape"): Walk {
   return {
     name,
@@ -460,6 +463,9 @@ function userWalk(name: string, key: "1" | "Escape"): Walk {
       const box = await session.waitForPane((pane: string) => pane.includes("QRU which way should alpha go"), 30_000);
       if (box.includes("alpha asks")) throw new Error("a subagent's box reached the user");
       await session.sendKeys(key);
+      if (key !== "Escape") return;
+      await session.waitForText("▪ Cancelled", 30_000);
+      await session.sendText(`${MAIN_MARK} go on`);
     },
     expect: [
       { op: "ask", a: "c", s: "c", out: "posted" },
