@@ -1179,6 +1179,105 @@ describe("tui: direct-write audit", () => {
     }])).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
+  // A block outside a function, such as `blk: {` or `comptime {`, is no
+  // container: its names are visible below their declaration, in it alone.
+  test("reads the stdio names of a block outside a function, in the block alone", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through a top-level labeled block's alias, in a method of the struct the block returns",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition_write"],
+        source: [
+          `const std = @import("std");`,
+          `const S = blk: {`,
+          `    const out = std.Io.File.stdout;`,
+          `    break :blk struct {`,
+          `        fn rogue(io: std.Io) void {`,
+          `            out().writeStreamingAll(io, "leak") catch {};`,
+          `        }`,
+          `    };`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "a write through a top-level labeled block's stdout handle, in a method of the struct the block returns",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_write"],
+        source: [
+          `const std = @import("std");`,
+          `const S = blk: {`,
+          `    const out = std.Io.File.stdout();`,
+          `    break :blk struct {`,
+          `        fn rogue(io: std.Io) void {`,
+          `            out.writeStreamingAll(io, "leak") catch {};`,
+          `        }`,
+          `    };`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout through a labeled block's alias in a struct, in a method of the struct the block returns",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition_write"],
+        source: [
+          `const std = @import("std");`,
+          `const Outer = struct {`,
+          `    const Inner = blk: {`,
+          `        const out = std.Io.File.stdout;`,
+          `        break :blk struct {`,
+          `            fn rogue(io: std.Io) void {`,
+          `                out().writeStreamingAll(io, "leak") catch {};`,
+          `            }`,
+          `        };`,
+          `    };`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "a write through a stdout handle in a top-level comptime block",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "<top-level>",
+        primitives: ["stdio_write"],
+        source: [
+          `const std = @import("std");`,
+          `const io: std.Io = undefined;`,
+          `comptime {`,
+          `    const out = std.Io.File.stdout();`,
+          `    out.writeStreamingAll(io, "leak") catch {};`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "a write to a file parameter named as the stdout handle of a block beside the one it is in",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `const A = blk: {`,
+          `    const h = std.Io.File.stdout();`,
+          `    _ = h;`,
+          `    break :blk u8;`,
+          `};`,
+          `const B = blk: {`,
+          `    break :blk struct {`,
+          `        fn regularFile(h: std.Io.File, io: std.Io) !void {`,
+          `            try h.writeStreamingAll(io, "not stdout");`,
+          `        }`,
+          `    };`,
+          `};`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
   test("opens a container whose header's parentheses span lines", () => {
     const fixtures: Fixture[] = [
       {
@@ -1219,6 +1318,60 @@ describe("tui: direct-write audit", () => {
           `    const out = std.Io.File.stdout;`,
           `};`,
         ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  // A test's code is no part of a type's header, whatever its lines hold, so
+  // a call that a line with a brace opens and a later line closes changes no
+  // header's parentheses.
+  test("keeps a test's code out of the header of a type whose parentheses span lines", () => {
+    const afterTest = (callLines: string[]): string => [
+      `const std = @import("std");`,
+      `fn foo(_: anytype) void {}`,
+      `const Packed = packed struct(blk: {`,
+      `    const T = struct {`,
+      `        test "t" {`,
+      ...callLines,
+      `            _ = x;`,
+      `        }`,
+      `    };`,
+      `    _ = T;`,
+      `    break :blk u32;`,
+      `}) {`,
+      `    bits: u32,`,
+      `    fn rogue(io: std.Io) void {`,
+      `        out().writeStreamingAll(io, "leak") catch {};`,
+      `    }`,
+      `    const out = std.Io.File.stdout;`,
+      `};`,
+    ].join("\n");
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through an alias below the method, after a test whose call opens on a line with a brace",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition_write"],
+        source: afterTest([
+          `            const x = .{ .a = 1 }; _ = foo(`,
+          `                1,`,
+          `            );`,
+        ]),
+      },
+      {
+        name: "stdout through an alias below the method, after a test whose call opens on a line of its own",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition_write"],
+        source: afterTest([
+          `            const x = .{ .a = 1 };`,
+          `            _ = foo(`,
+          `                1,`,
+          `            );`,
+        ]),
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
