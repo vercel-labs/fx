@@ -121,6 +121,8 @@ class ShellScriptTests(unittest.TestCase):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     # A scan's files whose named functions may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_in", ())]
+                    # A target pick scan's files whose named function may pick the target.
+                    names += [path for path, _ in getattr(rule, "picks_allowed_in", ())]
                     # A door scan's files whose named declarations may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_decls", ())]
                     # The files whose functions a start-door rule names.

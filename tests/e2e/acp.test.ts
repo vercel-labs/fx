@@ -4194,6 +4194,58 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // A turn whose catalog never loaded loads it on its own thread. A mode
+  // change answered while that load runs reads the catalog under the lock the
+  // turn's adoption takes, so a ThreadSanitizer build of fx reports no race
+  // on stderr (`tests/tla/acp_eof/CatalogUpdate.tla` ReplyNeverReadsAdoption).
+  test(
+    "ACP answers a mode change while its turn loads the model catalog, and later replies list the catalog the turn loaded",
+    async () => {
+      const late = startLateCatalogGateway("ACP_MODE_DURING_TURN_LOAD_OK");
+      const root = createIsolatedRoot("fx-acp-mode-during-turn-load-");
+      const tracePath = join(root.root, "trace.log");
+      const waits = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "").split("model catalog first load wait started").length - 1;
+      try {
+        const sessionId = await saveChatForCatalogTests(root, late);
+        late.held = true;
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        // The client gives up session/load's wait for the catalog, so the
+        // chat opens before the catalog loaded.
+        client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        await waitForCondition("session/load to wait for the catalog", () => waits() === 1);
+        client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 2 } });
+        const loaded = await readResponse(client, 2, 8_000);
+        expect(loaded.error).toBeUndefined();
+        expect(optionValues(loaded.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL]);
+
+        client.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "Say done." }] } });
+        await waitForCondition("the turn to wait for the catalog", () => waits() === 2);
+        const during = await client.request("session/set_config_option", { configId: "mode", value: "ask" }, 3, 8_000) as any;
+        expect(during.error).toBeUndefined();
+        expect(during.result.configOptions.find((option: any) => option.id === "mode").currentValue).toBe("ask");
+
+        late.held = false;
+        late.release();
+        const prompt = await readResponse(client, 4, TIMEOUT);
+        expect(prompt.result.stopReason).toBe("end_turn");
+        const after = await client.request("session/set_config_option", { configId: "mode", value: "auto" }, 5, 8_000) as any;
+        expect(optionValues(after.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]);
+        expect(client.stderr).toBe("");
+      } finally {
+        late.release();
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP answers initialize, session/list, requests it rejects, and session/new before the model catalog arrives, then lists the catalog in a config_option_update",
     async () => {
@@ -25761,6 +25813,7 @@ describe("acp: model-independent", () => {
           }).toEqual({ asked: row.asked, ran: row.ran, reported: row.reported });
           expect(gateway.classifierRequests).toHaveLength(0);
           expect(gateway.evaluationRequests).toHaveLength(0);
+          expect(client.stderr).toBe("");
         } finally {
           releaseReply();
           await client?.close();
@@ -25774,7 +25827,8 @@ describe("acp: model-independent", () => {
 
   // A subagent follows its session's mode at each tool call, as in the
   // terminal: the work was sent under full access, the client lowers the
-  // session to ask while the child's model answers, and the child's write asks.
+  // session to ask while the child's model answers, and the child's write
+  // asks. The child's next request tells its model the mode it now runs in.
   test(
     "a subagent's next tool call asks after the client lowers the session to ask during the turn",
     async () => {
@@ -25782,13 +25836,17 @@ describe("acp: model-independent", () => {
       const marker = join(root.workspace, "child-ran.txt");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "yolo" }));
       const createId = "acp_mode_child";
+      let childStepAfterWrite = "";
       let childAsked!: () => void;
       const asked = new Promise<void>((resolve) => (childAsked = resolve));
       let releaseChild!: () => void;
       const released = new Promise<void>((resolve) => (releaseChild = resolve));
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes('"name":"subagent"')) {
-          if (body.includes("child_write")) return finalText("child done");
+          if (body.includes("child_write")) {
+            childStepAfterWrite = body;
+            return finalText("child done");
+          }
           childAsked();
           await released;
           return fakeShellRun("child_write", `printf ran > ${JSON.stringify(marker)}`);
@@ -25823,6 +25881,10 @@ describe("acp: model-independent", () => {
           asked: messages.some((message) => message.method === "session/request_permission"),
           ran: existsSync(marker),
         }).toEqual({ asked: true, ran: false });
+        const runtimeContext = "Runtime context: permission mode is ";
+        const lastContext = childStepAfterWrite.lastIndexOf(runtimeContext);
+        expect(lastContext).toBeGreaterThan(-1);
+        expect(childStepAfterWrite.slice(lastContext + runtimeContext.length).startsWith("ask.")).toBe(true);
         expect(client.stderr).toBe("");
       } finally {
         releaseChild();

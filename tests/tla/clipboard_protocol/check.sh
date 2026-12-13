@@ -25,6 +25,7 @@ ClipboardRead ClipboardRead-no_mode_deadline temporal -deadlock
 ClipboardRead ClipboardRead-resync_timeout NoReplyInComposer -deadlock
 ClipboardRead ClipboardRead-type_stalled_start NoReplyInComposer -deadlock
 ClipboardRead ClipboardRead-no_start_resync NoReplyInComposer -deadlock
+ClipboardRead ClipboardRead-report_packet_resync KeysKept -deadlock
 PasteEvents PasteEvents - -deadlock
 PasteEvents PasteEvents-paste_uses_current_owner PasteTextToRecordedOwner -deadlock
 PasteEvents PasteEvents-no_exit_mode_reset ModeOffAfterExit -deadlock

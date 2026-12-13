@@ -6825,6 +6825,11 @@ test "natural command completion returns while a detached daemon keeps command o
     const pid_name = "output-holder.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     // The daemon keeps a duplicate of the output pipe on a high descriptor,
     // so end of file never arrives while it runs.
     const command = try alloc.print(
@@ -6857,7 +6862,9 @@ test "natural command completion returns while a detached daemon keeps command o
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, result.output, "BEFORE-EXIT") != null);
     try std.testing.expect(elapsed_ms >= natural_completion_wait_ms);
-    try std.testing.expect(elapsed_ms < 5_000);
+    // The drain ended at its wait limit, not at the deadline or when the
+    // daemon ends.
+    try expectDrainStopReasonForTest(alloc, trace_path, "wait_limit");
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
@@ -7123,6 +7130,11 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     const pid_name = "chatty-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     // The daemon writes to the command's output every 5 ms, so the pipes
     // never reach end of file and no read waits a whole poll.
     const command = try alloc.print(
@@ -7145,13 +7157,11 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     );
     defer alloc.free(command);
 
-    const started_ms = io_mod.milliTimestamp();
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
         .timeout_ms = 10_000,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
@@ -7159,7 +7169,9 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     const command_result = result.command_result.?;
     try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
     try std.testing.expect(!command_result.output_incomplete);
-    try std.testing.expect(elapsed_ms < 5_000);
+    // The waits the daemon's output ended add up to the wait limit, so the
+    // drain ends there, not at the deadline or when the daemon ends.
+    try expectDrainStopReasonForTest(alloc, trace_path, "wait_limit");
 }
 
 const CancelOnOutput = struct {

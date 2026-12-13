@@ -179,6 +179,11 @@ pub const CapabilityResolver = struct {
     /// ACP reader, wakes for it. The owner keeps the file open until `deinit`
     /// has joined every load; `snapshot` leaves it out.
     load_ended_fd: ?std.posix.fd_t = null,
+    /// Held by `adopt` while it replaces the catalog, and by a reader on
+    /// another thread for as long as it reads, such as ACP's reply to a mode
+    /// change while a turn runs (`lockAdoption`). The thread that adopts
+    /// reads without it.
+    adoption_mutex: std.Io.Mutex = .init,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
         if (self.pending_load) |load| load.discard(alloc);
@@ -193,8 +198,12 @@ pub const CapabilityResolver = struct {
     /// A copy of this resolver that a reader owns: it shares no memory with
     /// this one, so an adoption or refresh here leaves the copy as it was.
     /// A load in flight is not copied. The copy loads for itself if it is
-    /// asked before anything loaded. Free it with `deinit`.
-    pub fn snapshot(self: *const CapabilityResolver, alloc: Allocator) Allocator.Error!CapabilityResolver {
+    /// asked before anything loaded. Free it with `deinit`. A subagent's
+    /// thread takes it while its parent's turn may adopt, so it copies under
+    /// `lockAdoption`.
+    pub fn snapshot(self: *CapabilityResolver, alloc: Allocator) Allocator.Error!CapabilityResolver {
+        self.lockAdoption();
+        defer self.unlockAdoption();
         return .{
             .catalog = try model_catalog.cloneModelCatalog(alloc, self.catalog.items),
             .state = self.state,
@@ -203,6 +212,17 @@ pub const CapabilityResolver = struct {
             .provider_id = self.provider_id,
             .last_failure = self.last_failure,
         };
+    }
+
+    /// Holds off `adopt` while the caller, on a thread other than the one
+    /// that loads, reads the catalog and what it borrows from it. Call
+    /// `unlockAdoption` when the reads end. Never hold it across a load.
+    pub fn lockAdoption(self: *CapabilityResolver) void {
+        self.adoption_mutex.lockUncancelable(io_mod.getIo());
+    }
+
+    pub fn unlockAdoption(self: *CapabilityResolver) void {
+        self.adoption_mutex.unlock(io_mod.getIo());
     }
 
     /// Why the catalog is down, or null while it has entries or has not been
@@ -274,6 +294,8 @@ pub const CapabilityResolver = struct {
         attempt_ms: i64,
         result: model_catalog.FetchResult,
     ) model_capabilities.ResolveError!void {
+        self.lockAdoption();
+        defer self.unlockAdoption();
         const access_changed = self.accessChanged(provider, requested);
         const loaded = switch (result) {
             .loaded => |loaded| loaded,
@@ -587,6 +609,8 @@ pub const CapabilityResolver = struct {
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
     ) void {
         self.leaveLoadForOtherAccess(alloc, provider, access);
+        self.lockAdoption();
+        defer self.unlockAdoption();
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;

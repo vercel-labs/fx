@@ -39,12 +39,12 @@ pub const Projection = struct {
 
 const ListCellCtx = struct {
     rows: []const menu.Row,
-    label_cap: usize,
+    id_cap: usize,
 };
 
-fn maxLabelWidth(width: u16) usize {
-    if (width <= 44) return 12;
-    if (width <= 64) return 18;
+fn maxIdWidth(width: u16) usize {
+    if (width <= 44) return 16;
+    if (width <= 64) return 22;
     return 28;
 }
 
@@ -52,21 +52,20 @@ fn listCell(ctx_ptr: *const anyopaque, item: usize, column: usize, buf: []u8) []
     const ctx: *const ListCellCtx = @ptrCast(@alignCast(ctx_ptr));
     const row = ctx.rows[item];
     return switch (column) {
-        0 => row.id,
-        1 => fitLabelCell(buf, row.label, ctx.label_cap),
-        2 => menu.formatSummary(buf, row),
-        3 => menu.kindLabel(row.kind),
+        0 => fitSingleLineCell(buf, row.id, ctx.id_cap),
+        1 => menu.formatSummary(buf, row),
+        2 => menu.kindLabel(row.kind),
         else => "",
     };
 }
 
-/// Flattens, escapes, and ellipsizes a label cell through `row_text` so an
-/// overlong label ends with `…` and never starves the summary column (`break-ui`).
-fn fitLabelCell(buf: []u8, label: []const u8, max_cols: usize) []const u8 {
+/// Flattens, escapes, and ellipsizes a cell through `row_text` so an overlong
+/// value ends with `…` and never starves the summary column (`break-ui`).
+fn fitSingleLineCell(buf: []u8, text: []const u8, max_cols: usize) []const u8 {
     var scratch: [16 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     var out: std.ArrayList(u8) = .empty;
-    row_text.appendTerminalSafeSingleLine(fixed.allocator(), &out, label, max_cols) catch {
+    row_text.appendTerminalSafeSingleLine(fixed.allocator(), &out, text, max_cols) catch {
         return if (max_cols > 0) "…" else "";
     };
     const len = @min(out.items.len, buf.len);
@@ -84,9 +83,9 @@ fn listSpec(p: Projection, title: []const u8, cell_ctx: *const ListCellCtx) menu
         .title = title,
         .ctx = cell_ctx,
         .item_count = cell_ctx.rows.len,
-        .column_count = 4,
+        .column_count = 3,
         .cell = listCell,
-        .flex_column = 2,
+        .flex_column = 1,
         .selected = p.state.selected,
         .window_start = p.state.window_start,
         .list_cap = cap,
@@ -101,7 +100,7 @@ fn formatListTitle(buf: *[32]u8, total: usize) []const u8 {
 
 const DetailLine = union(enum) {
     blank,
-    fact: struct { label: []const u8, value: []const u8 },
+    fact: struct { label: []const u8, value: []const u8, middle_ellipsis: bool = false },
     section: []const u8,
     body_line: []const u8,
     stop_action: []const u8,
@@ -109,6 +108,16 @@ const DetailLine = union(enum) {
 
 fn buildDetailLines(arena: Allocator, r: menu.Row, width: u16) ![]const DetailLine {
     var lines: std.ArrayList(DetailLine) = .empty;
+    if (r.label.len > 0) {
+        const fact_val_cols = @max(@as(usize, width) -| (fact_col + 1), 1);
+        const wrapped_label = try wrapTerminalSafeText(arena, r.label, fact_val_cols);
+        for (wrapped_label, 0..) |label_line, idx| {
+            try lines.append(arena, .{ .fact = .{
+                .label = if (idx == 0) "label" else "",
+                .value = label_line,
+            } });
+        }
+    }
     try lines.append(arena, .{ .fact = .{ .label = "kind", .value = menu.kindLabel(r.kind) } });
     if (r.every) |every| {
         if (every.len > 0) try lines.append(arena, .{ .fact = .{ .label = "every", .value = every } });
@@ -119,7 +128,7 @@ fn buildDetailLines(arena: Allocator, r: menu.Row, width: u16) ![]const DetailLi
     const events_text = try fmt_rt.allocPrint(arena, "{d}/{d}", .{ r.events_emitted, monitor.max_events });
     try lines.append(arena, .{ .fact = .{ .label = "events", .value = events_text } });
     if (r.log_path) |path| {
-        if (path.len > 0) try lines.append(arena, .{ .fact = .{ .label = "log", .value = path } });
+        if (path.len > 0) try lines.append(arena, .{ .fact = .{ .label = "log", .value = path, .middle_ellipsis = true } });
     }
     try lines.append(arena, .blank);
     try lines.append(arena, .{ .section = if (r.kind == .reminder) "prompt" else "command" });
@@ -191,7 +200,7 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16
             var buf: [monitor.max_monitors]menu.Row = undefined;
             const rows = p.filtered(&buf);
             var title_buf: [32]u8 = undefined;
-            const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width) };
+            const cell_ctx = ListCellCtx{ .rows = rows, .id_cap = maxIdWidth(width) };
             const spec = listSpec(p, formatListTitle(&title_buf, rows.len), &cell_ctx);
             return menu_frame.layout(spec, row_budget).row_count;
         },
@@ -220,7 +229,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
             var buf: [monitor.max_monitors]menu.Row = undefined;
             const rows = p.filtered(&buf);
             var title_buf: [32]u8 = undefined;
-            const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width) };
+            const cell_ctx = ListCellCtx{ .rows = rows, .id_cap = maxIdWidth(width) };
             const spec = listSpec(p, formatListTitle(&title_buf, rows.len), &cell_ctx);
             const prepared = menu_frame.prepare(spec, width, row_count);
             while (made < row_count) : (made += 1) {
@@ -243,7 +252,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
                 }
                 return out;
             };
-            const title = try fmt_rt.allocPrint(arena, "{s} · {s}", .{ r.id, r.label });
+            const title = r.id;
             const lines = try buildDetailLines(arena, r, width);
             const show_header = row_count > title_rows;
             const header: u16 = if (show_header) title_rows else 0;
@@ -280,7 +289,19 @@ fn composeDetailLine(alloc: Allocator, arena: Allocator, line: DetailLine, width
         .fact => |f| {
             // Leave the last cell empty so a fact row never wraps.
             const safe_width: u16 = if (width > 1) width - 1 else width;
-            return row_text.composeFactRow(alloc, f.label, f.value, safe_width, fact_col, "", row_indent);
+            if (!f.middle_ellipsis) {
+                return row_text.composeFactRow(alloc, f.label, f.value, safe_width, fact_col, "", row_indent);
+            }
+            var row: Row = .empty;
+            errdefer row.deinit(alloc);
+            try row.appendSlice(alloc, ui_render.dim_style);
+            if (safe_width > 4) try row.appendNTimes(alloc, ' ', row_indent);
+            const col = @min(fact_col, safe_width);
+            try row_text.appendTerminalSafeSingleLine(alloc, &row, f.label, col -| row_indent);
+            try row_text.appendSpacesToColumn(alloc, &row, col);
+            try row.appendSlice(alloc, ui_render.reset_style);
+            try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, f.value, @as(usize, safe_width) -| col);
+            return row;
         },
         .section => |label| return menu_frame.composeMessageRowAt(alloc, label, width, row_indent),
         .body_line => |text| {
@@ -347,11 +368,11 @@ fn plainRowText(alloc: Allocator, ansi: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-test "list rows fit 100 and 40 columns, collapse whitespace, handle unicode, and escape ESC bytes" {
+test "list rows show id without duplicating label and fit 100 and 40 columns cleanly" {
     const alloc = std.testing.allocator;
     const sample_rows = [_]menu.Row{
         .{
-            .id = @constCast("mon-1"),
+            .id = @constCast("fx-main-ci"),
             .label = @constCast("fx main\n\tCI \x1b[31m日本語チェック"),
             .kind = .scheduled_command,
             .body = @constCast("sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; echo done"),
@@ -360,8 +381,8 @@ test "list rows fit 100 and 40 columns, collapse whitespace, handle unicode, and
             .events_emitted = 4,
         },
         .{
-            .id = @constCast("mon-2"),
-            .label = @constCast("daily standup reminder with a very long label that must truncate cleanly"),
+            .id = @constCast("daily-standup-reminder"),
+            .label = @constCast("daily standup reminder with a very long label that appears in detail"),
             .kind = .reminder,
             .body = @constCast("Check open PRs\nand CI status"),
             .every = @constCast("1d"),
@@ -390,8 +411,9 @@ test "list rows fit 100 and 40 columns, collapse whitespace, handle unicode, and
         }
         const first_item = try plainRowText(alloc, rows[2].items);
         defer alloc.free(first_item);
-        try std.testing.expect(std.mem.find(u8, first_item, "mon-1") != null);
-        try std.testing.expect(std.mem.find(u8, first_item, "\\x1b") != null or width == 40);
+        try std.testing.expect(std.mem.find(u8, first_item, "fx-main-ci") != null);
+        // Full label stays out of the list row; only id, summary, and kind show.
+        try std.testing.expect(std.mem.find(u8, first_item, "日本語") == null);
         if (width == 100) {
             try std.testing.expect(std.mem.find(u8, first_item, "schedule") != null);
             try std.testing.expect(std.mem.find(u8, first_item, "every 5m") != null);
@@ -400,7 +422,7 @@ test "list rows fit 100 and 40 columns, collapse whitespace, handle unicode, and
     }
 }
 
-test "empty state and detail view render inside the menu within terminal width" {
+test "empty state and detail view render full label and wrapped command within terminal width" {
     const alloc = std.testing.allocator;
     const empty_p = Projection{ .state = .{ .active = true, .screen = .list } };
     const empty_count = try menuRowCount(alloc, empty_p, 80, 12);
@@ -415,25 +437,25 @@ test "empty state and detail view render inside the menu within terminal width" 
     try std.testing.expect(std.mem.find(u8, empty_msg, "No monitors are running") != null);
 
     const detail_rows_data = [_]menu.Row{.{
-        .id = @constCast("mon-1"),
-        .label = @constCast("fx main CI"),
+        .id = @constCast("fx-main-ci"),
+        .label = @constCast("fx main CI \x1b[31m日本語チェック"),
         .kind = .scheduled_command,
         .body = @constCast("sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; out=$(gh api \"repos/vercel-labs/fx/commits/$sha/check-runs?per_page=100\" --paginate)"),
         .every = @constCast("5m"),
         .until = @constCast("^MAIN GREEN$"),
         .events_emitted = 4,
-        .log_path = @constCast("/Users/example/.fx/monitors/sess-1/mon-1.log"),
+        .log_path = @constCast("/Users/example/.fx/monitors/sess-1/fx-main-ci.log"),
     }};
     const detail_p = Projection{
         .state = .{
             .active = true,
             .screen = .detail,
-            .open_id = @constCast("mon-1"),
+            .open_id = @constCast("fx-main-ci"),
             .rows = @constCast(&detail_rows_data),
         },
     };
     const detail_count = try menuRowCount(alloc, detail_p, 60, 16);
-    try std.testing.expect(detail_count >= 8);
+    try std.testing.expect(detail_count >= 9);
     const detail_rows = try composeRows(alloc, detail_p, 60, detail_count);
     defer {
         for (detail_rows) |*r| r.deinit(alloc);
@@ -445,24 +467,29 @@ test "empty state and detail view render inside the menu within terminal width" 
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(r.items) < 60);
         const plain = try plainRowText(alloc, r.items);
         defer alloc.free(plain);
+        try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
         try joined.appendSlice(alloc, plain);
         try joined.append(alloc, '\n');
     }
+    try std.testing.expect(std.mem.find(u8, joined.items, "fx-main-ci") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "label") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "日本語チェック") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "\\x1b") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "schedule") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "5m") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "^MAIN GREEN$") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "4/100") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "mon-1.log") != null);
+    try std.testing.expect(std.mem.find(u8, joined.items, "fx-main-ci.log") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "--paginate") != null);
     try std.testing.expect(std.mem.find(u8, joined.items, "Stop monitor") != null);
 }
 
-test "a 200-char label ends with an ellipsis at 120 and 40 columns" {
+test "an overlong id ends with an ellipsis at 120 and 40 columns" {
     const alloc = std.testing.allocator;
-    const long_label = text_utils.repeat("a", 200);
+    const long_id = text_utils.repeat("a", 60);
     const sample_rows = [_]menu.Row{.{
-        .id = @constCast("mon-1"),
-        .label = @constCast(long_label),
+        .id = @constCast(long_id),
+        .label = @constCast("long label"),
         .kind = .stream,
         .body = @constCast("echo hi"),
         .events_emitted = 0,
@@ -480,7 +507,6 @@ test "a 200-char label ends with an ellipsis at 120 and 40 columns" {
         const plain = try plainRowText(alloc, rows[2].items);
         defer alloc.free(plain);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(rows[2].items) < width);
-        // The cut label must end with an ellipsis (followed by space before summary).
         try std.testing.expect(std.mem.find(u8, plain, "aaa…  ") != null);
     }
 }

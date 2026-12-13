@@ -110,7 +110,7 @@ pub const Monitor = struct {
     rearm: mode_rearm.Schedule = .{},
     /// `poll` dropped the start of a clipboard reply that stalled; the
     /// clipboard reader must drop its rest (`takeDroppedClipboardStart`).
-    dropped_clipboard_start: bool = false,
+    dropped_clipboard_start: ?clipboard_protocol.DroppedStart = null,
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
@@ -464,9 +464,9 @@ pub const Monitor = struct {
                     "theme clipboard reply start dropped bytes={d} reason=idle_timeout",
                     .{self.candidate_len},
                 );
+                self.dropped_clipboard_start = clipboard_protocol.droppedStartKind(candidate);
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
-                self.dropped_clipboard_start = true;
             } else {
                 self.deferCandidate();
             }
@@ -516,12 +516,12 @@ pub const Monitor = struct {
         self.settleNotificationFallback();
     }
 
-    /// Whether `poll` dropped the start of a clipboard reply since the last
-    /// call. The caller then calls `clipboard_protocol.Reader.dropReplyStart`
-    /// before it reads more input.
-    pub fn takeDroppedClipboardStart(self: *Monitor) bool {
+    /// The start of a clipboard reply that `poll` dropped since the last
+    /// call, if any. The caller then calls
+    /// `clipboard_protocol.Reader.dropReplyStart` before it reads more input.
+    pub fn takeDroppedClipboardStart(self: *Monitor) ?clipboard_protocol.DroppedStart {
         const dropped = self.dropped_clipboard_start;
-        self.dropped_clipboard_start = false;
+        self.dropped_clipboard_start = null;
         return dropped;
     }
 
@@ -1826,7 +1826,7 @@ test "theme monitor holds a stalled clipboard reply start, then drops it" {
     try std.testing.expect(monitor.takeDeferredByte() == null);
     for ("22") |byte| try std.testing.expect(monitor.feed(byte, 500) == .pending);
     try std.testing.expect(monitor.feed(';', 500) == .clipboard_packet);
-    try std.testing.expect(!monitor.takeDroppedClipboardStart());
+    try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
 
     // A start that stalls for the whole packet timeout is dropped, not typed.
     for ("\x1b[?55") |byte| try std.testing.expect(monitor.feed(byte, 1000) == .pending);
@@ -1835,8 +1835,13 @@ test "theme monitor holds a stalled clipboard reply start, then drops it" {
     monitor.poll(1000 + clipboard_protocol.packet_idle_timeout_ms);
     try std.testing.expect(!monitor.hasPendingInput());
     try std.testing.expect(monitor.takeDeferredByte() == null);
-    try std.testing.expect(monitor.takeDroppedClipboardStart());
-    try std.testing.expect(!monitor.takeDroppedClipboardStart());
+    try std.testing.expectEqual(clipboard_protocol.DroppedStart.control_sequence, monitor.takeDroppedClipboardStart().?);
+    try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
+
+    // A packet's stalled start is dropped with its rest read as packet text.
+    for ("\x1b]55") |byte| try std.testing.expect(monitor.feed(byte, 3000) == .pending);
+    monitor.poll(3000 + clipboard_protocol.packet_idle_timeout_ms);
+    try std.testing.expectEqual(clipboard_protocol.DroppedStart.packet, monitor.takeDroppedClipboardStart().?);
 }
 
 test "theme monitor drops a broken clipboard reply start and reads the next byte" {
@@ -1855,6 +1860,34 @@ test "theme monitor drops a broken clipboard reply start and reads the next byte
     try std.testing.expectEqual(@as(u8, 1), monitor.candidate_len);
 }
 
+test "theme monitor forwards a cursor position report whose row starts like a clipboard mode report" {
+    // `CSI ? row ; column ; page R`: rows 55, 552, and 5522 share the mode
+    // report's first bytes.
+    const reports = [_][]const u8{
+        "\x1b[?55;1;1R",
+        "\x1b[?55;2R",
+        "\x1b[?552;1;1R",
+        "\x1b[?5522;1;1R",
+        "\x1b[?5522;2R",
+    };
+    for ([_]bool{ false, true }) |request_open| {
+        for (reports) |report| {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.expectClipboardReply(request_open);
+            for (report[0 .. report.len - 1]) |byte| {
+                try std.testing.expect(monitor.feed(byte, 0) == .pending);
+            }
+            const forwarded = switch (monitor.feed(report[report.len - 1], 0)) {
+                .forward => |bytes| bytes,
+                .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
+            };
+            try std.testing.expectEqualStrings(report, forwarded.slice());
+            try std.testing.expect(!monitor.hasPendingInput());
+        }
+    }
+}
+
 test "theme monitor types a short start that may be a key when no clipboard request is open" {
     const starts = [_][]const u8{ "\x1b", "\x1b]", "\x1b]5", "\x1b[?", "\x1b[?5" };
     for (starts) |start| {
@@ -1862,7 +1895,7 @@ test "theme monitor types a short start that may be a key when no clipboard requ
         monitor.start();
         for (start) |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
         monitor.poll(response_idle_timeout_ms);
-        try std.testing.expect(!monitor.takeDroppedClipboardStart());
+        try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
         var typed: usize = 0;
         while (monitor.takeDeferredByte()) |_| {
             typed += 1;
@@ -1899,7 +1932,7 @@ test "theme monitor holds clipboard reply starts but ESC and ESC [ while a reque
         monitor.poll(clipboard_protocol.packet_idle_timeout_ms);
         try std.testing.expect(!monitor.hasPendingInput());
         try std.testing.expect(monitor.takeDeferredByte() == null);
-        try std.testing.expect(monitor.takeDroppedClipboardStart());
+        try std.testing.expectEqual(clipboard_protocol.droppedStartKind(start), monitor.takeDroppedClipboardStart().?);
     }
 
     // These start the Escape and arrow keys, so they are typed as before.
@@ -1910,7 +1943,7 @@ test "theme monitor holds clipboard reply starts but ESC and ESC [ while a reque
         monitor.expectClipboardReply(true);
         for (start) |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
         monitor.poll(response_idle_timeout_ms);
-        try std.testing.expect(!monitor.takeDroppedClipboardStart());
+        try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
         var typed: usize = 0;
         while (monitor.takeDeferredByte()) |_| {
             typed += 1;
@@ -1930,5 +1963,5 @@ test "theme monitor still reads device attributes while a clipboard request is o
     const rest = "62;22;52c";
     for (rest[0 .. rest.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 500) == .pending);
     try std.testing.expect(monitor.feed(rest[rest.len - 1], 500) == .consumed);
-    try std.testing.expect(!monitor.takeDroppedClipboardStart());
+    try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
 }
