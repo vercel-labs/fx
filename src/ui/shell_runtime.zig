@@ -1072,7 +1072,7 @@ test "a queued count fx cannot read converts nothing and says so in the trace" {
     defer file.close(zio);
     const text = try io_mod.readFileToEnd(alloc, &file, 8192);
     defer alloc.free(text);
-    try std.testing.expect(std.mem.indexOf(u8, text, "event=typeahead_unconverted reason=queue_unreadable") != null);
+    try std.testing.expect(std.mem.find(u8, text, "event=typeahead_unconverted reason=queue_unreadable") != null);
 }
 
 fn testNonblockingPipe() ![2]std.posix.fd_t {
