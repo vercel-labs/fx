@@ -1533,14 +1533,15 @@ fn reflowAtWordBreak(
                     added -= lens[tab_index];
                     removed -= tabs[tab_index].len;
                 }
-                var moved = point.rendered - replaced_end + added - removed;
-                if (tab_index > 0) {
+                // Each form stays above zero only in its own case: a point in
+                // a run can sit before old spaces that the run's new ones do
+                // not make up for.
+                const in_run = tab_index > 0 and point.source < tabs[tab_index - 1].source_end;
+                const moved = if (in_run) moved: {
                     const tab = tabs[tab_index - 1];
                     const len = lens[tab_index - 1];
-                    if (point.source < tab.source_end) {
-                        moved = (tab.start -| replaced_end) + (added - len) - (removed - tab.len) + @min(point.rendered -| tab.start, len);
-                    }
-                }
+                    break :moved (tab.start -| replaced_end) + (added - len) - (removed - tab.len) + @min(point.rendered -| tab.start, len);
+                } else point.rendered - replaced_end + added - removed;
                 point.rendered = word_break.start + rest_start + moved;
             } else if (point.rendered >= word_break.end) {
                 // A point in the word's lead moves with it, to where its kept
@@ -3446,6 +3447,10 @@ test "a word that a reflow moves down draws its tab from its new column" {
     defer alloc.free(drawn_rows);
     try std.testing.expectEqualStrings(" cc", drawn_rows[drawn_map.renderedAt(11)..]);
     try std.testing.expectEqualStrings("cc", drawn_rows[drawn_map.renderedAt(12)..]);
+    // From #5964's gate: the second tab of the moved run `\t\t` draws fewer
+    // spaces at its new column than it did at its old one, and the place of
+    // that tab, inside the run, went below zero.
+    try expectRetentionMapFindsLetters(alloc, "ggggggg dddd\t\teeeee eeeee \t\tffffff", 27);
     // A row that drops its last space run, with the marks in it, drops the
     // tab after them that drew no space, and a reflow on the next row takes
     // no tab from that row: the text draws as it does without that tab.
@@ -3460,6 +3465,60 @@ test "a word that a reflow moves down draws its tab from its new column" {
     const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, "aaaaa bbbbbb\tcc dd", 14, null, .open);
     defer alloc.free(open.bytes);
     try std.testing.expect(std.mem.find(u8, open.bytes, "bbbbbbc") == null);
+}
+
+/// Fails unless the retention map of `text` at `cols` keeps its points in
+/// order and within the wrap's bytes, and places each lowercase letter
+/// outside an escape on that letter in the wrap.
+fn expectRetentionMapFindsLetters(alloc: Allocator, text: []const u8, cols: u16) !void {
+    var map: RetentionSourceMap = .{};
+    defer map.deinit(alloc);
+    const wrapped = try wrapAssistantTextWithBaseGutter(alloc, text, cols, gutterWidth(cols), .question_mark, .prose, null, null, &map, .closed, null);
+    defer alloc.free(wrapped);
+    errdefer std.debug.print("text {f} at {d} columns: rows {f}\n", .{ std.zig.fmtString(text), cols, std.zig.fmtString(wrapped) });
+    var previous: RetentionSourceMap.Point = .{ .source = 0, .rendered = 0 };
+    for (map.points.items) |point| {
+        errdefer std.debug.print("point {any} after {any}\n", .{ point, previous });
+        try std.testing.expect(point.source >= previous.source);
+        try std.testing.expect(point.rendered >= previous.rendered);
+        try std.testing.expect(point.rendered <= wrapped.len);
+        previous = point;
+    }
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
+            continue;
+        }
+        if (std.ascii.isLower(text[index])) {
+            errdefer std.debug.print("letter at {d}\n", .{index});
+            const rendered = map.renderedAt(index);
+            try std.testing.expect(rendered < wrapped.len);
+            try std.testing.expectEqual(text[index], wrapped[rendered]);
+        }
+        index += 1;
+    }
+}
+
+// From #5964's gate: the remap of the points that a reflow moves went below
+// zero for a point inside a tab run that draws fewer spaces at its new
+// column. Random texts of words, tabs, spaces, marks, escapes, and line
+// breaks reach every reflow with tabs.
+test "the retention map places every letter where the wrap draws it in texts with tabs" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{
+        "a",       "bc",       "defg",                            "hijklmn",        " ",  "  ", "\t", "\t\t", "\u{301}", "\u{200b}",
+        "\x1b[1m", "\x1b[22m", "\x1b]8;;https://a.example\x1b\\", "\x1b]8;;\x1b\\", "\n",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5964);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..1500) |_| {
+        text.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 20)) |_| try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        for (6..31) |cols| try expectRetentionMapFindsLetters(alloc, text.items, @intCast(cols));
+    }
 }
 
 test "the retention map starts a row that wraps inside a run of spaces at its next word" {
