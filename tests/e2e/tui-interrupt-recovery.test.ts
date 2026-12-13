@@ -1015,11 +1015,14 @@ while :; do sleep 1; done
       expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
 
       await session.sendKeys("C-c");
-      // The long text can push the row above the pane.
+      // The long text can push the row above the pane. The turn's line names
+      // the call too, and can show before the call's own row, so the wait
+      // names both rows.
       const scrollback = () => session!.captureFullScrollback();
       const cancelDeadline = Date.now() + TIMEOUT;
+      const cancelledRows = ["What can fx do differently?", `● Cancelled ${pattern}`];
       let cancelled = await scrollback();
-      while (!cancelled.includes("What can fx do differently?") || !cancelled.includes(`Cancelled ${pattern}`)) {
+      while (!cancelledRows.every((text) => cancelled.includes(text))) {
         if (Date.now() > cancelDeadline) throw new Error("Timed out waiting for the cancelled row.");
         await Bun.sleep(50);
         cancelled = await scrollback();
