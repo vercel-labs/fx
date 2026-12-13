@@ -44,6 +44,33 @@ fn appendPair(buf: *[max_tokens]Token, n: usize, from: []const u8, to: []const u
     return n + 1;
 }
 
+/// An open that sets every style a theme file's slot can: a foreground, a
+/// background, bold, and italic (`theme.zig` `parseSlotSpec`). Its close,
+/// `closingFor`, ends them all.
+pub const fullest_open = "\x1b[1;3;38;5;1;48;5;1m";
+
+/// Each slot's escape of `theme` mapped to nothing, longest first: a live
+/// flip from `theme` to opens that set no style. A retint makes each close
+/// it pairs with them `closingFor` of an empty open, `ESC[39m`, which the
+/// close of every open holds, so this flip ends fewer styles than any other.
+/// With one slot's `to` set to `fullest_open`, it is the flip that leaves on
+/// the most of what that slot's new open sets and no close after it ends.
+pub fn slotsToNothing(theme: Theme, buf: *[max_tokens]Token) []Token {
+    var n: usize = 0;
+    for (0..max_tokens) |index| {
+        const open = shared_theme.styleSlot(theme, index);
+        if (open.len == 0 or shared_theme.isPlainClose(open)) continue;
+        const known = for (buf[0..n]) |existing| {
+            if (std.mem.eql(u8, existing.from, open)) break true;
+        } else false;
+        if (known) continue;
+        buf[n] = .{ .from = open, .to = "" };
+        n += 1;
+    }
+    sortLongestFirst(buf[0..n]);
+    return buf[0..n];
+}
+
 fn sortLongestFirst(map: []Token) void {
     if (map.len < 2) return;
     // At most one entry per slot: an insertion sort keeps a general sort out
@@ -204,6 +231,24 @@ pub const Retint = struct {
             index += len;
         }
         return changed;
+    }
+
+    /// Whether `other` holds the same spans open as this pass, in the same
+    /// order, so the closes that both read next pair the same way.
+    pub fn sameSpans(self: *const Retint, other: *const Retint) bool {
+        if (self.spans.len != other.spans.len) return false;
+        for (self.spans.spans[0..self.spans.len], other.spans.spans[0..other.spans.len]) |mine, theirs| {
+            if (mine.open_hash != theirs.open_hash) return false;
+            if (!sameClose(mine.from_close, theirs.from_close)) return false;
+            if (!std.mem.eql(u8, mine.to_close, theirs.to_close)) return false;
+            if (!sameClose(mine.attribute_close, theirs.attribute_close)) return false;
+        }
+        return true;
+    }
+
+    fn sameClose(mine: ?[]const u8, theirs: ?[]const u8) bool {
+        if (mine == null or theirs == null) return mine == null and theirs == null;
+        return std.mem.eql(u8, mine.?, theirs.?);
     }
 
     /// Notes an SGR the map leaves alone: a reset ends every span, and one

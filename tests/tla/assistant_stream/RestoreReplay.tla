@@ -244,6 +244,10 @@ Retint(text, from, to) == Rewrite(text, from, to, TRUE, <<>>, <<>>)
 \* (RestoreLog.noteLineEnd), where the retint's stack drops every span and
 \* the terminal has nothing to draw again, so a restore in a marker holds
 \* only its own line's SGRs, which the reply wrap reads back (FXC-4335).
+\* It does so only when no live flip leaves a style on past the line end,
+\* read from the log, or from a collapse's restore that leaves what the
+\* SGRs it dropped leave: a slot's span that another close ends, or that
+\* passed the retint's stack, keeps on what its new open sets (FXC-4409).
 \* Each reply here is one line, so the model has no line ends.
 
 Logged(lg, tok) ==

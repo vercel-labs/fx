@@ -753,10 +753,16 @@ const RestoreLog = struct {
     /// color's whole escape, as the text did, so the transcript's retint
     /// and a live flip map it as they map the text.
     collapsed: bool = false,
+    /// Each collapse since the last reset wrote a restore that every flip
+    /// `endsPlainAfterAnyFlip` reads retints as it retints the SGRs it
+    /// dropped (`collapseKeepsFlips`), so a line end can still read the
+    /// collapsed log in their place (FXC-4409).
+    collapse_kept_flips: bool = true,
 
     fn clear(self: *RestoreLog) void {
         self.len = 0;
         self.collapsed = false;
+        self.collapse_kept_flips = true;
     }
 
     /// Notes one SGR the shown text drew. `state` is the SGR state after
@@ -771,7 +777,7 @@ const RestoreLog = struct {
             .reset_then_sets => self.clear(),
         }
         if (self.len + escape.len > max_bytes) {
-            self.collapse(state, "limit");
+            self.collapse(escape, state, "limit");
             return;
         }
         @memcpy(self.bytes[self.len..][0..escape.len], escape);
@@ -780,24 +786,117 @@ const RestoreLog = struct {
 
     /// Notes that the shown text ended a line, which ends every span for
     /// the retint's close pairing (`theme_retint.Retint`) but not for the
-    /// terminal. A line that ends with no style on leaves the terminal
-    /// nothing to draw again either, so the log drops what came before it,
-    /// and a restore inside the next line's marker holds only that line's
-    /// own SGRs, which the reply wrap reads back exactly (FXC-4335).
+    /// terminal. A line that ends with no style on after any live flip
+    /// leaves the terminal nothing to draw again, so the log drops what came
+    /// before it, and a restore inside the next line's marker holds only
+    /// that line's own SGRs, which the reply wrap reads back exactly
+    /// (FXC-4335). A collapsed log tells that only when its collapses kept
+    /// what a flip leaves (`collapse_kept_flips`); else it stays (FXC-4409).
     fn noteLineEnd(self: *RestoreLog, state: SgrState) void {
-        if (!state.isActive()) {
+        const readable = !self.collapsed or self.collapse_kept_flips;
+        if (!state.isActive() and readable and self.endsPlainAfterAnyFlip()) {
             self.clear();
             return;
         }
         if (self.len == 0 or self.bytes[self.len - 1] == '\n') return;
-        if (self.len == max_bytes) self.collapse(state, "limit");
+        if (self.len == max_bytes) self.collapse("", state, "limit");
         self.bytes[self.len] = '\n';
         self.len += 1;
     }
 
-    fn collapse(self: *RestoreLog, state: SgrState, reason: []const u8) void {
-        debug_trace.logf("pacer", "restore log collapsed bytes={d} reason={s}", .{ self.len, reason });
-        self.len = state.writeRestore(&self.bytes);
+    /// Whether the log, whose text ends with no style on, still does after
+    /// any live flip from the active theme. The log holds every SGR since
+    /// the last point that does, also the lines a flip leaves a style on,
+    /// or a collapse's restore in place of the first of them.
+    /// A flip changes only the slots' opens and the closes the retint
+    /// pairs with them, and each new close ends what its new open set, and
+    /// at least `ESC[39m`. So a style that a flip leaves on is one that the
+    /// flip to opens that set nothing leaves on, or one that a slot's new
+    /// open set and no close after it ends, which the flip of that slot to
+    /// `theme_retint.fullest_open` and of the others to nothing leaves on as
+    /// well (FXC-4409).
+    fn endsPlainAfterAnyFlip(self: *const RestoreLog) bool {
+        const EndsPlain = struct {
+            log: []const u8,
+
+            fn holds(check: @This(), map: []const theme_retint.Token) bool {
+                var buf: [max_retinted_bytes]u8 = undefined;
+                var pass: theme_retint.Retint = .{};
+                const retinted = retintInto(&buf, &pass, &.{check.log}, map) orelse return false;
+                return !stateAfter(retinted).isActive();
+            }
+        };
+        const log = self.bytes[0..self.len];
+        return holdsForWorstFlips(&.{log}, EndsPlain{ .log = log });
+    }
+
+    /// Whether `restore`, which a collapse writes in place of `log` and
+    /// `pending`, leaves what they leave after each flip that
+    /// `endsPlainAfterAnyFlip` reads: the same style, and the same spans
+    /// open for the retint's close pairing. Then the SGRs after the
+    /// collapse end the same way after those flips too.
+    fn collapseKeepsFlips(log: []const u8, pending: []const u8, restore: []const u8) bool {
+        const SameAfter = struct {
+            log: []const u8,
+            pending: []const u8,
+            restore: []const u8,
+
+            fn holds(check: @This(), map: []const theme_retint.Token) bool {
+                var text_buf: [2 * max_retinted_bytes]u8 = undefined;
+                var text_pass: theme_retint.Retint = .{};
+                const text = retintInto(&text_buf, &text_pass, &.{ check.log, check.pending }, map) orelse return false;
+                var restore_buf: [max_retinted_bytes]u8 = undefined;
+                var restore_pass: theme_retint.Retint = .{};
+                const restored = retintInto(&restore_buf, &restore_pass, &.{check.restore}, map) orelse return false;
+                return text_pass.sameSpans(&restore_pass) and stateAfter(text).restoresAs(stateAfter(restored));
+            }
+        };
+        return holdsForWorstFlips(&.{ log, pending, restore }, SameAfter{ .log = log, .pending = pending, .restore = restore });
+    }
+
+    /// Whether `check.holds(map)` for each flip from the active theme that
+    /// can leave the most on past `texts`: every slot to nothing, and each
+    /// slot that `texts` hold to `theme_retint.fullest_open` with the
+    /// others to nothing.
+    fn holdsForWorstFlips(texts: []const []const u8, check: anytype) bool {
+        var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        const map = theme_retint.slotsToNothing(shared_theme.current(), &token_buf);
+        if (!check.holds(map)) return false;
+        for (map) |*token| {
+            const held = for (texts) |text| {
+                if (std.mem.find(u8, text, token.from) != null) break true;
+            } else false;
+            if (!held) continue;
+            token.to = theme_retint.fullest_open;
+            defer token.to = "";
+            if (!check.holds(map)) return false;
+        }
+        return true;
+    }
+
+    /// The most bytes a log's retint under a worst flip writes: each escape
+    /// it rewrites, of at least 4 bytes, becomes at most `fullest_open` or
+    /// its close, of 20 bytes each.
+    const max_retinted_bytes = 5 * max_bytes;
+
+    /// Retints `parts`, one text in pieces, under `map` into `buf` with
+    /// `pass`. Null when the retinted text does not fit, which each check
+    /// reads as a flip that leaves a style on.
+    fn retintInto(buf: []u8, pass: *theme_retint.Retint, parts: []const []const u8, map: []const theme_retint.Token) ?[]const u8 {
+        var out: std.Io.Writer = .fixed(buf);
+        for (parts) |part| _ = pass.feed(&out, part, map) catch return null;
+        return out.buffered();
+    }
+
+    /// Begins the log again with `state`'s restore. `pending`, an SGR the
+    /// log has no room for, came after the logged ones.
+    fn collapse(self: *RestoreLog, pending: []const u8, state: SgrState, reason: []const u8) void {
+        var restore: [max_bytes]u8 = undefined;
+        const restore_len = state.writeRestore(&restore);
+        self.collapse_kept_flips = self.collapse_kept_flips and collapseKeepsFlips(self.bytes[0..self.len], pending, restore[0..restore_len]);
+        debug_trace.logf("pacer", "restore log collapsed bytes={d} reason={s} kept_flips={}", .{ self.len, reason, self.collapse_kept_flips });
+        @memcpy(self.bytes[0..restore_len], restore[0..restore_len]);
+        self.len = restore_len;
         self.collapsed = true;
     }
 
@@ -823,8 +922,12 @@ const RestoreLog = struct {
     /// the state it leaves.
     fn retint(self: *RestoreLog, retinted: []const u8, sgr: *SgrState) void {
         sgr.* = stateAfter(retinted);
+        // A collapse checked the flips from the theme before this one, and
+        // the retinted text is not in the log for a collapse to check, so
+        // such a log stays until a reset.
+        if (self.collapsed or retinted.len > max_bytes) self.collapse_kept_flips = false;
         if (retinted.len > max_bytes) {
-            self.collapse(sgr.*, "retint");
+            self.collapse("", sgr.*, "retint");
             return;
         }
         @memcpy(self.bytes[0..retinted.len], retinted);
@@ -4274,7 +4377,8 @@ test "the restore log forgets the lines before one that ends with no style on" {
     pacer.updateSgrFromEmitted("\x1b[22m\x1b[1mbold\nmore");
     try std.testing.expectEqualStrings("\x1b[2m\x1b[22m\x1b[1m\n", pacer.restore_log.bytes[0..pacer.restore_log.len]);
 
-    // A collapsed log is forgotten too.
+    // A collapsed log is forgotten too, when its restore leaves what the
+    // SGRs it dropped leave after any flip.
     var spans: std.ArrayList(u8) = .empty;
     defer spans.deinit(alloc);
     for (0..20) |_| try spans.appendSlice(alloc, "\x1b[38;5;1mw\x1b[39m ");
@@ -4284,6 +4388,23 @@ test "the restore log forgets the lines before one that ends with no style on" {
     collapsed.updateSgrFromEmitted("\n");
     try std.testing.expect(!collapsed.restore_log.collapsed);
     try std.testing.expectEqual(@as(usize, 0), collapsed.restore_log.len);
+
+    // A slot that another close ends leaves its new open's italic on after
+    // a flip, which the restore of a collapse after it does not hold, so
+    // that collapsed log stays (FXC-4409).
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    shared_theme.activate(sgr_flip_theme_b);
+    const unpaired = sgr_flip_theme_b.inline_code_open ++ "code\x1b[39;49m ";
+    var kept = AssistantPacer{};
+    kept.updateSgrFromEmitted(unpaired);
+    kept.updateSgrFromEmitted(spans.items);
+    try std.testing.expect(kept.restore_log.collapsed);
+    try std.testing.expect(!kept.restore_log.collapse_kept_flips);
+    const kept_len = kept.restore_log.len;
+    kept.updateSgrFromEmitted("\n");
+    try std.testing.expect(kept.restore_log.collapsed);
+    try std.testing.expectEqual(kept_len + 1, kept.restore_log.len);
 }
 
 test "a restore log past its bound collapses to the state's opens and says so in the trace" {
@@ -6123,18 +6244,20 @@ const sgr_oversized_foreground = "38;2;00255;0255;000255";
 /// Custom themes for the SGR tracker's flip tests. Each gives inline code,
 /// the link, and the heading foregrounds of their own, which the tracker
 /// needs to tell the slots apart. A's heading escape is
-/// `shared_theme.max_slot_escape_bytes` long.
+/// `shared_theme.max_slot_escape_bytes` long. Like a theme file's slots,
+/// theirs set only a foreground, a background, bold, and italic, which a
+/// slot's close ends (`theme_retint.fullest_open`).
 const sgr_flip_theme_a: shared_theme.Theme = theme: {
     var theme = shared_theme.fx_dark;
     theme.inline_code_open = "\x1b[38;2;255;255;255;48;2;51;68;85m";
-    theme.link_style = "\x1b[4;38;5;75;48;5;236m";
+    theme.link_style = "\x1b[3;38;5;75;48;5;236m";
     theme.heading_open = "\x1b[1;3;38;2;254;254;254;48;2;255;0255;0255m";
     break :theme theme;
 };
 const sgr_flip_theme_b: shared_theme.Theme = theme: {
     var theme = shared_theme.fx_light;
     theme.inline_code_open = "\x1b[38;2;0;0;0;48;2;204;221;238m";
-    theme.link_style = "\x1b[1;4;38;5;25;48;5;254m";
+    theme.link_style = "\x1b[1;38;5;25;48;5;254m";
     theme.heading_open = "\x1b[1;3;38;2;1;2;3;48;2;4;5;6m";
     break :theme theme;
 };
@@ -6159,6 +6282,15 @@ const max_sgr_fuzz_bytes = 512;
 
 /// Twenty closed spans, whose 280 SGR bytes pass the restore log's bound.
 const sgr_fuzz_closed_spans = @import("../../core/shared/text_utils.zig").repeat("\x1b[38;5;1mw\x1b[39m ", 20);
+
+/// A line that opens theme b's inline code, sixteen short spans over it,
+/// which push it off the retint's stack, and enough foreground SGRs to pass
+/// the restore log's bound, then closes the short spans and the slot with
+/// its own close.
+const sgr_fuzz_dropped_slot = sgr_flip_theme_b.inline_code_open ++
+    @import("../../core/shared/text_utils.zig").repeat("\x1b[31m\x1b[32m", 8) ++
+    @import("../../core/shared/text_utils.zig").repeat("\x1b[32m", 30) ++
+    @import("../../core/shared/text_utils.zig").repeat("\x1b[39m", 16) ++ "\x1b[39m\x1b[49m\n";
 
 /// The theme flips the SGR tracker's fuzz target makes after it reads its
 /// text under `from`.
@@ -6200,6 +6332,30 @@ test "the SGR tracker's opens restore what it read from fuzzed text and fit thei
             sgr_fuzz_closed_spans ++ sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
             // The same on a log that did not collapse (FXC-3844).
             sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
+            // A slot that a combined close ends, before a line end: the
+            // retint keeps the new open's italic past it, so the log stays,
+            // also when it collapsed before (FXC-4409).
+            sgr_flip_theme_b.inline_code_open ++ "\x1b[39;49m\n",
+            sgr_fuzz_closed_spans ++ sgr_flip_theme_b.inline_code_open ++ "\x1b[39;49m\n",
+            // The same, then a line with no SGR: the italic stays on past
+            // it, so the log keeps the line before.
+            sgr_flip_theme_b.inline_code_open ++ "\x1b[39;49m\nnext\n",
+            // The same slot, then a collapse, whose restore does not keep
+            // the italic: the collapsed log stays at the line end.
+            sgr_flip_theme_b.inline_code_open ++ "\x1b[39;49m" ++ sgr_fuzz_closed_spans ++ "\n",
+            // Spans that their own closes end, past the log's bound: the
+            // collapse keeps what a flip leaves, so the line end still
+            // forgets the log.
+            @import("../../core/shared/text_utils.zig").repeat(sgr_flip_theme_b.inline_code_open ++ "c\x1b[39m\x1b[49m ", 10) ++ "\nnext\n",
+            // A slot that sixteen opens push off the retint's stack, a
+            // collapse, then the slot's own close: the collapsed log closes
+            // each span it holds, but the text's line leaves the new open's
+            // italic on, so the collapsed log stays (FXC-4409).
+            sgr_fuzz_dropped_slot,
+            // An italic around a heading that its own close ends: the close
+            // of a new heading with no italic leaves the italic on, so the
+            // log stays (FXC-4409).
+            "\x1b[3m" ++ sgr_flip_theme_b.heading_open ++ "h\x1b[39m\x1b[49m\x1b[22m\x1b[23m\n",
             // A foreground and a background, then bold on and off past the
             // log's bound: the collapsed log holds each color as an escape
             // of its own, and the restore writes both (FXC-3844).
@@ -6241,6 +6397,112 @@ fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
         var opens: [SgrState.max_opens_bytes]u8 = undefined;
         _ = try expectWholeOpensWithin(reader.sgr, &opens);
         try expectRestoreDrawsRetint(&reader, if (collapsed) log_before else text, flip.from, flip.to);
+    }
+}
+
+// From #6135's deep review (FXC-4409): the restore log dropped every line
+// that ended with no style on, but a line that ends a slot's span with
+// another close than the slot's own, or that opens more spans than the
+// retint's stack holds, ends with the new open's style on after a live
+// flip, which the restore then did not draw.
+test "a live flip restores the style a line left on under the new theme, though it ended with none" {
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    // Sixteen short opens after the slot's push it off the retint's stack,
+    // and the line still fits the log's bound.
+    var nested: std.ArrayList(u8) = .empty;
+    defer nested.deinit(std.testing.allocator);
+    try nested.appendSlice(std.testing.allocator, sgr_flip_theme_b.inline_code_open);
+    for (0..16) |index| try nested.appendSlice(std.testing.allocator, if (index % 2 == 0) "\x1b[31m" else "\x1b[32m");
+    for (0..16) |_| try nested.appendSlice(std.testing.allocator, "\x1b[39m");
+    try nested.appendSlice(std.testing.allocator, "\x1b[39m\x1b[49m\n");
+    for ([_][]const u8{
+        sgr_flip_theme_b.inline_code_open ++ "code\x1b[39;49m\n",
+        sgr_flip_theme_b.inline_code_open ++ "code\x1b[49m\x1b[39m\n",
+        // The style stays on past the lines after it too.
+        sgr_flip_theme_b.inline_code_open ++ "code\x1b[39;49m\nnext line\n\n",
+        nested.items,
+    }) |text| {
+        errdefer std.debug.print("text: \"{f}\"\n", .{std.zig.fmtString(text)});
+        shared_theme.activate(sgr_flip_theme_b);
+        var reader: AssistantPacer = .{};
+        defer reader.deinit(std.testing.allocator);
+        reader.updateSgrFromEmitted(text);
+        try std.testing.expect(!reader.sgr.isActive());
+        try std.testing.expect(!reader.restore_log.collapsed);
+        shared_theme.activate(sgr_flip_theme_c);
+        try reader.retintForTheme(std.testing.allocator, sgr_flip_theme_b, sgr_flip_theme_c);
+        try expectRestoreDrawsRetint(&reader, text, sgr_flip_theme_b, sgr_flip_theme_c);
+    }
+}
+
+// MarkdownProcessor ends each span a flip rewrites with the span's own
+// close, or draws the open again and ends that, as a heading after a link,
+// so its lines still forget the lines before them (FXC-4335), also after a
+// line with more SGRs than the log holds. One close can end two of fx's
+// own spans, as `ESC[22m` ends a heading's bold and dim, which leaves
+// nothing for a flip to change (FXC-4409).
+test "a markdown line that ends with no style on forgets the lines before it under each theme" {
+    const alloc = std.testing.allocator;
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    const reply = "# Heading with `code` and [link](https://example.com) end\n\n" ++
+        "#### [link](https://example.com) only\n\n" ++
+        "Text with **bold**, *italic*, `code`, ~~strike~~, and [link](https://example.com).\n\n" ++
+        // More SGR bytes than the log holds, so it collapses on this line.
+        "Spans `a` `b` `c` `d` `e` `f` `g` `h` `i` `j` `k` `l` `m` `n` `o` `p` [q](https://example.com) **r**.\n\n" ++
+        "> quote with `code` and **bold**\n> - item in a quote\n\n" ++
+        "- item `x`\n  - nested **b**\n    1. ordered *i*\n- [ ] task\n- [x] done task\n\n" ++
+        "| a | b |\n|---|---|\n| `x` | [l](https://example.com) |\n";
+    for ([_]shared_theme.Theme{ shared_theme.fx_dark, shared_theme.fx_light, sgr_flip_theme_a, sgr_flip_theme_b, sgr_flip_theme_c }) |theme| {
+        errdefer std.debug.print("theme: {s}\n", .{theme.name});
+        shared_theme.activate(theme);
+        var processor: assistant_presentation.MarkdownProcessor = .{};
+        defer processor.deinit(alloc);
+        var formatted: std.ArrayList(u8) = .empty;
+        defer formatted.deinit(alloc);
+        try processor.push(alloc, reply, &formatted);
+        try processor.flush(alloc, &formatted);
+        var reader: AssistantPacer = .{};
+        defer reader.deinit(alloc);
+        var styled_lines: usize = 0;
+        var collapsed_lines: usize = 0;
+        var start: usize = 0;
+        while (std.mem.findScalarPos(u8, formatted.items, start, '\n')) |line_end| {
+            const line = formatted.items[start..line_end];
+            start = line_end + 1;
+            errdefer std.debug.print("line: \"{f}\"\n", .{std.zig.fmtString(line)});
+            reader.updateSgrFromEmitted(line);
+            if (reader.restore_log.collapsed) collapsed_lines += 1;
+            reader.updateSgrFromEmitted("\n");
+            try std.testing.expect(!reader.sgr.isActive());
+            try std.testing.expectEqual(@as(usize, 0), reader.restore_log.len);
+            if (std.mem.findScalar(u8, line, 0x1b) != null) styled_lines += 1;
+        }
+        try std.testing.expect(styled_lines >= 12);
+        try std.testing.expect(collapsed_lines >= 1);
+    }
+}
+
+// The restore log's line end reads each flip's new opens as setting at
+// most what `theme_retint.fullest_open` sets, all of which a slot's close
+// ends, as a theme file's slots do (FXC-4409).
+test "each slot of the builtin and flip test themes is one that its own close ends" {
+    const alloc = std.testing.allocator;
+    const fullest = theme_retint.fullest_open ++ comptime shared_theme.closingFor(theme_retint.fullest_open);
+    try std.testing.expect(!stateAfter(fullest).isActive());
+    for ([_]shared_theme.Theme{ shared_theme.fx_dark, shared_theme.fx_light, shared_theme.off(false), shared_theme.off(true), sgr_flip_theme_a, sgr_flip_theme_b, sgr_flip_theme_c, sgr_flip_theme_d }) |theme| {
+        for (0..shared_theme.style_slot_count) |index| {
+            const open = shared_theme.styleSlot(theme, index);
+            // The off theme's approval button reverses, and only the
+            // approval buttons draw that slot, never a reply.
+            if (theme.palette_only and std.mem.eql(u8, open, theme.approval_button_inactive_style)) continue;
+            const closed = try std.mem.concat(alloc, u8, &.{ open, shared_theme.closingFor(open) });
+            defer alloc.free(closed);
+            errdefer std.debug.print("theme {s} slot {d}: \"{f}\"\n", .{ theme.name, index, std.zig.fmtString(open) });
+            try std.testing.expect(!stateAfter(closed).isActive());
+        }
     }
 }
 
