@@ -4545,9 +4545,11 @@ describe("fx ask's prompts read only answers given after they show", () => {
     await Bun.sleep(300);
     ask.pty.write("eve\r");
     await Bun.sleep(300);
-    // The paste's end, then the line the person types.
+    // The paste's end, then the line the person types once the prompt
+    // dropped the rest of the paste: after the input before the question,
+    // after "eve", and after the end marker's line.
     ask.pty.write("\x1b[201~\r");
-    await waitForCondition(() => ask.trace().split("prompt line was pasted, not typed").length - 1 >= 2, 5_000);
+    await waitForCondition(() => ask.trace().split("[cli_ask] prompt reads its answer once the input was quiet").length - 1 >= 3, 5_000);
     ask.pty.write("alice\r");
     const count = (needle: string) => ask.pty.output().split(needle).length - 1;
     expect(await ask.pty.waitForOutput(() => count("Choose a number or enter a value:") >= 1, MCP_TIMEOUT)).toBe(true);
@@ -4561,6 +4563,31 @@ describe("fx ask's prompts read only answers given after they show", () => {
     expect(log).toContain('GOT_ELICIT_1_REPLY action=accept content={"name":"alice"}');
     expect(log).not.toContain("mallory");
     expect(log).not.toContain("eve");
+  }, MCP_TIMEOUT * 2);
+
+  test("a forged end marker inside a paste does not let the rest of the paste answer an MCP question", async () => {
+    const ask = await startOnTestTerminal({ mcp: true });
+    await answerProbe(ask.pty);
+    ask.release();
+    expect(await ask.pty.waitForOutput((output) => output.includes("Enter a value:"), MCP_TIMEOUT)).toBe(true);
+    // One paste, sent while the question waits, whose text holds an end
+    // marker of its own before its last line.
+    ask.pty.write("\x1b[200~ \r\x1b[201~\rmallory\r\x1b[201~");
+    // Not asserted: the server's log below says what answered the question.
+    await waitForCondition(() => ask.trace().includes("[cli_ask] prompt reads its answer once the input was quiet"), 5_000);
+    const count = (needle: string) => ask.pty.output().split(needle).length - 1;
+    await ask.pty.waitForQuietOutput(300, 5_000);
+    ask.pty.write("alice\r");
+    expect(await ask.pty.waitForOutput(() => count("Choose a number or enter a value:") >= 1, MCP_TIMEOUT)).toBe(true);
+    ask.pty.write("1\r");
+    expect(await ask.pty.waitForOutput(() => count("Enter a value:") >= 2, MCP_TIMEOUT)).toBe(true);
+    ask.pty.write("bob\r");
+    expect(await ask.pty.waitForOutput(() => count("Choose a number or enter a value:") >= 2, MCP_TIMEOUT)).toBe(true);
+    ask.pty.write("1\r");
+    await exitsZero(ask.pty);
+    const log = readFileSync(ask.files.mcpLog, "utf8");
+    expect(log).not.toContain("mallory");
+    expect(log).toContain('GOT_ELICIT_1_REPLY action=accept content={"name":"alice"}');
   }, MCP_TIMEOUT * 2);
 
   test("a Ctrl+C while a prompt drops earlier input puts the terminal's own mode back", async () => {

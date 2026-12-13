@@ -5452,6 +5452,9 @@ fn readOwnedStdinLine(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
         // An MCP question asks again: only a typed answer counts.
         debug_trace.logf("cli_ask", "prompt line was pasted, not typed: bytes={d} asks again", .{line.len});
         alloc.free(line);
+        // The rest of the paste may hold a forged end marker, so no line of
+        // it is read: it is dropped until the input is quiet.
+        try dropUntilQuiet(true);
     }
 }
 
@@ -5509,6 +5512,12 @@ fn decisionLinePasted(line: []const u8) bool {
 /// paste left unfinished comes too, and puts the terminal's own mode back on
 /// every way out, a cancel included.
 fn waitForFreshAnswer() error{ Canceled, Cancelled }!void {
+    return dropUntilQuiet(false);
+}
+
+/// `waitForFreshAnswer`, which waits for quiet input also when nothing
+/// waits now, with `after_paste`: a pasted line was read.
+fn dropUntilQuiet(after_paste: bool) error{ Canceled, Cancelled }!void {
     if (comptime host_target.is_wasm) return;
     const fd = std.posix.STDIN_FILENO;
     const own = io_mod.tcgetattr(fd) catch return;
@@ -5522,7 +5531,7 @@ fn waitForFreshAnswer() error{ Canceled, Cancelled }!void {
     // line; a terminal that takes no mode has hung up, and the read says so.
     defer io_mod.tcsetattr(fd, .NOW, own) catch {};
     var dropped = dropWaitingInput(fd);
-    const cut_before = ask_presentation.takeInputCut();
+    const cut_before = ask_presentation.takeInputCut() or after_paste;
     const cut = dropped > 0 or cut_before;
     if (cut) {
         const quiet_ms = freshAnswerQuietMs();
