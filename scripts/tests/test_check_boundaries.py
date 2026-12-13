@@ -3851,5 +3851,39 @@ class ScratchListMemoryTests(unittest.TestCase):
         self.assertLess(self.growth(cycle(1), cycle(200)), 4 * 1024)
 
 
+class PlainRulePathTests(unittest.TestCase):
+    """A rule path written so that `inside` can never match it, such as one
+    that ends in `/`, fails the check: it guarded nothing while the folder
+    it names was there (#6145's gate, item 18)."""
+
+    def scan_rule(self) -> check_boundaries.Scan:
+        return next(rule for rule in check_boundaries.RULES["indexer"] if isinstance(rule, check_boundaries.Scan))
+
+    def test_a_place_that_ends_in_a_slash_fails_the_check(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        rule = dataclasses.replace(self.scan_rule(), allowed=("src/core/recovery/",))
+        with self.assertRaisesRegex(check_boundaries.CheckError, "^src/core/recovery/ is named in a boundary rule"):
+            check_boundaries.scan(tree, rule)
+
+    def test_each_path_inside_cannot_match_fails_wherever_a_rule_names_it(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        scan = self.scan_rule()
+        front = next(rule for rule in check_boundaries.RULES["recovery"] if isinstance(rule, check_boundaries.FrontDoor))
+        for written in ("src/core/recovery/", "./src/core/recovery", "src/core//recovery", "src/core/x/../recovery"):
+            cases = {
+                "Scan.allowed": (check_boundaries.scan, dataclasses.replace(scan, allowed=(written,))),
+                "Scan.sources": (check_boundaries.scan, dataclasses.replace(scan, sources=written)),
+                "FrontDoor.folder": (check_boundaries.front_door, dataclasses.replace(front, folder=written)),
+            }
+            for where, (run, rule) in cases.items():
+                with self.subTest(written=written, where=where):
+                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule"):
+                        run(tree, rule)
+
+    def test_the_same_file_written_plainly_is_accepted(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        check_boundaries.scan(tree, dataclasses.replace(self.scan_rule(), allowed=("src/core/recovery",)))
+
+
 if __name__ == "__main__":
     unittest.main()
