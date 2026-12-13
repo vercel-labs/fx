@@ -2091,27 +2091,32 @@ export class TmuxSession {
 
   /// kill(), at the end of a run. `running` holds the session names each
   /// server listed, read once per server, so a session that already ended,
-  /// such as one a test quit, costs no tmux call.
-  async killAtRunEnd(running: Map<string, ReadonlySet<string>>): Promise<void> {
+  /// such as one a test quit, costs no tmux call. A server whose list failed
+  /// for another reason than being gone holds null, and each of its sessions
+  /// is closed with kill().
+  async killAtRunEnd(running: Map<string, ReadonlySet<string> | null>): Promise<void> {
     let names = running.get(this.server);
-    if (!names) {
+    if (names === undefined) {
       names = this.listedSessionNames();
       running.set(this.server, names);
     }
-    if (names.has(this.name)) return this.kill();
+    if (names === null || names.has(this.name)) return this.kill();
     liveSessions.delete(this);
     this.killed = true;
     rmSync(this.exitStatusPath, { force: true });
     rmSync(this.launchScriptPath, { force: true });
   }
 
-  private listedSessionNames(): ReadonlySet<string> {
+  /// The names of the sessions the server runs: none when the server is
+  /// gone, and null when tmux failed for another reason, which says nothing
+  /// about them.
+  private listedSessionNames(): ReadonlySet<string> | null {
     try {
       const listed = this.run(["list-sessions", "-F", "#{session_name}"], { stdio: "pipe", encoding: "utf8" });
       return new Set(listed.split("\n").filter((name) => name !== ""));
-    } catch {
-      // No server: none of its sessions runs.
-      return new Set();
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+      return tmuxReportsServerGone(stderr) ? new Set() : null;
     }
   }
 
@@ -2151,7 +2156,7 @@ export class TmuxSession {
 /// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
 /// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
 export async function killLiveTmuxSessions(): Promise<void> {
-  const running = new Map<string, ReadonlySet<string>>();
+  const running = new Map<string, ReadonlySet<string> | null>();
   for (const session of [...liveSessions]) await session.killAtRunEnd(running);
 }
 

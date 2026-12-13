@@ -163,12 +163,54 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
     expect(running.isAlive()).toBe(true);
     expect(launchScripts.every((path) => existsSync(path))).toBe(true);
 
+    // The ended session runs no tmux command of its own: `running`, created
+    // first, lists the server once for both.
+    const calls: string[] = [];
+    const run = ended["run"].bind(ended);
+    ended["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return run(args, options);
+    }) as typeof run;
     await killLiveTmuxSessions();
+    expect(calls).toEqual([]);
     expect(running.isAlive()).toBe(false);
     expect(launchScripts.filter((path) => existsSync(path))).toEqual([]);
   } finally {
     await running.kill();
     await ended.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A tmux error from list-sessions other than "no server" says nothing about the
+// server's sessions, so the end-of-run hook closes each one as kill() does.
+// Bun's execFileSync keeps the PATH it started with, so the fake tmux is the
+// session's own call: it fails list-sessions as execFileSync does and runs
+// every other command for real.
+tmuxTest("killLiveTmuxSessions still kills a running session when only list-sessions fails", async () => {
+  const socketName = `fx-run-end-list-${process.pid}-${Date.now().toString(36)}`;
+  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const calls: string[] = [];
+  const run = running["run"].bind(running);
+  running["run"] = ((args: string[], options: object) => {
+    calls.push(args[0]);
+    if (args[0] === "list-sessions") {
+      throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: "protocol version mismatch\n" });
+    }
+    return run(args, options);
+  }) as typeof run;
+  try {
+    expect(running.isAlive()).toBe(true);
+    calls.length = 0;
+    await killLiveTmuxSessions();
+    expect(calls[0]).toBe("list-sessions");
+    expect(calls).toContain("kill-session");
+    expect(running.isAlive()).toBe(false);
+  } finally {
+    running["run"] = run;
+    await running.kill();
     try {
       tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
