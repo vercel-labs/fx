@@ -666,6 +666,10 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .resolve_model_capabilities = resolveModelCapabilities,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
+        .admit_model_request = admitChildModelRequest,
+        .deliver_model_request = deliverChildModelRequest,
+        .withdraw_model_request = withdrawChildModelRequest,
+        .confirm_model_request = confirmChildModelRequest,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
@@ -884,6 +888,26 @@ fn takeChildSteeringBoundary(
     const context: *Context = @ptrCast(@alignCast(raw));
     if (context.cancel.load(.seq_cst)) return if (kind == .cancelled) .interrupt else .none;
     return context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
+}
+
+fn admitChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().admitModelRequest(turn_id);
+}
+
+fn deliverChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().deliverModelRequest(turn_id);
+}
+
+fn withdrawChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().withdrawModelRequest(turn_id);
+}
+
+fn confirmChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().confirmModelRequest(turn_id);
 }
 
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {

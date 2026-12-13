@@ -1600,6 +1600,9 @@ pub const PersistedToolResult = struct {
     /// Plain human-facing output when it differs from the scalar-encoded
     /// model `output`, saved as a separate v2 `tool_display_output` item. Owned.
     display_output: ?[]u8 = null,
+    /// Inline view cap the store used when it cut this result above the 4 KiB
+    /// saved preview, saved as a separate v2 `tool_result_view_cap` item.
+    view_cap_bytes: ?usize = null,
 };
 
 /// What the saved tool call a `read_tool_result` call reopened by its record
@@ -1889,6 +1892,9 @@ pub const ToolResultMemory = struct {
     output_bytes: usize = 0,
     stored_output_bytes: usize = 0,
     truncated: bool = false,
+    /// Inline view cap used when the store cut this result above the 4 KiB
+    /// saved preview. Null when the saved preview already matches the live view.
+    view_cap_bytes: ?usize = null,
     model_view_covers_full_file: ?bool = null,
     committed_file_presentation: ?CommittedFilePresentation = null,
     command_output_replay: ?CommandOutputReplay = null,
@@ -2416,6 +2422,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .output_bytes = memory.output_bytes,
         .stored_output_bytes = memory.stored_output_bytes,
         .truncated = memory.truncated,
+        .view_cap_bytes = memory.view_cap_bytes,
         .model_view_covers_full_file = memory.model_view_covers_full_file,
         .committed_file_presentation = committed_file_presentation,
         .command_output_replay = command_output_replay,
@@ -2464,6 +2471,7 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
         .output_bytes = 128,
         .stored_output_bytes = 64,
         .truncated = true,
+        .view_cap_bytes = 8192,
         .model_view_covers_full_file = false,
         .command_output_replay = .{ .available = .{ .handle = try alloc.dupe(u8, "cmd-replay-1"), .framed_bytes = 42 } },
         .command_process_presentation = .{ .exit_code = 3 },
@@ -2493,6 +2501,7 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
     try std.testing.expectEqual(@as(usize, 128), copy.output_bytes);
     try std.testing.expectEqual(@as(usize, 64), copy.stored_output_bytes);
     try std.testing.expect(copy.truncated);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
     try std.testing.expectEqual(@as(?bool, false), copy.model_view_covers_full_file);
     switch (copy.command_output_replay.?) {
         .available => |descriptor| {
@@ -4816,6 +4825,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .subagent_started = result.subagent_started,
         .opened_record = opened_record,
         .display_output = display_output,
+        .view_cap_bytes = result.view_cap_bytes,
     };
 }
 
@@ -4834,6 +4844,25 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     freeOpenedRecord(alloc, result.opened_record);
     if (result.display_output) |value| alloc.free(value);
+}
+
+test "dupePersistedToolResult preserves view_cap_bytes" {
+    const alloc = std.testing.allocator;
+    const source: PersistedToolResult = .{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("preview"),
+        .output_handle = @constCast("result-1"),
+        .preview = @constCast("preview"),
+        .output_bytes = 24_000,
+        .stored_output_bytes = 24_000,
+        .truncated = true,
+        .view_cap_bytes = 8192,
+    };
+    const copy = try dupePersistedToolResult(alloc, source);
+    defer freePersistedToolResult(alloc, copy);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
 }
 
 pub fn dupeCommandOutputReplay(
@@ -5312,8 +5341,7 @@ test "a grant's copy frees what it copied when an allocation fails" {
             const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
             const copy = try dupePermissionGrant(alloc, grant);
             defer {
-                alloc.free(copy.tool_name);
-                alloc.free(copy.target_path);
+                freePermissionGrant(alloc, copy);
             }
             try std.testing.expectEqualStrings("read_file", copy.tool_name);
             try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
@@ -5364,8 +5392,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     errdefer {
         var i: usize = 0;
         while (i < copied) : (i += 1) {
-            alloc.free(copy[i].tool_name);
-            alloc.free(copy[i].target_path);
+            freePermissionGrant(alloc, copy[i]);
         }
     }
 
@@ -5379,8 +5406,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
 
 pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGrant) void {
     for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        freePermissionGrant(alloc, grant);
     }
     alloc.free(grants);
 }

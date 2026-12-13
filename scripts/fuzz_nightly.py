@@ -39,6 +39,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 
@@ -58,10 +59,14 @@ INPUT_HEADER = struct.Struct("<QIII")
 # one to n_runs for each run of the fuzz test (`lib/fuzzer.zig` `Fuzzer.run`).
 COVERAGE_HEADER = struct.Struct("<QQQ")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
-# The name `confirm_reproducer` gives each candidate it saves for a moment.
-CANDIDATE_FILE_NAME = re.compile(r"nightly-[0-9a-f]{12}")
 # The line `zig build --verbose` prints for the test binary it runs.
 TEST_START_LINE = re.compile(r"^info\(verbose\): .* --seed=0x[0-9a-f]+ --listen=-$")
+# The prefix of every command line `zig build --verbose` prints.
+VERBOSE_PREFIX = "info(verbose): "
+# An SGR escape. Under CLICOLOR_FORCE, Zig colors `info` and `(verbose): ` even
+# when its output is a pipe (Zig 0.17 `std.Io.Terminal.detect`), so the lines
+# are read with these taken out.
+SGR_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 DEFAULT_CHECK_ITERATIONS = 1000
@@ -150,15 +155,19 @@ def fuzz_command(
     iterations: int | None,
     *,
     optimize: str | None = "ReleaseSafe",
+    extra_input: pathlib.Path | None = None,
     verbose: bool = False,
 ) -> list[str]:
     """`zig build fuzz` for one target. Without iterations it only replays the
-    target's saved inputs. `verbose` prints each command before it runs, so
-    the output shows whether the test started (`test_started`)."""
+    target's saved inputs, and `extra_input`, a file anywhere, as one more
+    (build.zig `withFuzzExtraInput`). `verbose` prints each command before it
+    runs, so the output shows whether the test started (`test_started`)."""
     command = ["zig", "build", "fuzz"]
     if optimize is not None:
         command.append(f"-Doptimize={optimize}")
     command.append(f"-Dfuzz-target={name}")
+    if extra_input is not None:
+        command.append(f"-Dfuzz-extra-input={extra_input}")
     if iterations is not None:
         command.append(f"--fuzz={iterations}")
     if verbose:
@@ -169,9 +178,12 @@ def fuzz_command(
 def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Outcome:
     """Runs `command` in its own process group, so a timeout, Ctrl-C, or
     SIGTERM also stops the fuzzer processes the build runner started."""
+    # NO_COLOR wins over CLICOLOR_FORCE in Zig, so the lines that
+    # `test_started` reads come without color.
+    env = {**os.environ, "NO_COLOR": "1"}
     try:
         done = child_process.run(
-            list(command), timeout_s=timeout, cwd=cwd, stderr=subprocess.STDOUT, text=True, errors="replace"
+            list(command), timeout_s=timeout, cwd=cwd, stderr=subprocess.STDOUT, text=True, errors="replace", env=env
         )
     except subprocess.TimeoutExpired as late:
         return Outcome(late.output or "", None)
@@ -317,25 +329,20 @@ def recover_inputs(cache: pathlib.Path) -> list[bytes]:
 
 
 def test_started(output: str) -> bool:
-    """Whether the `zig build --verbose` run that printed `output` built its
-    test binary and started it. The build prints each command before it runs
-    it, and only the test binary's carries the test runner's seed: the
+    """Whether the `zig build --verbose` run that printed `output` was running
+    its test binary when it ended. The build prints each command before it
+    runs it, and only the test binary's carries the test runner's seed: the
     compiler's commands end in `--listen=-` too (Zig 0.17
-    `lib/compiler/Maker/Step/Run.zig`, the `zig_test` arguments)."""
-    return any(TEST_START_LINE.match(line) for line in output.splitlines())
-
-
-def left_candidate(root: pathlib.Path, target: Target) -> str | None:
-    """The path, from the repository root, of a candidate that
-    `confirm_reproducer` saved among `target`'s saved inputs and that a run
-    stopped before its cleanup left there, or None."""
-    folder = root / CORPUS_PATH / target.name
-    if not folder.is_dir():
-        return None
-    for path in sorted(folder.iterdir()):
-        if path.is_file() and CANDIDATE_FILE_NAME.fullmatch(path.name):
-            return str(CORPUS_PATH / target.name / path.name)
-    return None
+    `lib/compiler/Maker/Step/Run.zig`, the `zig_test` arguments). With
+    `--fuzz`, the build runs the plain test binary first and only then
+    compiles the instrumented one (`lib/compiler/Maker/Fuzz.zig`), so only
+    the last command it printed says what was running."""
+    last = None
+    for line in output.splitlines():
+        line = SGR_ESCAPE.sub("", line)
+        if line.startswith(VERBOSE_PREFIX):
+            last = line
+    return last is not None and TEST_START_LINE.match(last) is not None
 
 
 def input_digest(data: bytes) -> str:
@@ -356,24 +363,18 @@ def confirm_reproducer(
         return None
     if runner(fuzz_command(target.name, None), root, timeout).returncode != 0:
         return None
-    folder = root / CORPUS_PATH / target.name
-    # Deepest first, so the cleanup below can remove each one once it is empty.
-    created = [path for path in (folder, *folder.parents) if path.is_relative_to(root) and not path.exists()]
-    folder.mkdir(parents=True, exist_ok=True)
-    try:
+    # Each candidate waits in a folder outside the source tree, and the build
+    # replays it from there. Written into tests/fuzz/corpus/, a candidate that
+    # a stopped run left there was replayed by every later build and by
+    # `zig build test` (FXC-4208).
+    with tempfile.TemporaryDirectory(prefix="fx-fuzz-candidate-") as folder:
         for data in candidates:
-            path = folder / f"nightly-{input_digest(data)}"
+            path = pathlib.Path(folder) / f"{target.name}-{input_digest(data)}"
             path.write_bytes(data)
-            try:
-                outcome = runner(fuzz_command(target.name, None), root, timeout)
-            finally:
-                path.unlink()
+            outcome = runner(fuzz_command(target.name, None, extra_input=path), root, timeout)
+            path.unlink()
             if outcome.returncode != 0:
                 return data
-    finally:
-        for path in created:
-            if path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
     return None
 
 
@@ -402,18 +403,12 @@ def fuzz_target(
     # first replays the target's saved inputs and its own seeds. A build that
     # runs out of time before its test starts has not started fuzzing, so it
     # is not a hang. One that runs out of time after hung on one of those
-    # inputs (FXC-4124). Zig records none of them while it replays them, so
-    # only a candidate that a stopped run left can be named.
+    # inputs (FXC-4124).
     status, outcome = fuzz_run(target, root, 1, build_timeout, runner, verbose=True)
-    saved_input = None
-    if status == STATUS_HANG:
-        if test_started(outcome.output):
-            saved_input = left_candidate(root, target)
-        else:
-            status = STATUS_BUILD_ERROR
-    build_line = f"build: {status}" + (f" ({saved_input})" if saved_input else "")
-    log.append(f"=== {build_line} ===\n{outcome.output}")
-    print(f"{target.name}: {build_line}", flush=True)
+    if status == STATUS_HANG and not test_started(outcome.output):
+        status = STATUS_BUILD_ERROR
+    log.append(f"=== build: {status} ===\n{outcome.output}")
+    print(f"{target.name}: build: {status}", flush=True)
     # Each round's seconds show next to its status, so a round that nears the
     # round limit shows in the log before it reaches it.
     round_started = clock()
@@ -436,7 +431,6 @@ def fuzz_target(
         "rounds": rounds,
         "round_timeout_seconds": round_timeout,
         "reproducer": None,
-        "saved_input": saved_input,
     }
     # A failure or hang in the build comes from an input the test already
     # holds, and a replay that confirms a candidate would fail or hang the
@@ -494,18 +488,7 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
     if result.get("unreadable"):
         lines.append("- Result: `result.json` in the artifact could not be read, so the run is reported as one that did not start.")
     reproducer = result.get("reproducer")
-    saved_input = result.get("saved_input")
-    if replay_hang and saved_input:
-        lines += [
-            f"- Saved input: `{saved_input}`. A run saves a candidate there for a moment to confirm "
-            "a reproducer, and a run that was stopped left this one.",
-            "",
-            "To reproduce:",
-            "",
-            f"1. Run `zig build fuzz -Dfuzz-target={name}`, which replays the saved inputs.",
-            "2. Fix the hang and keep the file in the fix PR, or remove the file if it does not hang.",
-        ]
-    elif replay_hang:
+    if replay_hang:
         lines += [
             f"- Saved input: Zig names no input while it replays them, so it is one of the files in "
             f"`{CORPUS_PATH}/{name}/` or one of the test's own seeds. "
@@ -561,7 +544,6 @@ def _is_result(value: object) -> bool:
     rounds = value.get("rounds")
     timeout = value.get("round_timeout_seconds", 0)
     reproducer = value.get("reproducer")
-    saved_input = value.get("saved_input")
     return (
         all(isinstance(value.get(field), str) for field in ("target", "test", "status"))
         # JSON's true and false load as bool, which isinstance counts as int.
@@ -572,7 +554,6 @@ def _is_result(value: object) -> bool:
         and not isinstance(timeout, bool)
         and math.isfinite(timeout)
         and (reproducer is None or isinstance(reproducer, str))
-        and (saved_input is None or isinstance(saved_input, str))
     )
 
 

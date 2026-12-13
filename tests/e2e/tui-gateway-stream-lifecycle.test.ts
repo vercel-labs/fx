@@ -17,7 +17,8 @@ import {
 } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { shownFileState } from "./fixtures/shared-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -60,7 +61,8 @@ import {
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
@@ -1137,6 +1139,16 @@ async function waitForCondition(
   throw new Error(`timed out waiting for ${description}`);
 }
 
+/**
+ * Waits for one capture that shows every text in `texts` and returns it. A
+ * wait for one text alone can return a pane drawn before the others, such as
+ * the cancel row while it still reads "Cancelling…", so a test that checks
+ * several texts in one capture waits for all of them here.
+ */
+function waitForAllText(session: TmuxSession, texts: string[], timeoutMs = TIMEOUT): Promise<string> {
+  return session.waitForPane((pane) => texts.every((text) => pane.includes(text)), timeoutMs);
+}
+
 async function waitForEscapedScrollback(
   session: TmuxSession,
   predicate: (scrollback: string) => boolean,
@@ -1573,12 +1585,11 @@ async function waitForOnlyChildPid(
 }
 
 async function waitForPath(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
+  try {
+    await waitForCondition(() => existsSync(path), `artifact ${path}`, timeoutMs);
+  } catch (error) {
+    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`timed out waiting for artifact ${path}`);
 }
 
 async function waitForPaneOrDone(
@@ -1961,6 +1972,40 @@ function heldReadResponse(
     { headers: { "content-type": "text/event-stream" } },
   );
 }
+
+/// The cursor's visibility after the last paint that drew `draft`: the last
+/// `ESC[?25h` or `ESC[?25l` from that draw to the next paint's start, or null
+/// when no paint drew it. It reads fx's stdout writes joined, so a draft or a
+/// marker that two writes split reads whole (FXC-4165).
+function cursorAfterLastDraw(frames: TapeFrame[], draft: string): "h" | "l" | null {
+  const text = joinStdout(frames).text;
+  const drawn = text.lastIndexOf(Buffer.from(draft, "utf8").toString("binary"));
+  if (drawn < 0) return null;
+  const nextPaint = text.indexOf("\x1b[?2026h", drawn);
+  const shown = [...text.slice(drawn, nextPaint < 0 ? text.length : nextPaint).matchAll(/\x1b\[\?25([hl])/g)];
+  return (shown.at(-1)?.[1] as "h" | "l" | undefined) ?? null;
+}
+
+// FXC-4165: the check read each write on its own, so a draft or a cursor
+// marker that the terminal took in two writes went unseen.
+test("the cursor check after a typed draft reads a paint that two writes split", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-draft-cursor-joined-"));
+  try {
+    const draw = (cursor: "h" | "l") => `\x1b[?2026h\x1b[?25l┃ my draft\x1b[?2026l\x1b[?25${cursor}`;
+    // A later paint that draws no draft hides the cursor; it does not count.
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[?25lWorking\x1b[?2026l" };
+    for (const cursor of ["h", "l"] as const) {
+      const paint = Buffer.from(draw(cursor), "utf8").toString("binary");
+      for (let cut = 1; cut < paint.length; cut += 1) {
+        const tapePath = join(dir, `${cursor}-${cut}.fxtape`);
+        writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]));
+        expect({ cut, cursor: cursorAfterLastDraw(readTapeFrames(tapePath), "my draft") }).toEqual({ cut, cursor });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test("autonomous retry settles a streamed tool start and permits a later prompt", async () => {
@@ -4495,7 +4540,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // keeps each record on its own rows.
       await session.resizeWindow(110, 24);
       await session.sendKeys("C-o");
-      const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+      const full = await waitForAllText(session, ["recovered on try 2", "Gateway error · retrying (try 2)", "server asked to wait 4 s"]);
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
@@ -4625,7 +4670,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Answer once credits are back.");
-      const pane = await session!.waitForText("I added credits, retry", TIMEOUT);
+      const pane = await waitForAllText(session!, ["I added credits, retry", "Switch to another model", "Cancel this turn"]);
       expect(pane).toContain("Switch to another model");
       expect(pane).toContain("Cancel this turn");
       await session!.sendKeys("Enter");
@@ -6076,19 +6121,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await waitForCondition(() => stream.started, "stream start");
       await session.waitForText("Working", TIMEOUT);
       await session.sendLiteral(draft);
-      const pane = await session.waitForText(draft, TIMEOUT);
+      const pane = await waitForAllText(session, [draft, "Working"]);
 
-      const draftFrames = (await readWholeStdoutFrames(tapePath, TIMEOUT)).filter((frame) =>
-        frame.payload.includes(Buffer.from(draft)),
-      );
-      const cursorVisibility = draftFrames.flatMap((frame) =>
-        [...frame.payload.toString("binary").matchAll(/\x1b\[\?25([hl])/g)]
-          .map((match) => match[1]!),
-      );
+      const cursor = cursorAfterLastDraw(await readWholeStdoutFrames(tapePath, TIMEOUT), draft);
 
       expect(pane).toContain("Working");
-      expect(draftFrames).not.toHaveLength(0);
-      expect(cursorVisibility.at(-1)).toBe("h");
+      expect(cursor).toBe("h");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isAlive()).toBe(true);
       expect(session.isPaneAlive()).toBe(true);
@@ -7362,7 +7400,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendText(`/image ${imagePath}`);
       await session.waitForText("attached image: steering-image.png", TIMEOUT);
       await session.sendText(steering);
-      const pendingPane = await session.waitForText("┋", TIMEOUT);
+      const pendingPane = await waitForAllText(session, ["┋", steering]);
       expect(pendingPane).toContain(steering);
       expect(pendingPane).not.toContain("Esc to steer now");
       expect(steeringGateway.requests).toHaveLength(1);
@@ -8936,10 +8974,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("Working", TIMEOUT);
 
       await session.sendKeys("C-c");
-      const afterFirst = await session.waitForText(
+      // The question shows on the row while it still reads "▪ Cancelling…",
+      // before the cancel is kept, so the wait is for the kept row too.
+      const afterFirst = await waitForAllText(session, [
         "What can fx do differently?",
-        TIMEOUT,
-      );
+        "▪ Cancelled",
+      ]);
       await waitForCondition(() => hold.cancelled, "stream cancellation");
       expect(afterFirst).toContain("▪ Cancelled");
       expect(afterFirst).not.toContain("⊘ Cancelled");
@@ -9836,7 +9876,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // Ctrl+O keeps core's row, with the whole command.
       await session.sendKeys("C-o");
-      const full = await session.waitForPane((pane) => pane.includes('output for "blob"'), TIMEOUT);
+      const full = await waitForAllText(session, ['output for "blob"', "Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1"]);
       expect(full).toContain("Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1");
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -10236,10 +10276,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
           await session.waitForComposer(TIMEOUT);
           await session.sendText("Run the MCP fixture with the exact sentinel.");
-          const approval = await session.waitForText(
+          const approval = await waitForAllText(session, [
             "Allow this MCP tool call?",
-            TIMEOUT,
-          );
+            "MCP tool",
+            "Arguments for this request",
+            "Allow once",
+            "Allow this MCP tool for this session",
+            "Deny",
+            "Fixture to echo · Arguments for this request",
+            `{"text":"${argumentSentinel}"}`,
+          ]);
           expect(approval).toContain("MCP tool");
           expect(approval).toContain("Arguments for this request");
           expect(approval).toContain("Allow once");
@@ -10346,10 +10392,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the MCP fixture with overlong arguments.");
-      const approval = await session.waitForText(
+      const approval = await waitForAllText(session, [
         "Allow this MCP tool call?",
-        TIMEOUT,
-      );
+        "Fixture to echo · ",
+        "FXC194_OVER",
+        "…",
+      ]);
       expect(approval).toContain("Fixture to echo · ");
       expect(approval).not.toContain(dynamicToolName);
       expect(approval).toContain("FXC194_OVER");
@@ -10586,17 +10634,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(compact).not.toContain(`Running ${unsupportedToolName}`);
 
       await session.resizeWindow(72, 24);
-      const resized = await session.waitForText(header, TIMEOUT);
+      const resized = await waitForAllText(session, [header, `Couldn't run ${unsupportedToolName}`, `Ran ${supportedCommand}`]);
       expect(resized).toContain(`Couldn't run ${unsupportedToolName}`);
       expect(resized).toContain(`Ran ${supportedCommand}`);
 
       await session.sendKeys("C-o");
       // Ctrl+O gives each call its own line with its mark, without the tree
       // marks, and a failed call says what it tried, as its compact row does.
-      const full = await session.waitForText(
+      const full = await waitForAllText(session, [
         `● Couldn't run ${unsupportedToolName}`,
-        TIMEOUT,
-      );
+        `● Ran ${supportedCommand}`,
+      ]);
       expect(full).toContain(`● Couldn't run ${unsupportedToolName}`);
       expect(full).toContain(`● Ran ${supportedCommand}`);
       expect(countOccurrences(full, `Couldn't run ${unsupportedToolName}`)).toBe(1);
@@ -11434,7 +11482,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.resizeWindow(80, 24);
       await session.waitForText("● Ran pwd, printf · 3 calls ✓", TIMEOUT);
       await session.sendKeys("C-o");
-      const fullAtTail = await session.waitForText(finalText, TIMEOUT);
+      const fullAtTail = await waitForAllText(session, [finalText, `● Ran ${thirdCommand}`]);
       let fullAtNested = fullAtTail;
       for (let page = 0; page < 10 && !fullAtNested.includes(
         "● Ran cd ./vercel/packages/cli/test/fixtures/unit/commands/git/connect/unlink",
