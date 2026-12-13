@@ -892,6 +892,9 @@ class SignalTests(Scratch):
         # process holds it; the child ends at once, or waits for a signal.
         holder = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL); sys.argv[2] == 'wait' and time.sleep(20)"
         signal.signal(signal.SIGINT, signal.default_int_handler)
+        # The stop sends SIGTERM to the child that waits: it starts with the
+        # default action, as from a terminal, however the run was started.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         self.originals = {number: signal.getsignal(number) for number in self.originals}
         # With no signal, the read of what is left ends at its bound; with a
         # signal before it, it does not begin; with one in it, it ends at
@@ -918,7 +921,11 @@ class SignalTests(Scratch):
                             child.finish()
                 waited = time.monotonic() - began
                 self.assertEqual("", output())
-                self.assertLess(waited, grace + 2 if not plan else 2)
+                # A signal ends the wait before the stop's grace for the
+                # child: under `trap '' TERM` the child of "a signal before
+                # the read" ignored SIGTERM and the stop waited out its grace
+                # before the SIGKILL (FXC-4268).
+                self.assertLess(waited, grace + 2 if not plan else child_process.STOP_GRACE_SECONDS)
                 self.assertTrue(alive(outside_pid))
                 os.kill(outside_pid, signal.SIGKILL)
                 self.assertTrue(gone(outside_pid))
