@@ -11611,7 +11611,18 @@ pub const TranscriptRuntime = struct {
         // however much is owed (`tests/tla/flow_ledger/FlowLedger.tla`
         // FrameBudget). Rows a taller footer displaces join the debt in
         // flow order.
-        const owed_slice_end: u32 = if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
+        // While a Ctrl+O open waits for its page, a frame writes none of
+        // them: the full transcript takes the screen next, and rows written
+        // meanwhile only hold it back (RULES.md R2.1). The fill goes on once
+        // the open ends (`endFullTranscriptOpenRequest`). A recovery still
+        // restores the rows a frame the terminal took part of displaced.
+        const fill_paused_for_open = history_behind_viewport and
+            !anchor.normal_buffer_recovery_pending and
+            self.full_transcript_open_request != null and
+            !self.fullTranscriptActive();
+        const owed_slice_end: u32 = if (fill_paused_for_open)
+            anchor.history_visual_offset
+        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
         else
             std.math.maxInt(u32);
@@ -15412,7 +15423,7 @@ pub const TranscriptRuntime = struct {
             return true;
         }
         if (self.full_transcript_open_request != null) {
-            self.full_transcript_open_request = null;
+            self.endFullTranscriptOpenRequest();
             debug_trace.logf("full_transcript", "open_request state=cancelled", .{});
             return false;
         }
@@ -15452,10 +15463,20 @@ pub const TranscriptRuntime = struct {
 
     pub fn cancelPendingFullTranscriptOpen(self: *TranscriptRuntime) bool {
         if (self.full_transcript_open_request == null) return false;
-        self.full_transcript_open_request = null;
         self.full_transcript_restore_open_pending = false;
+        self.endFullTranscriptOpenRequest();
         debug_trace.logf("full_transcript", "open_request state=cancelled", .{});
         return true;
+    }
+
+    /// Ends a pending open that will not open the screen. The resumed history
+    /// fill wrote no rows while it waited (`fill_paused_for_open`), and a
+    /// frame that writes none asks for no next one, so this asks for it.
+    fn endFullTranscriptOpenRequest(self: *TranscriptRuntime) void {
+        self.full_transcript_open_request = null;
+        if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
+            self.render_requests.request(.transcript);
+        }
     }
 
     pub fn takeReadyFullTranscriptOpen(self: *TranscriptRuntime) bool {
@@ -15474,7 +15495,7 @@ pub const TranscriptRuntime = struct {
             (self.fullTranscriptActive() or self.full_transcript_open_request != null);
         if (!pending) return false;
         self.full_transcript_failure_pending = false;
-        self.full_transcript_open_request = null;
+        self.endFullTranscriptOpenRequest();
         return true;
     }
 
