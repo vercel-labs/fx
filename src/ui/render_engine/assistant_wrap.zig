@@ -436,9 +436,10 @@ fn wrapAssistantTextWithBaseGutter(
         const w = too_wide.width(content_cols, w_usize);
 
         if (ch == ' ' and display_width.shouldWrapAt(col, w, cols)) {
-            // The zero-width characters after the row's last break draw no
-            // cell, so they go with the break and start no row (FXC-3828).
-            // An open line can still go on after them.
+            // The blanks and zero-width characters that end the line after
+            // the row's last break draw no cell, so they go with the break
+            // and start no row (FXC-3828, FXC-4127). An open line can still
+            // go on after them.
             const rest_end = if (literal_command or in_open_line) null else try rest_scans.find(text, i + unit.byte_len, checkpoint);
             if (rest_end) |line_end| {
                 drop_blank = .{ .from = i, .until = line_end };
@@ -1183,22 +1184,22 @@ fn zeroWidthRunEndPastEscapes(text: []const u8, start: usize) usize {
     return end;
 }
 
-/// How many steps the scans for a zero-width rest of a line have taken in
-/// tests, so a test can pin how much work a wrap does without reading a
-/// clock (`RULES.md` R7.3).
+/// How many steps the scans for a rest of a line that draws no cell have
+/// taken in tests, so a test can pin how much work a wrap does without
+/// reading a clock (`RULES.md` R7.3).
 threadlocal var test_rest_of_line_steps: usize = 0;
 
 /// What a scan from `start` found in the rest of the line that holds it.
 /// When, from `start` to the line's end, the line holds only spaces, tabs,
-/// escapes, and at least one zero-width character, `zero_width_rest` is true
-/// and `end` is the line's end. Such a rest draws no cell after a break
-/// (FXC-3828): a tab there moves to a stop and draws no cell of the line's
-/// own (FXC-4008). Otherwise `end` is the first byte that rules such a rest
-/// out, or the line's end when the rest holds no zero-width character.
-const RestOfLineScan = struct { end: usize, zero_width_rest: bool };
+/// escapes, and zero-width characters, `no_cell` is true and `end` is the
+/// line's end, and `marks` tells whether a zero-width character is among
+/// them. Such a rest draws no cell after a break (FXC-3828, FXC-4127): a tab
+/// there moves to a stop and draws no cell of the line's own (FXC-4008).
+/// Otherwise `end` is the first byte that draws a cell.
+const RestOfLineScan = struct { end: usize, no_cell: bool, marks: bool };
 
 fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
-    var zero_width = false;
+    var marks = false;
     var i = start;
     while (i < text.len and text[i] != '\n' and text[i] != '\r') {
         if (builtin.is_test) test_rest_of_line_steps += 1;
@@ -1206,20 +1207,20 @@ fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
             i += 1;
             continue;
         }
-        const step = noCellStep(text, i) orelse return .{ .end = i, .zero_width_rest = false };
-        if (step.marks) zero_width = true;
+        const step = noCellStep(text, i) orelse return .{ .end = i, .no_cell = false, .marks = marks };
+        if (step.marks) marks = true;
         i = step.end;
     }
-    return .{ .end = i, .zero_width_rest = zero_width };
+    return .{ .end = i, .no_cell = true, .marks = marks };
 }
 
-/// The scans for a zero-width rest of a line that one wrap makes at its
-/// breaks, whose starts only move forward. A scan that finds none stopped at
-/// a byte that rules one out, or at the line's end with no zero-width
-/// character, so every later start up to there finds none too. A later scan
-/// from there reads nothing again, and the scans read each byte of a line
-/// once, where the wrap after a break goes on at the next tab
-/// (vercel-labs/fx/115). The bytes a scan reads count as work (R2.1).
+/// The scans for a rest of a line that draws no cell that one wrap makes at
+/// its breaks, whose starts only move forward. A scan that finds none
+/// stopped at a byte that draws a cell, so every later start up to there
+/// finds none too. A later scan from there reads nothing again, and the
+/// scans read each byte of a line once, where the wrap after a break goes on
+/// at the next tab (vercel-labs/fx/115). The bytes a scan reads count as
+/// work (R2.1).
 const RestOfLineScans = struct {
     none_until: ?usize = null,
     /// The end of the bytes that the scans read, which counted as work.
@@ -1230,7 +1231,7 @@ const RestOfLineScans = struct {
         const scan = scanRestOfLine(text, start);
         try build_checkpoint.consume(checkpoint, scan.end - start);
         self.counted_until = @max(self.counted_until, scan.end);
-        if (scan.zero_width_rest) return scan.end;
+        if (scan.no_cell) return scan.end;
         self.none_until = scan.end;
         return null;
     }
@@ -3522,6 +3523,53 @@ test "a reply row holds no zero-width characters that a break left alone" {
     }
 }
 
+// FXC-4127: a line whose last space did not fit its row opened a row after
+// it for nothing, as the blanks and marks that end a line did before
+// FXC-3828, so `abc ` at 5 columns drew a row of only the gutter. The blanks
+// after the row's last break draw no cell, so they go with the break.
+test "a reply line's last blanks that do not fit its row start no row" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    for ([_]Case{
+        .{ .text = "abc ", .cols = 5, .want = "  abc" },
+        .{ .text = "abc \nx", .cols = 5, .want = "  abc\n  x" },
+        .{ .text = "abc  \t \nx", .cols = 5, .want = "  abc\n  x" },
+        .{ .text = "ab cd ", .cols = 4, .want = "  ab\n  cd" },
+        // A space that fits stays on its row.
+        .{ .text = "abc  ", .cols = 6, .want = "  abc " },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
+        defer alloc.free(wrapped);
+        try std.testing.expectEqualStrings(case.want, wrapped);
+    }
+    // After styles, a quote's rail, or a bullet, the line takes the rows of
+    // the same line without its last blanks.
+    const rail = "\x1b[2m\u{2502} \x1b[22m";
+    const bullet = "\x1b[2m\u{2022} \x1b[22m";
+    for ([_][2][]const u8{
+        .{ "abc \x1b[1m \x1b[22m", "abc\x1b[1m\x1b[22m" },
+        .{ rail, "\x1b[2m\u{2502}\x1b[22m" },
+        .{ rail ++ "abc  ", rail ++ "abc" },
+        .{ bullet ++ "abc \t", bullet ++ "abc" },
+        .{ "abc \t \ndef ghi", "abc\ndef ghi" },
+    }) |pair| for (1..13) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(pair[0]), cols });
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, pair[0], cols, null);
+        defer alloc.free(wrapped);
+        const trimmed = try wrapTranscriptAssistantTextInterruptible(alloc, pair[1], cols, null);
+        defer alloc.free(trimmed);
+        errdefer std.debug.print("rows {f}, without the blanks {f}\n", .{ std.zig.fmtString(wrapped), std.zig.fmtString(trimmed) });
+        try std.testing.expectEqual(std.mem.count(u8, trimmed, "\n"), std.mem.count(u8, wrapped, "\n"));
+    };
+    // An open line can still go on, so it keeps the row where its next word
+    // goes.
+    const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, "abc ", 5, null, .open);
+    defer alloc.free(open.bytes);
+    try std.testing.expectEqualStrings("  abc\n  ", open.bytes);
+}
+
 test "no reply row draws only zero-width characters, at every width" {
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://a.example\x1b\\";
@@ -3542,7 +3590,10 @@ test "no reply row draws only zero-width characters, at every width" {
         defer alloc.free(wrapped);
         errdefer std.debug.print("text {f} at {d} columns: {f}\n", .{ std.zig.fmtString(text), cols, std.zig.fmtString(wrapped) });
         var rows = std.mem.splitScalar(u8, wrapped, '\n');
-        while (rows.next()) |row| try std.testing.expect(!scanRestOfLine(row, 0).zero_width_rest);
+        while (rows.next()) |row| {
+            const rest = scanRestOfLine(row, 0);
+            try std.testing.expect(!(rest.no_cell and rest.marks));
+        }
         try expectNoMarkOnRowBlanks(wrapped, cols);
         // The retention map gives each row its start.
         const starts = try retentionSourceRows(alloc, text, cols);
@@ -3819,10 +3870,8 @@ fn proseWrapMarkLen(bytes: []const u8) usize {
 
 /// The texts that one list of choices picks: `text`, one piece for each
 /// choice; `markless`, the same without its marks; and `trimmed`, the same
-/// without the blanks and marks that end a line with a mark. A line that
-/// ends with blanks alone keeps them, since a blank that does not fit its
-/// row still makes a row (FXC-4127). Each text ends with a reset and a
-/// link's close, so none leaves a style or a link open.
+/// without the blanks and marks that end each line. Each text ends with a
+/// reset and a link's close, so none leaves a style or a link open.
 const ProseWrapTexts = struct {
     text: std.ArrayList(u8) = .empty,
     markless: std.ArrayList(u8) = .empty,
@@ -3839,12 +3888,11 @@ const ProseWrapTexts = struct {
 
     fn build(self: *ProseWrapTexts, alloc: Allocator, choices: []const u8) !void {
         // The pieces after a line's last cell, and their escapes alone,
-        // which the trimmed text keeps when the line ends there with a mark.
+        // which the trimmed text keeps when the line ends there.
         var held: std.ArrayList(u8) = .empty;
         defer held.deinit(alloc);
         var held_escapes: std.ArrayList(u8) = .empty;
         defer held_escapes.deinit(alloc);
-        var held_ends_in_mark = false;
         // What the line holds before its first cell or tab: nothing yet,
         // spaces, marks, or spaces and then marks. The prose indent reads a
         // mark as the line's first cell (FXC-4129), so a blank after the
@@ -3916,30 +3964,21 @@ const ProseWrapTexts = struct {
                     try self.trimmed.appendSlice(alloc, piece.bytes);
                     held.clearRetainingCapacity();
                     held_escapes.clearRetainingCapacity();
-                    held_ends_in_mark = false;
                 },
-                .blank => {
-                    try held.appendSlice(alloc, piece.bytes);
-                    held_ends_in_mark = false;
-                },
-                .mark => {
-                    try held.appendSlice(alloc, piece.bytes);
-                    held_ends_in_mark = true;
-                },
+                .blank, .mark => try held.appendSlice(alloc, piece.bytes),
                 .escape => {
                     try held.appendSlice(alloc, piece.bytes);
                     try held_escapes.appendSlice(alloc, piece.bytes);
                 },
                 .line_break => {
-                    try self.trimmed.appendSlice(alloc, if (held_ends_in_mark) held_escapes.items else held.items);
+                    try self.trimmed.appendSlice(alloc, held_escapes.items);
                     try self.trimmed.appendSlice(alloc, piece.bytes);
                     held.clearRetainingCapacity();
                     held_escapes.clearRetainingCapacity();
-                    held_ends_in_mark = false;
                 },
             }
         }
-        try self.trimmed.appendSlice(alloc, if (held_ends_in_mark) held_escapes.items else held.items);
+        try self.trimmed.appendSlice(alloc, held_escapes.items);
         const end = "\x1b[0m\x1b]8;;\x1b\\";
         try self.text.appendSlice(alloc, end);
         try self.markless.appendSlice(alloc, end);
@@ -4016,9 +4055,9 @@ fn proseWrapCells(alloc: Allocator, row: []const u8) ![]u8 {
 /// the prose wrap's rules: no row is wider than `cols`, no letter is lost,
 /// each row closes the links it opens and, after a gutter, its styles, the
 /// text as an open last line draws the closed rows (unless its last line has
-/// a tab after a break, FXC-4144), and neither the marks nor the blanks and
-/// marks that end a line with a mark make a row that the text without them
-/// does not have.
+/// a tab after a break, FXC-4144), the marks make no row that the text
+/// without them does not have, and the blanks and marks that end a line make
+/// no row: the text takes the rows of the text without them.
 fn expectProseWrapRules(alloc: Allocator, choices: []const u8, cols: u16) !void {
     var texts: ProseWrapTexts = .{};
     defer texts.deinit(alloc);
@@ -4062,8 +4101,8 @@ fn expectProseWrapRules(alloc: Allocator, choices: []const u8, cols: u16) !void 
 
     const trimmed_wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, texts.trimmed.items, cols, null);
     defer alloc.free(trimmed_wrapped);
-    errdefer std.debug.print("rows without the marks that end lines {f}\n", .{std.zig.fmtString(trimmed_wrapped)});
-    try std.testing.expect(std.mem.count(u8, wrapped, "\n") <= std.mem.count(u8, trimmed_wrapped, "\n"));
+    errdefer std.debug.print("rows without the blanks and marks that end lines {f}\n", .{std.zig.fmtString(trimmed_wrapped)});
+    try std.testing.expectEqual(std.mem.count(u8, trimmed_wrapped, "\n"), std.mem.count(u8, wrapped, "\n"));
 }
 
 test "the prose wrap keeps its rules for seeded texts of words, blanks, marks, styles, and links" {
@@ -4262,6 +4301,8 @@ test "the zero-width characters after a line's last break go with it past a tab"
         .{ .text = "abc   \t\u{200b}\t", .cols = 5, .want = "  abc" },
         .{ .text = "abc \t\u{301} \t\u{200b}\ndef", .cols = 5, .want = "  abc\n  def" },
         .{ .text = "abcd \t\u{200b}", .cols = 3, .want = "  a\n  b\n  c\n  d" },
+        // A rest of only blanks goes too (FXC-4127).
+        .{ .text = "abc \t ", .cols = 5, .want = "  abc" },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
@@ -4269,14 +4310,10 @@ test "the zero-width characters after a line's last break go with it past a tab"
         try std.testing.expectEqualStrings(case.want, wrapped);
         try expectNoMarkOnRowBlanks(wrapped, case.cols);
     }
-    // A tab that a character follows starts the next row, as before, and a
-    // rest of only blanks keeps its bytes.
-    for ([_][]const u8{ "abc \tx", "abc \t " }) |text| {
-        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
-        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text, 5, null);
-        defer alloc.free(wrapped);
-        try std.testing.expect(std.mem.findScalar(u8, wrapped, '\n') != null);
-    }
+    // A tab that a character follows starts the next row, as before.
+    const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, "abc \tx", 5, null);
+    defer alloc.free(wrapped);
+    try std.testing.expect(std.mem.findScalar(u8, wrapped, '\n') != null);
 }
 
 // From vercel-labs/fx/115: since FXC-4008 the scan for a zero-width rest of

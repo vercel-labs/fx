@@ -82,16 +82,9 @@ pub const State = struct {
         alloc: Allocator,
         bytes: []const u8,
     ) Allocator.Error!void {
-        const unclaimed = if (bytes.len > 0 and self.claimAutoSeparator(bytes)) bytes[1..] else bytes;
-        try self.insertUnclaimedSlice(alloc, unclaimed);
-    }
-
-    fn insertUnclaimedSlice(
-        self: State,
-        alloc: Allocator,
-        bytes: []const u8,
-    ) Allocator.Error!void {
         if (bytes.len == 0) return;
+        if (bytes.len == 1 and self.claimAutoSeparator(bytes[0])) return;
+
         const insert_start = self.edit.cursor;
         var prepared = if (self.entities.entityContaining(
             self.edit.input.items,
@@ -126,7 +119,7 @@ pub const State = struct {
         if (!self.canInsert(bytes.len, max_len)) {
             if (bytes.len == 1) {
                 const pending_auto_separator = self.entities.pending_auto_separator;
-                if (self.claimAutoSeparator(bytes)) {
+                if (self.claimAutoSeparator(bytes[0])) {
                     self.input_limit_rejection.* = input_limit_rejection.clear();
                     return .inserted;
                 }
@@ -157,12 +150,12 @@ pub const State = struct {
 
     fn claimAutoSeparator(
         self: State,
-        bytes: []const u8,
+        byte: u8,
     ) bool {
         if (!self.entities.claimAutoSeparator(
             self.edit.input.items,
             self.edit.cursor,
-            bytes,
+            byte,
         )) return false;
 
         self.vertical_navigation.reset();

@@ -91,6 +91,7 @@ const ui_render = @import("../../ui/render.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const session_persistence = @import("../session/session_persistence.zig");
+const status_note = @import("../output/status_note.zig");
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
 pub const SessionPickerScope = session_persistence.SessionPickerScope;
@@ -2534,6 +2535,9 @@ pub fn Runtime(comptime App: type) type {
             }
             picker.selection_failure = null;
             const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
+            // The pick is the choice, also while the session opens or asks
+            // where to work.
+            noteConversationChoice(app);
             _ = try open.enter(v2_store, request);
             requestPickerFrame(app);
             return true;
@@ -2959,11 +2963,11 @@ pub fn Runtime(comptime App: type) type {
                 .tone = .warning,
                 .body = "/fork needs a saved session",
             }, true);
-            if (agent.stream.active) return app.writeDomainNotice(.{
+            if (agent.stream.active) return status_note.showOn(app, .{
                 .topic = "session",
                 .tone = .neutral,
                 .body = "/fork is available once the current turn finishes",
-            }, true);
+            });
             const points = v2.forkPoints(app.alloc) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // A damaged line hides prompts the menu would offer; the
@@ -2977,11 +2981,11 @@ pub fn Runtime(comptime App: type) type {
             };
             if (points.len == 0) {
                 session_adapter.Session.freeForkPoints(app.alloc, points);
-                return app.writeDomainNotice(.{
+                return status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
                     .body = "nothing to fork yet",
-                }, true);
+                });
             }
             const menu = &agent.session_persistence.fork_menu;
             menu.close(app.alloc);
@@ -2996,6 +3000,8 @@ pub fn Runtime(comptime App: type) type {
         /// copy of each of them or of none. Returns the chosen prompt's text
         /// for the composer once it forked, else null; caller owns it.
         pub fn submitForkMenu(app: *App, agent: *AppAgent, bring: ?bool) !?[]u8 {
+            // The fork is the choice, also while it asks about subagents.
+            noteConversationChoice(app);
             const menu = &agent.session_persistence.fork_menu;
             if (menu.question) |children| {
                 const yes = bring orelse return null;
@@ -3836,11 +3842,11 @@ pub fn Runtime(comptime App: type) type {
 
         fn openSessionPickerWithScope(app: *App, agent: *AppAgent, scope: SessionPickerScope) !void {
             if (agent.stream.active) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "session",
                     .tone = .neutral,
                     .body = "resume is unavailable until the response finishes",
-                }, true);
+                });
                 return;
             }
             try listSessionPicker(app, agent, scope);
@@ -4056,6 +4062,7 @@ pub fn Runtime(comptime App: type) type {
             const v2_store = agent.session_persistence.v2_store orelse return error.SessionStoreUnavailable;
             var request = try session_persistence.SessionPickerOpen.Request.init(session_id, app.workspace_root);
             request.stay_here = true;
+            noteConversationChoice(app);
             const started = try agent.session_persistence.session_picker_open.enter(v2_store, request);
             requestPickerFrame(app);
             return started;
