@@ -6786,6 +6786,71 @@ test "context compaction acknowledgment commits or fails before worker continuat
     }
 }
 
+test "a compaction the worker hands over waits behind the finish it pushed before, also after a drain gives the events back" {
+    // The main loop takes them in this order, so it commits the finished
+    // turn before it saves the compaction (`tests/tla/subagent/MainMail.tla`
+    // CommitBeforeCompaction).
+    const Probe = struct {
+        failure: ?anyerror = null,
+        commits: usize = 0,
+
+        fn run(self: *@This(), runtime: *WorkerRuntime) void {
+            runtime.commitContextCompaction(std.testing.allocator, .{
+                .summary = @constCast("<context_handoff>checkpoint</context_handoff>"),
+                .removed_turn_count = 1,
+                .compaction_count = 1,
+            }, null, null, 8) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn commit(raw: *anyopaque, _: ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.commits += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    // Turn 41 finished, and the main loop has not committed it yet.
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    // The next turn compacts and waits for the save.
+    var probe: Probe = .{};
+    const thread = try std.Thread.spawn(.{}, Probe.run, .{ &probe, &runtime });
+    var joined = false;
+    defer if (!joined) {
+        runtime.requestShutdown();
+        thread.join();
+    };
+    {
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        while (runtime.worker_events.pending().len < 2) try runtime.waitForChange();
+    }
+    const taken = runtime.takeEvents();
+    try std.testing.expectEqual(@as(usize, 2), taken.items.len);
+    try std.testing.expect(taken.items[0] == .finish_prompt);
+    try std.testing.expect(taken.items[1] == .context_compaction);
+    // A drain stops before either and gives both back, after a newer event came.
+    const notice: types.SemanticNotice = .{ .topic = "", .tone = .neutral, .body = "newer" };
+    try runtime.pushEvent(alloc, .{ .error_text = &notice });
+    try runtime.giveBackEvents(alloc, taken, 0, .{ .head_segment = null, .budget_stop = false });
+    var events = runtime.takeEvents();
+    defer events.deinit(alloc);
+    defer for (events.items) |event| freeWorkerEvent(alloc, event);
+    try std.testing.expectEqual(@as(usize, 3), events.items.len);
+    try std.testing.expect(events.items[0] == .finish_prompt);
+    try std.testing.expect(events.items[1] == .context_compaction);
+    try std.testing.expect(events.items[2] == .error_text);
+    runtime.resolveContextCompaction(alloc, events.items[1].context_compaction.*, &probe, Probe.commit);
+    thread.join();
+    joined = true;
+    try std.testing.expect(probe.failure == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.commits);
+}
+
 test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
     const Probe = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
