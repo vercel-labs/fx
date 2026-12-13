@@ -1834,12 +1834,12 @@ fn renderCodeBlockForTranscriptWithTheme(
     defer if (styled_code) |code| alloc.free(code);
     const code = styled_code orelse block.code;
 
-    const max_code_width = maxCodeLineWidth(block.code);
     if (cols <= 5) {
         try renderUnboxedCode(alloc, code, cols, &rendered, checkpoint);
         return rendered.toOwnedSlice(alloc);
     }
 
+    const max_code_width = try maxCodeLineWidth(block.code, checkpoint);
     const panel_width = codePanelWidth(max_code_width, language, cols);
     if (language.len > 0) {
         try appendCodePanelHeader(alloc, &rendered, panel_width, language);
@@ -1913,11 +1913,14 @@ fn firstCodeGlyph(text: []const u8) ?VisibleUnit {
     return null;
 }
 
-fn maxCodeLineWidth(code: []const u8) usize {
+/// The widest line of `code`. `checkpoint` counts each line's bytes as work,
+/// and a blank line as one unit (R2.1).
+fn maxCodeLineWidth(code: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !usize {
     var max_width: usize = 0;
     var start: usize = 0;
     while (start < code.len) {
         const end = std.mem.findScalarPos(u8, code, start, '\n') orelse code.len;
+        try build_checkpoint.consume(checkpoint, @max(end - start, 1));
         max_width = @max(max_width, display_width.visibleWidth(code[start..end]));
         if (end == code.len) break;
         start = end + 1;
@@ -3324,7 +3327,7 @@ fn renderEntryToBlockForPresentationInterruptible(
             const gutter = assistant_wrap.gutterWidth(cols);
             const rendered = try renderTableForTranscript(alloc, e.table, cols -| gutter);
             defer alloc.free(rendered);
-            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter);
+            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, prefixed);
         },
         .assistant_code_block => |e| blk: {
@@ -3337,7 +3340,7 @@ fn renderEntryToBlockForPresentationInterruptible(
                 checkpoint,
             );
             defer alloc.free(rendered);
-            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter);
+            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, prefixed);
         },
         .assistant_thematic_rule => blk: {
@@ -4537,6 +4540,62 @@ test "a pending key stops a code block of blank lines" {
         const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
         defer counted.deinit(alloc);
         const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
+    }
+}
+
+// From #6087's review (FXC-4342): a code panel's width scan read every line of
+// the code with no checkpoint, also at a width that draws no panel, and the
+// gutter pass read every drawn row with none (R2.1).
+test "a pending key stops the width scan and the gutter pass of a code block of blank lines" {
+    const alloc = std.testing.allocator;
+    const Pending = struct {
+        fn check(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    const Idle = struct {
+        fn check(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var context: u8 = 0;
+
+    // The width scan. A panel counts one unit for each blank row it draws, so
+    // 4095 rows stay under the work between two polls, and only the scan's
+    // own work can reach a poll.
+    {
+        const blank = try alloc.alloc(u8, 4095);
+        defer alloc.free(blank);
+        @memset(blank, '\n');
+        const block: assistant_presentation.CodeBlockPayload = .{ .language = "", .code = blank };
+        var pending = build_checkpoint.BuildCheckpoint.init(&context, Pending.check);
+        try std.testing.expectError(error.InputPending, renderCodeBlockForTranscriptWithTheme(alloc, block, 40, .dark, &pending));
+        var idle = build_checkpoint.BuildCheckpoint.init(&context, Idle.check);
+        const counted = try renderCodeBlockForTranscriptWithTheme(alloc, block, 40, .dark, &idle);
+        defer alloc.free(counted);
+        const plain = try renderCodeBlockForTranscriptWithTheme(alloc, block, 40, .dark, null);
+        defer alloc.free(plain);
+        try std.testing.expectEqualStrings(plain, counted);
+    }
+    // The gutter pass. At 7 columns the code draws its rows unboxed in 5,
+    // with no width scan, and the entry and its 3000 rows count 3001 units,
+    // so only the gutter pass's work can reach a poll.
+    {
+        const blank = try alloc.alloc(u8, 3000);
+        defer alloc.free(blank);
+        @memset(blank, '\n');
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = blank } } };
+        var pending = build_checkpoint.BuildCheckpoint.init(&context, Pending.check);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, 7, .{}, .compact, &pending)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        var idle = build_checkpoint.BuildCheckpoint.init(&context, Idle.check);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, 7, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, 7, .{}, .compact, null);
         defer plain.deinit(alloc);
         try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
     }
