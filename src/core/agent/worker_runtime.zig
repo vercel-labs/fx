@@ -5444,18 +5444,52 @@ test "permission request ids continue from a relaunched process's count and neve
     try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
 }
 
-fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
-    try runtime.postMail(alloc, .{
-        .author = .parent,
-        .prompt = try alloc.dupe(u8, "work"),
-        .images = &.{},
-        .model = try alloc.dupe(u8, "test-model"),
-        .api_key = try alloc.dupe(u8, "test-key"),
-        .permission_mode = .auto,
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-        .grants = try alloc.alloc(types.PermissionGrant, 0),
+fn enqueueTestCompaction(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
+    const model = try alloc.dupe(u8, "provider/model");
+    errdefer alloc.free(model);
+    const api_key = try alloc.dupe(u8, "key");
+    errdefer alloc.free(api_key);
+    const task: ContextCompactionTask = .{
         .turn_id = turn_id,
-    });
+        .model = model,
+        .api_key = api_key,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+    };
+    runtime.enqueueContextCompaction(task) catch |err| {
+        types.freeHistoryTurnSlice(alloc, task.history);
+        return err;
+    };
+}
+
+test "the queued work test helpers free what they made when an allocation fails" {
+    // From #6035's deep review: queueTestPrompt and the compaction tasks the
+    // tests built left their earlier copies when a later allocation failed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            {
+                var runtime = WorkerRuntime{};
+                defer runtime.deinit(alloc);
+                try queueTestPrompt(alloc, &runtime, 7);
+                try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
+            }
+            {
+                var runtime = WorkerRuntime{};
+                defer runtime.deinit(alloc);
+                try enqueueTestCompaction(alloc, &runtime, 41);
+                try std.testing.expectEqual(ContextCompactionStatus.queued, runtime.contextCompactionStatus());
+            }
+        }
+    }.run, .{});
+}
+
+fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
+    var prompt = try makePrompt(alloc, "work", "test-model");
+    prompt.author = .parent;
+    prompt.turn_id = turn_id;
+    runtime.postMail(alloc, prompt) catch |err| {
+        freeQueuedPrompt(alloc, prompt);
+        return err;
+    };
 }
 
 test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" {
@@ -6123,12 +6157,7 @@ test "manual compaction is a typed worker item and not a prompt" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
 
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
@@ -6148,12 +6177,7 @@ test "session transition queue clearing settles only the dropped compaction iden
         for ([_]bool{ false, true }) |newer_activity| {
             var runtime: WorkerRuntime = .{};
             defer runtime.deinit(alloc);
-            try runtime.enqueueContextCompaction(.{
-                .turn_id = 41,
-                .model = try alloc.dupe(u8, "provider/model"),
-                .api_key = try alloc.dupe(u8, "key"),
-                .history = try alloc.alloc(types.HistoryTurn, 0),
-            });
+            try enqueueTestCompaction(alloc, &runtime, 41);
             const queued = runtime.compactionActivitySnapshot();
             if (newer_activity) _ = runtime.beginCompactionActivity(.manual, null);
             const observed = runtime.compactionActivitySnapshot();
@@ -6187,12 +6211,7 @@ test "queued manual compaction can be cancelled before worker execution" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
 
     try std.testing.expectEqual(ContextCompactionStatus.queued, runtime.contextCompactionStatus());
     try std.testing.expect(runtime.cancelContextCompaction(alloc));
@@ -6207,12 +6226,7 @@ test "running manual compaction cancellation uses the worker cancel flag" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
     defer freeWorkItem(alloc, taken);
@@ -8469,12 +8483,7 @@ test "interactive prompt during running manual compaction waits without cancelli
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    try runtime.enqueueContextCompaction(.{
-        .turn_id = 41,
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    });
+    try enqueueTestCompaction(alloc, &runtime, 41);
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
     defer freeWorkItem(alloc, taken);
