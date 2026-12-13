@@ -4725,6 +4725,12 @@ const App = struct {
         return AgentsAppRuntime.agentWaitsForSignIn(self, agent);
     }
 
+    /// Whether `agent`'s own wait is for the person's answer to a failure
+    /// other than an expired sign-in, hidden or on screen.
+    pub fn agentWaitsForAnswer(self: *App, agent: *agents.Agent) bool {
+        return AgentsAppRuntime.agentWaitsForAnswer(self, agent);
+    }
+
     /// `agent`'s fast mode, and the setter the model picker uses so a
     /// subagent's choice never changes the screen's mode.
     pub fn fastModeOf(self: *App, agent: *const agents.Agent) bool {
@@ -4939,10 +4945,10 @@ const App = struct {
         return child.displayName();
     }
 
-    /// The view's name for `agent`, for a notice about a subagent's own
-    /// change made from another view.
-    pub fn agentNameOf(self: *App, agent: *const agents.Agent) []const u8 {
-        return AgentsAppRuntime.agentNameOf(self, agent);
+    /// The view's name for `agent`, for a notice about its own change made
+    /// from another agent's view. May use `buf`.
+    pub fn agentNameOf(self: *App, agent: *const agents.Agent, buf: []u8) []const u8 {
+        return AgentsAppRuntime.agentNameOf(self, agent, buf);
     }
 
     /// The footer note for a hidden agent waiting on the user.
@@ -22400,6 +22406,25 @@ fn pickInWorkerModelPicker(app: *App, asker: *agents.Agent, screen: *agents.Agen
     try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, screen, model, .auto, false, false);
 }
 
+/// Fails unless one of the notices the screen holds says `body`, and the
+/// failure shows them all. It reads the notices, not the drawn lines, which
+/// wrap at the screen's width.
+fn expectScreenNotice(app: *App, body: []const u8) !void {
+    var notices: std.ArrayList(u8) = .empty;
+    defer notices.deinit(app.alloc);
+    for (app.shell.notebook.entries.items) |entry| {
+        if (entry != .semantic_notice) continue;
+        if (std.mem.eql(u8, entry.semantic_notice.body, body)) return;
+        if (notices.items.len > 0) try notices.append(app.alloc, '\n');
+        try notices.appendSlice(app.alloc, entry.semantic_notice.body);
+    }
+    // No notice says `body`: the comparison shows it beside every notice
+    // the screen holds, one per line.
+    try std.testing.expectEqualStrings(body, notices.items);
+    // Several notices that join to `body` are still not one that says it.
+    return error.TestExpectedEqual;
+}
+
 /// An App on a profile in a temporary home, for picks that save settings.
 const WorkerPickFixture = struct {
     alloc: Allocator,
@@ -22465,6 +22490,32 @@ test "a hidden later instance's worker model picker changes that instance's mode
     try std.testing.expectEqualStrings("openai/gpt-5", shown.agent.session_persistence.session_preferences.?.model);
     try std.testing.expectEqualStrings("openai/gpt-5", fixture.appModel());
     try std.testing.expect(app.model_choice_target == null);
+    // The screen names the hidden instance as the agent list does.
+    try expectScreenNotice(app, "fx 2 switched to openai/gpt-5-mini (effort: default, speed: normal)");
+}
+
+test "a hidden later instance's worker model picker after the first instance closed names it by its new place" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const hidden = try addTestInstanceAgent(app, "hidden");
+    try giveTestPreferences(alloc, hidden, "openai/gpt-5");
+    const shown = try addTestInstanceAgent(app, "shown");
+    try giveTestPreferences(alloc, shown, "openai/gpt-5");
+    app.agent_on_screen = shown;
+    app.screen_owner = &shown.agent;
+    try App.AgentsAppRuntime.closeFirstInstance(app);
+    try std.testing.expect(!App.AgentsAppRuntime.firstOpen(app));
+
+    try pickInWorkerModelPicker(app, &hidden.agent, &shown.agent, "openai/gpt-5-mini");
+
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", hidden.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqualStrings("openai/gpt-5", shown.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expect(app.model_choice_target == null);
+    try expectScreenNotice(app, "fx 1 switched to openai/gpt-5-mini (effort: default, speed: normal)");
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {
@@ -22481,6 +22532,8 @@ test "a subagent's worker model picker still changes that subagent's model, and 
     // are written.
     try pickInWorkerModelPicker(app, &helper.agent, &app.main_agent, "openai/gpt-5-nano");
     try std.testing.expectEqualStrings("openai/gpt-5-nano", helper.agent.session_persistence.session_preferences.?.model);
+    // A subagent continues its waiting request, and goes by its own name.
+    try expectScreenNotice(app, "helper continues with openai/gpt-5-nano (effort: default, speed: normal)");
     try std.testing.expectEqualStrings("openai/gpt-5", fixture.appModel());
     const settings = try readUserSettings(alloc, fixture.home);
     defer if (settings) |text| alloc.free(text);
@@ -22511,6 +22564,38 @@ test "the hidden first instance's worker model picker changes the app's selectio
     try std.testing.expectEqualStrings("openai/gpt-5-mini", provider_runtime.modelOf(app, &app.main_agent));
     try std.testing.expectEqualStrings("openai/gpt-5", shown.agent.session_persistence.session_preferences.?.model);
     try std.testing.expect(app.model_choice_target == null);
+    try expectScreenNotice(app, "fx 1 switched to openai/gpt-5-mini (effort: default, speed: normal)");
+}
+
+test "a later instance's own worker model picker leaves its state, and the waits it holds, to the footer, herdr, and the upgrade check" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const later = try addTestInstanceAgent(&app, "later");
+    defer for ([_]*agents.Agent{ &app.main_agent, &later.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    // The first instance is on screen; the later one's own worker opens the picker.
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&later.agent);
+    try handlers.open_model_picker(handlers.ctx);
+    try std.testing.expect(app.model_choice_target == &later.agent);
+
+    // No view lends an instance's items, so its idle state stands.
+    try std.testing.expectEqual(app_agents_runtime.Busiest.idle, App.AgentsAppRuntime.busiest(&app));
+    try std.testing.expectEqual(false, App.AgentsAppRuntime.viewShows(&app, later));
+    var buf: [128]u8 = undefined;
+    try std.testing.expect(App.AgentsAppRuntime.needsUserElsewhere(&app, &buf) == null);
+
+    // A wait it holds still reaches the footer, herdr, and the upgrade check.
+    testLiveWait(&app, later, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    try std.testing.expectEqualStrings("fx 2 needs you", app.hiddenAgentWaitingNote(&buf));
+    try std.testing.expectEqual(app_agents_runtime.Busiest.needs_you, App.AgentsAppRuntime.busiest(&app));
+    var name_buf: [32]u8 = undefined;
+    const elsewhere = App.AgentsAppRuntime.needsUserElsewhere(&app, &name_buf) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("fx 2", elsewhere.name);
 }
 
 test "a hidden agent's worker model picker, opened as its events run in its visit, takes over the screen agent's Ctrl+P picker" {

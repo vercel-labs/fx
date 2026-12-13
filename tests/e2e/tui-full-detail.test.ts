@@ -41,6 +41,24 @@ function textReply(text: string, input: number, output: number, gen: string): Re
   return fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: text }, finish("stop", input, output, gen)]);
 }
 
+/// A reply AI Gateway routed to `slug`, as its finish names it.
+function routedReply(text: string, slug: string, provider: string, gen: string): Response {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 7 }, outputTokens: { total: 2 } },
+      providerMetadata: { gateway: { generationId: gen, routing: { canonicalSlug: slug, finalProvider: provider } } },
+    },
+  ]);
+}
+
+/// The status line: the last row of the pane that holds text.
+function statusLine(pane: string): string {
+  return pane.split("\n").filter((row) => row.trim() !== "").at(-1) ?? "";
+}
+
 function shellStep(text: string, id: string, command: string, input: number, output: number, gen: string): Response {
   return fakeGatewaySse([
     { type: "text-delta", id: "answer_1", delta: text },
@@ -119,13 +137,16 @@ function rateLimited(): Response {
   });
 }
 
-function setup(responses: (Response | ((body: string) => Response | Promise<Response>))[]) {
+function setup(
+  responses: (Response | ((body: string) => Response | Promise<Response>))[],
+  options: Parameters<typeof startFakeGateway>[1] = {},
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  const gateway = startFakeGateway(responses);
+  const gateway = startFakeGateway(responses, options);
   const env: Record<string, string | undefined> = {
     HOME: home,
     TERM: "xterm-256color",
@@ -643,6 +664,41 @@ describe("Ctrl+O full detail", () => {
       expectNoClutter(rows);
       expectInOrder(rows, [["┃ Try the broken route"], ["Gateway error · retrying (try 2)"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", "recovered on try 2", genId(8)]]);
       expect(rows.some((row) => row.includes("Error ·"))).toBe(false);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a reply to an AI Gateway alias names the model it was routed to, live and after a resume, and /new forgets it", async () => {
+    const env = setup([
+      routedReply("Routed to GPT.", "openai/gpt-5", "openai", genId(21)),
+      routedReply("Routed to Sonnet.", "anthropic/claude-sonnet-4.5", "anthropic", genId(22)),
+      routedReply("Routed again.", "openai/gpt-5", "openai", genId(23)),
+    ], { models: [{ id: "router/coding", type: "router", tags: ["tool-use"] }] });
+    const routerEnv = { ...env.env, FX_MODEL: "router/coding" };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, routerEnv);
+      expect(statusLine(await session.capturePane())).not.toContain("→");
+      await ask(session, "Route the first", "Routed to GPT.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      // The router moves to another model: the status line follows the latest turn.
+      await ask(session, "Route the second", "Routed to Sonnet.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → sonnet 4.5"), TIMEOUT);
+      const routed = [["coding → gpt-5 via openai", genId(21)], ["coding → claude-sonnet-4.5 via anthropic", genId(22)]];
+      expectInOrder(await fullDetail(session), routed);
+
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, routerEnv);
+      expectInOrder(await fullDetail(session), routed);
+      await session.sendHexBytes(["1b"]);
+      await session.waitForComposer(TIMEOUT);
+      await ask(session, "Route once more", "Routed again.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      // A new session has no reply yet, so it names no routed model.
+      await session.sendText("/new");
+      await session.waitForPane((pane) => !pane.includes("Routed again.") && /\bcoding\b/.test(statusLine(pane)) && !statusLine(pane).includes("→"), TIMEOUT);
     } finally {
       await session?.kill();
       env.cleanup();

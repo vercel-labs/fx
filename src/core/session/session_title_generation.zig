@@ -212,6 +212,12 @@ fn textPiece(label: []const u8, text: []const u8) ?Piece {
     return .{ .label = label, .text = capUtf8(trimmed, max_recent_message_bytes) };
 }
 
+/// Why a bare `/rename` sends no title request, for its notices in the
+/// terminal app and over ACP.
+pub const nothing_to_name_text = "nothing to name yet: send a message first";
+pub const no_title_model_text = "this provider has no title model";
+pub const needs_sign_in_text = "the title model needs a sign-in that this provider takes";
+
 /// Why a request the person asked for gave no title, as one clause for a
 /// notice such as `kept "Old title": <reason> (<detail>)`.
 pub fn failureText(reason: FailureReason) []const u8 {

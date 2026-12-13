@@ -219,6 +219,8 @@ const RowStarts = struct {
 threadlocal var test_wrap_steps: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
+/// How many tab spans `RowTabs.add` has started in tests.
+threadlocal var test_tab_spans: usize = 0;
 /// How many digits `footnotePrefix` has read in tests.
 threadlocal var test_footnote_digit_steps: usize = 0;
 
@@ -420,14 +422,22 @@ fn wrapAssistantTextWithBaseGutter(
             const tab_start = out.items.len;
             // A tab past the last column draws no cell, so it opens no link.
             const next_col = display_width.nextTabStopColumn(col, cols);
-            if (next_col > col) try openDueLink(alloc, &out, &link_due, hyperlink);
+            const draws_cell = next_col > col;
+            if (draws_cell) try openDueLink(alloc, &out, &link_due, hyperlink);
             const unopened_link = if (link_due) hyperlink else null;
-            try row_tabs.add(alloc, row_starts.count, out.items.len, next_col -| col, i, 1, unopened_link);
+            // Only a reflow at a break before the tab on its row moves it
+            // (`RowTabs.after`), so a tab with no break before it keeps no
+            // span (FXC-4327).
+            const notes_tab = word_breaks.last != null;
+            if (notes_tab) try row_tabs.add(alloc, row_starts.count, out.items.len, next_col -| col, i, 1, unopened_link);
             try out.appendNTimes(alloc, ' ', next_col -| col);
             col = @max(col, next_col);
             i += 1;
             if (!literal_command) word_breaks.takeTab(out.items, tab_start, i, sgr, if (link_due) null else hyperlink);
-            zero_width_run_bytes = 0;
+            // A tab that draws no cell, at the row's last column, leaves a run
+            // of zero-width characters going, so the run's row bound holds
+            // across it (FXC-4327).
+            if (draws_cell) zero_width_run_bytes = 0;
             open_after_space = true;
             // At the row's last column each tab after this one writes
             // nothing, changes nothing, and starts no row, so the wrap steps
@@ -438,7 +448,7 @@ fn wrapAssistantTextWithBaseGutter(
             if (source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
                 const run_end = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
                 try build_checkpoint.consume(checkpoint, run_end - i);
-                try row_tabs.add(alloc, row_starts.count, out.items.len, 0, i, run_end - i, unopened_link);
+                if (notes_tab) try row_tabs.add(alloc, row_starts.count, out.items.len, 0, i, run_end - i, unopened_link);
                 i = run_end;
             }
             continue;
@@ -477,8 +487,12 @@ fn wrapAssistantTextWithBaseGutter(
                     literal,
                 );
                 link_due = hyperlink != null;
+                // The row goes on with the line, so a space on it after the
+                // line's word is still a break: a word that does not fit
+                // after a run of tabs and marks wraps whole, as it does when
+                // the run stays on one row. The breaks before are the last
+                // row's (FXC-4327).
                 word_breaks = .{};
-                has_word_on_row = false;
                 row_has_content = true;
                 zero_width_run_bytes = 0;
                 try row_starts.add(alloc, i);
@@ -1553,6 +1567,7 @@ const RowTabs = struct {
                 return;
             }
         }
+        if (builtin.is_test) test_tab_spans += 1;
         try self.spans.append(alloc, .{ .start = start, .len = len, .count = count, .source_start = source, .source_end = source + count, .link = link });
     }
 
@@ -4051,6 +4066,69 @@ test "wrapLiteralCommandOutput preserves and rows a pathological zero width run"
     defer alloc.free(out);
     try std.testing.expectEqual(combining_count, std.mem.count(u8, out, "\xcc\x81"));
     try std.testing.expect(std.mem.count(u8, out, "\n") > 1);
+}
+
+// From gate2's check of #6053 (FXC-4327): a tab at a row's last column draws
+// no cell, but it ended the run of zero-width characters, so a row of tabs
+// and zero-width characters never reached the run's row bound and grew with
+// the text, and each tab kept a span that no reflow could use, since no
+// break came before it.
+test "a wrap bounds a row of tabs and zero-width characters and keeps no span for its tabs" {
+    const alloc = std.testing.allocator;
+    const Shape = struct { bytes: []const u8, mark: []const u8 };
+    const shapes = [_]Shape{
+        .{ .bytes = "\t\u{200b}", .mark = "\u{200b}" },
+        .{ .bytes = "\t\u{301}", .mark = "\u{301}" },
+        .{ .bytes = "\t\t\t\u{fe0f}", .mark = "\u{fe0f}" },
+        .{ .bytes = "\t\u{200d}\t", .mark = "\u{200d}" },
+    };
+    const count = 1000;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (shapes) |shape| for ([_]u16{ 10, 80 }) |cols| {
+        text.clearRetainingCapacity();
+        try text.append(alloc, 'a');
+        for (0..count) |_| try text.appendSlice(alloc, shape.bytes);
+        errdefer std.debug.print("{d} of {f} at {d} columns\n", .{ count, std.zig.fmtString(shape.bytes), cols });
+        const spans = test_tab_spans;
+        const literal = try wrapLiteralCommandOutput(alloc, text.items, cols);
+        defer alloc.free(literal);
+        try std.testing.expectEqual(@as(usize, count), std.mem.count(u8, literal, shape.mark));
+        // Each run of zero-width characters between the cells a row draws,
+        // its letter and its tabs' spaces, ends its row at the bound.
+        var rows = std.mem.splitScalar(u8, literal, '\n');
+        while (rows.next()) |row| {
+            var runs = std.mem.tokenizeAny(u8, row, " a");
+            while (runs.next()) |run| {
+                errdefer std.debug.print("run of {d} bytes\n", .{run.len});
+                try std.testing.expect(std.mem.count(u8, run, shape.mark) * shape.mark.len <= literal_command_zero_width_row_byte_limit);
+            }
+        }
+        const prose = try wrapAssistantText(alloc, text.items, cols);
+        defer alloc.free(prose);
+        try std.testing.expectEqual(spans, test_tab_spans);
+    };
+}
+
+// From #6138's ship gate (FXC-4327): since a tab that draws no cell keeps a
+// run of zero-width characters going, the run's row bound can start a row
+// inside a run of tabs and marks. That row took no word from the line, so
+// the space before the next word was no break, and a word that did not fit
+// after the run's tabs was cut in two.
+test "a row that the zero-width bound starts keeps the space before the next word a break" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "\t\u{200b}", "\u{200b}" }) |unit| for ([_]bool{ true, false }) |tool| for ([_]u16{ 40, 80, 100 }) |cols| {
+        text.clearRetainingCapacity();
+        try text.append(alloc, 'a');
+        for (0..600) |_| try text.appendSlice(alloc, unit);
+        try text.appendSlice(alloc, " TAILMARK\n");
+        const out = if (tool) try wrapLiteralToolOutput(alloc, text.items, cols) else try wrapLiteralCommandOutput(alloc, text.items, cols);
+        defer alloc.free(out);
+        errdefer std.debug.print("{f} at {d} columns ({s}):\n{f}\n", .{ std.zig.fmtString(unit), cols, if (tool) "tool" else "command", std.zig.fmtString(out) });
+        try std.testing.expect(std.mem.find(u8, out, "TAILMARK") != null);
+    };
 }
 
 test "a link opening a guttered row keeps its theme color" {

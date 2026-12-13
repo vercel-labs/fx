@@ -3863,18 +3863,22 @@ pub fn Runtime(comptime App: type) type {
             const selected_command = slash_registry.commandText(selected.*);
             const inserted_len = selected_command.len + @intFromBool(selected.has_args);
             if (inserted_len > max_input_len) return true;
+            // An argument command's space is staged with it, so nothing can
+            // fail once the menu closes and the draft is cleared.
             var prepared_input = try app.input_runtime.textReplacementState().prepare(
                 app.alloc,
                 selected_command,
             );
             defer prepared_input.deinit(app.alloc);
+            if (selected.has_args) try prepared_input.input.append(app.alloc, ' ');
 
             app.input_runtime.help_menu.close();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
             app.input_runtime.textReplacementState().commit(app.alloc, &prepared_input);
             if (selected.has_args) {
-                try app.input_runtime.insertionState().insertByte(app.alloc, ' ');
+                app.input_runtime.picker.reconcileInlinePickerAfterEdit(&app.input_runtime.edit_state);
+                app.input_runtime.picker.resetActiveCompletionIndex();
                 app.shell.render_requests.request(.footer);
                 return true;
             }
@@ -6139,6 +6143,35 @@ test "app_input_runtime help menu inserts argument commands with a trailing spac
     try std.testing.expect(!app.input_runtime.help_menu.active);
     try std.testing.expectEqualStrings("/workspace ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.last_command == null);
+}
+
+fn checkHelpMenuArgumentCommandIsAtomic(failing: *std.testing.FailingAllocator) !void {
+    const alloc = failing.allocator();
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "additional directories");
+    app.input_runtime.help_menu.open();
+
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100) catch |err| {
+        try std.testing.expectEqualStrings("additional directories", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.help_menu.active);
+        return err;
+    };
+    try std.testing.expectEqualStrings("/workspace ", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime help menu leaves the draft and the menu when an argument command cannot allocate" {
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkHelpMenuArgumentCommandIsAtomic(&probe);
+    const allocation_count = probe.alloc_index;
+
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkHelpMenuArgumentCommandIsAtomic(&failing) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }
 
 test "app_input_runtime help menu submits an exact slash command on first Enter" {

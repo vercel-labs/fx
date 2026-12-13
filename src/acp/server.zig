@@ -2627,6 +2627,14 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             .message = "Compaction cannot steer a running turn",
         });
     }
+    // A session that keeps a title runs `/rename` as fx's own command
+    // (`prompt_handler.promptCommand`), never as text for the model.
+    if (prompt_handler.commandOfText(std.mem.trim(u8, text, " \t\r\n")) == .rename and session.sink.keeps(.title)) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Rename cannot steer a running turn",
+        });
+    }
 
     const enqueue_result: struct { err: ?libfx_steering.EnqueueError, accepted_id: ?u64 } = blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
