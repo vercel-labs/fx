@@ -15560,10 +15560,10 @@ fn processQueuedPromptLoop(
                         outcome
                     else
                         runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call, parallel_review_context, root_action_permission_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
-                            if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                            if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                             break :blk null;
                         };
-                    if (maybe_parallel_permission == null or config.cancel_flag.load(.seq_cst)) {
+                    if (maybe_parallel_permission == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
@@ -15669,7 +15669,7 @@ fn processQueuedPromptLoop(
 
                 const parallel_run = &parallel_scope.parallel_run;
                 if (executable_calls.items.len > 0) {
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
@@ -15854,7 +15854,7 @@ fn processQueuedPromptLoop(
                         if (parallel_run.*) |run| run.attempts.len else 0,
                     },
                 );
-                if (config.cancel_flag.load(.seq_cst)) {
+                if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
                     try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
@@ -16473,7 +16473,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                     live_authority_target orelse if (tool_call.toolbox_lookup) |lookup| lookup.target else null,
                 ) catch |err| {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     live_cancelled = true;
                     break :live null;
                 };
@@ -16713,7 +16713,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                     live_authority_target,
                 ) catch |err| {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     // Cancelled while the check read the tool's names again:
                     // the same end as a cancelled check of the call below.
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
