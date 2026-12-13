@@ -1,7 +1,7 @@
 //! Facts about Zig files, read with Zig's own parser, for the repository's
 //! Python checks. scripts/zig_facts.py builds and runs it:
 //!
-//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings]
+//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings] [--lookups]
 //!
 //! LIST holds the paths of the files to read, relative to ROOT, each ended
 //! by a NUL byte. OUTPUT gets one JSON line for each path, in the same
@@ -28,7 +28,8 @@
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...], START], ...],  only with --calls
 //!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
 //!      "code": HEX,                        only with --code
-//!      "strings": HEX}                     only with --strings
+//!      "strings": HEX,                     only with --strings
+//!      "lookups": COUNT}                   only with --lookups
 //!
 //! `eql` holds each call of std.mem.eql, through any name the file gives
 //! std, std.mem, or std.mem.eql, with each value its arguments name: every
@@ -38,7 +39,8 @@
 //! as the value it is declared with: a var given a value later, a value from
 //! a labeled block or a function call, or a chain of names that names
 //! itself reads as ["other"]; a chain of any other length is read whole,
-//! through parentheses and `comptime`.
+//! through parentheses and `comptime`, and each name of it once for the
+//! whole file, whichever fact reads it first.
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
@@ -60,7 +62,8 @@
 //! reads them, each constant of a chain once for the whole file. Its type,
 //! and any comment between its tokens, do not change what it holds. A value
 //! Zig builds, such as with `++` or a branch, is not held, nor is a
-//! `comptime` value, which Zig rejects at container level.
+//! `comptime` value, which Zig rejects at container level, or a `var`'s,
+//! which Zig rejects in a constant there.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -103,6 +106,9 @@
 //! `strings` is its other side for strings: the file with everything but
 //! its strings and multiline string lines blanked, comments too.
 //!
+//! `lookups` is how many times the file's names were looked up in their
+//! scope, for the tests, which hold it to a bound: each name at most twice.
+//!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
 //! such as a named pipe, which a read would wait on forever.
@@ -112,13 +118,14 @@ const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings]\n";
+const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings] [--lookups]\n";
 
 /// Which facts beyond the default ones a run reports.
 const Wanted = struct {
     code: bool = false,
     calls: bool = false,
     strings: bool = false,
+    lookups: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -134,6 +141,8 @@ pub fn main(init: std.process.Init) !void {
             wanted.calls = true;
         } else if (std.mem.eql(u8, flag, "--strings")) {
             wanted.strings = true;
+        } else if (std.mem.eql(u8, flag, "--lookups")) {
+            wanted.lookups = true;
         } else flags_known = false;
     };
     if (!flags_known) {
@@ -184,11 +193,13 @@ fn readRegular(io: std.Io, root: std.Io.Dir, path: []const u8, gpa: Allocator) !
     return root.readFileAllocOptions(io, path, gpa, .limited(max_file_bytes), .of(u8), 0);
 }
 
-/// A name in scope from token `first` to token `last`, and its value.
+/// A name in scope from token `first` to token `last`, its value, and
+/// whether a `const` declares it, not a `var`.
 const Decl = struct {
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,
     value: Ast.Node.OptionalIndex,
+    is_const: bool,
 };
 
 /// What a name, field, string, or import in an argument stands for.
@@ -250,15 +261,23 @@ const Source = struct {
         };
     }
 
-    fn declare(source: *Source, name_token: Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex, value: Ast.Node.OptionalIndex) Allocator.Error!void {
-        const entry = try source.decls.getOrPut(source.gpa, try source.name(name_token));
+    /// Declares the name after `mut_token`, the `const` or `var` of its
+    /// declaration.
+    fn declare(source: *Source, mut_token: Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex, value: Ast.Node.OptionalIndex) Allocator.Error!void {
+        const entry = try source.decls.getOrPut(source.gpa, try source.name(mut_token + 1));
         if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(source.gpa, .{ .first = first, .last = last, .value = value });
+        try entry.value_ptr.append(source.gpa, .{
+            .first = first,
+            .last = last,
+            .value = value,
+            .is_const = source.tree.tokenTag(mut_token) == .keyword_const,
+        });
     }
 
     /// The declaration that `name` at `token` refers to: of the ones in
     /// scope there, the innermost, which starts last.
     fn lookup(source: *const Source, name_text: []const u8, token: Ast.TokenIndex) ?Decl {
+        source.resolving.lookups += 1;
         const decls = source.decls.get(name_text) orelse return null;
         var found: ?Decl = null;
         for (decls.items) |decl| {
@@ -274,10 +293,37 @@ const Source = struct {
         return false;
     }
 
+    /// The value the name `name_node` stands for: the first value its chain
+    /// of constants reaches, through parentheses and `comptime`, that is not
+    /// a name, or null when a name on the way has no declaration or value,
+    /// or the chain names itself. `resolving.ends` keeps each name's end, so
+    /// a chain is read once for the whole file, whichever fact reads it first.
+    fn nameEnd(source: *const Source, name_node: Ast.Node.Index) Allocator.Error!?Ast.Node.Index {
+        const tree = &source.tree;
+        const ends = &source.resolving.ends;
+        const walked = &source.resolving.walked;
+        walked.clearRetainingCapacity();
+        var next = name_node;
+        const end: ?Ast.Node.Index = while (true) {
+            const node = withoutComptime(tree, next);
+            if (tree.nodeTag(node) != .identifier) break node;
+            const entry = try ends.getOrPut(source.gpa, node);
+            // A name read before, or one this chain already holds.
+            if (entry.found_existing) break entry.value_ptr.*;
+            entry.value_ptr.* = null;
+            try walked.append(source.gpa, node);
+            const token = tree.nodeMainToken(node);
+            const decl = source.lookup(try source.name(token), token) orelse break null;
+            next = decl.value.unwrap() orelse break null;
+        };
+        for (walked.items) |node| try ends.put(source.gpa, node, end);
+        return end;
+    }
+
     /// The value `written` names, through parentheses, `comptime`, and the
-    /// constants in scope, with the fields read on the way. It is read in a
-    /// loop, and each node once, so a chain of constants of any length is
-    /// read whole and one that names itself reads as `.other`.
+    /// constants in scope (`nameEnd`), with the fields read on the way. It
+    /// is read in a loop, and each node once, so a chain of constants of any
+    /// length is read whole and one that names itself reads as `.other`.
     fn resolve(source: *const Source, written: Ast.Node.Index) Allocator.Error!Value {
         const tree = &source.tree;
         const seen = &source.resolving.seen;
@@ -290,11 +336,7 @@ const Source = struct {
             const node = withoutComptime(tree, next);
             if ((try seen.getOrPut(source.gpa, node)).found_existing) return .other;
             switch (tree.nodeTag(node)) {
-                .identifier => {
-                    const token = tree.nodeMainToken(node);
-                    const decl = source.lookup(try source.name(token), token) orelse return .other;
-                    next = decl.value.unwrap() orelse return .other;
-                },
+                .identifier => next = (try source.nameEnd(node)) orelse return .other,
                 .field_access => {
                     const object, const field = tree.nodeData(node).node_and_token;
                     try fields.append(source.gpa, try source.name(field));
@@ -332,11 +374,16 @@ const Source = struct {
     }
 };
 
-/// The lists `Source.resolve` reads a name with, cleared for each name, so a
-/// file that names many values does not keep one of each.
+/// What one file's names are read with: where each name read so far ends
+/// (`Source.nameEnd`), and how many lookups the file took, kept for the
+/// whole file; and the lists `Source.resolve` and `Source.nameEnd` clear
+/// for each name, so a file that names many values does not keep one of each.
 const ResolveLists = struct {
+    ends: std.AutoHashMapUnmanaged(Ast.Node.Index, ?Ast.Node.Index) = .empty,
+    lookups: usize = 0,
     seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     fields: std.ArrayList([]const u8) = .empty,
+    walked: std.ArrayList(Ast.Node.Index) = .empty,
 };
 
 /// `node` without the parentheses around it: `((x))` is `x`. Every place
@@ -391,7 +438,7 @@ fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenInde
     for (variables, 0..) |variable, index| {
         const decl = tree.fullVarDecl(variable) orelse continue;
         const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
-        try source.declare(decl.ast.mut_token + 1, decl.ast.mut_token, last, value);
+        try source.declare(decl.ast.mut_token, decl.ast.mut_token, last, value);
     }
 }
 
@@ -466,7 +513,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             const last = if (tree.nodeTag(node) == .root) last_token else tree.lastToken(node);
             for (container.ast.members) |member| {
                 const decl = tree.fullVarDecl(member) orelse continue;
-                try source.declare(decl.ast.mut_token + 1, first, last, decl.ast.init_node);
+                try source.declare(decl.ast.mut_token, first, last, decl.ast.init_node);
                 if (std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token), "var")) {
                     try globals.append(gpa, .{ source.line(decl.firstToken()), tree.tokenStart(decl.firstToken()) });
                 }
@@ -475,7 +522,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             const last = tree.lastToken(node);
             for (statements) |statement| {
                 if (tree.fullVarDecl(statement)) |decl| {
-                    try source.declare(decl.ast.mut_token + 1, decl.ast.mut_token, last, decl.ast.init_node);
+                    try source.declare(decl.ast.mut_token, decl.ast.mut_token, last, decl.ast.init_node);
                 } else if (tree.nodeTag(statement) == .assign_destructure) {
                     try declareDestructure(&source, statement, last);
                 }
@@ -648,6 +695,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeAll(",\"strings\":");
         try writeHex(out, try stringsView(gpa, text));
     }
+    if (wanted.lookups) try out.print(",\"lookups\":{d}", .{resolving.lookups});
     try out.writeAll("}\n");
 }
 
@@ -693,8 +741,9 @@ fn writeConstStrings(out: *Writer, source: *const Source) !void {
 /// each value node read so far in the file and its text, so the constants
 /// of a chain are each read once for the whole file, not once for every
 /// constant that names the chain. A chain that names itself reads as null,
-/// as does a `comptime` value, which Zig rejects at container level, and
-/// any other value, such as a field or an import, which is never a string.
+/// as do a `comptime` value, which Zig rejects at container level, a
+/// `var`, which Zig rejects in a constant there, and any other value, such
+/// as a field or an import, which is never a string.
 fn constText(source: *const Source, known: *std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const u8), value: Ast.Node.Index) Allocator.Error!?[]const u8 {
     const tree = &source.tree;
     var walked: std.ArrayList(Ast.Node.Index) = .empty;
@@ -710,6 +759,7 @@ fn constText(source: *const Source, known: *std.AutoHashMapUnmanaged(Ast.Node.In
             .identifier => {
                 const token = tree.nodeMainToken(node);
                 const decl = source.lookup(try source.name(token), token) orelse break null;
+                if (!decl.is_const) break null;
                 next = decl.value.unwrap() orelse break null;
             },
             .string_literal, .multiline_string_literal => break switch (try source.resolve(node)) {
@@ -974,6 +1024,7 @@ fn fieldNames(walk: *FieldWalk, node: Ast.Node.Index, names: *std.ArrayList([]co
 /// either side of an `orelse` or a `catch`, and the constants they name.
 /// Each node is read once, so constants that name each other end the walk,
 /// and each branch is read however many constants the ones before it name.
+/// A name's chain of constants is read once for the whole file (`nameEnd`).
 fn fieldLeaves(walk: *FieldWalk, node: Ast.Node.Index, leaves: *std.ArrayList(Ast.Node.Index)) Allocator.Error!void {
     const source = walk.source;
     const tree = &source.tree;
@@ -995,11 +1046,7 @@ fn fieldLeaves(walk: *FieldWalk, node: Ast.Node.Index, leaves: *std.ArrayList(As
                 if (branches.else_expr.unwrap()) |other| try pending.append(source.gpa, other);
                 try pending.append(source.gpa, branches.then_expr);
             },
-            .identifier => {
-                const token = tree.nodeMainToken(inner);
-                const decl = source.lookup(try source.name(token), token) orelse continue;
-                try pending.append(source.gpa, decl.value.unwrap() orelse continue);
-            },
+            .identifier => try pending.append(source.gpa, (try source.nameEnd(inner)) orelse continue),
             else => try leaves.append(source.gpa, inner),
         }
     }

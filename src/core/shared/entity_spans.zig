@@ -16,6 +16,9 @@ pub const Span = struct {
 pub const ImageTokenSpan = struct {
     span: Span,
     id: usize,
+    /// fx added the space right after the placeholder, so it stands in for
+    /// the person's own first space (`registered_entities.imageSeparatorNeeded`).
+    owns_trailing_separator: bool = false,
 };
 
 /// Projects a registered span through an insertion. Insertion at the start

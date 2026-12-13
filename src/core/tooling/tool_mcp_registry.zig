@@ -95,6 +95,7 @@ fn call(
     } orelse return unsupported(ctx);
     const status = output.status;
     const images = output.takeImages();
+    tool_dispatch.recordFailureStatusDetail(ctx, output.takeStatusDetail());
     const body = @constCast(output.takeModelOutput(ctx.allocator));
     if (images.len > 0) return .{ .rich = .{ .text = body, .images = images, .is_error = status != .success } };
     return switch (status) {
