@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { join } from "node:path";
 
 /** Whether this host can listen on the IPv6 loopback address, `[::1]` in a URL. A test that needs it skips without it. */
@@ -34,13 +34,19 @@ export function collectFiles(dir: string): string[] {
   return out;
 }
 
-/** Polls `check` until it passes or `timeoutMs` ends. Returns whether it passed. */
-export async function waitForCondition(check: () => boolean, timeoutMs: number, stepMs = 25): Promise<boolean> {
+/**
+ * Polls `check` until it passes or `timeoutMs` ends. Returns whether it
+ * passed. A `signal` that aborts ends the wait at its next step with the
+ * signal's reason.
+ */
+export async function waitForCondition(check: () => boolean, timeoutMs: number, stepMs = 25, signal?: AbortSignal): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     if (check()) return true;
     await Bun.sleep(stepMs);
   }
+  signal?.throwIfAborted();
   return check();
 }
 
@@ -57,13 +63,18 @@ export type FileWaitOptions = {
   pollMs?: number;
   /** What the wait waits for, for its failure message. */
   describe?: string;
+  /** Ends the wait at its next read when it aborts, as a test's `finally` does once the wait no longer matters. */
+  signal?: AbortSignal;
 };
 
 /**
  * Resolves with the state at `path` once `ready` holds for it, and fails after
  * `timeoutMs` with what is there. The state of a file is its text; of a
- * folder, the names in it, one a line, sorted; of nothing, null. It reads the
- * state every `pollMs`, as `TmuxSession.waitForPane` reads the pane, and does
+ * folder, the names in it, one a line, sorted; of a fifo, a socket or a
+ * device, its kind in parentheses, as `(a fifo)`, since opening one can wait
+ * or fail; of a path the test cannot read, why, as `(unreadable: EACCES)`;
+ * and of nothing, null. It reads the state every `pollMs`, as
+ * `TmuxSession.waitForPane` reads the pane, and does
  * not wait on fs.watch events: under load, Bun can report a file's creation
  * and no event for a write right after it, or miss a rename right after a
  * create, so a check that ran between the two would never run again.
@@ -71,47 +82,100 @@ export type FileWaitOptions = {
 export async function waitForFileState(
   path: string,
   ready: (state: string | null) => boolean,
-  { timeoutMs = FILE_WAIT_TIMEOUT_MS, pollMs, describe = "the state the test waits for" }: FileWaitOptions = {},
+  { timeoutMs = FILE_WAIT_TIMEOUT_MS, pollMs, describe = "the state the test waits for", signal }: FileWaitOptions = {},
 ): Promise<string | null> {
   let state: string | null = null;
-  if (await waitForCondition(() => ready((state = readFileState(path))), timeoutMs, pollMs)) return state;
+  if (await waitForCondition(() => ready((state = readFileState(path))), timeoutMs, pollMs, signal)) return state;
   throw new Error(`${path} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(path)}`);
 }
 
-function readFileState(path: string): string | null {
+/** The error code of a failed file call, such as `ENOENT`. */
+function errorCode(error: unknown): string {
+  return (error as NodeJS.ErrnoException)?.code ?? String(error);
+}
+
+/** Whether a failed file call means nothing is there, as for a file renamed away between two calls. */
+function isGone(error: unknown): boolean {
+  return ["ENOENT", "ENOTDIR"].includes(errorCode(error));
+}
+
+/** The kind of a path that is neither a file nor a folder. */
+function specialKind(stats: Stats): string {
+  if (stats.isFIFO()) return "a fifo";
+  if (stats.isSocket()) return "a socket";
+  if (stats.isCharacterDevice() || stats.isBlockDevice()) return "a device";
+  return "a special file";
+}
+
+/** What is at a path: a file's text, a folder's names, or what else it is, such as `a fifo` or `unreadable: EACCES`. */
+type PathState = { kind: "file"; text: string } | { kind: "folder"; names: string[] } | { kind: "other"; what: string };
+
+/**
+ * What is at `path`, or null for nothing. It never opens a fifo, a socket or
+ * a device, and opens a file without waiting, so a read cannot hang.
+ */
+function pathState(path: string): PathState | null {
+  let stats: Stats;
   try {
-    return isFolder(path) ? readdirSync(path).sort().join("\n") : readFileSync(path, "utf8");
-  } catch {
-    // Gone between the check and the read, as a file renamed away is.
-    return null;
+    stats = statSync(path);
+  } catch (error) {
+    return isGone(error) ? null : { kind: "other", what: `unreadable: ${errorCode(error)}` };
+  }
+  try {
+    if (stats.isDirectory()) return { kind: "folder", names: readdirSync(path).sort() };
+    if (!stats.isFile()) return { kind: "other", what: specialKind(stats) };
+    // A path made a fifo after the stat must not make the open wait for a
+    // writer, so it opens without waiting and reads only a regular file.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      return opened.isFile() ? { kind: "file", text: readFileSync(fd, "utf8") } : { kind: "other", what: specialKind(opened) };
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    // Gone between the stat and the read, as a file renamed away is.
+    return isGone(error) ? null : { kind: "other", what: `unreadable: ${errorCode(error)}` };
   }
 }
 
-function isFolder(path: string): boolean {
+/** Whether `path` is a symbolic link, as one whose target is gone still is. */
+function isLink(path: string): boolean {
   try {
-    return statSync(path).isDirectory();
+    return lstatSync(path).isSymbolicLink();
   } catch {
     return false;
   }
 }
 
+/** The state at `path`, as `waitForFileState` says. */
+function readFileState(path: string): string | null {
+  const state = pathState(path);
+  if (state === null) return null;
+  if (state.kind === "file") return state.text;
+  if (state.kind === "folder") return state.names.join("\n");
+  return `(${state.what})`;
+}
+
 /**
  * What a failed wait shows: the end of the file, or each name in the folder
- * with the end of its text. Text is quoted as JSON, so escape codes and a
- * missing last newline show.
+ * with the end of its text, or what else it is. Text is quoted as JSON, so
+ * escape codes and a missing last newline show. It opens no fifo or socket.
  */
-function shownFileState(path: string): string {
+export function shownFileState(path: string): string {
   const tail = (text: string) =>
     text.length > FILE_WAIT_SHOWN_CHARS ? `...${JSON.stringify(text.slice(-FILE_WAIT_SHOWN_CHARS))}` : JSON.stringify(text);
-  const state = readFileState(path);
+  const state = pathState(path);
   if (state === null) return "(nothing)";
-  if (!isFolder(path)) return tail(state);
-  if (state === "") return "(an empty folder)";
-  return state.split("\n").map((name) => {
-    const entry = join(path, name);
-    if (isFolder(entry)) return `${name}/`;
-    const text = readFileState(entry);
-    return text === null ? `${name} (gone)` : `${name} (${text.length} characters): ${tail(text)}`;
+  if (state.kind === "other") return `(${state.what})`;
+  if (state.kind === "file") return tail(state.text);
+  if (state.names.length === 0) return "(an empty folder)";
+  return state.names.map((name) => {
+    const entry = pathState(join(path, name));
+    if (entry === null) return `${name} (${isLink(join(path, name)) ? "a broken link" : "gone"})`;
+    if (entry.kind === "folder") return `${name}/`;
+    if (entry.kind === "other") return `${name} (${entry.what})`;
+    return `${name} (${entry.text.length} characters): ${tail(entry.text)}`;
   }).join("\n");
 }
 

@@ -408,7 +408,7 @@ test "formatToolExecutionError includes detail for ImageTooLarge" {
     const Rt = Runtime(DummyApp);
     const msg = try Rt.formatToolExecutionError(alloc, "image_tool", error.ImageTooLarge);
     defer alloc.free(msg);
-    try std.testing.expect(std.mem.find(u8, msg, "image exceeds") != null);
+    try std.testing.expect(std.mem.find(u8, msg, image_attachments.image_too_large_notice) != null);
 }
 
 test "formatToolExecutionError generic error has no detail" {

@@ -571,6 +571,54 @@ describe("Google provider (Gemini API key)", () => {
     expect(combined.toLowerCase()).not.toContain("upgrade");
   }, TIMEOUT);
 
+  test("a refusal that quotes the API key across its detail's cut shows none of the key's bytes", async () => {
+    // fx shows the refusal's first 256 bytes. The key starts at byte 239, so
+    // the cut keeps its first 17 bytes.
+    const keyStart = 239;
+    const kept = 256 - keyStart;
+    const message = `${"x".repeat(keyStart - 1)} ${TEST_API_KEY} ${"y".repeat(40)}`;
+    const f = createGeminiFixture(() =>
+      Response.json({ error: { code: 403, message, status: "PERMISSION_DENIED" } }, { status: 403 }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--json", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.headers.get("x-goog-api-key")).toBe(TEST_API_KEY);
+    // The cut shows the key's first bytes as asterisks, as a whole key's mask shows them.
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). x`);
+    expect(combined).toContain(`x ${"*".repeat(kept)}`);
+    expect(combined).not.toContain(TEST_API_KEY.slice(0, 8));
+  }, TIMEOUT);
+
+  test("a plain-text refusal that quotes the API key across its 8 KiB parse bound shows none of the key's bytes", async () => {
+    // fx parses the first 8192 bytes of a refusal. The key starts at byte
+    // 8185, so the bound splits it, and the spaces before it trim away.
+    const keyStart = 8192 - 7;
+    const f = createGeminiFixture(() =>
+      new Response(`${" ".repeat(keyStart)}${TEST_API_KEY}`, {
+        status: 403,
+        headers: { "content-type": "text/plain" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). ${"*".repeat(7)}`);
+    expect(combined).not.toContain(TEST_API_KEY.slice(0, 4));
+  }, TIMEOUT);
+
   test("stream closing before interaction.completed fails without returning partial text as a final answer", async () => {
     const partialText = "PARTIAL_STREAM_TEXT_NOT_FINAL";
     const f = createGeminiFixture(() =>

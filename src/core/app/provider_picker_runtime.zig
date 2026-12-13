@@ -28,6 +28,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const app_commands = @import("app_commands.zig");
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
@@ -140,7 +141,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
-            const text = editor.input.items;
+            return queryOf(app, command);
+        }
+
+        /// The column `command`, the composer's `/provider` command, is in,
+        /// whether its list shows or Esc hid it.
+        fn queryOf(app: *App, command: picker_state.ProviderCommand) Query {
+            const text = app.input_runtime.edit_state.input.items;
             var words: [picker_columns.provider_word_count]picker_columns.Word = undefined;
             const word_count = picker_columns.leadingWords(text, command.args_start, &words);
             var facts: picker_columns.ProviderWordFacts = .{};
@@ -585,31 +592,108 @@ pub fn Runtime(comptime App: type) type {
 
         /// Opens `/provider google api-key` directly on the masked key field,
         /// for a worker. The line borrows the composer, so the person's draft
-        /// waits aside until the prompt closes, saved or not (`closeKeyColumn`,
-        /// `app_commands.giveBackModelPickerDraft`).
+        /// waits aside until the prompt closes, saved or not
+        /// (`closeKeyColumn`).
         pub fn openGoogleApiKeyPrompt(app: *App) !void {
             if (comptime !supported(App)) return;
             // First: opening the field closes the menus that set a draft
             // aside (`auth.picker_opening`), and so would give this one back.
             app.auth.openGoogleApiKeyPickerInline(app.alloc);
-            app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
-            errdefer {
-                abandon(app);
-                _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key);
-            }
+            // Before anything that can fail, so an error as the prompt opens
+            // closes the key field (`closeKeyColumn`).
+            app.input_runtime.picker.key_field_open = true;
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .google_api_key, writeGoogleApiKeyLine, .{});
+        }
+
+        /// Writes the key prompt's `/provider google api-key` line over the
+        /// composer. A line that fails to write closes the key column, which
+        /// gives the draft back (`closeKeyColumn`).
+        fn writeGoogleApiKeyLine(app: *App) !void {
+            errdefer _ = closeKeyColumn(app);
             const provider_slug = provider_catalog.find(.google).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
             try setComposerText(app, "{s}{s} {s} ", .{ picker_state.provider_prefix, provider_slug, method_slug });
-            app.input_runtime.picker.key_field_open = true;
             app.shell.render_requests.request(.footer);
         }
 
-        /// Whether the key column's `/provider ... api-key` line still holds
-        /// the composer.
-        pub fn keyLineHoldsComposer(app: *App) bool {
+        /// Whether the composer holds the key column's line as the column
+        /// wrote it, `/provider <provider> api-key `, its list shown or hidden
+        /// by Esc. An edit to the line makes the text the person's.
+        fn keyLineHoldsComposer(app: *App) bool {
+            if (!app.input_runtime.picker.key_field_open) return false;
+            const command = picker_state.rawProviderCommand(&app.input_runtime.edit_state) orelse return false;
+            const query = queryOf(app, command);
+            return query.stage == .api_key and query.query.len == 0;
+        }
+
+        /// Closes the key column: its masked field, its line in the composer,
+        /// and the draft a worker's Gemini key prompt set aside, which comes
+        /// back in the line's place. Every way the column ends comes here, so
+        /// the line goes when the field goes: an ended entry, a saved or
+        /// failed key, or an edit to the line while the key saves
+        /// (`settleKeyColumn`), another surface that takes the composer or
+        /// sets it aside, such as the agent list, a model picker, or a query
+        /// menu (`app_commands.closeComposerMenus`), the sign-in picker's
+        /// close (`input_completion_runtime.closeAuthPicker`), Ctrl+X over a
+        /// prompt that covers the field, Esc on the `/provider` list, every
+        /// agent switch, and an error as a prompt opens. The line never
+        /// rides in a draft set aside, so nothing has to find it there later.
+        /// A save in flight goes on, and its end finds the column closed and
+        /// touches no composer, which may be another agent's by then. Text
+        /// that replaced the line stays. True when the column was open or a
+        /// draft came back.
+        pub fn closeKeyColumn(app: *App) bool {
             if (comptime !supported(App)) return false;
+            const line_held = keyLineHoldsComposer(app);
             const picker = &app.input_runtime.picker;
-            return picker.key_field_open and picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) == .provider;
+            const was_open = picker.key_field_open;
+            if (was_open) {
+                app.auth.cancelInlineApiKeyEntry(app.alloc);
+                picker.key_field_open = false;
+                app.shell.render_requests.request(.footer);
+            }
+            if (app.input_runtime.modelPickerHoldingDraft() == .google_api_key) {
+                const borrowed_bytes = app.input_runtime.edit_state.input.items.len;
+                if (!line_held and borrowed_bytes > 0) {
+                    debug_trace.logf("input", "key column closed; discarding borrowed composer bytes={d} picker=google_api_key to restore the draft", .{borrowed_bytes});
+                }
+                return app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .google_api_key) or was_open;
+            }
+            if (line_held) app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            return was_open;
+        }
+
+        /// Closes the key column once its field takes no more keys, as while
+        /// its key saves, for a surface that takes the composer
+        /// (`app_commands.closeComposerMenus`). A field that still takes keys
+        /// is the sign-in picker's, and closes with it
+        /// (`input_completion_runtime.closeAuthPicker`), which also drops a
+        /// prompt that waited for the sign-in. True when the column closed.
+        pub fn closeKeyColumnPastEntry(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            if (keyFieldTakesKeys(app)) return false;
+            return closeKeyColumn(app);
+        }
+
+        /// Whether the key column's masked field still takes keys, so its
+        /// line holds the composer and nothing else may write there until
+        /// the field closes.
+        pub fn keyFieldTakesKeys(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            return app.auth.apiKeyInlineActive();
+        }
+
+        /// Closes the key column once nothing holds it open: the field took
+        /// its last key (Enter, Esc, Ctrl+C, or Ctrl+D) and no save runs, or
+        /// its line left the composer. While a key saves, the line stays to
+        /// say so. Runs after every key, so text read with Ctrl+C lands in the
+        /// draft that comes back, and on every tick, so a save's end retires it.
+        pub fn settleKeyColumn(app: *App) void {
+            if (comptime !supported(App)) return;
+            if (!app.input_runtime.picker.key_field_open) return;
+            const in_use = app.auth.apiKeyInlineActive() or app.auth.apiKeySaveInFlight();
+            if (in_use and keyLineHoldsComposer(app)) return;
+            _ = closeKeyColumn(app);
         }
 
         /// Opens one of the api-key stages under the `api-key` argument: the
@@ -631,14 +715,18 @@ pub fn Runtime(comptime App: type) type {
             const stable_prefix = try app.alloc.dupe(u8, prefix);
             defer app.alloc.free(stable_prefix);
 
-            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
-            app.input_runtime.picker.key_field_open = stage == .api_key;
             if (stage == .api_key) {
+                // First: opening the field closes the surfaces that hold the
+                // composer, with any key column open before (`auth.picker_opening`),
+                // which would take this column's line too.
                 switch (target) {
                     .gateway => app.auth.openApiKeyPickerInline(app.alloc),
                     .google => app.auth.openGoogleApiKeyPickerInline(app.alloc),
                 }
             }
+            errdefer if (stage == .api_key) app.auth.cancelInlineApiKeyEntry(app.alloc);
+            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
+            app.input_runtime.picker.key_field_open = stage == .api_key;
             app.shell.render_requests.request(.footer);
         }
 
@@ -674,35 +762,12 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Lets go of the picker's state outside the draft: the team list it
+        /// loaded and the key column.
         pub fn abandon(app: *App) void {
             if (comptime !supported(App)) return;
             app.auth.releaseLoadedTeamSelection(app.alloc);
-            if (!app.input_runtime.picker.key_field_open) return;
-            app.auth.cancelInlineApiKeyEntry(app.alloc);
-            app.input_runtime.picker.key_field_open = false;
-        }
-
-        /// Retires the key column once the entry it was showing has ended, so a
-        /// saved or cancelled key does not leave the breadcrumb behind.
-        pub fn closeKeyColumn(app: *App) void {
-            if (comptime !supported(App)) return;
-            const picker = &app.input_runtime.picker;
-            if (!picker.key_field_open) return;
-            if (app.auth.apiKeyInlineActive()) return;
-            // Enter pops the entry stage before the save thread finishes; the
-            // column stays to say "saving the key..." until the result lands.
-            if (app.auth.apiKeySaveInFlight()) return;
-            picker.key_field_open = false;
-            // A worker's key prompt set the person's draft aside, and it
-            // comes back in place of the line.
-            if (app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) {
-                app.shell.render_requests.request(.footer);
-                return;
-            }
-            // Text that replaced the breadcrumb while the key saved stays.
-            if (picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .provider) return;
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            app.shell.render_requests.request(.footer);
+            _ = closeKeyColumn(app);
         }
 
         /// A configured connection commits like a built-in provider. The auth
@@ -1100,7 +1165,7 @@ const ColumnTestApp = struct {
     main_agent: TestAgent = .{},
     shell: struct {
         render_requests: struct {
-            fn request(_: *@This(), _: enum { footer }) void {}
+            pub fn request(_: *@This(), _: enum { footer }) void {}
         } = .{},
     } = .{},
 
@@ -1134,6 +1199,14 @@ const ColumnTestApp = struct {
         /// How often the Google plan got each `PlanAnswer`, and how often a Google sign-in began.
         plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0),
         google_sign_ins: usize = 0,
+        vercel_sign_ins: usize = 0,
+        oidc_switches: usize = 0,
+        fx_login_switches: usize = 0,
+        /// Team lists the picker took that could not load, so
+        /// `finishTeamsForProviderPicker` answered `unavailable`.
+        team_list_failures: usize = 0,
+        /// How often the source inventory was refreshed: Enter on a method.
+        inventory_refreshes: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
         handoffs: usize = 0,
 
@@ -1189,7 +1262,9 @@ const ColumnTestApp = struct {
             return arrived;
         }
 
-        fn refreshSourceInventory(_: *TestAuth, _: std.mem.Allocator) !void {}
+        fn refreshSourceInventory(self: *TestAuth, _: std.mem.Allocator) !void {
+            self.inventory_refreshes += 1;
+        }
 
         fn openApiKeyPickerInline(self: *TestAuth, _: std.mem.Allocator) void {
             self.key_entry_active = true;
@@ -1257,16 +1332,26 @@ const FakeAuthRuntime = struct {
     /// The same three answers as the real `applySourceChoice`.
     pub const SourceChoice = enum { switched, busy, unavailable };
 
+    /// A switch makes `source` the credential in use, as the real one does.
     pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, source: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
         app.auth.handoffs += 1;
-        if (source != .google_subscription) return .switched;
-        app.auth.plan_answers_seen[@backingInt(app.auth.plan_answer)] += 1;
-        return switch (app.auth.plan_answer) {
-            .switched => .switched,
-            .busy => .busy,
-            .unavailable => .unavailable,
-            .sign_in_required => error.GoogleSignInRequired,
+        const choice: SourceChoice = if (source != .google_subscription) .switched else choice: {
+            app.auth.plan_answers_seen[@backingInt(app.auth.plan_answer)] += 1;
+            break :choice switch (app.auth.plan_answer) {
+                .switched => .switched,
+                .busy => .busy,
+                .unavailable => .unavailable,
+                .sign_in_required => return error.GoogleSignInRequired,
+            };
         };
+        if (choice != .switched) return choice;
+        app.auth.source = source;
+        switch (source) {
+            .vercel_oidc_token => app.auth.oidc_switches += 1,
+            .fx_login => app.auth.fx_login_switches += 1,
+            else => {},
+        }
+        return choice;
     }
 
     pub fn beginGoogleSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
@@ -1276,6 +1361,7 @@ const FakeAuthRuntime = struct {
 
     pub fn beginSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
         app.auth.handoffs += 1;
+        app.auth.vercel_sign_ins += 1;
     }
 
     pub fn beginTeamsForProviderPicker(app: *ColumnTestApp) !?TeamColumn {
@@ -1296,7 +1382,11 @@ const FakeAuthRuntime = struct {
     /// `needs_sign_in` for no session and `unavailable` for a list that
     /// could not load.
     pub fn finishTeamsForProviderPicker(app: *ColumnTestApp, loaded: anyerror!login_flow.TeamSelection) !TeamColumn {
-        var selection = loaded catch |err| return if (err == error.NoSession) .needs_sign_in else .unavailable;
+        var selection = loaded catch |err| {
+            if (err == error.NoSession) return .needs_sign_in;
+            app.auth.team_list_failures += 1;
+            return .unavailable;
+        };
         app.auth.releaseLoadedTeamSelection(app.alloc);
         app.auth.teams = selection.take();
         return .ready;
@@ -1949,8 +2039,18 @@ test "a team list that arrives after the text moved to another provider changes 
                 try std.testing.expectEqualStrings("/login vercel oauth ", app.input_runtime.edit_state.input.items);
                 try std.testing.expectEqual(ProviderPickerStage.team, rt.columnQuery(&app).?.stage);
             },
-            .unavailable, .needs_sign_in_with_ambient_token => try std.testing.expect(app.auth.handoffs > 0),
+            else => {},
         }
+        // A list that could not load keeps the login, with no sign-in; no
+        // session switches to the ambient token, also with no sign-in.
+        const switches: struct { oidc: usize, fx_login: usize } = switch (arrival) {
+            .ready => .{ .oidc = 0, .fx_login = 0 },
+            .unavailable => .{ .oidc = 0, .fx_login = 1 },
+            .needs_sign_in_with_ambient_token => .{ .oidc = 1, .fx_login = 0 },
+        };
+        try std.testing.expectEqual(@as(usize, 0), app.auth.vercel_sign_ins);
+        try std.testing.expectEqual(switches.oidc, app.auth.oidc_switches);
+        try std.testing.expectEqual(switches.fx_login, app.auth.fx_login_switches);
     }
 }
 
@@ -2036,25 +2136,75 @@ test "the key column retires when its entry ends and leaves other text alone" {
 
     try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
     app.input_runtime.picker.key_field_open = true;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expectEqual(ProviderPickerStage.api_key, rt.columnQuery(&app).?.stage);
 
     app.auth.key_entry_active = false;
     app.auth.save_in_flight = true;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expect(app.input_runtime.picker.key_field_open);
 
     app.auth.save_in_flight = false;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    // Text typed while the key saved is the person's, so it stays.
-    try app.input_runtime.textReplacementState().replace(alloc, "hello");
+    // Text typed while the key saved is the person's, so it stays, even when
+    // it reads as a `/provider` command: the edit closed the column.
+    for ([_][]const u8{ "hello", "/provider vercel", "/provider vercel api-key x", "/login vercel api-key" }) |typed| {
+        try app.input_runtime.textReplacementState().replace(alloc, typed);
+        app.input_runtime.picker.key_field_open = true;
+        app.auth.save_in_flight = true;
+        rt.settleKeyColumn(&app);
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        app.auth.save_in_flight = false;
+        rt.settleKeyColumn(&app);
+        try std.testing.expectEqualStrings(typed, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "closing the key column while its key saves takes the line, and the save's end touches nothing" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider google api-key ");
     app.input_runtime.picker.key_field_open = true;
-    rt.closeKeyColumn(&app);
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+
+    try std.testing.expect(rt.closeKeyColumn(&app));
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
-    try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.auth.save_in_flight);
+
+    // Another composer's text, once the save ends.
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.auth.save_in_flight = false;
+    rt.settleKeyColumn(&app);
+    try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+}
+
+test "the key line counts as the column's while Esc hides its list, so the close still takes it" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
+    try std.testing.expect(rt.columnQuery(&app) == null);
+
+    // The hidden list keeps the column open while the key saves.
+    rt.settleKeyColumn(&app);
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+
+    try std.testing.expect(rt.closeKeyColumn(&app));
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 fn expectSameProviderColumnForTest(expected: ?Query, actual: ?Query) !void {
@@ -2105,9 +2255,10 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
         },
         .up => rt.navigate(app, -1, list_window.default_max_picker_rows),
         .down => rt.navigate(app, 1, list_window.default_max_picker_rows),
+        // As `input_completion_runtime.dismissVisibleInlinePicker` does.
         .escape => if (rt.hasQuery(app)) {
-            rt.abandon(app);
             app.input_runtime.picker.dismissInlinePicker(editor, .provider);
+            rt.abandon(app);
         },
     }
 }
@@ -2138,11 +2289,11 @@ const WalkStep = enum { picker_key, composer_edit, key_field_key, teams_arrived,
 
 /// One step a person or fx can take: a key in the key field while it is open,
 /// a team list or key save that finishes, a picker key, or a composer edit.
-/// Then the tick that retires a key column whose entry ended
-/// (`collectApiKeySaveFacts`).
+/// Then the settle that every key and tick runs, which retires a key column
+/// whose entry ended or whose line left (`settleKeyColumn`).
 fn applyRandomStepForTest(app: *ColumnTestApp, random: std.Random, pieces: []const []const u8) !WalkStep {
     const rt = Runtime(ColumnTestApp);
-    defer rt.closeKeyColumn(app);
+    defer rt.settleKeyColumn(app);
     if (app.auth.key_entry_active) {
         applyRandomKeyFieldKeyForTest(app, random);
         return .key_field_key;
@@ -2222,22 +2373,72 @@ test "a /provider column follows its text whatever edits and picker keys made it
     var no_key_method_column: usize = 0;
     var no_key_field: usize = 0;
     var handoffs: usize = 0;
-    // Team lists that arrived on the method column of the provider they
-    // loaded for, and on the method column of another provider.
+    // On the method column the list loaded for, or another provider's.
     var teams_on_their_provider: usize = 0;
     var teams_on_another_provider: usize = 0;
-    // How often the Google plan got each answer, the Google sign-ins that
-    // began, and those that began in the step of each answer.
     var plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     var google_sign_ins: usize = 0;
     var sign_ins_by_answer: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
-    for (0..sequence_count) |_| {
+    var plan_picks_with_no_saved_plan: usize = 0;
+    var google_sign_ins_with_no_answer: usize = 0;
+    // What began in the step of each answer to Enter on oauth, and what the
+    // ambient OIDC token was then: there to switch to, already the
+    // credential in use, or not there at all.
+    const outcome_count = @typeInfo(TeamOutcome).@"enum".field_names.len;
+    var vercel_sign_ins_by_outcome: [outcome_count]usize = @splat(0);
+    var oidc_switches_by_outcome: [outcome_count]usize = @splat(0);
+    var fx_login_switches_by_outcome: [outcome_count]usize = @splat(0);
+    var token_answers_by_outcome: [outcome_count]usize = @splat(0);
+    var token_in_use_answers_by_outcome: [outcome_count]usize = @splat(0);
+    var no_token_answers_by_outcome: [outcome_count]usize = @splat(0);
+    var oidc_switches_with_token_in_use: usize = 0;
+    // Answers that switch to a token there (`needs_sign_in`, `blocked`) while
+    // another credential is in use, by that credential, and the switches
+    // they began.
+    var token_beside_login_answers: usize = 0;
+    var token_beside_key_answers: usize = 0;
+    var token_beside_gateway_key_answers: usize = 0;
+    var token_beside_plan_answers: usize = 0;
+    var token_beside_other_answers: usize = 0;
+    // Vercel sign-ins on `needs_sign_in` answers with no token at all.
+    var vercel_sign_ins_with_no_token: usize = 0;
+    var oidc_switches_beside_other: usize = 0;
+    // A team list that arrives and could not load answers too, through
+    // `continueOauthChoice`, in a step with no answer to Enter on oauth.
+    var failed_lists_taken: usize = 0;
+    var fx_login_switches_on_failed_lists: usize = 0;
+    var vercel_sign_ins_with_no_outcome: usize = 0;
+    var oidc_switches_with_no_outcome: usize = 0;
+    var fx_login_switches_with_no_outcome: usize = 0;
+    for (0..sequence_count) |walk| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
         edited.auth.key_entry_active = false;
         edited.auth.available = randomDetectedKeysForTest(random);
         // Half the walks have a saved Google plan to pick; the rest sign in.
         if (random.boolean()) edited.auth.available.insert(.google_subscription);
+        // The walk's index picks how each walk starts, so the walk draws no
+        // more random numbers than before. What each walk starts with in
+        // use, in walks of 32, beside an ambient OIDC token that Enter on
+        // oauth switches to in place of a sign-in: the token itself (4), the
+        // fx login (8), a stored key (5), the AI Gateway key (4), the Google
+        // plan (4), or nothing (2). The other 5 have no token and nothing in
+        // use. Enter on oauth is rare in a walk, so each start's answers are
+        // counted below with a minimum.
+        const start = walk % 32;
+        const in_use: ?credentials.Source = switch (start) {
+            0...3 => .vercel_oidc_token,
+            4...11 => .fx_login,
+            12...16 => .stored_key,
+            17...20 => .ai_gateway_api_key,
+            21...24 => .google_subscription,
+            else => null,
+        };
+        if (in_use) |source| {
+            if (source != .vercel_oidc_token and source != .fx_login) edited.auth.available.insert(source);
+            edited.auth.source = source;
+        }
+        if (start < 27) edited.auth.available.insert(.vercel_oidc_token);
         // The provider whose oauth Enter started the team list that loads.
         var teams_loading_for: ?model_provider.ProviderId = null;
         // Half the walks start after Enter on oauth began a team list, so the
@@ -2248,6 +2449,13 @@ test "a /provider column follows its text whatever edits and picker keys made it
             teams_loading_for = rt.columnQuery(&edited).?.provider;
             edited.auth.team_outcome = .loading;
             try std.testing.expect(try rt.submit(&edited));
+            // Setup, not the walk: a list that loads begins nothing.
+            if (edited.auth.vercel_sign_ins != 0 or edited.auth.oidc_switches != 0 or edited.auth.fx_login_switches != 0) {
+                std.debug.print("the setup's Enter on oauth began {d} Vercel sign-ins, {d} OIDC switches, and {d} switches to the login\n", .{ edited.auth.vercel_sign_ins, edited.auth.oidc_switches, edited.auth.fx_login_switches });
+            }
+            try std.testing.expectEqual(@as(usize, 0), edited.auth.vercel_sign_ins);
+            try std.testing.expectEqual(@as(usize, 0), edited.auth.oidc_switches);
+            try std.testing.expectEqual(@as(usize, 0), edited.auth.fx_login_switches);
         }
         try edited.input_runtime.edit_state.setText(alloc, starts[random.uintLessThan(usize, starts.len)]);
         var after_picker_key = false;
@@ -2259,14 +2467,81 @@ test "a /provider column follows its text whatever edits and picker keys made it
             const loads_before = edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)];
             const answers_before = edited.auth.plan_answers_seen;
             const sign_ins_before = edited.auth.google_sign_ins;
+            const outcomes_before = edited.auth.team_outcomes_seen;
+            const vercel_sign_ins_before = edited.auth.vercel_sign_ins;
+            const oidc_switches_before = edited.auth.oidc_switches;
+            const fx_login_switches_before = edited.auth.fx_login_switches;
+            const list_failures_before = edited.auth.team_list_failures;
+            const refreshes_before = edited.auth.inventory_refreshes;
+            const plan_selected = planSelectedForTest(&edited, before);
+            const saved_plan = edited.auth.available.contains(.google_subscription);
+            // From the walk's own facts, not from the code it checks: a token
+            // is there, and whether it is the credential already.
+            const token_there = edited.auth.available.contains(.vercel_oidc_token);
+            const token_in_use = edited.auth.source == .vercel_oidc_token;
+            const source_before = edited.auth.source;
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
             // A step picks the Google plan at most once, so the sign-ins it
             // began belong to that pick's answer.
+            const google_began = edited.auth.google_sign_ins - sign_ins_before;
+            var plan_answered = false;
             for (edited.auth.plan_answers_seen, answers_before, 0..) |after, answers, answer| {
                 if (after == answers) continue;
                 try std.testing.expectEqual(answers + 1, after);
-                sign_ins_by_answer[answer] += edited.auth.google_sign_ins - sign_ins_before;
+                sign_ins_by_answer[answer] += google_began;
+                plan_answered = true;
+            }
+            if (!plan_answered) google_sign_ins_with_no_answer += google_began;
+            // Enter on the plan refreshes the inventory before it asks for the
+            // saved plan (`Runtime.submit`).
+            if (plan_selected and !saved_plan and edited.auth.inventory_refreshes > refreshes_before) plan_picks_with_no_saved_plan += 1;
+            // A step gets at most one answer to Enter on oauth, so the Vercel
+            // sign-ins it began belong to that answer.
+            const vercel_began = edited.auth.vercel_sign_ins - vercel_sign_ins_before;
+            const oidc_switched = edited.auth.oidc_switches - oidc_switches_before;
+            const fx_login_switched = edited.auth.fx_login_switches - fx_login_switches_before;
+            var oauth_answered = false;
+            for (edited.auth.team_outcomes_seen, outcomes_before, 0..) |after, outcomes, outcome| {
+                if (after == outcomes) continue;
+                try std.testing.expectEqual(outcomes + 1, after);
+                team_outcomes_seen[outcome] += 1;
+                vercel_sign_ins_by_outcome[outcome] += vercel_began;
+                oidc_switches_by_outcome[outcome] += oidc_switched;
+                fx_login_switches_by_outcome[outcome] += fx_login_switched;
+                if (!token_there) {
+                    no_token_answers_by_outcome[outcome] += 1;
+                    if (outcome == @backingInt(TeamOutcome.needs_sign_in)) vercel_sign_ins_with_no_token += vercel_began;
+                } else if (token_in_use) {
+                    token_in_use_answers_by_outcome[outcome] += 1;
+                    oidc_switches_with_token_in_use += oidc_switched;
+                } else {
+                    token_answers_by_outcome[outcome] += 1;
+                    const switches_to_token = outcome == @backingInt(TeamOutcome.needs_sign_in) or outcome == @backingInt(TeamOutcome.blocked);
+                    if (switches_to_token) if (source_before) |other| {
+                        switch (other) {
+                            .fx_login => token_beside_login_answers += 1,
+                            .stored_key => token_beside_key_answers += 1,
+                            .ai_gateway_api_key => token_beside_gateway_key_answers += 1,
+                            .google_subscription => token_beside_plan_answers += 1,
+                            else => token_beside_other_answers += 1,
+                        }
+                        oidc_switches_beside_other += oidc_switched;
+                    };
+                }
+                oauth_answered = true;
+            }
+            const list_failed = edited.auth.team_list_failures - list_failures_before;
+            if (!oauth_answered and list_failed > 0) {
+                try std.testing.expectEqual(@as(usize, 1), list_failed);
+                failed_lists_taken += 1;
+                fx_login_switches_on_failed_lists += fx_login_switched;
+                vercel_sign_ins_with_no_outcome += vercel_began;
+                oidc_switches_with_no_outcome += oidc_switched;
+            } else if (!oauth_answered) {
+                vercel_sign_ins_with_no_outcome += vercel_began;
+                oidc_switches_with_no_outcome += oidc_switched;
+                fx_login_switches_with_no_outcome += fx_login_switched;
             }
             switch (step) {
                 .picker_key => {
@@ -2305,7 +2580,6 @@ test "a /provider column follows its text whatever edits and picker keys made it
                 if (query.stage == .api_key) no_key_field += 1;
             };
         }
-        for (edited.auth.team_outcomes_seen, 0..) |count, outcome| team_outcomes_seen[outcome] += count;
         for (edited.auth.plan_answers_seen, 0..) |count, answer| plan_answers_seen[answer] += count;
         google_sign_ins += edited.auth.google_sign_ins;
         handoffs += edited.auth.handoffs;
@@ -2347,4 +2621,116 @@ test "a /provider column follows its text whatever edits and picker keys made it
         if (began != expected) std.debug.print("{d} Google sign-ins began on {d} {t} answers\n", .{ began, seen, answer });
         try std.testing.expectEqual(expected, began);
     }
+    // With no saved plan, Enter on the plan opens the Google sign-in at once,
+    // without asking for the plan: one sign-in for each such pick.
+    if (plan_picks_with_no_saved_plan == 0 or google_sign_ins_with_no_answer != plan_picks_with_no_saved_plan) {
+        std.debug.print("{d} Google sign-ins began on {d} picks of the plan with no saved plan\n", .{ google_sign_ins_with_no_answer, plan_picks_with_no_saved_plan });
+    }
+    try std.testing.expect(plan_picks_with_no_saved_plan > 0);
+    try std.testing.expectEqual(plan_picks_with_no_saved_plan, google_sign_ins_with_no_answer);
+    // Enter on oauth with no session to list teams for (`needs_sign_in`), or
+    // after credential preparation failed (`blocked`), switches to an ambient
+    // OIDC token that is not the credential already. Else `needs_sign_in`
+    // opens a Vercel sign-in and `blocked` does nothing. A list that cannot
+    // load (`unavailable`) keeps the login: one switch to it. A list that
+    // loads, or arrives later in this walk, does none of these.
+    for (vercel_sign_ins_by_outcome, oidc_switches_by_outcome, fx_login_switches_by_outcome, token_answers_by_outcome, team_outcomes_seen, 0..) |began, switched, kept_login, with_token, seen, index| {
+        const outcome: TeamOutcome = @fromBackingInt(@intCast(index));
+        const expected_sign_ins: usize = switch (outcome) {
+            .ready, .loading, .blocked, .unavailable => 0,
+            .needs_sign_in => seen - with_token,
+        };
+        const expected_switches: usize = switch (outcome) {
+            .ready, .loading, .unavailable => 0,
+            .needs_sign_in, .blocked => with_token,
+        };
+        const expected_logins: usize = switch (outcome) {
+            .ready, .loading, .needs_sign_in, .blocked => 0,
+            .unavailable => seen,
+        };
+        if (began != expected_sign_ins or switched != expected_switches or kept_login != expected_logins) {
+            std.debug.print("{d} Vercel sign-ins, {d} OIDC switches, and {d} switches to the login began on {d} {t} answers, {d} with a token to switch to\n", .{ began, switched, kept_login, seen, outcome, with_token });
+        }
+        try std.testing.expectEqual(expected_sign_ins, began);
+        try std.testing.expectEqual(expected_switches, switched);
+        try std.testing.expectEqual(expected_logins, kept_login);
+    }
+    const sign_in_answers = team_outcomes_seen[@backingInt(TeamOutcome.needs_sign_in)];
+    const sign_in_with_token = token_answers_by_outcome[@backingInt(TeamOutcome.needs_sign_in)];
+    const blocked_with_token = token_answers_by_outcome[@backingInt(TeamOutcome.blocked)];
+    const sign_in_token_in_use = token_in_use_answers_by_outcome[@backingInt(TeamOutcome.needs_sign_in)];
+    const blocked_token_in_use = token_in_use_answers_by_outcome[@backingInt(TeamOutcome.blocked)];
+    const blocked_no_token = no_token_answers_by_outcome[@backingInt(TeamOutcome.blocked)];
+    if (sign_in_with_token == 0 or sign_in_with_token == sign_in_answers or blocked_with_token == 0 or
+        sign_in_token_in_use == 0 or blocked_token_in_use == 0 or blocked_no_token == 0)
+    {
+        std.debug.print("needs_sign_in: {d} answers, {d} with a token to switch to, {d} with the token in use; blocked: {d} with a token to switch to, {d} with the token in use, {d} with no token\n", .{ sign_in_answers, sign_in_with_token, sign_in_token_in_use, blocked_with_token, blocked_token_in_use, blocked_no_token });
+    }
+    try std.testing.expect(sign_in_with_token > 0);
+    try std.testing.expect(sign_in_with_token < sign_in_answers);
+    try std.testing.expect(blocked_with_token > 0);
+    try std.testing.expect(sign_in_token_in_use > 0);
+    try std.testing.expect(blocked_token_in_use > 0);
+    try std.testing.expect(blocked_no_token > 0);
+    // A token there while another credential is in use is still the one to
+    // switch to: the person's other credential is no reason to open a Vercel
+    // sign-in. Enough answers in that state for each credential a walk starts
+    // with in use that a guard on any of them fails by many: the fx login and
+    // a stored key at least 15 each, the AI Gateway key and the Google plan
+    // at least 5 each.
+    const min_beside_other = 15;
+    const min_beside_rare = 5;
+    const beside_other_answers = token_beside_login_answers + token_beside_key_answers + token_beside_gateway_key_answers + token_beside_plan_answers + token_beside_other_answers;
+    // The rest of the answers with a token to switch to had nothing in use.
+    const token_beside_nothing = sign_in_with_token + blocked_with_token - beside_other_answers;
+    if (token_beside_login_answers < min_beside_other or token_beside_key_answers < min_beside_other or
+        token_beside_gateway_key_answers < min_beside_rare or token_beside_plan_answers < min_beside_rare or
+        token_beside_nothing == 0 or oidc_switches_beside_other != beside_other_answers)
+    {
+        std.debug.print("{d} OIDC switches began on {d} needs_sign_in and blocked answers with a token to switch to and another credential in use: {d} with the fx login, {d} with a stored key, {d} with the AI Gateway key, {d} with the Google plan, {d} with another; {d} such answers had nothing in use\n", .{ oidc_switches_beside_other, beside_other_answers, token_beside_login_answers, token_beside_key_answers, token_beside_gateway_key_answers, token_beside_plan_answers, token_beside_other_answers, token_beside_nothing });
+    }
+    try std.testing.expect(token_beside_nothing > 0);
+    try std.testing.expect(token_beside_login_answers >= min_beside_other);
+    try std.testing.expect(token_beside_key_answers >= min_beside_other);
+    try std.testing.expect(token_beside_gateway_key_answers >= min_beside_rare);
+    try std.testing.expect(token_beside_plan_answers >= min_beside_rare);
+    try std.testing.expectEqual(beside_other_answers, oidc_switches_beside_other);
+    // With no token at all, `needs_sign_in` opens one Vercel sign-in, on
+    // enough answers that a plant on that branch fails by many.
+    const sign_in_no_token = no_token_answers_by_outcome[@backingInt(TeamOutcome.needs_sign_in)];
+    if (sign_in_no_token < min_beside_rare or vercel_sign_ins_with_no_token != sign_in_no_token) {
+        std.debug.print("{d} Vercel sign-ins began on {d} needs_sign_in answers with no token\n", .{ vercel_sign_ins_with_no_token, sign_in_no_token });
+    }
+    try std.testing.expect(sign_in_no_token >= min_beside_rare);
+    try std.testing.expectEqual(sign_in_no_token, vercel_sign_ins_with_no_token);
+    // A token that is the credential already is no reason to switch again.
+    if (oidc_switches_with_token_in_use != 0) {
+        std.debug.print("{d} OIDC switches began on {d} answers whose token was in use\n", .{ oidc_switches_with_token_in_use, sign_in_token_in_use + blocked_token_in_use });
+    }
+    try std.testing.expectEqual(@as(usize, 0), oidc_switches_with_token_in_use);
+    // A list that arrives and could not load keeps the login, as Enter's
+    // `unavailable` answer does: one switch to it for each such list.
+    if (failed_lists_taken == 0 or fx_login_switches_on_failed_lists != failed_lists_taken) {
+        std.debug.print("{d} switches to the login began on {d} team lists that could not load\n", .{ fx_login_switches_on_failed_lists, failed_lists_taken });
+    }
+    try std.testing.expect(failed_lists_taken > 0);
+    try std.testing.expectEqual(failed_lists_taken, fx_login_switches_on_failed_lists);
+    if (vercel_sign_ins_with_no_outcome != 0 or oidc_switches_with_no_outcome != 0 or fx_login_switches_with_no_outcome != 0) {
+        std.debug.print("{d} Vercel sign-ins, {d} OIDC switches, and {d} switches to the login began with no answer to Enter on oauth\n", .{ vercel_sign_ins_with_no_outcome, oidc_switches_with_no_outcome, fx_login_switches_with_no_outcome });
+    }
+    try std.testing.expectEqual(@as(usize, 0), vercel_sign_ins_with_no_outcome);
+    try std.testing.expectEqual(@as(usize, 0), oidc_switches_with_no_outcome);
+    try std.testing.expectEqual(@as(usize, 0), fx_login_switches_with_no_outcome);
+}
+
+/// Whether Enter on `query` would pick the Google plan: the method column,
+/// with `plan` as the row Enter acts on (`Runtime.selectedIndex`).
+fn planSelectedForTest(app: *ColumnTestApp, query: ?Query) bool {
+    const rt = Runtime(ColumnTestApp);
+    const shown = query orelse return false;
+    if (shown.stage != .method) return false;
+    var column: ColumnBuffer = .{};
+    _ = rt.columnOptions(app, shown, &column);
+    const picked = rt.selectedIndex(app, shown, &column) orelse return false;
+    return provider_picker_catalog.parseMethod(column.labels[picked]) == .plan;
 }

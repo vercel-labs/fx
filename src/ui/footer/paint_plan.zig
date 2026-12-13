@@ -23,6 +23,7 @@ const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const help_menu_presentation = @import("help_menu_presentation.zig");
 const settings_menu_presentation = @import("settings_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const menu_frame = @import("menu_frame.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
@@ -77,6 +78,9 @@ pub const FooterPlannerInput = struct {
     place_mid_line_active: bool,
     input_extra: u16,
     input_visible: bool = true,
+    /// The composer column draws the sign-in flow's key field, which takes
+    /// the keys (`surface_frame`).
+    key_field_shows: bool = false,
     composer_top_chrome_rows: u16 = 1,
     picker_rows: u16,
     footer_gap_active: bool = false,
@@ -649,6 +653,15 @@ fn pushSteeringRows(
     }
 }
 
+/// Whether the footer draws the sign-in picker or its key field, which the
+/// hint row names. The picker shows when it is the menu block's top surface
+/// (`composer_menu.Surface`), and the key field with the composer. A prompt
+/// over either hides it here as it takes its keys (`modalPromptShows`).
+fn signInOnScreen(input: FooterPlannerInput) input_presentation.SignInOnScreen {
+    const shown = input.key_field_shows or (input.show_picker and input.picker_kind == .auth);
+    return if (shown) .shown else .hidden;
+}
+
 pub fn composeFooterFrame(
     alloc: Allocator,
     shell: *TranscriptRuntime,
@@ -768,6 +781,20 @@ pub fn composeFooterFrame(
             const menu_rows = try mcp_host_menu_presentation.composeRows(
                 alloc,
                 ctx.mcp_host_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer {
+                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
+                alloc.free(menu_rows);
+            }
+            for (menu_rows, 0..) |*menu_row, menu_row_index| {
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
+            }
+        } else if (input.picker_kind == .monitors and ctx.monitor_menu.active()) {
+            const menu_rows = try monitor_menu_presentation.composeRows(
+                alloc,
+                ctx.monitor_menu,
                 shell.layout.cols,
                 input.picker_rows,
             );
@@ -1016,6 +1043,13 @@ pub fn composeFooterFrame(
             ctx.ctrl_c_pending,
             mcp_host_menu_presentation.hintVariants(ctx.mcp_host_menu),
         )
+    else if (input.show_picker and input.picker_kind == .monitors and ctx.monitor_menu.active())
+        try input_presentation.composeVariantHintRow(
+            alloc,
+            shell.layout.cols,
+            ctx.ctrl_c_pending,
+            monitor_menu_presentation.hintVariants(ctx.monitor_menu),
+        )
     else if (input.show_picker and input.picker_kind == .help)
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.folder_question != null)
@@ -1049,6 +1083,7 @@ pub fn composeFooterFrame(
             alloc,
             approval_active,
             ctx,
+            signInOnScreen(input),
             shell.layout.cols,
         );
     };
@@ -1330,6 +1365,24 @@ fn expectFrameCellForeground(frame: *const footer_viewport.ComposedFooterFrame, 
 
             const cell = grid.cellAt(1, col) orelse return error.TestUnexpectedResult;
             try std.testing.expect(cell.style.fg.eql(expected));
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// The cell at `col` holds `codepoint` with no style at all, so a color,
+/// attribute, or link that leaks onto plain text fails, not only a wrong
+/// foreground.
+fn expectFrameCellPlain(frame: *const footer_viewport.ComposedFooterFrame, row_number: u16, width: u16, col: u16, codepoint: u21) !void {
+    for (frame.rows.items) |row| {
+        if (row.row == row_number) {
+            var grid = try vt_emulator.Grid.init(std.testing.allocator, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.text.items);
+
+            const cell = grid.cellAt(1, col) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(cell.codepoint == codepoint and cell.style.eql(.{}));
             return;
         }
     }
@@ -1755,7 +1808,7 @@ test "current composer renders a white connected rail across its rows" {
     try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 1, .{ .indexed = 255 });
     try expectFrameCellForeground(&frame, first_input_row + 1, shell.layout.cols, 1, .{ .indexed = 255 });
     try expectFrameCellForeground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols, 1, .{ .indexed = 255 });
-    try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 3, .default);
+    try expectFrameCellPlain(&frame, first_input_row, shell.layout.cols, 3, 'o');
     try expectFrameRowDefaultBackground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols);
     try expectFrameRowTextTrimmed(&frame, frame_plan.paint.footer.bottom_divider, shell.layout.cols, "");
     try std.testing.expectEqual(@as(u16, 8), frame.cursor.col);

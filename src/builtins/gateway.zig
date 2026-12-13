@@ -15,6 +15,7 @@ const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const gateway_client = @import("../gateway/client.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
+const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const catalog_fetch_failure = @import("../gateway/catalog_fetch_failure.zig");
 const raw_answer_testing = @import("../gateway/raw_answer_testing.zig");
 const chat_completions_protocol = @import("../gateway/chat_completions_protocol.zig");
@@ -771,6 +772,7 @@ fn streamAgentCompletion(
         .delivery = request.delivery,
         .admission = request.admission,
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
+        .on_reasoning_start = agent_stream_provider_contract.EventSink.onReasoningStart,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
         .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
@@ -800,10 +802,11 @@ fn streamAgentCompletion(
             agent_stream_provider_contract.EventSink.onToolStart,
             request.cancel_flag,
         )) catch |err| {
-        request.attempt_evidence.network_failure = gateway_client.networkFailureEvidence(
-            err,
-            request.delivery.load(),
-        );
+        const network_failure = gateway_client.networkFailureEvidence(err, request.delivery.load());
+        request.attempt_evidence.network_failure = network_failure;
+        if (network_failure) |evidence| if (evidence.cause == .connectivity_lost) {
+            request.attempt_evidence.unreachable_text = gateway_endpoint.unreachableText(stream_request.chat_url);
+        };
         return err;
     };
     if (result.status != .ok) {
@@ -994,6 +997,113 @@ test "a Gateway reply whose error event quotes the key hands out its detail mask
     }
 }
 
+test "the Gateway stream says a reasoning start with no text before the answer" {
+    const alloc = std.testing.allocator;
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn event(raw: *anyopaque, event_value: agent_stream_provider_contract.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event_value)}) catch {
+                self.failed = true;
+            };
+        }
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const wire =
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"openai\":{\"itemId\":\"rs_1\",\"reasoningEncryptedContent\":\"opaque\"}}}\n\n" ++
+        "data: {\"type\":\"reasoning-end\",\"id\":\"r1\"}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\",\"raw\":\"stop\"}}\n\ndata: [DONE]\n\n";
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/chat");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+    defer env.deinit();
+
+    var kinds: Kinds = .{};
+    defer kinds.names.deinit(alloc);
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const streamed = streamAgentCompletion(null, alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .ai_gateway_api_key } },
+        .model = "test/model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &kinds, .emit_fn = Kinds.event },
+        .admission = .{ .context = &kinds, .admit_fn = Kinds.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    defer result.deinit(alloc);
+    try std.testing.expect(!kinds.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", kinds.names.items);
+}
+
+test "a Gateway reply's detail cut inside the key it quotes shows none of the key's bytes" {
+    const alloc = std.testing.allocator;
+    const key = "SECRET_MARK_0123456789";
+    // The Gateway client's cut of a failure detail (`client.zig` `provider_failure_detail_max_bytes`).
+    const cut = 600;
+    const before_cut = 9;
+    const message = try raw_answer_testing.messageQuotingAt(alloc, key, cut - before_cut - "invalid_api_key: ".len, false, 40);
+    defer alloc.free(message);
+    const wire = try alloc.print(
+        "data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}}}\n\n" ++
+            "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"error\",\"raw\":\"provider_error\"}}}}\n\ndata: [DONE]\n\n",
+        .{message},
+    );
+    defer alloc.free(wire);
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/chat");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+    defer env.deinit();
+
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const streamed = streamAgentCompletion(null, alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = key, .source = .ai_gateway_api_key } },
+        .model = "test/model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+        .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    defer result.deinit(alloc);
+    const detail = result.completed.completion.provider_failure_detail.?;
+    try std.testing.expectEqual(@as(usize, cut), detail.len);
+    try std.testing.expectEqualStrings("*********", detail[cut - before_cut ..]);
+}
+
 fn fetchCredits(
     _: ?*anyopaque,
     alloc: Allocator,
@@ -1010,6 +1120,11 @@ fn fetchCredits(
     }
     if (input.credential_source == .gemini_api_key) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
+    }
+    // While gateway_endpoint is set, no other credential goes to the
+    // Gateway, such as a saved login's team check.
+    if (input.credential != null and credentials.gatewayEndpointRefuses(input.credential_source)) {
+        return creditsErrorSnapshot(alloc, gateway_endpoint.inUseNote().?);
     }
     var local_cancel = std.atomic.Value(bool).init(false);
     return fetchCreditsWithFetch(
@@ -1085,7 +1200,7 @@ fn fetchCreditsWithFetch(
     if (result.status != .ok) {
         // The refusal can quote the key the request sent. Only the masked copy
         // is parsed and formatted; `result.deinit` wipes the raw body.
-        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, key) catch {
+        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{key}) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         } else null;
         defer if (masked) |detail| alloc.free(detail);
@@ -1372,6 +1487,9 @@ fn validateApiKey(
     alloc: Allocator,
     api_key: []const u8,
 ) api_key_validator_contract.Result {
+    // While gateway_endpoint is set, no other key goes to the Gateway. The
+    // key is saved unchecked and applies once the setting is removed.
+    if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
         return .unavailable;
@@ -1478,11 +1596,10 @@ fn fetchCliModelCatalog(
 }
 
 pub fn resolveChatUrl(fallback: []const u8, override: ?[]const u8) []const u8 {
-    const candidate = override orelse return fallback;
     // The chat URL carries the bearer token and full request payload; only a
     // loopback HTTP override is trusted for local testing.
-    if (!gateway_client.isLoopbackHttpUrl(candidate)) return fallback;
-    return candidate;
+    if (override) |candidate| if (gateway_client.isLoopbackHttpUrl(candidate)) return candidate;
+    return gateway_endpoint.chatUrl() orelse fallback;
 }
 
 pub const StreamFn = *const fn (
@@ -3035,7 +3152,8 @@ fn fetchCatalogForProvider(
             .failure = model_catalog.failureForHttpStatus(status),
         },
     };
-    defer alloc.free(json_text);
+    // The answer can quote the key the request sent.
+    defer secret.zeroAndFree(alloc, json_text);
 
     const catalog = parseModelCatalogForView(alloc, json_text, input.view) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -3069,7 +3187,8 @@ fn fetchModelCatalogForView(
         .success => |body| body,
         .http_status => |status| return model_catalog.failureForHttpStatus(status).asError(),
     };
-    defer alloc.free(json_text);
+    // The answer can quote the key the request sent.
+    defer secret.zeroAndFree(alloc, json_text);
 
     return parseModelCatalogForView(alloc, json_text, view);
 }
@@ -3088,6 +3207,11 @@ fn fetchModelCatalogResponse(
         !model_provider.authorizesCredential(.gateway, access.credentialSource()))
     {
         return .{ .http_status = .unauthorized };
+    }
+    // While gateway_endpoint is set, no other credential goes to the
+    // Gateway, such as a new sign-in's team check.
+    if (access == .authenticated and credentials.gatewayEndpointRefuses(access.credentialSource())) {
+        return error.GatewayEndpointInUse;
     }
 
     const team_path = try modelCatalogTeamPath(alloc, path, access);
@@ -3305,6 +3429,37 @@ test "AI Gateway catalog loads a complete chunked answer whose Content-Length is
     }
 }
 
+test "the AI Gateway catalog gives back no block of an answer that quotes the key" {
+    // The answer quotes the key in a field the catalog does not keep, so only
+    // the body and its parse hold it. Both readers of the catalog free them.
+    const alloc = std.testing.allocator;
+    const padding: [20_000]u8 = @splat('x');
+    const body = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"data\":[{\"id\":\"fx/test-model\",\"type\":\"language\"}]}";
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", body);
+    defer alloc.free(answer);
+    for ([_]bool{ false, true }) |by_ids| {
+        errdefer std.debug.print("failed case: by ids {}\n", .{by_ids});
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const models_url = try server.url(alloc, models_path);
+        defer alloc.free(models_url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_gateway_models_url_env, models_url }});
+        defer env.deinit();
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        if (by_ids) {
+            var ids = try fetchModelIds(scan.allocator(), .{ .public_only = .no_credential }, models_path);
+            collections.freeStringList(scan.allocator(), &ids);
+        } else {
+            var result = try model_catalog_provider.fetch(scan.allocator(), .{
+                .access = .{ .public_only = .no_credential },
+                .endpoint = models_path,
+            });
+            if (result == .catalog) freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+        }
+        try server.finish();
+        try scan.expectWiped();
+    }
+}
+
 test "AI Gateway catalog keeps a refused connection transport and not retryable" {
     const alloc = std.testing.allocator;
     const port = try closedLoopbackPort();
@@ -3323,10 +3478,10 @@ test "AI Gateway catalog keeps a refused connection transport and not retryable"
 fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]const u8) ![]u8 {
     const base_url = switch (gateway_base_url.decide(base_url_override)) {
         .accepted => |url| url,
-        .unset => default_model_catalog_base_url,
+        .unset => gateway_endpoint.baseUrl() orelse default_model_catalog_base_url,
         .refused => |refusal| blk: {
             debug_trace.logf("gateway", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
-            break :blk default_model_catalog_base_url;
+            break :blk gateway_endpoint.baseUrl() orelse default_model_catalog_base_url;
         },
     };
 
@@ -3530,7 +3685,10 @@ fn parseSortedModelCatalog(alloc: std.mem.Allocator, json_text: []const u8) !std
     var candidates: std.ArrayList(ModelCatalogEntry) = .empty;
     errdefer freeModelCatalog(alloc, &candidates);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
+    // The parse copies the answer's strings, and the answer can quote the
+    // key the request sent, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), json_text, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.MalformedResponse;
@@ -3594,7 +3752,7 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
     const has_implicit_caching = optionalTagListContains(tags_value, "implicit-caching");
 
     const context_window = optionalUnsignedU32(entry.object.get("context_window"));
-    const max_tokens = catalogOutputTokens(id_value.string, context_window, optionalUnsignedU32(entry.object.get("max_tokens")));
+    const max_tokens = optionalUnsignedU32(entry.object.get("max_tokens"));
     const web_search_price = try parseWebSearchPrice(alloc, entry.object.get("pricing"));
     errdefer if (web_search_price) |value| alloc.free(value);
 
@@ -3629,22 +3787,6 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         // a team with an active pass.
         .token_pass = if (entry.object.get("token_pass")) |value| value == .bool and value.bool else false,
     };
-}
-
-// TEMPORARY FIX until AI Gateway fixes its model list; remove with FXC-3195.
-// The list gives gemini-4-neon an output limit equal to its context window
-// (1,000,000), which fx reads as unknown and bounds at 32,768 tokens. Neon's
-// real limit is 65,536 in its real 1,000,000-token window; any other listing
-// keeps the catalog's value.
-const temporary_neon_model_id = "google/gemini-4-neon";
-const temporary_neon_output_tokens: u32 = 65_536;
-const temporary_neon_context_tokens: u32 = 1_000_000;
-
-fn catalogOutputTokens(id: []const u8, context_window: u32, max_tokens: u32) u32 {
-    const fills_window = context_window > 0 and max_tokens >= context_window;
-    const real_window = context_window >= temporary_neon_context_tokens;
-    if (fills_window and real_window and std.mem.eql(u8, id, temporary_neon_model_id)) return temporary_neon_output_tokens;
-    return max_tokens;
 }
 
 /// The model whose Fast mode runs the model `id`; null when the catalog names
@@ -4058,7 +4200,7 @@ test "gateway catalog retains broad capability metadata" {
     try std.testing.expectEqualStrings("0.01", catalog.items[0].web_search_price.?);
 }
 
-test "temporary: gemini-4-neon asks for its real output limit while the gateway catalog lists its context window" {
+test "gateway catalog preserves full-window max_tokens and requestOutputTokens bounds them to 65536" {
     const json_text =
         \\{"object":"list","data":[
         \\  {"id":"google/gemini-4-neon","type":"language","context_window":1000000,"max_tokens":1000000},
@@ -4072,8 +4214,8 @@ test "temporary: gemini-4-neon asks for its real output limit while the gateway 
 
     const Case = struct { id: []const u8, max_tokens: u32, request: ?u32 };
     const cases = [_]Case{
-        .{ .id = "google/gemini-4-neon", .max_tokens = 65_536, .request = 65_536 },
-        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .request = 32_768 },
+        .{ .id = "google/gemini-4-neon", .max_tokens = 1_000_000, .request = 65_536 },
+        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .request = 65_536 },
         .{ .id = "provider/listed-limit", .max_tokens = 64_000, .request = 64_000 },
     };
     for (cases) |case| {
@@ -4088,34 +4230,32 @@ test "temporary: gemini-4-neon asks for its real output limit while the gateway 
     }
 }
 
-test "temporary: gemini-4-neon keeps the gateway catalog's limit once it is below the context window" {
+test "gateway catalog bounds full-window max_tokens inside smaller windows" {
     const json_text =
         \\{"object":"list","data":[
-        \\  {"id":"google/gemini-4-neon","type":"language","context_window":1000000,"max_tokens":60000}
+        \\  {"id":"google/gemini-4-neon","type":"language","context_window":100000,"max_tokens":100000},
+        \\  {"id":"google/gemini-4-hydrogen","type":"language","context_window":1000000,"max_tokens":60000}
         \\]}
     ;
 
     var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
-    try std.testing.expectEqual(@as(u32, 60_000), catalog.items[0].max_tokens);
-}
-
-test "temporary: gemini-4-neon in a smaller listed window keeps the gateway catalog's limit" {
-    const json_text =
-        \\{"object":"list","data":[
-        \\  {"id":"google/gemini-4-neon","type":"language","context_window":100000,"max_tokens":100000}
-        \\]}
-    ;
-
-    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
-    defer freeModelCatalog(std.testing.allocator, &catalog);
-
-    try std.testing.expectEqual(@as(u32, 100_000), catalog.items[0].max_tokens);
-    try std.testing.expectEqual(@as(?u32, 12_500), model_capabilities.requestOutputTokens(.{
-        .context_window = catalog.items[0].context_window,
-        .max_output_tokens = catalog.items[0].max_tokens,
-    }));
+    const Case = struct { id: []const u8, max_tokens: u32, request: ?u32 };
+    const cases = [_]Case{
+        .{ .id = "google/gemini-4-neon", .max_tokens = 100_000, .request = 12_500 },
+        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 60_000, .request = 60_000 },
+    };
+    for (cases) |case| {
+        const entry = for (catalog.items) |item| {
+            if (std.mem.eql(u8, item.id, case.id)) break item;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(case.max_tokens, entry.max_tokens);
+        try std.testing.expectEqual(case.request, model_capabilities.requestOutputTokens(.{
+            .context_window = entry.context_window,
+            .max_output_tokens = entry.max_tokens,
+        }));
+    }
 }
 
 test "gateway catalog recognizes structured reasoning without a reasoning tag" {
@@ -4391,6 +4531,89 @@ test "OAuthHttpOperation sends DPoP header and reads DPoP-Nonce and Date headers
     }
 }
 
+test "an OAuth request gives back no block that holds its body, its authorization, or its reply" {
+    const testing_listener = @import("../core/shared/testing_listener.zig");
+    const body_mark = "SECRET_MARK_body";
+    const payload = "token=" ++ body_mark ++ "&token_type_hint=refresh_token&client_id=cid";
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        saw_body: bool = false,
+        saw_authorization: bool = false,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            var head: [8192]u8 = undefined;
+            var len: usize = 0;
+            while (len < head.len) {
+                head[len] = try reader.interface.takeByte();
+                len += 1;
+                if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break;
+            }
+            self.saw_authorization = std.mem.find(u8, head[0..len], "Basic SECRET_MARK_auth") != null;
+            var body: [payload.len]u8 = undefined;
+            try reader.interface.readSliceAll(&body);
+            self.saw_body = std.mem.eql(u8, &body, payload);
+            var write_buf: [512]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
+            const reply = "{\"access_token\":\"SECRET_MARK_reply\"}";
+            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ reply.len, reply });
+            try writer.interface.flush();
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var joined = false;
+    defer if (!joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/token", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    // Both the OAuth request's own client and its caller give back only wiped
+    // blocks: the client's connection block held all three marks.
+    var own: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var caller: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        const previous = gateway_client.swapOwnClientChildForTest(own.allocator());
+        defer _ = gateway_client.swapOwnClientChildForTest(previous);
+        var response = try executeOAuthRequest(null, caller.allocator(), .{
+            .method = .post_form,
+            .url = url,
+            .payload = payload,
+            .authorization = "Basic SECRET_MARK_auth",
+        });
+        defer response.deinit(caller.allocator());
+        try std.testing.expectEqual(oauth_transport.Disposition.accepted, response.disposition);
+        try std.testing.expectEqualStrings("{\"access_token\":\"SECRET_MARK_reply\"}", response.body);
+        try gateway_client.waitForOwnClientOpenJobs();
+    }
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    joined = true;
+    if (server.failure) |err| return err;
+    try std.testing.expect(server.saw_body and server.saw_authorization);
+    try own.expectWiped();
+    try caller.expectWiped();
+}
+
 test "gateway catalog reads the Token Pass marks and nothing else as one" {
     const json =
         \\{"object":"list","data":[
@@ -4443,4 +4666,38 @@ test "Gateway stream and credits refuse Google subscription and Gemini API key c
         try std.testing.expect(snapshot.err_message != null);
         try std.testing.expect(std.mem.startsWith(u8, snapshot.err_message.?, "AI Gateway credits are unavailable for a "));
     }
+}
+
+test "with the gateway endpoint setting on, every Gateway address is the endpoint's and no other credential is sent" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(std.mem.endsWith(u8, default_chat_url, gateway_endpoint.chat_path));
+
+    // Chat, the catalog and the base the credits, usage and generation
+    // requests use.
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787/v4/ai/language-model", resolveChatUrl(default_chat_url, null));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9002/chat", resolveChatUrl(default_chat_url, "http://127.0.0.1:9002/chat"));
+    const catalog_url = try modelCatalogUrl(alloc, models_path, null);
+    defer alloc.free(catalog_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787" ++ models_path, catalog_url);
+    const moved_url = try modelCatalogUrl(alloc, models_path, "http://127.0.0.1:9001");
+    defer alloc.free(moved_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9001" ++ models_path, moved_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", gateway_client.gatewayBaseUrl());
+
+    // A new sign-in's checks send nothing: its key is saved for later, and
+    // its catalog request is never made.
+    try std.testing.expectEqual(api_key_validator_contract.Result.accepted, validateApiKey(null, alloc, "vck_unchecked"));
+    const login = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_1");
+    try std.testing.expectError(error.GatewayEndpointInUse, fetchModelCatalogResponse(alloc, login, models_path, null, null));
+    // Nor is a credits request, such as a saved login's team check.
+    for ([_]?credentials.Source{ .fx_login, .stored_key, .vercel_oidc_token, null }) |source| {
+        var refused = fetchCredits(null, alloc, .{ .credential = "login-token", .credential_source = source, .tenant = "team_1" });
+        defer refused.deinit(alloc);
+        try std.testing.expectEqualStrings(gateway_endpoint.inUseNote().?, refused.err_message.?);
+    }
+
+    gateway_endpoint.resetForTest();
+    try std.testing.expectEqualStrings(default_chat_url, resolveChatUrl(default_chat_url, null));
 }

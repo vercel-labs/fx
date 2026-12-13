@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
+const turn_marks = @import("../session/turn_marks.zig");
 const agents = @import("../agents/agents.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -624,14 +625,14 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Records whether the main loop saved the end of turn `turn_id` in
-        /// its session's log, for the cancel whose "Cancelling…" waits on it
-        /// (`finishCancelNotice`).
+        /// Records that the main loop saved the end of turn `turn_id` in its
+        /// session's log, or that a close held it back and writes the turn's
+        /// cancel mark itself: no launch resumes the turn, so the cancel whose
+        /// "Cancelling…" waits on it may say "Cancelled" (`finishCancelNotice`).
+        /// An end that failed or was dropped records nothing.
         pub fn noteTurnEnd(agent: *AppAgent, turn_id: u64, saved: bool) void {
-            if (comptime !@hasField(AppAgent, "cancel_notice")) return;
-            const notice = if (agent.cancel_notice) |*value| value else return;
-            if (turn_id == 0 or notice.turn_id != turn_id) return;
-            notice.end = if (saved) .saved else .not_saved;
+            if (comptime !@hasField(AppAgent, "worker") or !@hasField(@TypeOf(agent.worker), "turn_marks")) return;
+            if (saved) agent.worker.turn_marks.noteFinal(turn_id);
         }
 
         /// Clears the pacer of `app`: pending presentation text, tail slots, held
@@ -1221,30 +1222,58 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says "Cancelled" for a cancel whose transcript says "Cancelling…",
-        /// once the turn's cancel mark is synced or the turn's own end is
-        /// saved (D108, `tests/tla/recovery/Resume.tla` ShownCancelKept). A
-        /// turn's tools' rows that its end already finished keep what the end
-        /// showed.
+        /// once its turn can never resume: the turn's end, its cancel mark, or
+        /// the close of its log turn by another turn's write is synced, as
+        /// the turn's session reports (D108,
+        /// `tests/tla/turn_cancel/TurnCancel.tla` ShownCancelKept). A failed
+        /// or dropped save of the turn's end keeps nothing, and another
+        /// turn's report says nothing for it. A turn's tools' rows that its
+        /// end already finished keep what the end showed.
         fn finishCancelNotice(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasField(AppAgent, "cancel_notice") or
-                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSyncedFor")) return;
+                !@hasDecl(@TypeOf(agent.worker), "turnFinal")) return;
+            const waits = comptime @hasField(AppAgent, "closing_cancel_notice");
+            if (waits) if (agent.closing_cancel_notice) |waiting| if (agent.worker.turnFinal(waiting.turn_id)) {
+                agent.closing_cancel_notice = null;
+                try showEarlierTurnCancelled(app, agent, waiting.turn_id);
+            };
             const notice = agent.cancel_notice orelse return;
-            // A failed or dropped save of the turn's end keeps nothing, so
-            // only the turn's own synced mark keeps the cancel then; a later
-            // turn's mark says nothing for it (`tests/tla/subagent/TurnStop.tla`
-            // ShownCancelKept).
-            const kept = agent.worker.cancelMarkSyncedFor(notice.turn_id) or notice.end == .saved;
-            if (!kept) {
-                // Each turn's start clears the cancel's flag, so once a later
-                // turn began no mark comes for this one: the line keeps
-                // saying "Cancelling…".
+            if (!agent.worker.turnFinal(notice.turn_id)) {
                 if (agent.worker.isProcessing() and agent.worker.activeTurnId() != notice.turn_id) {
+                    // A later turn began, and the slot is its cancel's now.
                     agent.cancel_notice = null;
-                    debug_trace.logf("interrupt", "cancel notice left as cancelling turn_id={d} end={s} reason=cancel_not_kept", .{ notice.turn_id, @tagName(notice.end) });
+                    if (waits and turn_marks.closed_by_another_turn_is_final) {
+                        // That turn's first write closes this turn's log turn.
+                        agent.closing_cancel_notice = notice;
+                        debug_trace.logf("interrupt", "cancel notice waits for its turn's close turn_id={d}", .{notice.turn_id});
+                    } else {
+                        debug_trace.logf("interrupt", "cancel notice left as cancelling turn_id={d} reason=cancel_not_kept", .{notice.turn_id});
+                    }
                 }
                 return;
             }
             agent.cancel_notice = null;
+            try showCancelled(app, agent, notice);
+        }
+
+        /// Says "Cancelled" for an earlier turn `turn_id` whose "Cancelling…"
+        /// line a later turn's lines follow: below them, and never on that
+        /// turn's rows or lines, which may say "Cancelling…" for its own cancel.
+        fn showEarlierTurnCancelled(app: *App, agent: *AppAgent, turn_id: u64) !void {
+            if (agents.screenAgentOf(app) != agent) {
+                debug_trace.logf("interrupt", "cancel notice settled off screen turn_id={d} reason=view_on_another_agent", .{turn_id});
+                return;
+            }
+            if (comptime @hasField(App, "metrics") and @hasDecl(@TypeOf(app.shell), "writeCancelledBelow")) {
+                try app.shell.writeCancelledBelow(app.alloc, &app.metrics);
+            }
+            debug_trace.logf("interrupt", "cancel notice settled turn_id={d} reason=closed_by_later_turn", .{turn_id});
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Rewrites `notice`'s "Cancelling…" as "Cancelled" on the screen
+        /// that showed it.
+        fn showCancelled(app: *App, agent: *AppAgent, notice: anytype) !void {
             // The line belongs to the screen that showed it; a view that
             // moved on to another agent rebuilds this one's when it comes back.
             if (agents.screenAgentOf(app) != agent) {
@@ -1563,8 +1592,11 @@ pub fn Runtime(comptime App: type) type {
                         // A subagent's message draws as its card.
                         const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
                         try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
-                        if (agent.stream.active and agent.stream.phase != .thinking) {
-                            agent.stream.phase = .thinking;
+                        // The model has not read the message yet, so the
+                        // row says Working until it thinks or writes
+                        // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
                             app.shell.render_requests.request(.footer);
                         }
                     },
@@ -1900,13 +1932,34 @@ pub fn Runtime(comptime App: type) type {
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
             if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
+            if (comptime @hasField(@TypeOf(app.input_runtime), "model_picker_draft")) {
+                if (app.input_runtime.model_picker_draft) |*set_aside| {
+                    // Only a worker's Gemini key prompt whose field still takes
+                    // keys keeps the draft set aside, and its line holds the
+                    // composer until the field closes, so no key typed after
+                    // this lands in the plain composer (R4.8). The prompt
+                    // waits in that draft, which comes back when it closes.
+                    if (set_aside.draft.holdsInput()) {
+                        debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=set_aside_draft_occupied prompt_bytes={d}", .{prompt.len});
+                        return;
+                    }
+                    try set_aside.draft.fillEmpty(app.alloc, prompt);
+                    debug_trace.logf("worker", "event=restore_failed_prompt_kept_with_set_aside_draft prompt_bytes={d}", .{prompt.len});
+                    return;
+                }
+            }
             if (app.input_runtime.composerHoldsInput()) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
                 return;
             }
             try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
             app.input_runtime.composer_history.resetNavigation(app.alloc);
+            syncSkillList(app);
             app.shell.render_requests.request(.footer);
+        }
+
+        fn syncSkillList(app: *App) void {
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
         }
 
         /// Puts a hidden agent's failed prompt into the draft it keeps off
@@ -2106,7 +2159,7 @@ pub fn Runtime(comptime App: type) type {
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update follows the
             // provider's admission of a request, which ends the turn's wait to
-            // start, so the row says Thinking at once.
+            // start, so the row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
         }
     };
@@ -2164,19 +2217,19 @@ test "core.app_worker_runtime web progress labels keep the non-bold status style
         try std.testing.expect(std.mem.find(u8, label, "\x1b[1m") == null);
     }
     try std.testing.expectEqualStrings(
-        "● Searching\x1b[0m \x1b[38;5;245mzig terminal\x1b[0m",
+        "● Searching\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig terminal\x1b[0m",
         cases[0],
     );
     try std.testing.expectEqualStrings(
-        "● Found 2 results\x1b[0m \x1b[38;5;245mzig terminal\x1b[0m",
+        "● Found 2 results\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "zig terminal\x1b[0m",
         cases[1],
     );
     try std.testing.expectEqualStrings(
-        "● Fetching\x1b[0m \x1b[38;5;245mhttps://example.com\x1b[0m",
+        "● Fetching\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com\x1b[0m",
         cases[2],
     );
     try std.testing.expectEqualStrings(
-        "● Converting\x1b[0m \x1b[38;5;245mhttps://example.com\x1b[0m",
+        "● Converting\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com\x1b[0m",
         cases[3],
     );
 }
@@ -5144,7 +5197,7 @@ test "core.app_worker_runtime feedback boundary drains paced text before writing
     try std.testing.expect(!bridge.pacer_pending_when_user_prompt_written);
     try std.testing.expect(bridge.assistant_present_when_user_prompt_written);
     try std.testing.expect(!bridge.pacer.hasPending());
-    try std.testing.expectEqual(types.TurnPhase.thinking, app.agent().stream.phase);
+    try std.testing.expectEqual(types.TurnPhase.working, app.agent().stream.phase);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expectEqualStrings(
@@ -6817,15 +6870,22 @@ const NoticeApp = struct {
     main_agent: struct {
         worker: worker_runtime.WorkerRuntime = .{},
         cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+        closing_cancel_notice: @FieldType(agents.Agent, "closing_cancel_notice") = null,
     } = .{},
     shell: struct {
         cancelled_lines: usize = 0,
+        below_lines: usize = 0,
         render_requests: struct {
             fn request(_: *@This(), _: anytype) void {}
         } = .{},
 
         pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
             self.cancelled_lines += 1;
+        }
+
+        pub fn writeCancelledBelow(self: *@This(), _: std.mem.Allocator, _: anytype) !void {
+            self.cancelled_lines += 1;
+            self.below_lines += 1;
         }
     } = .{},
 
@@ -6887,10 +6947,38 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
     agent.worker.finishProcessing();
 }
 
-/// The session's report that the cancel mark of turn `turn_id` is synced
-/// (`Session.watchCancelSynced`).
+test "an earlier turn's cancel whose log turn a later turn's write closed says Cancelled below, once (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` ShownCancelKept, and Q2 in
+    // `tests/tla/turn_cancel/design/DESIGN.md` (waiting for Pranit): no launch
+    // resumes a turn whose log turn another turn's write closed.
+    var app: NoticeApp = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    // Turn 41's end failed to save, and turn 42 began.
+    try app.endCancelledTurn(41);
+    try std.testing.expect(agent.worker.beginDirectProcessing(42));
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+    try std.testing.expectEqual(turn_marks.closed_by_another_turn_is_final, agent.closing_cancel_notice != null);
+    try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);
+    // Turn 42's first write closed turn 41's log turn.
+    agent.worker.turn_marks.noteFinal(41);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    const shown: usize = if (turn_marks.closed_by_another_turn_is_final) 1 else 0;
+    try std.testing.expectEqual(shown, app.shell.cancelled_lines);
+    try std.testing.expectEqual(shown, app.shell.below_lines);
+    try std.testing.expect(agent.closing_cancel_notice == null);
+    agent.worker.finishProcessing();
+}
+
+/// The session's report that turn `turn_id`'s cancel mark is synced, so the
+/// turn is final (`Session.watchTurns`).
 fn noteMarkSyncedForTest(agent: anytype, turn_id: u64) void {
-    agent.worker.cancel_mark_synced.store(turn_id, .seq_cst);
+    agent.worker.turn_marks.noteFinal(turn_id);
 }
 
 test "a cancel whose turn's end failed to save never says Cancelled without its synced mark (D108)" {
@@ -7192,7 +7280,7 @@ test "a cancelled turn's finish the loop drops unsaved keeps its cancel unsaid (
     defer batch.deinit();
     Runtime(GateApp).preserveFinishedAfterDrainFailure(&app, agent, &batch, false);
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
-    try std.testing.expect(agent.cancel_notice.?.end == .not_saved);
+    try std.testing.expect(!agent.worker.turnFinal(41));
 }
 
 /// An app whose drain commits history and acknowledges the commit gate

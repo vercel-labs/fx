@@ -296,6 +296,24 @@ pub const McpToolName = struct {
     tool: []const u8,
 };
 
+/// The two names an MCP tool's rules and hooks match, and its exact
+/// identity, which its session grants match
+/// (`src/core/permissions/permissions.zig` `mcpRuleDecision`). A rule or a
+/// hook that denies or asks applies when it matches either name. One that
+/// allows applies when it matches the alias, which names only this tool, or
+/// the permission name when `unique` says no other tool could have it.
+pub const McpPermission = struct {
+    /// `mcp_<server>_<tool>` from the tool's identity
+    /// (`src/core/mcp/tool_names.zig` `permissionNameOf`), never cut or hashed.
+    name: []const u8,
+    /// The name the model calls the tool by; empty when the host has no
+    /// catalog, and then `name` is the call's own name.
+    alias: []const u8 = "",
+    /// `{server byte length}:{server}{tool}`; empty when the host does not
+    /// know the server and tool.
+    identity: []const u8 = "",
+};
+
 /// Where an admitted shell command runs: on this machine (`local`), in the
 /// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
 /// Live lifecycle events and in-memory transcript records carry it; saved
@@ -398,6 +416,9 @@ pub const ToolLifecycleEvent = union(enum) {
 };
 
 pub const TurnPhase = enum {
+    /// The turn runs, and its model has not reasoned, written, or called a
+    /// tool in the current request yet.
+    working,
     thinking,
     generating,
     running,
@@ -412,7 +433,7 @@ pub const TurnPhaseUpdate = struct {
 
 pub const StreamState = struct {
     active: bool = false,
-    phase: TurnPhase = .thinking,
+    phase: TurnPhase = .working,
     phase_step_id: u64 = 0,
     chunks: usize = 0,
     read_count: usize = 0,
@@ -607,7 +628,8 @@ pub const RefusedEnvOverride = enum {
         };
     }
 
-    fn accepts(self: RefusedEnvOverride) []const u8 {
+    /// The values the variable takes, such as "ask, auto, or full-access".
+    pub fn accepts(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
             .provider_order => provider_order.text_rule,
             .provider_strict, .ultrafast_mode => env_bool_words,
@@ -1364,6 +1386,12 @@ pub const ToolCall = struct {
     /// words (`src/core/mcp/tool_words.zig`). Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     mcp_tool: ?McpToolName = null,
+    /// The permission name of the MCP tool this call runs or a toolbox open
+    /// opens, set by admission from the catalog's identity of the tool
+    /// (`src/core/tooling/tool_admission.zig` `withMcpPermission`).
+    /// Borrowed only for this action. Copies and durable/provider encodings
+    /// omit it.
+    mcp_permission: ?McpPermission = null,
 
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {
@@ -1842,6 +1870,9 @@ pub const ToolResultMemory = struct {
     command_placement: ?CommandPlacement = null,
     /// Plain human-facing output when it differs from the scalar-encoded model text.
     display_output: ?[]const u8 = null,
+    /// Uncut sanitized JSON of an answered `ask_user_question` call; live memory
+    /// only so the safety reviewer applies its own size rule independent of model truncation.
+    user_answer_text: ?[]const u8 = null,
 };
 
 /// A shell command that crossed the quiet limit during a wait: its command
@@ -2332,6 +2363,8 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     errdefer freeOpenedRecord(alloc, opened_record);
     const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
     errdefer if (display_output) |value| alloc.free(value);
+    const user_answer_text = if (memory.user_answer_text) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (user_answer_text) |value| alloc.free(value);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
@@ -2351,6 +2384,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
         .display_output = display_output,
+        .user_answer_text = user_answer_text,
     };
 }
 
@@ -2366,6 +2400,7 @@ pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
     freeOpenedRecord(alloc, memory.opened_record);
     if (memory.display_output) |value| alloc.free(value);
+    if (memory.user_answer_text) |value| alloc.free(value);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -2473,6 +2508,10 @@ pub const ImageAttachment = struct {
     /// session store owns the file: fx never writes or deletes through this
     /// path.
     blob_path: ?[]u8 = null,
+    /// Set by the capture that stored a smaller copy because the original
+    /// was larger than a model takes, so the notice can say what fx did.
+    /// Never saved or copied.
+    fitted: ?ImageFit = null,
 
     /// Whether the session no longer holds this image: a libfx session with
     /// an image store keeps only its newest images, and an older one keeps
@@ -2480,6 +2519,16 @@ pub const ImageAttachment = struct {
     pub fn droppedFromSession(self: ImageAttachment) bool {
         return self.inline_data == null and self.snapshot_path == null and self.blob_path == null and self.snapshot_sha256 != null;
     }
+};
+
+/// An image capture replaced with a smaller JPEG copy.
+pub const ImageFit = struct {
+    original_bytes: u64,
+    original_width: u32,
+    original_height: u32,
+    copy_bytes: u64,
+    copy_width: u32,
+    copy_height: u32,
 };
 
 /// Who wrote a message an agent receives. A model frames each message by its
@@ -2607,12 +2656,18 @@ pub const ChatMessage = struct {
     /// counts too and fx's note for a cancelled question never does. Never
     /// saved or sent to a provider.
     user_answer: bool = false,
-    /// A question's result that fx stored outside the session behind a
-    /// preview (`ToolResultMemory.output_handle`), so its answers are not in
-    /// `content`. The security review reads them by handle before it takes
-    /// them as the user's words (`isStoredUserAnswer`). Never saved or sent
-    /// to a provider.
-    stored_user_answer: bool = false,
+    /// Authoritative source of an answered `ask_user_question` result for the
+    /// security reviewer (`userAnswerSource`). Never saved or sent to a provider.
+    user_answer_source: ?UserAnswerSource = null,
+};
+
+/// Where the security reviewer reads an `ask_user_question` result's full
+/// bytes, independent of what the model saw (`tests/tla/auto_classifier/ResultViewsTrust.tla`).
+pub const UserAnswerSource = union(enum) {
+    /// Complete uncut canonical JSON in memory (live saved, live `--no-save`, or restored whole).
+    text: []const u8,
+    /// Resumed behind a preview: full copy lives in the session's result store under `handle`.
+    stored: struct { handle: []const u8, bytes: usize },
 };
 
 /// The tool that asks the user questions.
@@ -2651,15 +2706,29 @@ pub fn isUserAnswer(alloc: std.mem.Allocator, ran_tool: []const u8, status: ?Per
     return try answeredQuestions(scratch.allocator(), output) != null;
 }
 
-/// Whether a result is a question's answers that fx stored behind a preview:
-/// the question tool ran (`ran_tool`, as for `isUserAnswer`), it did not
-/// fail, the model saw only a preview (`truncated`), and the whole output has
-/// a stored handle. fx saves a short result under a handle too, but the model
-/// sees all of it, so that result is not one.
-pub fn isStoredUserAnswer(ran_tool: []const u8, status: ?PersistedToolStatus, memory: ?ToolResultMemory) bool {
-    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
-    const stored = memory orelse return false;
-    return stored.truncated and stored.output_handle != null;
+/// Resolves the reviewer's authoritative source for an `ask_user_question`
+/// result without coupling trust to model-view truncation. Borrows `content`
+/// or `memory`.
+pub fn userAnswerSource(
+    alloc: std.mem.Allocator,
+    ran_tool: []const u8,
+    status: ?PersistedToolStatus,
+    content: []const u8,
+    memory: ?ToolResultMemory,
+) std.mem.Allocator.Error!?UserAnswerSource {
+    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return null;
+    if (memory) |info| {
+        if (info.user_answer_text) |raw| return .{ .text = raw };
+    }
+    if (try isUserAnswer(alloc, ran_tool, status, content)) return .{ .text = content };
+    if (memory) |info| {
+        if (info.truncated) {
+            if (info.output_handle) |handle| {
+                return .{ .stored = .{ .handle = handle, .bytes = info.stored_output_bytes } };
+            }
+        }
+    }
+    return null;
 }
 
 test "only a question's listed answers are the user's answer" {
@@ -3723,6 +3792,11 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// log held them before it. The compaction sets it in the session that
     /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
+    /// The checkpoint keeps a turn in progress whose text so far only the
+    /// compactor's part records hold, which an fx that knows only the first
+    /// session format would save without (R3.5). Set by the compaction that
+    /// wrote it; never saved.
+    open_turn_in_parts: bool = false,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -4140,6 +4214,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
                 .kept_turns = entry.kept_turns,
+                .open_turn_in_parts = entry.open_turn_in_parts,
             } };
         },
         .assistant => |entry| blk: {
@@ -5170,6 +5245,35 @@ pub fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAt
     alloc.free(attachments);
 }
 
+/// A copy of `grant`. The caller owns both strings.
+pub fn dupePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) std.mem.Allocator.Error!PermissionGrant {
+    const tool_name = try alloc.dupe(u8, grant.tool_name);
+    errdefer alloc.free(tool_name);
+    return .{
+        .tool_name = tool_name,
+        .target_path = try alloc.dupe(u8, grant.target_path),
+        .shell_epoch = grant.shell_epoch,
+    };
+}
+
+test "a grant's copy frees what it copied when an allocation fails" {
+    // From #5767's deep review: the one copy of a grant that every grant
+    // copy uses, with its own sweep.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            const copy = try dupePermissionGrant(alloc, grant);
+            defer {
+                alloc.free(copy.tool_name);
+                alloc.free(copy.target_path);
+            }
+            try std.testing.expectEqualStrings("read_file", copy.tool_name);
+            try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
+            try std.testing.expectEqual(@as(u64, 3), copy.shell_epoch);
+        }
+    }.run, .{});
+}
+
 pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const PermissionGrant) ![]PermissionGrant {
     const copy = try alloc.alloc(PermissionGrant, grants.len);
     errdefer alloc.free(copy);
@@ -5184,15 +5288,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     }
 
     for (grants, 0..) |grant, i| {
-        const tool_name = try alloc.dupe(u8, grant.tool_name);
-        errdefer alloc.free(tool_name);
-
-        const target_path = try alloc.dupe(u8, grant.target_path);
-        copy[i] = .{
-            .tool_name = tool_name,
-            .target_path = target_path,
-            .shell_epoch = grant.shell_epoch,
-        };
+        copy[i] = try dupePermissionGrant(alloc, grant);
         copied += 1;
     }
 

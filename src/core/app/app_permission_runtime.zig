@@ -216,11 +216,7 @@ pub fn Runtime(comptime App: type) type {
             const live = grantsLocked(app, agent);
             const merged = try arena.alloc(types.PermissionGrant, own.len + live.len);
             @memcpy(merged[0..own.len], own);
-            for (live, merged[own.len..]) |grant, *slot| slot.* = .{
-                .tool_name = try arena.dupe(u8, grant.tool_name),
-                .target_path = try arena.dupe(u8, grant.target_path),
-                .shell_epoch = grant.shell_epoch,
-            };
+            for (live, merged[own.len..]) |grant, *slot| slot.* = try types.dupePermissionGrant(arena, grant);
             return merged;
         }
 
@@ -326,6 +322,19 @@ pub fn Runtime(comptime App: type) type {
             unlockAuthority(app);
             updateYoloWarningForMode(app);
             syncQueuedPermissionSnapshot(app, agent);
+        }
+
+        /// A fork that opens in an instance of its own takes `source`'s mode
+        /// and whether the person chose it, as an in-place fork keeps its
+        /// agent's (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`),
+        /// never the launch's. Runs before the fork's worker starts.
+        pub fn carryForkMode(app: *App, source: *AppAgent, fork: *AppAgent) void {
+            if (comptime !per_instance) return;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const owner = permissionOwner(app, source);
+            fork.permission_mode = owner.permission_mode;
+            if (comptime agents.hasAgentField(App, "permission_mode_chosen")) fork.permission_mode_chosen = owner.permission_mode_chosen;
         }
 
         /// Whether the person chose `agent`'s instance mode in this run

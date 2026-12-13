@@ -317,7 +317,7 @@ libfx reads a model id the way the fx CLI reads `FX_MODEL`: it trims the spaces 
 
 `effort` and `fast` mean the same as the fx CLI's `--effort` and `--fast` flags. `ultrafast: true` asks for the faster, more expensive service tier on models that offer it. A setting the model doesn't support fails with an error whose `code` names it, such as `LIBFX_MODEL_UNSUPPORTED_EFFORT`.
 
-`listModels({ apiKey })` returns the ids of AI Gateway's chat models: its language models and its routers, such as `vercel/auto`. Behind a proxy that forwards only chat requests, pass the catalog yourself as `modelCatalog`, and the agent won't fetch it.
+`listModels({ apiKey })` returns the ids of AI Gateway's chat models: its language models, its routers, such as `vercel/auto`, and your team's virtual models, such as `vmc/<name>`. Behind a proxy that forwards only chat requests, pass the catalog yourself as `modelCatalog`, and the agent won't fetch it.
 
 ## Providers
 
@@ -506,7 +506,7 @@ An engine differs from a session:
 
 - On AI Gateway, it needs an `apiKey`.
 - One prompt runs at a time, and breaking out of a turn's events cancels the turn.
-- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only.
+- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only. `steer()` resolves `{ id }` once the turn takes the steer, and with `persistence` once its acceptance is stored too. When the turn ends first, as a cancel or an abort ends it, the model never saw the steer, and `steer()` rejects with "the turn ended before it took the steer". A steer sent while a tool runs is taken after that tool, so await it outside the tool; code that awaited `steer()` inside a tool before the tool could finish now waits forever.
 
 To have the engine record the conversation as it runs, pass a `persistence` store instead of a checkpoint. A new engine on the same store can then `resume()` a turn the last process left open. A store needs two methods and can add a third, and the bytes are opaque, so it never has to understand them:
 

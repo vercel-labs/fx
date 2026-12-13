@@ -8,9 +8,16 @@ export type TapeFrame = {
   payload: Buffer;
 };
 
+/// The largest payload a frame of a test's tape can have. fx records each
+/// write to the terminal as a frame, and no write in a test comes near this,
+/// so a frame header that names more is corrupt, not a frame still being
+/// written: a cut can shorten a header, but its length is written whole.
+export const MAX_TAPE_FRAME_BYTES = 256 * 1024 * 1024;
+
 /// Every frame of the tape at `path`. A final frame cut short, as a killed
 /// process can leave it, throws unless `ignoreTruncatedTail` is set; then it
-/// is left out, as `fx replay` leaves it out.
+/// is left out, as `fx replay` leaves it out. A frame whose length is past
+/// `MAX_TAPE_FRAME_BYTES` always throws.
 export function readTapeFrames(path: string, options: { ignoreTruncatedTail?: boolean } = {}): TapeFrame[] {
   const bytes = readFileSync(path);
   const magic = Buffer.from("FXTP\x01", "binary");
@@ -34,6 +41,9 @@ export function readTapeFrames(path: string, options: { ignoreTruncatedTail?: bo
     const deltaMs = bytes.readInt32LE(offset);
     const kind = bytes.readUInt8(offset + 4);
     const len = bytes.readUInt32LE(offset + 5);
+    if (len > MAX_TAPE_FRAME_BYTES) {
+      throw new Error(`corrupt tape frame at ${offset}: its length ${len} is past ${MAX_TAPE_FRAME_BYTES} bytes`);
+    }
     const start = offset + 9;
     const end = start + len;
     if (end > bytes.length) {
@@ -54,8 +64,9 @@ export function stdoutFrames(path: string): TapeFrame[] {
 /// frame's header and its payload in two writes
 /// (`src/core/workspace/record_tape.zig`), so a live read can find the last
 /// frame half-written, for as long as fx is kept off the CPU between them.
-/// This read waits, within `timeoutMs`, until each frame on the tape is whole,
-/// and throws the read's own error past it, or any other error at once. A
+/// This read waits, within `timeoutMs`, until each frame on the tape is whole.
+/// Past it, it throws the read's own error and says how long it waited; any
+/// other error, such as a corrupt frame length, it throws at once. A
 /// frame is then counted where it starts: a count taken before an action holds
 /// every frame that began before it, so a frame written before the action can
 /// never pass for the action's own input or paint. Read a tape after its
@@ -67,7 +78,10 @@ export async function readWholeTape(path: string, timeoutMs: number): Promise<Ta
       return readTapeFrames(path);
     } catch (error) {
       const halfWritten = error instanceof Error && error.message.startsWith("truncated tape frame");
-      if (!halfWritten || Date.now() >= deadline) throw error;
+      if (!halfWritten) throw error;
+      if (Date.now() >= deadline) {
+        throw new Error(`${error.message}: the frame was still half-written after a wait of ${timeoutMs} ms`, { cause: error });
+      }
     }
     await Bun.sleep(1);
   }

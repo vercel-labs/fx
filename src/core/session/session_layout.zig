@@ -18,8 +18,11 @@ pub fn sessionDirPath(alloc: Allocator, sessions_dir: []const u8, session_id: []
 /// so every scan of the v1 folder skips it and no v1 path reaches it.
 pub const sessions_v2_dir = "v2";
 
+/// The longest session id, in bytes.
+pub const max_session_id_bytes = 255;
+
 pub fn validateSessionId(session_id: []const u8) !void {
-    if (session_id.len == 0 or session_id.len > 255 or
+    if (session_id.len == 0 or session_id.len > max_session_id_bytes or
         std.mem.eql(u8, session_id, ".") or std.mem.eql(u8, session_id, "..") or
         std.ascii.eqlIgnoreCase(session_id, sessions_v2_dir))
     {
@@ -48,25 +51,53 @@ pub fn outerChat(environment: ?*const std.process.Environ.Map) ?[]const u8 {
 
 /// The ID of the session a folder names, for `--resume <folder>`. The folder
 /// must sit directly in `sessions_v2_root` and be a folder, not a link to
-/// one. Its `..` parts are resolved first, and links above it are followed,
-/// so a path that leaves that folder is refused. The caller owns the ID.
+/// one. The path above its last part is walked by the kernel, `..` and links
+/// included, as `cd -P` would, so a path that leaves that folder is refused;
+/// a last part of `..` is walked with the rest. The caller owns the ID.
 pub fn sessionIdFromFolder(alloc: Allocator, sessions_v2_root: []const u8, folder: []const u8) error{ NotSessionFolder, OutOfMemory }![]u8 {
-    const root = io_mod.realpathAlloc(alloc, sessions_v2_root) catch |err| return mapRealpathError(err);
+    const root = folderPath(alloc, sessions_v2_root) catch |err| return mapRealpathError(err);
     defer alloc.free(root);
+    const trimmed = withoutTrailingSelf(folder);
+    // A last part of `..` names the folder above the one before it, so the
+    // whole path is walked, and the result's last part is a folder's own name.
+    const last_is_up = std.mem.eql(u8, std.Io.Dir.path.basename(trimmed), "..");
+    const walk = if (last_is_up) trimmed else std.Io.Dir.path.dirname(trimmed) orelse return error.NotSessionFolder;
+    const walked = folderPath(alloc, walk) catch |err| return mapRealpathError(err);
+    defer alloc.free(walked);
+    const parent = if (last_is_up) std.Io.Dir.path.dirname(walked) orelse return error.NotSessionFolder else walked;
+    const id = std.Io.Dir.path.basename(if (last_is_up) walked else trimmed);
+    validateSessionId(id) catch return error.NotSessionFolder;
+    if (!std.mem.eql(u8, parent, root)) return error.NotSessionFolder;
     // The folder's own name is the session's. Only the folders above it may
     // be links: a link in its place names another folder, which the store
     // refuses to open as a session (D67), so it is not followed.
-    const named = try std.Io.Dir.path.resolve(alloc, &.{folder});
-    defer alloc.free(named);
-    const above = std.Io.Dir.path.dirname(named) orelse return error.NotSessionFolder;
-    const parent = io_mod.realpathAlloc(alloc, above) catch |err| return mapRealpathError(err);
-    defer alloc.free(parent);
-    if (!std.mem.eql(u8, parent, root)) return error.NotSessionFolder;
-    const id = std.Io.Dir.path.basename(named);
-    validateSessionId(id) catch return error.NotSessionFolder;
-    const st = std.Io.Dir.cwd().statFile(io_mod.getIo(), named, .{ .follow_symlinks = false }) catch return error.NotSessionFolder;
+    var entry = std.Io.Dir.cwd().openDir(io_mod.getIo(), root, .{}) catch return error.NotSessionFolder;
+    defer entry.close(io_mod.getIo());
+    const st = entry.statFile(io_mod.getIo(), id, .{ .follow_symlinks = false }) catch return error.NotSessionFolder;
     if (st.kind != .directory) return error.NotSessionFolder;
     return alloc.dupe(u8, id);
+}
+
+/// The path of the folder `path` names, as the kernel opens it. The kernel
+/// walks `..` and links as `cd -P` does; libc's realpath does not on macOS,
+/// where it drops `<file>/..` as text. The caller owns the path.
+fn folderPath(alloc: Allocator, path: []const u8) ![]u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io_mod.getIo(), path, .{});
+    defer dir.close(io_mod.getIo());
+    return io_mod.dirRealpathAlloc(alloc, dir, "");
+}
+
+/// `path` without its trailing `/` and `/.` parts, which name the same folder.
+fn withoutTrailingSelf(path: []const u8) []const u8 {
+    var rest = path;
+    while (rest.len > 1) {
+        if (std.mem.endsWith(u8, rest, "/")) {
+            rest = rest[0 .. rest.len - 1];
+        } else if (std.mem.endsWith(u8, rest, "/.")) {
+            rest = rest[0 .. rest.len - 2];
+        } else break;
+    }
+    return rest;
 }
 
 fn mapRealpathError(err: anyerror) error{ NotSessionFolder, OutOfMemory } {
@@ -232,6 +263,48 @@ test "a session folder gives its id, with or without a trailing slash" {
     const slashed = try sessionIdFromFolder(alloc, v2, with_slash);
     defer alloc.free(slashed);
     try std.testing.expectEqualStrings("session-123", slashed);
+}
+
+test "a session folder named through `..` gives its id as the file system resolves it, not as the text reads" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sessions/v2/session-123/sub");
+    try tmp.dir.createDirPath(io, "outside/session-123");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = "" });
+    // Links whose `..` goes to another folder than the text says.
+    tmp.dir.symLink(io, "../../outside/session-123", "sessions/v2/escape", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    try tmp.dir.symLink(io, "sessions/v2/session-123", "into-v2", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "sessions/v2/session-123/sub", "into-sub", .{ .is_directory = true });
+    const v2 = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "sessions/v2");
+    defer alloc.free(v2);
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+
+    // `escape/..` is `outside`, `missing/..` and `index.jsonl/..` name no
+    // folder, and `session-123/..` is `v2` itself.
+    for ([_][]const u8{ "escape/../session-123", "missing/../session-123", "index.jsonl/../session-123", "session-123/..", "missing/.." }) |rest| {
+        const path = try alloc.print("{s}/{s}", .{ v2, rest });
+        defer alloc.free(path);
+        if (sessionIdFromFolder(alloc, v2, path)) |id| {
+            defer alloc.free(id);
+            std.debug.print("{s} gave {s}\n", .{ rest, id });
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.NotSessionFolder, err);
+    }
+    // `into-v2/..` is `v2`, so this names session-123, and so do a trailing
+    // `/.` and `//`, and a `..` after a folder in it, or after a link to one.
+    for ([_][]const u8{ "into-v2/../session-123", "sessions/v2/session-123/.", "sessions/v2/session-123//", "sessions/v2/session-123/./", "sessions/v2/session-123/sub/..", "sessions/v2/session-123/sub/../", "into-sub/.." }) |rest| {
+        const path = try alloc.print("{s}/{s}", .{ top, rest });
+        defer alloc.free(path);
+        const id = try sessionIdFromFolder(alloc, v2, path);
+        defer alloc.free(id);
+        try std.testing.expectEqualStrings("session-123", id);
+    }
 }
 
 test "a folder that is not a session folder in the profile is refused" {

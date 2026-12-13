@@ -374,7 +374,7 @@ pub const RequestRecovery = struct {
         // The person cancelled this turn: its cancel mark, which the close
         // writes next, decides the next launch, and a clean record would say
         // fx closed it instead (D108).
-        if (self.deps.cancel_intent) |flag| if (flag.load(.seq_cst)) {
+        if (self.deps.turn_cancel) |turn| if (turn.kept()) {
             self.closed = true;
             debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=false reason=cancelled", .{});
             return false;
@@ -1617,6 +1617,10 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     var cancel_flag = std.atomic.Value(bool).init(false);
     var closed_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    // An error before the timed close below still ends the ticker, which
+    // holds `request` (R3.9).
+    var closed = false;
+    defer if (!closed) request.deinit();
     try startSignInResend(&request, &closed_flag);
 
     cancel_flag.store(true, .seq_cst);
@@ -1624,6 +1628,7 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     // The turn ends with the send still out: `deinit` alone ends the ticker.
     const closed_from_ms = io_mod.awakeMilliTimestamp();
     request.deinit();
+    closed = true;
     try std.testing.expect(io_mod.awakeMilliTimestamp() - closed_from_ms < 1_000);
     try std.testing.expect(request.ticker == null);
 }
@@ -2114,8 +2119,9 @@ test "closing a request of a turn the person cancelled saves no clean record, an
     var fake = recordingFake();
     defer fake.deinit();
     var deps = fake.deps();
-    var cancelled = std.atomic.Value(bool).init(true);
-    deps.cancel_intent = &cancelled;
+    var marks: @import("../../session/turn_marks.zig").TurnMarks = .{};
+    marks.request(7);
+    deps.turn_cancel = .{ .marks = &marks, .turn = 7 };
     var cancel_flag = std.atomic.Value(bool).init(true);
     {
         var request = RequestRecovery.init(&deps, &cancel_flag, .{});

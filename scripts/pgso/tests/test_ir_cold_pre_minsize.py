@@ -2632,14 +2632,14 @@ elif cmd == "inspect":
         self.assertIn("cold pre-minsize fallback (fx):", out)
 
     def test_cancellation_propagates_instead_of_falling_back(self) -> None:
-        from scripts.pgso.model import PgsoCancelledError
+        from scripts.pgso.runner import PipelineCancelled
 
         with mock.patch.object(
             pipeline,
             "_converge_cold_pre_minsize",
-            side_effect=PgsoCancelledError("pipeline cancelled by SIGTERM"),
+            side_effect=PipelineCancelled("pipeline cancelled by SIGTERM"),
         ):
-            with self.assertRaisesRegex(PgsoCancelledError, "SIGTERM"):
+            with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"):
                 self._run_pair("cancel")
 
     def test_summary_helpers_escape_markdown_and_reject_malformed_or_unreadable(self) -> None:

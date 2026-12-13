@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
@@ -15,6 +14,7 @@ const image_commands = @import("../images/image_commands.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 
 const paste_event_denied_notice =
@@ -27,7 +27,7 @@ pub fn Runtime(comptime App: type) type {
         /// Writes the request, unless one is still outstanding.
         pub fn request(app: *App) !void {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
-            reader.begin(io_mod.milliTimestamp(), image_attachments.max_image_bytes) catch {
+            reader.begin(io_mod.milliTimestamp(), image_attachments.max_source_image_bytes) catch {
                 debug_trace.logf("clipboard", "clipboard request skipped reason=request_pending", .{});
                 try app.writeDomainNotice(.{
                     .topic = "images",
@@ -81,6 +81,21 @@ pub fn Runtime(comptime App: type) type {
 
             if (outcome == .denied and origin == .paste_event_image) {
                 try disablePasteEventsAfterDenial(app);
+                return;
+            }
+            // A masked key field may have opened while the terminal answered;
+            // nothing else writes to its line while it takes keys.
+            if (outcome == .image and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
+                debug_trace.logf(
+                    "clipboard",
+                    "clipboard image dropped bytes={d} reason=key_field_takes_keys",
+                    .{outcome.image.items.len},
+                );
+                try app.writeDomainNotice(.{
+                    .topic = "images",
+                    .tone = .neutral,
+                    .body = input_paste_runtime.key_field_image_notice,
+                }, true);
                 return;
             }
             // A menu or the model picker may have taken the composer while the
@@ -226,16 +241,14 @@ pub fn Runtime(comptime App: type) type {
             event: *clipboard_protocol.PasteEvent,
             now_ms: i64,
         ) !void {
-            if (comptime @hasDecl(App, "openAgentsMenu")) {
-                _ = app_agents_runtime.Runtime(App).closeMenu(app);
-            }
             const input_rt = app_input_runtime.Runtime(App);
+            input_rt.closeAgentsMenuForPaste(app);
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             const agent = agents.screenAgentOf(app);
             // As with a bracketed paste, a sign-in that takes a code opens its
-            // code entry for the paste, unless a prompt hides it.
+            // code entry for the paste, unless a prompt or a turn hides it.
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
-                if (!input_rt.modalPromptShows(app, agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
+                if (input_rt.authPickerShows(app, agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
             }
             const limits = inputLimitsForApp(App);
             const capture = paste_rt.pasteCaptureTarget(app, agent, limits.composer_bytes);
@@ -277,7 +290,7 @@ pub fn Runtime(comptime App: type) type {
 
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             if (mime == .png) {
-                reader.beginPasteImage(now_ms, image_attachments.max_image_bytes) catch {
+                reader.beginPasteImage(now_ms, image_attachments.max_source_image_bytes) catch {
                     debug_trace.logf("clipboard", "paste event read skipped reason=request_pending", .{});
                     try writeClipboardBusyNotice(app);
                     return;
@@ -376,6 +389,7 @@ const ClipboardTestFakeApp = struct {
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
         wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
+        stream: TestTypes.StreamState = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     notice_count: usize = 0,
@@ -641,6 +655,32 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+}
+
+test "terminal clipboard paste event under a turn that hides the sign-in pastes into the composer and opens no code entry" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    try enterTestSignIn(&app, true);
+    // A turn that does not wait for the sign-in hides it
+    // (`composer_menu.SignInPicker.place`).
+    app.main_agent.stream.active = true;
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
+    try TestStd.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "pasted under the turn");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    try TestStd.testing.expectEqualStrings("pasted under the turn", app.input_runtime.edit_state.input.items);
+    // The sign-in waits for the turn's end, its code entry still closed.
+    try TestStd.testing.expect(app.auth.signInEntryActive());
+    try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
 }
 
 const TestPromptOverPicker = enum { freeform_question, amending_approval };

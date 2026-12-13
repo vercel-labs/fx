@@ -37,7 +37,6 @@ const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const result_commit = @import("../../core/tooling/result_commit.zig");
-const result_store = @import("../../core/session/result_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
@@ -1135,7 +1134,7 @@ test "only a command that runs on this machine reaches the fx mcp call bridge" {
 fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
     if (comptime !mcp_call_bridge.supported) return null;
     const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context) catch |err| {
+    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, ctx.program_identity.session_id) catch |err| {
         debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
         return null;
     };
@@ -3036,10 +3035,7 @@ fn formatSnapshotWithLimit(
     accepted_bytes: ?u32,
     max_bytes: usize,
 ) ![]u8 {
-    const inline_max_bytes = @min(
-        max_bytes,
-        result_store.large_result_threshold_bytes,
-    );
+    const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external);
     if (try formatModelSafeSnapshotRaw(
         alloc,
         snapshot,

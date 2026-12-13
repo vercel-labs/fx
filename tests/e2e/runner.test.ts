@@ -2653,6 +2653,8 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     bringBack: string[] = [],
     extra: string[] = [],
     mode: "remote" | "isolated" = "remote",
+    graceMs = 30_000,
+    ignored: Array<"INT" | "HUP"> = [],
   ): { child: ChildProcess; result: Promise<RunnerResult> } {
     const home = homeOf(repo);
     const state = stateOf(repo);
@@ -2684,7 +2686,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       "--user-id",
       "usr_fake",
       "--grace-ms",
-      "30000",
+      String(graceMs),
       ...include.flatMap((path) => ["--include", path]),
       ...bringBack.flatMap((path) => ["--bring-back", path]),
       ...extra,
@@ -2692,7 +2694,14 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       command,
     ];
     const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...runner.env };
-    const child = spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    // A shell that ignores a signal and then execs fx hands fx the signal ignored, as nohup does.
+    const child = ignored.length === 0
+      ? spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] })
+      : spawn("sh", ["-c", `trap '' ${ignored.join(" ")}; exec "$0" "$@"`, FX_BIN, ...args], {
+        cwd: repo,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
     children.push(child);
     const result = new Promise<RunnerResult>((resolve, reject) => {
       let stdout = "";
@@ -2752,6 +2761,16 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
 
   const execsSince = (before: number) =>
     runner.api.log.slice(before).filter((entry) => entry.route === "cmd" && entry.kind === "exec").length;
+
+  // The signal of each kill request in `entries`, in the order the runner sent them (V10).
+  const killSignals = (entries: FakeVercelLogEntry[]) =>
+    entries.filter((entry) => entry.route === "kill").map((entry) => (entry.body as { signal?: number } | undefined)?.signal);
+
+  // The fake's view of the command that the exec in `entries` started.
+  const execCommandOf = (entries: FakeVercelLogEntry[]) => {
+    const exec = entries.find((entry) => entry.route === "cmd" && entry.kind === "exec");
+    return runner.api.commands().find((view) => view.id === exec?.commandId);
+  };
 
   test("AC-3: stdout, stderr and exit 7, one N14 line, the write, exec and bring-back in order, and made.txt only after the bring-back request", async () => {
     const repo = makeRepo("ac-3");
@@ -2848,26 +2867,168 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(runner.api.commands().some((view) => view.status === "killed" && view.signals.includes(15))).toBe(true);
   }, TIMEOUT * 2);
 
+  test("a SIGINT stops a running command as SIGTERM does: exit 130, N5, kill 15 then 9, within the grace (V10)", async () => {
+    const graceMs = 2_000;
+    const before = runner.api.log.length;
+    // The command ignores SIGTERM, so only the kill 9 ends it. It says so once the trap is set,
+    // and the stop comes only then: a kill 15 before the trap would end it at once.
+    const run = spawnRemote(makeRepo("stop-sigint"), "trap '' TERM; echo ready; exec sleep 30", [], [], [], "remote", graceMs);
+    await new Promise<void>((ready) => run.child.stdout?.on("data", (chunk) => {
+      if (String(chunk).includes("ready")) ready();
+    }));
+    const stoppedAt = Date.now();
+    run.child.kill("SIGINT");
+    const result = await run.result;
+    expect(Date.now() - stoppedAt).toBeLessThan(graceMs);
+    expect(result.code).toBe(130);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+    const kills = runner.api.log.slice(before).filter((entry) => entry.route === "kill");
+    expect(kills.map((entry) => (entry.body as { signal?: number } | undefined)?.signal)).toEqual([15, 9]);
+  }, TIMEOUT * 2);
+
   test("a connection that drops after the exec body and before the command line is unknown: exit 255 with N3, one exec (V7, AC-10)", async () => {
     runner.api.faults.dropAfterExecBody = "not_run";
-    const before = runner.api.log.length;
-    const result = await runRemote(makeRepo("drop-before-line"), "true");
-    expect(result.code).toBe(255);
-    expect(result.stderr).toBe("fx: result unknown: the command may have run; fx did not send it again\n");
-    expect(execsSince(before)).toBe(1);
+    try {
+      const before = runner.api.log.length;
+      const result = await runRemote(makeRepo("drop-before-line"), "true");
+      expect(result.code).toBe(255);
+      expect(result.stderr).toBe("fx: result unknown: the command may have run; fx did not send it again\n");
+      expect(execsSince(before)).toBe(1);
+    } finally {
+      runner.api.faults.dropAfterExecBody = undefined;
+    }
   }, TIMEOUT * 2);
 
   test("a quiet close reattaches: output a then b once each, exit 0, one exec, one logs and one wait (V8, AC-11)", async () => {
     runner.api.faults.idleCloseAfterBytes = 1;
-    const before = runner.api.log.length;
-    const result = await runRemote(makeRepo("reattach"), "printf a; sleep 0.4; printf b; exit 0");
-    expect(result.stdout).toBe("ab");
-    expect(result.stderr).toBe(ranLine(0));
-    expect(result.code).toBe(0);
-    const routes = runner.api.log.slice(before).map((entry) => entry.route);
-    expect(execsSince(before)).toBe(1);
-    expect(routes.filter((route) => route === "cmdLogs")).toHaveLength(1);
-    expect(routes.filter((route) => route === "cmdGet")).toHaveLength(1);
+    try {
+      const before = runner.api.log.length;
+      const result = await runRemote(makeRepo("reattach"), "printf a; sleep 0.4; printf b; exit 0");
+      expect(result.stdout).toBe("ab");
+      expect(result.stderr).toBe(ranLine(0));
+      expect(result.code).toBe(0);
+      const routes = runner.api.log.slice(before).map((entry) => entry.route);
+      expect(execsSince(before)).toBe(1);
+      expect(routes.filter((route) => route === "cmdLogs")).toHaveLength(1);
+      expect(routes.filter((route) => route === "cmdGet")).toHaveLength(1);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM while the reattach waits on a stalled exit code stops the run within the grace: exit 143, kills 15 then 9 (V8, V10)", async () => {
+    runner.api.faults.idleCloseAfterBytes = 1;
+    runner.api.faults.stallWait = true;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-stalled-wait"), "printf a; exit 0", [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.notes.includes("fault: wait answer held")));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await Promise.race([run.result, Bun.sleep(graceMs).then(() => null)]);
+      const elapsed = Date.now() - stoppedAt;
+      // A runner that missed the grace still hangs on the held wait, so the test ends it.
+      if (result === null) run.child.kill("SIGKILL");
+      expect(result).not.toBeNull();
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result!.code).toBe(143);
+      expect(result!.stdout).toBe("a");
+      expect(result!.stderr).toBe("fx: stopped; fx could not confirm that the remote command stopped\n");
+      expect(killSignals(runner.api.log.slice(before))).toEqual([15, 9]);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+      runner.api.faults.stallWait = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  test("a SIGINT while the reattach waits on a stalled exit code stops the run within the grace: exit 130, kills 15 then 9 (V8, V10)", async () => {
+    runner.api.faults.idleCloseAfterBytes = 1;
+    runner.api.faults.stallWait = true;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-sigint-stalled-wait"), "printf a; exit 0", [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.notes.includes("fault: wait answer held")));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGINT");
+      const result = await Promise.race([run.result, Bun.sleep(graceMs).then(() => null)]);
+      const elapsed = Date.now() - stoppedAt;
+      // A runner that missed the grace still hangs on the held wait, so the test ends it.
+      if (result === null) run.child.kill("SIGKILL");
+      expect(result).not.toBeNull();
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result!.code).toBe(130);
+      expect(result!.stdout).toBe("a");
+      expect(result!.stderr).toBe("fx: stopped; fx could not confirm that the remote command stopped\n");
+      expect(killSignals(runner.api.log.slice(before))).toEqual([15, 9]);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+      runner.api.faults.stallWait = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  // Stops the command with SIGTERM while the reattach reads its logs. The exit the reattach then reads confirms the
+  // stop after `kills`: exit 143 with N5, one exec, no bring-back, and the command killed in the sandbox (V8, V10).
+  async function expectConfirmedStopWhileReattached(key: string, command: string, kills: number[]): Promise<void> {
+    runner.api.faults.idleCloseAfterBytes = 1;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo(key), command, [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.route === "cmdLogs" && entry.status === 200));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await run.result;
+      const elapsed = Date.now() - stoppedAt;
+      const later = runner.api.log.slice(before);
+      expect({ kills: killSignals(later), command: execCommandOf(later)?.status }).toEqual({ kills, command: "killed" });
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result.code).toBe(143);
+      expect(result.stdout).toBe("a");
+      expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+      expect(execsSince(before)).toBe(1);
+      expect(later.some((entry) => entry.kind === "bring_back")).toBe(false);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+    }
+  }
+
+  test("a SIGTERM while the reattach reads logs is a confirmed stop when kill 15 ends the command: exit 143, N5, kill 15 only (V8, V10)", async () => {
+    await expectConfirmedStopWhileReattached("stop-reattach-kill-15", "printf a; exec sleep 30", [15]);
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM while the reattach reads logs is a confirmed stop when only kill 9 ends the command: exit 143, N5, kills 15 then 9 (V8, V10)", async () => {
+    // The trap is set before the first byte, and the stop comes only after it, so kill 15 cannot end the command.
+    await expectConfirmedStopWhileReattached("stop-reattach-kill-9", "trap '' TERM; printf a; exec sleep 30", [15, 9]);
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM while the reattach reads logs that fail as kill 15 lands still sends kill 9 and confirms the stop: exit 143, no command left running (V8, V10)", async () => {
+    // The command ignores SIGTERM, so only kill 9 ends it. Its exec stream closes after the first byte, which comes
+    // once the trap is set, and the reattach's logs answer 502 as soon as kill 15 has acted.
+    runner.api.faults.idleCloseAfterBytes = 1;
+    runner.api.faults.failLogsAtKill = 1;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-logs-fail-at-kill"), "trap '' TERM; printf a; exec sleep 30", [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.notes.includes("fault: logs answer held until a kill")));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await run.result;
+      const elapsed = Date.now() - stoppedAt;
+      const later = runner.api.log.slice(before);
+      expect({ kills: killSignals(later), command: execCommandOf(later)?.status }).toEqual({ kills: [15, 9], command: "killed" });
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result.code).toBe(143);
+      expect(result.stdout).toBe("a");
+      expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+      expect(execsSince(before)).toBe(1);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+      runner.api.faults.failLogsAtKill = undefined;
+    }
   }, TIMEOUT * 2);
 
   test("a session with 25 minutes left is extended before the exec (V12, AC-28)", async () => {
@@ -3899,6 +4060,63 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.stderr).toBe("fx: did not run: profile media has an unknown argument --bogus\n");
     expect(runner.api.log.slice(before).some((entry) => entry.route === "createSandbox")).toBe(false);
   }, TIMEOUT);
+
+  // --- The stop signals a terminal sends, and the ones the runner's parent ignored (V10) ---
+
+  // Resolves once the command's `ready` line reaches the runner's stdout, so the runner knows the command's id.
+  const readyLine = (child: ChildProcess) =>
+    new Promise<void>((ready) => child.stdout?.on("data", (chunk) => {
+      if (String(chunk).includes("ready")) ready();
+    }));
+
+  // The signal of each kill request in `entries`, and what the fake left the exec's command as.
+  const stopSteps = (entries: FakeVercelLogEntry[]) => {
+    const exec = entries.find((entry) => entry.route === "cmd" && entry.kind === "exec");
+    return {
+      kills: entries.filter((entry) => entry.route === "kill").map((entry) => (entry.body as { signal?: number } | undefined)?.signal),
+      command: runner.api.commands().find((view) => view.id === exec?.commandId)?.status,
+    };
+  };
+
+  test("a SIGHUP stops a running command as SIGTERM does: exit 129, N5, and the command is killed (V10)", async () => {
+    const before = runner.api.log.length;
+    const run = spawnRemote(makeRepo("stop-sighup"), "echo ready; exec sleep 30");
+    await readyLine(run.child);
+    run.child.kill("SIGHUP");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [15], command: "killed" });
+    expect(result.code).toBe(129);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+  }, TIMEOUT * 2);
+
+  test("a SIGINT that the runner's parent ignored does not stop the run: the command ends on its own with its own exit code (V10)", async () => {
+    const repo = makeRepo("ignored-sigint");
+    const before = runner.api.log.length;
+    // The command waits for a file that the test makes in the sandbox only after the SIGINT.
+    const run = spawnRemote(repo, "echo ready; while [ ! -e go ]; do sleep 0.05; done; echo done", [], [], [], "remote", 30_000, ["INT"]);
+    await readyLine(run.child);
+    run.child.kill("SIGINT");
+    writeFileSync(join(runner.api.remotePath(repo), "go"), "");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [], command: "exited" });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("ready\ndone\n");
+    expect(result.stderr).toBe(ranLine(1));
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM still stops a run whose parent ignored SIGINT, after a SIGINT: exit 143, N5, and the command is killed (V10)", async () => {
+    const before = runner.api.log.length;
+    const run = spawnRemote(makeRepo("ignored-sigint-then-sigterm"), "echo ready; exec sleep 30", [], [], [], "remote", 30_000, ["INT"]);
+    await readyLine(run.child);
+    run.child.kill("SIGINT");
+    run.child.kill("SIGTERM");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [15], command: "killed" });
+    expect(result.code).toBe(143);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+  }, TIMEOUT * 2);
 });
 
 // The host's text for a placed run (spec L6, N7): the runner's `fx:` lines and the exit

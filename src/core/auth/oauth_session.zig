@@ -123,6 +123,10 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) 
     return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
+}
+
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
     // A test's fake Keychain stands in for the login item alone. The other

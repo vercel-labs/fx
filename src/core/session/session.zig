@@ -2397,6 +2397,53 @@ test "the turns a provider block kept send another model's reasoning as text, th
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", messages.items[6].provider_replay.?.source.model);
 }
 
+test "the turns a provider block kept send the block model's reasoning from another provider as text, the last one too" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const elsewhere: core_types.ProviderReplay = .{ .source = .{ .provider = .codex, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"x\"}]" };
+    const named = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = elsewhere } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept two") }, .assistant = @constCast("b"), .provider_replay = elsewhere } },
+    };
+    // A block whose provider fx cannot name goes as fx's text and keeps
+    // nothing, so the turns after it keep their own reasoning.
+    const unnamed = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"no such\\u001bprovider\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        named[1],
+        named[2],
+    };
+    const Projection = enum { whole, steering };
+    // A closed history goes in one range from its start. A steering
+    // continuation sends the newest turn in its own range, which starts
+    // after the block, so the block's kept turns are counted from before it.
+    for ([_]Projection{ .whole, .steering }) |projection| {
+        for ([_][]const HistoryTurn{ &named, &unnamed }, [_]bool{ false, true }) |history, keeps| {
+            var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+            switch (projection) {
+                .whole => try appendHistoryChatMessages(arena, &messages, history),
+                .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, history, 0),
+            }
+            try std.testing.expectEqual(keeps, messages.items[0].provider_replay == null);
+            for ([_][]const u8{ "a", "b" }) |reply| {
+                const sent = for (messages.items) |item| {
+                    if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, reply)) break item;
+                } else return error.TestExpectedReply;
+                try std.testing.expectEqual(keeps, sent.provider_replay != null);
+            }
+        }
+    }
+}
+
 test "active context rejects corrupt retained-tail accounting" {
     const history = [_]HistoryTurn{
         .{ .assistant = .{
@@ -2589,6 +2636,30 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
     return result.tool_name;
 }
 
+/// The tool message a saved result of a step whose calls are `calls` gives
+/// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
+/// only what deciding the user's answer needed.
+pub fn savedResultChatMessage(
+    scratch: Allocator,
+    calls: []const core_types.ToolCall,
+    result: core_types.PersistedToolResult,
+) Allocator.Error!core_types.ChatMessage {
+    const ran_tool = try savedRanToolName(scratch, calls, result);
+    const memory = toolResultMemory(result);
+    return .{
+        .role = .tool,
+        .content = result.output,
+        .tool_call_id = result.tool_call_id,
+        .tool_name = result.tool_name,
+        .tool_result_status = result.status,
+        .tool_result_memory = memory,
+        // A turn resumed from its checkpoint keeps each result's time.
+        .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
+        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, result.status, result.output),
+        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, result.status, result.output, memory),
+    };
+}
+
 pub fn appendExecutionMemoryChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2621,20 +2692,7 @@ pub fn appendExecutionMemoryChatMessages(
             .standalone_response = step.tool_calls.len == 0,
         });
         for (step.tool_results) |result| {
-            const ran_tool = try savedRanToolName(scratch_state.allocator(), step.tool_calls, result);
-            const memory = toolResultMemory(result);
-            try messages.append(alloc, .{
-                .role = .tool,
-                .content = result.output,
-                .tool_call_id = result.tool_call_id,
-                .tool_name = result.tool_name,
-                .tool_result_status = result.status,
-                .tool_result_memory = memory,
-                // A turn resumed from its checkpoint keeps each result's time.
-                .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
-                .user_answer = try core_types.isUserAnswer(scratch_state.allocator(), ran_tool, result.status, result.output),
-                .stored_user_answer = core_types.isStoredUserAnswer(ran_tool, result.status, memory),
-            });
+            try messages.append(alloc, try savedResultChatMessage(scratch_state.allocator(), step.tool_calls, result));
         }
         for (step.tool_results) |result| {
             for (result.permission_feedback) |feedback| {
@@ -2767,19 +2825,26 @@ test "a rebuilt turn marks stored answers by the call that ran, as the live turn
         saved("cancelled", "ask_user_question", .success, cancelled, null, cancelled.len, false),
         saved("stored-read", "read_file", .success, preview, "answers-4", large_bytes, true),
     };
-    const stored_answer = [_]bool{ true, true, false, false, false, false, false };
+    const expected_kind = [_]?std.meta.Tag(core_types.UserAnswerSource){
+        .stored, .stored, null, .text, .text, null, null,
+    };
     var steps = [_]core_types.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
     var messages: std.ArrayList(core_types.ChatMessage) = .empty;
     defer messages.deinit(alloc);
 
     try appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = steps[0..] });
 
-    try std.testing.expectEqual(@as(usize, 1 + stored_answer.len), messages.items.len);
-    for (messages.items[1..], results, stored_answer) |rebuilt, result, expected| {
-        try std.testing.expectEqual(expected, rebuilt.stored_user_answer);
-        if (expected) {
-            try std.testing.expectEqualStrings(result.output_handle.?, rebuilt.tool_result_memory.?.output_handle.?);
-        }
+    try std.testing.expectEqual(@as(usize, 1 + expected_kind.len), messages.items.len);
+    for (messages.items[1..], results, expected_kind) |rebuilt, result, expected| {
+        const actual: ?std.meta.Tag(core_types.UserAnswerSource) = if (rebuilt.user_answer_source) |src| std.meta.activeTag(src) else null;
+        try std.testing.expectEqual(expected, actual);
+        if (rebuilt.user_answer_source) |src| switch (src) {
+            .stored => |stored| {
+                try std.testing.expectEqualStrings(result.output_handle.?, stored.handle);
+                try std.testing.expectEqual(result.stored_output_bytes, stored.bytes);
+            },
+            .text => |text| try std.testing.expectEqualStrings(result.output, text),
+        };
     }
 }
 

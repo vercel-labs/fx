@@ -46,6 +46,7 @@ pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const session_codec = @import("../core/session/session_codec.zig");
+const session_pair = @import("session_pair.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
@@ -316,12 +317,16 @@ pub const ActiveSessionState = struct {
     /// so the turn's workspace captures, which watch this, keep running (D98).
     /// Cleared as each prompt starts.
     turn_cancel: std.atomic.Value(bool) = .init(false),
-    /// Set only by the client's own cancel of the running turn
-    /// (`handleUserCancel`), never by the end of input, a close, or a
-    /// session switch: the v2 session writes the turn's durable cancel mark
-    /// when it is set (D108, `session_adapter.Session.watchCancel`). Cleared
-    /// as each prompt starts, before its turn opens.
-    cancel_intent: std.atomic.Value(bool) = .init(false),
+    /// The turns whose cancel this session's log keeps: only the client's
+    /// own cancel of the running prompt asks for its mark
+    /// (`handleUserCancel`), never the end of input, a close, or a session
+    /// switch (D108, `session_adapter.Session.watchTurns`). It outlives the
+    /// session's store, which a switch closes first.
+    turn_marks: session_adapter.TurnMarks = .{},
+    /// The host turn id of the running prompt, or of the last one: each
+    /// prompt takes the next as it starts, before its turn opens
+    /// (`Session.turnBegins`). Read and written on the reader's thread.
+    prompt_turn: u64 = 0,
     /// The host asked the running libfx turn to stop at its next safe point
     /// (`libfx/yield`). Cleared when a prompt starts.
     yield_requested: std.atomic.Value(bool) = .init(false),
@@ -367,6 +372,8 @@ const ActivePrompt = struct {
     mode: []const u8,
     permission_mode: types.PermissionMode,
     accepts_steering: bool = true,
+    /// The fx command the prompt runs instead of a turn, if any.
+    command: ?prompt_handler.PromptCommand = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -432,12 +439,16 @@ pub const ServerState = struct {
     /// fx's default alone, never the environment's (`StartupState.seed_model`).
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []u8 = &.{},
+    /// The settings' model for the `--provider` flag's provider, which a new
+    /// session in the launch workspace saves with it
+    /// (`StartupState.durable_provider_model`). Owned.
+    flag_provider_model: ?[]u8 = null,
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_run: ?token_pass_check.Check = null,
-    /// The profile's speeds, kept while nothing chose the model, so new
-    /// sessions follow the team's start model (`token_pass.startModel`), and
-    /// the answer that start model was last set for.
-    token_pass_start: ?struct { fast_mode: bool, ultrafast_mode: bool, has_pass: bool = false } = null,
+    /// Set while nothing chose the launch workspace's model, so new sessions
+    /// follow the team's start model (`token_pass.startModel`): the answer
+    /// that start model was last set for.
+    token_pass_start: ?struct { has_pass: bool = false } = null,
     process_provider_override: bool = false,
     permission_mode: types.PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
@@ -582,6 +593,9 @@ pub const ServerState = struct {
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
+        // The cancel marker the last session's end stopped ends before the host does, so a libfx host that
+        // destroys its engine keeps none.
+        session_adapter.stopCancelMarker();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -601,6 +615,7 @@ pub const ServerState = struct {
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
         if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
+        if (self.flag_provider_model) |model| self.alloc.free(model);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -1183,7 +1198,7 @@ fn destroyActiveSession(state: *ServerState) void {
     // Every ACP session end comes here, including a session that a new one replaces. The user's
     // SessionEnd hooks see it while its id is still alive.
     if (comptime !host_target.is_wasm) {
-        if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other");
+        if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other", active.permission_mode.label());
     }
     if (active.title_task) |task| {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
@@ -1245,7 +1260,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host = subagent_tool_host.Runtime.create(
         state.alloc,
         children,
-        .{ .context = state, .resolve_fn = resolveSubagentAuthority },
+        .{ .context = state, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = subagentParentPermissionMode },
         .{ .context = state, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
@@ -1371,6 +1386,26 @@ pub fn takeReportCall(state: *ServerState) ?ReportCall {
     defer state.report_mutex.unlock(io_mod.getIo());
     if (state.report_calls.items.len == 0) return null;
     return state.report_calls.orderedRemove(0);
+}
+
+/// The permission mode session `session_id` runs in now, as its client last
+/// chose it. Its turn reads it at each tool step, and its subagents follow
+/// it, so a change during a turn applies at the next tool step
+/// (`tests/tla/acp/AcpPermissionModes.tla` ToolStepEnforcesMode). Null when
+/// `session_id` is not the active session.
+pub fn livePermissionMode(state: *ServerState, session_id: []const u8) ?types.PermissionMode {
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    const active = if (state.active_session) |*value| value else return null;
+    if (!std.mem.eql(u8, active.session_id, session_id)) return null;
+    return active.permission_mode;
+}
+
+/// The mode the subagents of root `root_id` follow at each tool call: the
+/// session's live mode (`livePermissionMode`).
+fn subagentParentPermissionMode(raw: ?*anyopaque, _: Allocator, root_id: []const u8) ?types.PermissionMode {
+    const state: *ServerState = @ptrCast(@alignCast(raw.?));
+    return livePermissionMode(state, root_id);
 }
 
 fn resolveSubagentAuthority(
@@ -1598,7 +1633,7 @@ fn promptRuns(state: *ServerState) bool {
     // close writes its cancel mark within one bounded wait, so no later
     // start continues it (D108, `tests/tla/recovery/HeadlessClose.tla`
     // CloseKeepsCancel).
-    if (session.cancel_intent.load(.seq_cst)) return true;
+    if (session.turn_marks.requested(session.prompt_turn)) return true;
     return !session.cancel_flag.load(.seq_cst);
 }
 
@@ -1612,7 +1647,7 @@ fn closeOnEndOfInput() noreturn {
     // A close signal can come with the end of the input. Only one of the two
     // closes and ends fx: when the signal came first, this waits, and the
     // closer ends fx by it (`tests/tla/recovery/HeadlessClose.tla` OneEnd).
-    closer.claimClose(null);
+    closer.claimClose();
     const saved = closer.saveAndStop();
     debug_trace.logf("acp", "event=closing cause=end_of_input records_saved={d} turn=left_open", .{saved});
     std.c._exit(0);
@@ -2153,7 +2188,9 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         return handleSteeringPrompt(state, alloc, msg);
     }
 
-    if (method.waitsForActivePrompt() and state.active_prompt != null) {
+    if (method.waitsForActivePrompt() and state.active_prompt != null and
+        !(method == .session_set_config_option and isModeConfigChange(alloc, msg.params_raw)))
+    {
         return writePromptInProgress(state, alloc, msg.id);
     }
 
@@ -2437,6 +2474,28 @@ pub fn takeSteering(
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
     return active.steering.takeAll(state.alloc, result_alloc, close_if_empty);
+}
+
+/// Whether `params` of a `session/set_config_option` name the `mode` option.
+/// Such a change is answered while a turn runs, as `session/set_mode` is, and
+/// the turn takes the new mode at its next tool step.
+fn isModeConfigChange(alloc: Allocator, params: ?[]const u8) bool {
+    const raw = params orelse return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const config_id = parsed.value.object.get("configId") orelse return false;
+    return config_id == .string and std.mem.eql(u8, config_id.string, "mode");
+}
+
+test "isModeConfigChange finds only the mode option" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(isModeConfigChange(alloc, "{\"sessionId\":\"s\",\"configId\":\"mode\",\"value\":\"ask\"}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{\"configId\":\"model\",\"value\":\"mode\"}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{\"configId\":7}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "[\"mode\"]"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{"));
+    try std.testing.expect(!isModeConfigChange(alloc, null));
 }
 
 fn writePromptInProgress(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
@@ -3202,7 +3261,9 @@ fn startPromptWithInputId(
         else => return err,
     };
     const session = if (state.active_session) |*active| active else unreachable;
-    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -3212,12 +3273,14 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
+        .command = command,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
     session.turn_cancel.store(false, .seq_cst);
-    session.cancel_intent.store(false, .seq_cst);
+    session.prompt_turn +|= 1;
+    session.sink.turnBegins(session.prompt_turn);
     session.cancel_flag.store(false, .seq_cst);
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
@@ -3322,7 +3385,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         active.v2_input_id,
-        !active.accepts_steering,
+        if (active.command) |command| .{ .command = command } else .turn,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,
@@ -3668,7 +3731,7 @@ fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: conf
         .{ .credential = api_key, .credential_source = source, .tenant = state.gateway_team },
     );
     if (model_source != .compiled_default or state.process_model_override) return;
-    state.token_pass_start = .{ .fast_mode = state.turn_settings.fast_mode, .ultrafast_mode = state.turn_settings.ultrafast_mode };
+    state.token_pass_start = .{};
     applyTokenPassStartModel(state);
 }
 
@@ -3685,19 +3748,34 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
 /// answers for the team, so the catalog comes first.
 pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
+    return awaitTokenPassForSessionStart(state, launchStartModel(state));
+}
+
+/// Whether `initialize` found that nothing chose the model for the launch
+/// workspace, so its new sessions start on the start model: the Token Pass
+/// check runs for it, or waits for the launch credential read to start.
+fn launchStartModel(state: *const ServerState) bool {
+    if (state.token_pass_start != null) return true;
+    const pending = state.startup_credential orelse return false;
+    return state.provider == .gateway and pending.model_source == .compiled_default and !state.process_model_override;
+}
+
+/// `awaitTokenPassForNewSession` for a session whose own pair says whether
+/// nothing chose its model (`PairPlan.waitsForTeam`), in any workspace.
+pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool) !void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
     // A start model that nothing chose follows the check, which needs the
     // credential. A chosen one answers now, and the check starts once the
     // launch credential read ends.
-    if (startModelWaitsForStartupCredential(state)) try settleStartupCredential(state);
+    if (start_model and startModelWaitsForStartupCredential(state)) try settleStartupCredential(state);
     // For a client that applies `config_option_update`, only a start model
     // that nothing chose waits: the catalog's Token Pass marks can choose it.
     // A chosen model's session answers with what fx holds, and its options
     // follow the catalog (`catalog_update`).
-    if (state.client_config_option_updates and state.token_pass_start == null) return settleTokenPassAnswer(state, .take);
+    if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
     try awaitFirstCatalogLoad(state);
-    settleTokenPassAnswer(state, if (state.token_pass_start != null) .wait else .take);
+    settleTokenPassAnswer(state, if (start_model) .wait else .take);
 }
 
 fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
@@ -3707,8 +3785,8 @@ fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
         .wait => check.awaitAnswer(state.alloc, null),
     }
     // A prompt's thread can take the answer too; new sessions follow it here.
-    const profile = state.token_pass_start orelse return;
-    if (check.hasPass() != profile.has_pass) applyTokenPassStartModel(state);
+    const start = state.token_pass_start orelse return;
+    if (check.hasPass() != start.has_pass) applyTokenPassStartModel(state);
 }
 
 /// A prompt's side calls, such as its title, run on Token Pass models only
@@ -3723,11 +3801,12 @@ fn awaitTokenPassForPrompt(state: *ServerState, cancel: *const std.atomic.Value(
 }
 
 /// Puts new sessions on the team's start model, unless a client chose
-/// another model since. Token Pass credit pays only for standard speed.
+/// another model since, at the speeds the rule gives it
+/// (`session_pair.runSpeeds`).
 fn applyTokenPassStartModel(state: *ServerState) void {
-    const profile = if (state.token_pass_start) |*value| value else return;
+    const start = if (state.token_pass_start) |*value| value else return;
     const has_pass = if (state.token_pass_run) |*check| check.hasPass() else false;
-    profile.has_pass = has_pass;
+    start.has_pass = has_pass;
     const target = token_pass.startModelFor(state.selected_model, state.configured_model, has_pass) orelse return;
     if (!std.mem.eql(u8, state.selected_model, target)) {
         const owned = state.alloc.dupe(u8, target) catch |err| {
@@ -3738,8 +3817,89 @@ fn applyTokenPassStartModel(state: *ServerState) void {
         state.selected_model = owned;
         debug_trace.logf("token_pass", "start model={s}", .{target});
     }
-    state.turn_settings.fast_mode = if (has_pass) false else profile.fast_mode;
-    state.turn_settings.ultrafast_mode = if (has_pass) false else profile.ultrafast_mode;
+    const speeds = session_pair.runSpeeds(speedInputs(state), has_pass);
+    state.turn_settings.fast_mode = speeds.fast_mode;
+    state.turn_settings.ultrafast_mode = speeds.ultrafast_mode;
+}
+
+/// What a new session's speeds come from (`session_pair.SpeedInputs`): the
+/// settings' speeds as `initialize` read them, with the environment's
+/// ultrafast mode, and `fx acp`'s speed flags. Only `initialize` sets them,
+/// so they hold for every new session.
+fn speedInputs(state: *const ServerState) session_pair.SpeedInputs {
+    return .{
+        .settings = .{
+            .fast_mode = state.configured_fast_mode,
+            .ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode,
+        },
+        .fast_flag = state.cfg.fast_override,
+        .ultrafast_flag = state.cfg.ultrafast_override,
+    };
+}
+
+/// `speedInputs` without the environment's ultrafast mode: what a new
+/// session's saved speeds come from. A flag still counts, since the person
+/// chose it.
+fn savedSpeedInputs(state: *const ServerState) session_pair.SpeedInputs {
+    var inputs = speedInputs(state);
+    inputs.settings.ultrafast_mode = state.configured_ultrafast_mode;
+    return inputs;
+}
+
+test "savedSpeedInputs leaves out FX_ULTRAFAST and keeps the settings and the flags" {
+    var state = ServerState{
+        .alloc = std.testing.allocator,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+        .configured_fast_mode = true,
+        .configured_ultrafast_mode = false,
+        .process_ultrafast_override = true,
+    };
+    state.cfg.fast_override = null;
+    state.cfg.ultrafast_override = null;
+    // FX_ULTRAFAST=1 runs ultrafast, and the session saves the settings' fast mode.
+    try std.testing.expect(session_pair.runSpeeds(speedInputs(&state), false).ultrafast_mode);
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false } }, savedSpeedInputs(&state));
+    try std.testing.expect(session_pair.runSpeeds(savedSpeedInputs(&state), false).fast_mode);
+    // `--ultrafast` is the person's choice and still counts.
+    state.cfg.fast_override = false;
+    state.cfg.ultrafast_override = true;
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false }, .fast_flag = false, .ultrafast_flag = true }, savedSpeedInputs(&state));
+}
+
+test "speedInputs takes the settings' speeds, the environment's ultrafast mode, and fx acp's speed flags" {
+    const Case = struct {
+        name: []const u8,
+        configured_fast: bool = false,
+        configured_ultrafast: bool = false,
+        /// As `configureUltrafastStartup` sets it: the flag, else the environment.
+        process_ultrafast: ?bool = null,
+        fast_flag: ?bool = null,
+        ultrafast_flag: ?bool = null,
+        expect: session_pair.SpeedInputs,
+    };
+    const cases = [_]Case{
+        .{ .name = "the settings alone", .configured_fast = true, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = false } } },
+        .{ .name = "FX_ULTRAFAST counts as a setting, not a flag", .process_ultrafast = true, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = true } } },
+        .{ .name = "FX_ULTRAFAST=0 over the settings' ultrafast mode", .configured_ultrafast = true, .process_ultrafast = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false } } },
+        .{ .name = "--no-ultrafast over FX_ULTRAFAST", .process_ultrafast = false, .ultrafast_flag = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .ultrafast_flag = false } },
+        .{ .name = "--fast also sets --no-ultrafast", .configured_ultrafast = true, .process_ultrafast = false, .fast_flag = true, .ultrafast_flag = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .fast_flag = true, .ultrafast_flag = false } },
+        .{ .name = "--ultrafast also sets --no-fast", .configured_fast = true, .process_ultrafast = true, .fast_flag = false, .ultrafast_flag = true, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = true }, .fast_flag = false, .ultrafast_flag = true } },
+    };
+    for (cases) |case| {
+        var state = ServerState{
+            .alloc = std.testing.allocator,
+            .cfg = undefined,
+            .writer = jsonrpc.Writer.init(),
+            .configured_fast_mode = case.configured_fast,
+            .configured_ultrafast_mode = case.configured_ultrafast,
+            .process_ultrafast_override = case.process_ultrafast,
+        };
+        state.cfg.fast_override = case.fast_flag;
+        state.cfg.ultrafast_override = case.ultrafast_flag;
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.expect, speedInputs(&state));
+    }
 }
 
 const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
@@ -3918,6 +4078,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     try fixture.init(std.testing.allocator, .fake);
     defer fixture.deinit();
     const state = &fixture.state;
+    state.configured_fast_mode = true;
     state.turn_settings.fast_mode = true;
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
@@ -4290,6 +4451,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.seed_model.len > 0) state.alloc.free(state.seed_model);
     state.seed_model = &.{};
     state.seed_model = try alloc.dupe(u8, startup.seed_model);
+    if (state.flag_provider_model) |model| state.alloc.free(model);
+    state.flag_provider_model = null;
+    if (startup.durable_provider_model) |model| state.flag_provider_model = try state.alloc.dupe(u8, model);
     state.seed_provider = startup.seed_provider;
 
     // An `initialize` that failed after it started a read can come again.
@@ -4333,7 +4497,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     // The reply needs only to know that a credential may be
                     // there, which asks nothing of the person; the Keychain
                     // read runs beside the request loop.
-                    if (!credentials.savedGatewayCredentialMayExist(state.cfg.secret_store, preferred)) {
+                    if (!credentials.savedCredentialMayExist(state.cfg.secret_store, state.provider, preferred)) {
                         return state.writer.writeError(alloc, msg.id, .{
                             .code = ErrorCode.invalid_request,
                             .message = missingCredentialMessage(state.provider),
@@ -4547,12 +4711,12 @@ pub fn startupCredentialCovers(state: *const ServerState, provider: model_provid
     return state.startup_credential != null and provider.same_authority(state.provider);
 }
 
-/// Whether `session/new`'s start model waits for the launch credential: it
+/// Whether a `session/new` start model waits for the launch credential: it
 /// does when nothing chose the model, since the team's Token Pass and the
 /// catalog's marks then choose it (`startTokenPassCheck`, D867).
 fn startModelWaitsForStartupCredential(state: *const ServerState) bool {
-    const pending = state.startup_credential orelse return false;
-    return state.provider == .gateway and pending.model_source == .compiled_default and !state.process_model_override;
+    if (state.startup_credential == null) return false;
+    return state.provider == .gateway and !state.process_model_override;
 }
 
 /// From the request loop, with no wait: takes a launch credential read that
@@ -4795,65 +4959,117 @@ fn loadMergedSettings(state: *const ServerState, alloc: Allocator, workspace_roo
     return config_runtime.loadMergedSettingsFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), workspace_root, .chosen_by_caller);
 }
 
-/// The model a session in `workspace_root` on `provider` takes when no flag
-/// or environment value names one, as a new session does
-/// (`config_runtime.settingsModelFor`). It reads the settings now, not at
-/// `initialize`, so a load refused for want of a model works once the person
-/// saves one, as the refusal says. A libfx host reads no settings files and
-/// takes fx's own models. Caller owns it.
-pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, provider: model_provider.ProviderId) ![]u8 {
-    var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, workspace_root);
-    defer settings.deinit(alloc);
-    return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
-}
+/// Step one of a session's pair (`session_pair.choose`): what it runs, with
+/// the model still open when nothing chose it, and for a new session what
+/// it saves. Owns its slices; free with `deinit`.
+pub const PairPlan = struct {
+    provider: model_provider.ProviderId,
+    model: union(enum) { chosen: []u8, start_model },
+    seed_model: ?[]u8,
+    flag_provider_model: ?[]u8,
 
-/// A session's provider and model (`sessionRunPair`). Caller owns `model`.
+    pub fn deinit(self: *PairPlan, alloc: Allocator) void {
+        switch (self.model) {
+            .chosen => |model| alloc.free(model),
+            .start_model => {},
+        }
+        if (self.seed_model) |model| alloc.free(model);
+        if (self.flag_provider_model) |model| alloc.free(model);
+        self.* = undefined;
+    }
+
+    /// Whether the session waits for the team's Token Pass answer before it
+    /// starts (`awaitTokenPassForSessionStart`).
+    pub fn waitsForTeam(self: *const PairPlan) bool {
+        return self.model == .start_model;
+    }
+};
+
+/// A session's pair once `finishSessionPair` named its model. Owns its
+/// slices; free with `deinit`.
 pub const SessionPair = struct {
     provider: model_provider.ProviderId,
     model: []u8,
-    /// Whether the model is the one `initialize` picked (`selected_model`),
-    /// which Token Pass may still set before a new session starts.
-    from_initialize: bool,
+    speeds: session_pair.Speeds,
+    /// The fast mode a new session saves: the rule over the settings' own
+    /// speeds and the flags, without FX_ULTRAFAST, which a session never
+    /// keeps (`savedSpeedInputs`), as the terminal's sessions save.
+    saved_fast_mode: bool,
+    seed_model: ?[]u8,
+    flag_provider_model: ?[]u8,
+
+    pub fn deinit(self: *SessionPair, alloc: Allocator) void {
+        alloc.free(self.model);
+        if (self.seed_model) |model| alloc.free(model);
+        if (self.flag_provider_model) |model| alloc.free(model);
+        self.* = undefined;
+    }
 };
 
-/// The provider and model a session in `workspace_root` runs, for
-/// `session/new`, `session/load` and `session/resume` alike, from the
-/// session's own sources only, so the model the client sees, the requests,
-/// and the pair the session saves agree. `saved` is a loaded session's own
-/// pair, null for a new session. `--provider` or FX_PROVIDER picks the
-/// provider, else the saved one, else the one `initialize` picked.
-/// `--model` or FX_MODEL picks the model; else a loaded session keeps the
-/// model it saved; else the provider takes its model from the settings of
-/// the session's workspace (`settingsModelFor`), which in the workspace fx
-/// acp started in is the model `initialize` picked from them. A session that
-/// saved no model (`session_codec.no_model`) reads the settings now, and a
-/// provider they name no model for gets the not-selected error.
-pub fn sessionRunPair(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, saved: ?session_codec.ProviderModel) !SessionPair {
-    const process_provider = state.process_provider_override;
-    const provider = if (process_provider) state.provider else if (saved) |pair| pair.provider else state.provider;
-    if (state.process_model_override) return initializePair(alloc, state, provider);
-    if (!process_provider) if (saved) |pair| {
-        if (!session_codec.isNoModel(pair.model)) return .{ .provider = provider, .model = try alloc.dupe(u8, pair.model), .from_initialize = false };
-        return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider), .from_initialize = false };
+/// Step one for a session in `workspace_root`: reads its inputs and chooses
+/// its pair (`session_pair.choose`), or returns the not-selected error. It
+/// changes nothing, so a caller runs it before the request stops anything.
+/// `saved` is a loaded session's own pair, null for a new session. A new
+/// session in the launch workspace keeps what `initialize` picked (row D);
+/// every other session reads its workspace's settings now.
+pub fn planSessionPair(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, saved: ?session_codec.ProviderModel) !PairPlan {
+    const new_in_launch = saved == null and std.mem.eql(u8, workspace_root, state.launch_workspace_root);
+    var settings: config_runtime.Settings = if (new_in_launch or state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, workspace_root);
+    defer settings.deinit(alloc);
+    const choice = try session_pair.choose(.{
+        .run_provider = if (state.process_provider_override) .{ .id = state.provider, .origin = if (state.cfg.provider_override != null) .flag else .env } else null,
+        .run_model = if (state.process_model_override) state.selected_model else null,
+        .saved = saved,
+        .workspace = if (new_in_launch) .{ .launch = .{
+            .model = state.selected_model,
+            .start_model = launchStartModel(state),
+            .seed_model = state.seed_model,
+            .flag_provider_model = state.flag_provider_model,
+        } } else .{ .models = &settings.models },
+        .initialize_provider = state.provider,
+        .seed_provider = state.seed_provider,
+        .builtin_default = state.cfg.default_model,
+    });
+    const seed_model = if (choice.seed_model) |model| try alloc.dupe(u8, model) else null;
+    errdefer if (seed_model) |model| alloc.free(model);
+    const flag_provider_model = if (choice.flag_provider_model) |model| try alloc.dupe(u8, model) else null;
+    errdefer if (flag_provider_model) |model| alloc.free(model);
+    return .{
+        .provider = choice.provider,
+        .model = switch (choice.model) {
+            .chosen => |model| .{ .chosen = try alloc.dupe(u8, model) },
+            .start_model => .start_model,
+        },
+        .seed_model = seed_model,
+        .flag_provider_model = flag_provider_model,
     };
-    if (std.mem.eql(u8, workspace_root, state.launch_workspace_root)) return initializePair(alloc, state, provider);
-    return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider), .from_initialize = false };
 }
 
-fn initializePair(alloc: Allocator, state: *const ServerState, provider: model_provider.ProviderId) Allocator.Error!SessionPair {
-    return .{ .provider = provider, .model = try alloc.dupe(u8, state.selected_model), .from_initialize = true };
-}
-
-/// The model a new session in `workspace_root` saves before the run's
-/// flags: the settings' model there for the settings' provider
-/// (`seed_provider`), or no model when they name none. In the workspace fx
-/// acp started in, `initialize` read it already (`seed_model`). Caller owns it.
-pub fn seedModelFor(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) ![]u8 {
-    if (std.mem.eql(u8, workspace_root, state.launch_workspace_root)) return alloc.dupe(u8, state.seed_model);
-    return settingsModelFor(state, alloc, workspace_root, state.seed_provider) catch |err| {
-        if (config_runtime.modelNotSelectedMessage(err) == null) return err;
-        return alloc.dupe(u8, model_provider.no_model);
+/// Step two: names the start model from the team's Token Pass answer, which
+/// a new session that waits for it has once `awaitTokenPassForSessionStart`
+/// returns, and the speeds a new session runs at. Takes the plan's slices.
+pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan) !SessionPair {
+    const has_pass = if (state.token_pass_run) |*check| check.hasPass() else false;
+    const model: session_pair.Model = switch (plan.model) {
+        .chosen => |chosen| .{ .chosen = chosen },
+        .start_model => .start_model,
     };
+    const done = session_pair.finish(model, state.cfg.default_model, has_pass, speedInputs(state));
+    const saved = session_pair.finish(model, state.cfg.default_model, has_pass, savedSpeedInputs(state));
+    const owned_model = switch (plan.model) {
+        .chosen => |chosen| chosen,
+        .start_model => try alloc.dupe(u8, done.model),
+    };
+    const pair: SessionPair = .{
+        .provider = plan.provider,
+        .model = owned_model,
+        .speeds = done.speeds,
+        .saved_fast_mode = saved.speeds.fast_mode,
+        .seed_model = plan.seed_model,
+        .flag_provider_model = plan.flag_provider_model,
+    };
+    plan.* = .{ .provider = plan.provider, .model = .start_model, .seed_model = null, .flag_provider_model = null };
+    return pair;
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -5259,7 +5475,7 @@ fn handleUserCancel(state: *ServerState) bool {
     }
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
-            session.cancel_intent.store(true, .seq_cst);
+            session.turn_marks.request(session.prompt_turn);
             markCancelling(session);
         }
     }
@@ -5392,8 +5608,12 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     // catalog a setup reply did not wait for first. A provider switch loads
     // the catalog it switches to. EOF or a cancel of the request during the
     // wait answers it as cancelled, and nothing changes. A client without
-    // `config_option_update` got the catalog with its setup reply.
-    if (state.client_config_option_updates and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
+    // `config_option_update` got the catalog with its setup reply. Only a
+    // mode change comes while a turn runs (`isModeConfigChange`), when the
+    // catalog must not change (`mayRefreshCatalog`), so it loads nothing,
+    // and its reply lists the catalog fx has.
+    const during_turn = state.active_prompt != null;
+    if (state.client_config_option_updates and !during_turn and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -5712,7 +5932,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
-    try refreshModelCatalogForOptions(state);
+    if (!during_turn) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
     try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
@@ -7800,10 +8020,10 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     state.active_prompt = &prompt;
     closer.resetForTest();
     defer closer.resetForTest();
-    closer.claimClose(std.posix.SIG.TERM);
+    closer.claimClose();
     try std.testing.expect(!handleUserCancel(&state));
     const session = &state.active_session.?;
-    try std.testing.expect(!session.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!session.turn_marks.requested(session.prompt_turn));
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
 }
@@ -7841,7 +8061,7 @@ test "a session/cancel request after a close was taken gets an error that fx is 
     };
     closer.resetForTest();
     defer closer.resetForTest();
-    closer.claimClose(std.posix.SIG.TERM);
+    closer.claimClose();
     var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session\"}}");
     defer jsonrpc.freeMessage(alloc, &msg);
     try dispatch(&state, alloc, &msg);

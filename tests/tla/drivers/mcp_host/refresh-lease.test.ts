@@ -141,6 +141,8 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
 }
 
 function cleanup(s: Scene) {
+  // The empty catches: an fx or a holder that has exited already gives
+  // ESRCH, and there is nothing left to continue or end.
   for (const p of s.procs) try { process.kill(p.child.pid, "SIGCONT"); p.child.kill("SIGKILL"); } catch {}
   for (const h of s.holders) try { h.kill("SIGKILL"); } catch {}
   s.fake.stop();

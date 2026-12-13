@@ -4,7 +4,6 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const testing_close_hold = @import("../core/shared/testing_close_hold.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
 const child_wait = @import("../core/shared/child_wait.zig");
 const poll_once = @import("../core/shared/poll_once.zig");
@@ -17,7 +16,6 @@ pub const launch_cursor = @import("terminal/launch_cursor.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
-const tmux_command = @import("tmux_command.zig");
 const wasm_terminal = if (builtin.target.os.tag == .wasi) @import("terminal/wasm_terminal.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
@@ -367,25 +365,6 @@ pub const TerminalState = struct {
         return writer.shell.writeTerminalBytes(writer.metrics, bytes);
     }
 
-    /// Writes to stdout itself, not through the one tty writer: the reset
-    /// frame right after it writes the same clear through the writer, and
-    /// tmux must show the cleared screen before fx drops the pane's history,
-    /// which a busy terminal would hold back. Bytes still owed before it can
-    /// only finish a sequence that this clear and the reset frame then wipe.
-    pub fn clearTmuxScreenAndHistory(_: *TerminalState, alloc: Allocator) void {
-        if (comptime builtin.is_test) return;
-        if (io_mod.getenv("TMUX") == null) return;
-        const pane = io_mod.getenv("TMUX_PANE") orelse return;
-
-        var stdout_file = std.Io.File.stdout();
-        stdout_file.writeStreamingAll(io_mod.getIo(), "\x1b[0m\x1b[2J\x1b[3J\x1b[H") catch |err| {
-            debug_trace.logf("resize", "tmux_clear_screen_failed pane={s} err={s}", .{ pane, @errorName(err) });
-            return;
-        };
-        waitForTmuxScreenClear(alloc, pane);
-        clearTmuxHistoryForPane(alloc, pane);
-    }
-
     pub fn requestResizeCursorPosition(
         self: TerminalState,
         protocol: cursor_probe.Protocol,
@@ -579,94 +558,6 @@ pub const TerminalState = struct {
         };
     }
 };
-
-fn clearTmuxHistoryForPane(alloc: Allocator, pane: []const u8) void {
-    runTmuxHistoryClear(alloc, pane) catch |err| {
-        debug_trace.logf(
-            "resize",
-            "tmux_clear_history_failed pane={s} err={s}",
-            .{ pane, @errorName(err) },
-        );
-        return;
-    };
-    debug_trace.logf("resize", "tmux_clear_history_complete pane={s}", .{pane});
-}
-
-fn waitForTmuxScreenClear(alloc: Allocator, pane: []const u8) void {
-    for (0..5) |attempt| {
-        const clear = tmuxScreenIsClear(alloc, pane) catch |err| {
-            debug_trace.logf("resize", "tmux_clear_screen_check_failed pane={s} err={s}", .{ pane, @errorName(err) });
-            return;
-        };
-        if (clear) return;
-        if (attempt + 1 < 5) io_mod.sleep(5 * std.time.ns_per_ms);
-    }
-    debug_trace.logf("resize", "tmux_clear_screen_timeout pane={s}", .{pane});
-}
-
-fn tmuxScreenIsClear(alloc: Allocator, pane: []const u8) !bool {
-    const result = try tmux_command.run(alloc, &.{ "capture-pane", "-p", "-t", pane });
-    defer alloc.free(result.stdout);
-    defer alloc.free(result.stderr);
-    if (result.term != .exited or result.term.exited != 0) return error.TmuxCapturePaneFailed;
-    return std.mem.trim(u8, result.stdout, " \t\r\n").len == 0;
-}
-
-fn runTmuxHistoryClear(alloc: Allocator, pane: []const u8) !void {
-    // clear-history also dismisses tmux pane modes. In particular, choose-tree
-    // zooms a split pane and triggers our resize reset while the chooser is open.
-    // Decide inside tmux, not with a separate client-side mode query. -C runs
-    // tmux commands, not a shell; only tmux's own pane_id enters command text.
-    // Keep the explicit target: nested commands need not inherit run-shell's -t.
-    const args = [_][]const u8{
-        "run-shell",                                     "-C", "-t", pane,
-        "#{?pane_in_mode,,clear-history -t #{pane_id}}",
-    };
-    const result = try tmux_command.run(alloc, &args);
-    defer alloc.free(result.stdout);
-    defer alloc.free(result.stderr);
-    if (result.term != .exited or result.term.exited != 0) return error.TmuxClearHistoryFailed;
-}
-
-var tmux_history_clear_test_calls: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
-
-fn failTmuxHistoryClearForTest(_: Allocator, _: []const []const u8) !void {
-    tmux_history_clear_test_calls += 1;
-    return error.TestTmuxHistoryClearFailure;
-}
-
-test "tmux history clear failure does not escape the reset boundary" {
-    tmux_history_clear_test_calls = 0;
-    tmux_command.test_runner = failTmuxHistoryClearForTest;
-    defer tmux_command.test_runner = null;
-
-    clearTmuxHistoryForPane(std.testing.allocator, "%1");
-
-    try std.testing.expectEqual(@as(usize, 1), tmux_history_clear_test_calls);
-}
-
-// tmux_command.run puts `tmux` before these arguments.
-fn expectModeSafeTmuxHistoryClearForTest(_: Allocator, args: []const []const u8) !void {
-    tmux_history_clear_test_calls += 1;
-    const expected = [_][]const u8{
-        "run-shell",                                     "-C", "-t", "%42",
-        "#{?pane_in_mode,,clear-history -t #{pane_id}}",
-    };
-    try std.testing.expectEqual(expected.len, args.len);
-    for (expected, args) |want, actual| {
-        try std.testing.expectEqualStrings(want, actual);
-    }
-}
-
-test "tmux history clear preserves pane modes with a server-owned target" {
-    tmux_history_clear_test_calls = 0;
-    tmux_command.test_runner = expectModeSafeTmuxHistoryClearForTest;
-    defer tmux_command.test_runner = null;
-
-    try runTmuxHistoryClear(std.testing.allocator, "%42");
-
-    try std.testing.expectEqual(@as(usize, 1), tmux_history_clear_test_calls);
-}
 
 pub fn detectSyncUpdatesEnabled(_: Allocator) bool {
     return syncUpdatesEnabledForValues(io_mod.getenv("FX_SYNC_UPDATES"), io_mod.getenv("TERM"));
@@ -1473,23 +1364,31 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
     const pty = try test_pty.TestPty.open();
     defer pty.close();
 
-    const res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(res_pipe[1]);
-    }
-    const done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(done_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
-    }
+    // Each pipe end closes once: a closed end is -1, so the closes at the
+    // end of the test skip the ends that the code closed before.
+    const End = struct {
+        fn close(fd: *std.posix.fd_t) void {
+            if (fd.* < 0) return;
+            _ = std.c.close(fd.*);
+            fd.* = -1;
+        }
+    };
+    var res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&res_pipe) |*fd| End.close(fd);
+    var done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&done_pipe) |*fd| End.close(fd);
+    // The grandchild's PID, so that a grandchild that never reports can be
+    // stopped.
+    var pid_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&pid_pipe) |*fd| End.close(fd);
 
     const p1 = std.c.fork();
     if (p1 < 0) return error.Unexpected;
     if (p1 == 0) {
         _ = std.c.close(pty.master);
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
+        End.close(&res_pipe[0]);
+        End.close(&done_pipe[1]);
+        End.close(&pid_pipe[0]);
         _ = std.c.setsid();
         _ = std.c.ioctl(pty.slave, ioctl_sctty, @as(c_int, 0));
 
@@ -1501,6 +1400,9 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
             if (p3 < 0) std.c._exit(2);
             if (p3 == 0) {
                 _ = std.c.close(orphan_pipe[1]);
+                const self_pid = std.c.getpid();
+                _ = std.c.write(pid_pipe[1], std.mem.asBytes(&self_pid), @sizeOf(std.c.pid_t));
+                End.close(&pid_pipe[1]);
                 _ = std.c.setpgid(0, 0);
                 var wait_byte: [1]u8 = undefined;
                 while (true) {
@@ -1523,9 +1425,19 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
             std.c._exit(0);
         }
         _ = std.c.close(orphan_pipe[0]);
-        _ = std.c.close(orphan_pipe[1]);
-        _ = std.c.close(res_pipe[1]);
+        End.close(&res_pipe[1]);
+        // Only the grandchild writes its PID, so the test's read of it ends
+        // even if the grandchild dies first.
+        End.close(&pid_pipe[1]);
+        // The grandchild may read only once its process group is orphaned,
+        // when its parent has exited and it has a new parent outside this
+        // session: only then does the read fail with EIO. The parent's files
+        // close before its children get their new parent, so the pipe ends
+        // here, after the parent is reaped. A read before that sends SIGTTIN
+        // and stops the grandchild, and the SIGHUP that the newly orphaned
+        // group then gets kills it before it reports.
         child_wait.reapBlocking(p2);
+        _ = std.c.close(orphan_pipe[1]);
         var wait_done: [1]u8 = undefined;
         while (true) {
             const r = std.c.read(done_pipe[0], &wait_done, 1);
@@ -1533,16 +1445,39 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
             if (r < 0 and std.posix.errno(r) == .INTR) continue;
             break;
         }
-        _ = std.c.close(done_pipe[0]);
+        End.close(&done_pipe[0]);
         std.c._exit(0);
     }
 
-    _ = std.c.close(res_pipe[1]);
-    _ = std.c.close(done_pipe[0]);
+    End.close(&res_pipe[1]);
+    End.close(&done_pipe[0]);
+    End.close(&pid_pipe[1]);
+    // On every way out of the test, the closed done pipe ends the middle
+    // child's wait, and the test reaps it.
+    defer {
+        End.close(&done_pipe[1]);
+        child_wait.reapBlocking(p1);
+    }
 
+    // A grandchild that never reports keeps the pipe open, so the wait ends
+    // at a deadline and fails the test, not at the runner's job limit. The
+    // deadline is on the awake clock, which a change of the wall clock does
+    // not move.
+    const result_wait_ms: i64 = 10_000;
+    const deadline_ms = io_mod.awakeMilliTimestamp() + result_wait_ms;
     var msg_buf: [64]u8 = undefined;
     var msg_len: usize = 0;
+    var timed_out = false;
     while (msg_len < msg_buf.len) {
+        // At the deadline the poll does not wait, so a result that came in
+        // time still counts.
+        const left_ms = std.math.clamp(deadline_ms - io_mod.awakeMilliTimestamp(), 0, result_wait_ms);
+        var fds = [_]std.posix.pollfd{.{ .fd = res_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = try std.posix.poll(&fds, @intCast(left_ms));
+        if (ready == 0) {
+            timed_out = true;
+            break;
+        }
         const n = std.c.read(res_pipe[0], msg_buf[msg_len..].ptr, msg_buf.len - msg_len);
         if (n == 0) break;
         if (n < 0) {
@@ -1551,10 +1486,19 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
         }
         msg_len += @intCast(n);
     }
-    _ = std.c.close(res_pipe[0]);
-    _ = std.c.close(done_pipe[1]);
-    child_wait.reapBlocking(p1);
-
+    if (timed_out) {
+        // It also holds this test's output pipes, so a runner that reads them
+        // to their end would wait for it.
+        var grandchild: std.c.pid_t = 0;
+        const pid_bytes = while (true) {
+            const n = std.c.read(pid_pipe[0], std.mem.asBytes(&grandchild), @sizeOf(std.c.pid_t));
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            break n;
+        };
+        if (pid_bytes == @sizeOf(std.c.pid_t) and grandchild > 1) _ = std.c.kill(grandchild, std.posix.SIG.KILL);
+        std.debug.print("the grandchild sent no result within {d} ms: its read of the hung-up terminal neither returned nor failed\n", .{result_wait_ms});
+        return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }
 
@@ -1597,38 +1541,6 @@ test {
     _ = @import("../core/terminal/engine.zig");
     _ = @import("resize_tests.zig");
     _ = @import("../core/cli/cli_replay.zig");
-}
-
-test "the tmux pane checks hold at the process door once a close saved" {
-    // The checks reach only a server of the test's own, which never runs, so
-    // the call after the hold fails and touches no tmux of the developer's.
-    // The pane, %-1, can be no pane on any server, so the checks would find
-    // none even on a server they should not reach.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(folder);
-    const socket = try std.Io.Dir.path.join(std.testing.allocator, &.{ folder, "tmux.sock" });
-    defer std.testing.allocator.free(socket);
-    tmux_command.test_socket = socket;
-    defer tmux_command.test_socket = null;
-
-    const Capture = struct {
-        fn run() void {
-            // Only whether the start held counts; tmux may be missing.
-            _ = tmuxScreenIsClear(std.testing.allocator, "%-1") catch return;
-        }
-    };
-    const Clear = struct {
-        fn run() void {
-            // Only whether the start held counts; tmux may be missing.
-            runTmuxHistoryClear(std.testing.allocator, "%-1") catch return;
-        }
-    };
-    try std.testing.expect(try testing_close_hold.heldAfterSave(Capture.run, .{}));
-    try std.testing.expect(try testing_close_hold.heldAfterSave(Clear.run, .{}));
-    // Neither call started a server of its own.
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "tmux.sock", .{}));
 }
 
 test "terminal queries and modes on a busy terminal go out after the bytes it still owes, in order" {

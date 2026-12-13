@@ -52,6 +52,14 @@
 \*   "mutant_reject_commits"      GateReject commits staged text instead of clearing it (breaks NoRejectedCommit).
 \*   "mutant_no_age_cap"          Reveal ignores the age >= W - 1 cap (breaks BoundedStall).
 \*
+\* Chunked variants (one presentation step per received chunk; the UI cuts the step's
+\* display by cells, so it, not the worker, reveals word by word):
+\*   "design_chunked"             Q holds one step per chunk; Reveal shows the first m cells
+\*                                of a step's committed rows and tail, never fewer cells than
+\*                                the screen showed when the step began (its "from").
+\*   "mutant_cut_replays"         design_chunked, but a step's cut may start below its "from",
+\*                                so words already on screen vanish (breaks RevealNeverShrinks).
+\*
 \* ScrollLag 0: the terminal scrolls as soon as rows overflow. 1: one row later.
 \* ChunkMax: maximum tokens per received chunk. W: reveal smoothing window in frames.
 EXTENDS Naturals, Sequences, FiniteSets
@@ -91,9 +99,12 @@ PacedVariants == {
     "mutant_finish_ignores_tail",
     "mutant_boundary_flush",
     "mutant_reject_commits",
-    "mutant_no_age_cap"
+    "mutant_no_age_cap",
+    "design_chunked",
+    "mutant_cut_replays"
 }
 IsPaced(V) == V \in PacedVariants
+IsChunked(V) == V \in {"design_chunked", "mutant_cut_replays"}
 
 Min(a, b) == IF a <= b THEN a ELSE b
 Max(a, b) == IF a >= b THEN a ELSE b
@@ -324,6 +335,30 @@ ScreenWords(scr) ==
 
 IsPrefix(a, b) == Len(a) <= Len(b) /\ \A j \in 1..Len(a) : a[j] = b[j]
 
+\* Chunked reveal: the rows a step shows, their cell count, and their first m cells.
+Disp(step) == step.committed \o step.tail
+
+RECURSIVE NCells(_)
+NCells(rows) == IF rows = <<>> THEN 0 ELSE Len(rows[1]) + NCells(Tail(rows))
+
+RECURSIVE CutCells(_, _)
+CutCells(rows, m) ==
+    IF rows = <<>> \/ m <= 0 THEN <<>>
+    ELSE IF Len(rows[1]) >= m THEN << SubSeq(rows[1], 1, m) >>
+    ELSE << rows[1] >> \o CutCells(Tail(rows), m - Len(rows[1]))
+
+\* Leading rows that the first m cells hold whole.
+RECURSIVE FullRows(_, _)
+FullRows(rows, m) ==
+    IF rows = <<>> THEN 0
+    ELSE IF Len(rows[1]) <= m THEN 1 + FullRows(Tail(rows), m - Len(rows[1]))
+    ELSE 0
+
+\* A chunk's step, which starts from the cells the screen shows before it.
+ChunkStep(s, g, V, fromCells) ==
+    LET st == StepFor(s, g, V)
+    IN [committed |-> st.committed, tail |-> st.tail, len |-> st.len, age |-> 0, from |-> fromCells]
+
 \* design_b: the token is written at once. A line break is written when the
 \* next token arrives, so a trailing nl adds no empty row. The rest is guessed.
 DBStep(c, src0, tok, sp) ==
@@ -401,6 +436,13 @@ ReceivePaced ==
            /\ IF Variant = "current_gate" /\ gate = "staging"
               THEN /\ Q' = Q
                    /\ UNCHANGED << lastRevealCount, lastRevealQueue, lastRevealExpired, lastBoundaryQueue >>
+              ELSE IF IsChunked(Variant)
+              THEN /\ Q' = Append(Q, ChunkStep(s2, gate, Variant,
+                                               IF Q = <<>> THEN NCells(shown.rows) ELSE NCells(Disp(Q[Len(Q)]))))
+                   /\ lastRevealCount' = 0
+                   /\ lastRevealQueue' = 0
+                   /\ lastRevealExpired' = 0
+                   /\ lastBoundaryQueue' = 0
               ELSE /\ Q' = Q \o [j \in 1..c |-> StepFor(SubSeq(fullSrc, 1, Len(src) + j), gate, Variant)]
                    /\ lastRevealCount' = 0
                    /\ lastRevealQueue' = 0
@@ -415,8 +457,8 @@ Receive == IF IsPaced(Variant) THEN ReceivePaced ELSE ReceiveUnpaced
 \* Requiring k >= ceil(Len(Q) / W) matches the implementation's window_steps floor;
 \* requiring k >= ExpiredPrefixLen(Q, W) (steps with age >= W - 1) enforces the
 \* drain-window age cap so shrinking ceil(Len(Q)/W) cannot leave a slot stalled > W.
-Reveal ==
-    /\ IsPaced(Variant)
+RevealPaced ==
+    /\ IsPaced(Variant) /\ ~IsChunked(Variant)
     /\ ~finished /\ ~cancelled /\ gate /= "rejected"
     /\ Q /= <<>>
     /\ LET expired == ExpiredPrefixLen(Q, W)
@@ -437,6 +479,45 @@ Reveal ==
                /\ lastRevealExpired' = IF Variant = "mutant_no_age_cap" THEN 0 ELSE expired
                /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, gate, finished, cancelled, stagedIds, lastBoundaryLen >>
+
+\* Chunked reveal: shows the oldest j steps whole (at least the expired ones), then
+\* optionally the first m cells of the next one. A cut starts at the step's "from", so
+\* the words on screen stay; one Reveal adds at most max(ceil(backlog / W), expired) cells.
+RevealChunked ==
+    /\ IsChunked(Variant)
+    /\ ~finished /\ ~cancelled /\ gate /= "rejected"
+    /\ Q /= <<>>
+    /\ LET e == ExpiredPrefixLen(Q, W)
+           shownCells == NCells(shown.rows)
+           backlog == Max(0, NCells(Disp(Q[Len(Q)])) - shownCells)
+           expiredCells == IF e = 0 THEN 0 ELSE Max(0, NCells(Disp(Q[e])) - shownCells)
+           cap == Max(PaceCap(backlog), expiredCells)
+       IN \E j \in e..Len(Q) :
+          \E m \in 0..(IF j < Len(Q) THEN NCells(Disp(Q[j + 1])) ELSE 0) :
+            LET partial == j < Len(Q) /\ m > 0
+                step == IF partial THEN Q[j + 1] ELSE Q[Max(j, 1)]
+                mEff == IF ~partial THEN NCells(Disp(step))
+                        ELSE IF Variant = "mutant_cut_replays" THEN m
+                        ELSE Max(m, step.from)
+                rows2 == CutCells(Disp(step), mEff)
+                count == NCells(rows2) - shownCells
+                rem == [i \in 1..(Len(Q) - j) |-> [Q[j + i] EXCEPT !.age = @ + 1]]
+                comm2 == SubSeq(step.committed, 1, Min(Len(step.committed), FullRows(Disp(step), mEff)))
+            IN /\ (partial \/ j > 0)
+               /\ (partial => mEff < NCells(Disp(step)))
+               /\ (Variant = "mutant_cut_replays" \/ (count >= 1 /\ count <= cap))
+               /\ committed' = comm2
+               /\ tail' = SubSeq(rows2, Len(comm2) + 1, Len(rows2))
+               /\ shown' = [rows |-> rows2, len |-> step.len]
+               /\ Q' = rem
+               /\ stalled' = IF rem = <<>> THEN 0 ELSE rem[1].age
+               /\ lastRevealCount' = Max(count, 0)
+               /\ lastRevealQueue' = backlog
+               /\ lastRevealExpired' = expiredCells
+               /\ lastBoundaryQueue' = 0
+    /\ UNCHANGED << fullSrc, src, history, spec, gate, finished, cancelled, stagedIds, lastBoundaryLen >>
+
+Reveal == RevealPaced \/ RevealChunked
 
 \* Block boundary (closed code block, table, or rule): must wait until Q is empty.
 Boundary ==
@@ -515,8 +596,14 @@ GateAccept ==
             IN /\ committed' = comm2
                /\ tail' = tail2
                /\ shown' = [rows |-> comm2 \o tail2, len |-> shown.len]
-               /\ Q' = [i \in 1..Len(Q) |->
-                        [StepFor(SubSeq(src, 1, Q[i].len), "accepted", Variant) EXCEPT !.age = Q[i].age]]
+               /\ Q' = IF IsChunked(Variant)
+                       THEN [i \in 1..Len(Q) |->
+                             [ChunkStep(SubSeq(src, 1, Q[i].len), "accepted", Variant,
+                                        IF i = 1 THEN NCells(comm2 \o tail2)
+                                        ELSE NCells(Disp(StepFor(SubSeq(src, 1, Q[i - 1].len), "accepted", Variant))))
+                              EXCEPT !.age = Q[i].age]]
+                       ELSE [i \in 1..Len(Q) |->
+                             [StepFor(SubSeq(src, 1, Q[i].len), "accepted", Variant) EXCEPT !.age = Q[i].age]]
                /\ lastRevealCount' = 0
                /\ lastRevealQueue' = 0
                /\ lastRevealExpired' = 0
@@ -660,6 +747,12 @@ NoUnfinalCell ==
 \* A word that is on screen stays on screen.
 VisibleNeverShrinks ==
     [][ ScreenWords(committed \o tail) \subseteq ScreenWords(committed' \o tail') ]_vars
+
+\* A word on screen stays on screen while the language gate keeps its state: a reject or a
+\* cancel may clear a staged preview, nothing else may take a shown word away.
+RevealNeverShrinks ==
+    [][ (gate' = gate /\ cancelled' = cancelled) =>
+            ScreenWords(committed \o tail) \subseteq ScreenWords(committed' \o tail') ]_vars
 
 \* 6. The revealed screen is always the presentation of a prefix of the received tokens, in order.
 ShownIsPrefix ==
