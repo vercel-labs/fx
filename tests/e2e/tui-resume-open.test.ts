@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
@@ -41,13 +41,15 @@ const OPENING = "Opening…";
 // fx's loading marker, the `•` of `• Working`, blinks before the label.
 const MARKER_ON = "• Opening…";
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
-}
-
 function rowOf(pane: string, title: string): string {
   return stripAnsi(pane).split("\n").find((line) => line.includes(title)) ?? "";
 }
+
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("rowOf leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(rowOf(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04 ${NEWER}\n${OLDER}`, NEWER)).toBe(`pa01pa02pa03pa04 ${NEWER}`);
+});
 
 async function waitForFile(path: string, timeout = TIMEOUT): Promise<void> {
   if (!(await waitForCondition(() => existsSync(path), timeout, 10))) {

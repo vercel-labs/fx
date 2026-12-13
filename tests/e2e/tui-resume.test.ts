@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { shownFileState } from "./fixtures/shared-helpers";
+import { shownFileState, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -196,15 +196,6 @@ function signal(): { fired: Promise<void>; fire: () => void } {
     fire = resolve;
   });
   return { fired, fire };
-}
-
-// `text` without its terminal escape sequences: OSC, CSI, and every other
-// ECMA-35 escape, such as ESC 7 or ESC ( B, whose final byte can be below `@`.
-function withoutEscapes(text: string): string {
-  return text
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[ -/]*[0-~]/g, "");
 }
 
 // From #5696's deep review (FXC-4037): the last pattern took only escapes
@@ -631,10 +622,11 @@ async function waitForSessionPickerClosed(session: TmuxSession): Promise<string>
   );
 }
 
-function stripAnsi(text: string): string {
-  // Style codes, and the links file names carry.
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
-}
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
 
 type SessionPickerEntry = {
   row: number;
