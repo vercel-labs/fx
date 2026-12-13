@@ -2,7 +2,7 @@
 // that works, fails, or hangs on purpose.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
@@ -851,6 +851,34 @@ describe("fx doctor local checks", () => {
     writeFileSync(join(skill, "SKILL.md"), "---\nname: not a safe name/../x\n---\nbody\n");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["skills"]);
     expect(result.stdout).toMatch(/^  ! skills +.*broken/m);
+  }, TIMEOUT);
+
+  test("a linked skill folder in the fx skills folder is named with why it was skipped, and its fix clears it", async () => {
+    const r = makeRoot();
+    const source = join(r.home, "src", "orc-worker");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "SKILL.md"), "---\nname: orc-worker\ndescription: linked\n---\nbody\n");
+    const managedLink = join(r.home, ".fx", "skills", "orc-worker");
+    mkdirSync(join(r.home, ".fx", "skills"), { recursive: true });
+    symlinkSync(source, managedLink, "dir");
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+
+    const text = await doctor(r, environment, ["skills"]);
+    expect(text.stdout).toContain(`${managedLink} was skipped: it is a link, and fx follows no links in this folder`);
+    expect(text.stdout).toContain(`${FIX}move the skill folder here, or link it from ~/.agents/skills instead`);
+
+    const json = JSON.parse((await doctor(r, environment, ["skills", "--json"])).stdout);
+    expect(json.checks).toContainEqual(expect.objectContaining({
+      status: "warn",
+      detail: `${managedLink} was skipped: it is a link, and fx follows no links in this folder`,
+      fix: "move the skill folder here, or link it from ~/.agents/skills instead",
+    }));
+
+    rmSync(managedLink);
+    mkdirSync(join(r.home, ".agents", "skills"), { recursive: true });
+    symlinkSync(source, join(r.home, ".agents", "skills", "orc-worker"), "dir");
+    const fixed = await doctor(r, environment, ["skills"]);
+    expect(fixed.stdout).toMatch(/^  ✓ skills +every skill file loads$/m);
   }, TIMEOUT);
 });
 
