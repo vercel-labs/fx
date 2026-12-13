@@ -25,6 +25,7 @@ pub const writeHorizontalRule = ansi.writeHorizontalRule;
 pub const TableColumnAlign = payload.TableColumnAlign;
 pub const TableRow = payload.TableRow;
 pub const TablePayload = payload.TablePayload;
+pub const table_cell_line_break = payload.table_cell_line_break;
 pub const CodeBlockPayload = payload.CodeBlockPayload;
 pub const TableCompletion = payload.TableCompletion;
 pub const CodeBlockCompletion = payload.CodeBlockCompletion;

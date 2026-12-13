@@ -49,6 +49,20 @@ pub fn writeInline(
     }, footnotes, link_id);
 }
 
+/// Renders one table cell, where a `<br>` tag starts a new line of the cell
+/// (`payload.table_cell_line_break`): a GFM row holds no newline, so models
+/// write one, and GitHub draws it as a line break.
+pub fn writeTableCellInline(
+    alloc: Allocator,
+    text: []const u8,
+    out: *std.ArrayList(u8),
+    footnotes: ?*const payload.FootnoteSink,
+    link_id: *u32,
+    mode: Mode,
+) !void {
+    try renderInline(alloc, text, out, .{ .mode = mode, .table_cell = true }, footnotes, link_id);
+}
+
 /// The headless wasm core has no screen, so it never builds a provisional preview, and its open-end code compiles out.
 pub const builds_previews = !(host_target.is_wasm and build_options.wasm_surface == .core);
 
@@ -80,6 +94,7 @@ const InlineOptions = struct {
     /// Re-emitted after a code span or link resets the foreground.
     restore_after_close: []const u8 = "",
     mode: Mode = .committed,
+    table_cell: bool = false,
 };
 
 /// Inline rendering runs in three passes over one line:
@@ -103,7 +118,7 @@ fn renderInline(
 ) !void {
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
-    const scan = try tokenize(alloc, text, &tokens, footnotes, options.mode, null);
+    const scan = try tokenize(alloc, text, &tokens, footnotes, options.mode, options.table_cell, null);
 
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(alloc);
@@ -143,6 +158,8 @@ const Token = union(enum) {
     link: struct { link: InlineLink, visible_prefix: ?[]const u8 },
     footnote: usize,
     delimiter: Delimiter,
+    /// A `<br>` in a table cell (`writeTableCellInline`).
+    line_break,
 };
 
 const Match = struct {
@@ -221,6 +238,7 @@ fn tokenize(
     tokens: *std.ArrayList(Token),
     footnotes: ?*const payload.FootnoteSink,
     mode: Mode,
+    table_cell: bool,
     turned_off: ?*std.ArrayList(PairSpan),
 ) !Scan {
     if (builtin.is_test) tokenized_bytes_for_test += text.len;
@@ -379,6 +397,27 @@ fn tokenize(
             }
         }
 
+        if (table_cell and c == '<') {
+            switch (lineBreakTagAt(text[0..limit], i)) {
+                .none => {},
+                .complete => |end| {
+                    try flushLiteral(alloc, text, tokens, literal_start, i);
+                    try tokens.append(alloc, .line_break);
+                    i = end;
+                    literal_start = i;
+                    continue;
+                },
+                // The cell's last bytes may still become a `<br>`, so they show nothing yet.
+                .partial => if (mode.isOpenEnd()) {
+                    try flushLiteral(alloc, text, tokens, literal_start, i);
+                    literal_start = limit;
+                    i = limit;
+                    rule_fired = true;
+                    continue;
+                },
+            }
+        }
+
         if (link_gate.admits(i) and c == '<') {
             if (parseAngleAutolink(text, i)) |link| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
@@ -428,6 +467,30 @@ fn tokenize(
     return .{ .end = limit, .rule_fired = rule_fired, .first_unfinished = first_unfinished };
 }
 
+const LineBreakTag = union(enum) {
+    none,
+    /// The text ends inside what can still become the tag.
+    partial,
+    /// The tag ends before this index.
+    complete: usize,
+};
+
+/// Reads a `<br>` tag at `start` as GFM reads an open tag with no attributes
+/// (spec 6.10): any letter case, then optional spaces and an optional `/`,
+/// so `<br>`, `<br/>`, `<br />`, and `<BR>`.
+fn lineBreakTagAt(text: []const u8, start: usize) LineBreakTag {
+    var i = start;
+    for ("<br") |want| {
+        if (i == text.len) return .partial;
+        if (std.ascii.toLower(text[i]) != want) return .none;
+        i += 1;
+    }
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
+    if (i < text.len and text[i] == '/') i += 1;
+    if (i == text.len) return .partial;
+    return if (text[i] == '>') .{ .complete = i + 1 } else .none;
+}
+
 /// How much of an open line, the line a stream has not finished, already
 /// shows in its final form: the whole words before the first mark that has no
 /// partner yet. An unpaired backtick run, `**`, `_`, `~~`, `[`, or `<` may
@@ -449,7 +512,7 @@ pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     const any_note = anyNoteSink(&no_note);
     var turned_off: std.ArrayList(PairSpan) = .empty;
     defer turned_off.deinit(alloc);
-    const scan = try tokenize(alloc, text, &tokens, &any_note, .committed, &turned_off);
+    const scan = try tokenize(alloc, text, &tokens, &any_note, .committed, false, &turned_off);
     try matchDelimiters(alloc, tokens.items, &matches, &end_closes, .committed);
     var cut = scan.first_unfinished orelse text.len;
     if (firstUnpairedOpener(tokens.items)) |start| cut = @min(cut, start);
@@ -946,6 +1009,7 @@ fn emitTokens(
             try out.appendSlice(alloc, options.restore_after_close);
         },
         .footnote => |number| try writeFootnoteMarker(alloc, out, number),
+        .line_break => try out.append(alloc, payload.table_cell_line_break),
         .delimiter => |delimiter| {
             var close = delimiter.close_head;
             while (close) |index| : (close = matched.matches[index].next_close) {
@@ -1575,6 +1639,77 @@ test "open end keeps a double-mark closer with no opener as literal text" {
     try std.testing.expectEqualStrings("word** end", out);
 }
 
+fn renderCellMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var link_id: u32 = 1;
+    var fired = false;
+    const mode: Mode = if (open) .{ .open_end = &fired } else .committed;
+    try writeTableCellInline(alloc, text, &out, null, &link_id, mode);
+    return out.toOwnedSlice(alloc);
+}
+
+test "a table cell breaks its line at each form of <br> and keeps the rest literal" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "a<br>b", .want = "a\nb" },
+        .{ .in = "a<br/>b", .want = "a\nb" },
+        .{ .in = "a<br />b", .want = "a\nb" },
+        .{ .in = "a<BR>b", .want = "a\nb" },
+        .{ .in = "a<Br \t/>b", .want = "a\nb" },
+        .{ .in = "a<br><br>b", .want = "a\n\nb" },
+        .{ .in = "a\\<br>b", .want = "a<br>b" },
+        .{ .in = "a<br class=\"x\">b", .want = "a<br class=\"x\">b" },
+        .{ .in = "a<br/ >b", .want = "a<br/ >b" },
+        .{ .in = "a</br>b", .want = "a</br>b" },
+        .{ .in = "a<b>b", .want = "a<b>b" },
+        .{ .in = "a<bra>b", .want = "a<bra>b" },
+        .{ .in = "a &lt;br&gt; b", .want = "a <br> b" },
+        .{ .in = "a<br", .want = "a<br" },
+        .{ .in = "**a<br>b**", .want = ansi.bold_open ++ "a\nb" ++ ansi.bold_close },
+    };
+    for (cases) |case| {
+        const out = try renderCellMode(alloc, case.in, false);
+        defer alloc.free(out);
+        std.testing.expectEqualStrings(case.want, out) catch |err| {
+            std.debug.print("input: {s}\n", .{case.in});
+            return err;
+        };
+    }
+    const code = try renderCellMode(alloc, "`a<br>b`", false);
+    defer alloc.free(code);
+    const want_code = try std.mem.concat(alloc, u8, &.{ ansi.inline_code_open, "a<br>b", ansi.inline_code_close });
+    defer alloc.free(want_code);
+    try std.testing.expectEqualStrings(want_code, code);
+}
+
+test "a <br> outside a table cell stays literal" {
+    const alloc = std.testing.allocator;
+    const out = try renderMode(alloc, "a<br>b", false);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("a<br>b", out);
+}
+
+test "an open table cell shows nothing of a <br> that has not ended yet" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "one<", "one<b", "one<B", "one<br", "one<br ", "one<br /" }) |input| {
+        const out = try renderCellMode(alloc, input, true);
+        defer alloc.free(out);
+        std.testing.expectEqualStrings("one", out) catch |err| {
+            std.debug.print("input: {s}\n", .{input});
+            return err;
+        };
+    }
+    for ([_][]const u8{ "one<a", "one<bra", "one<br/x" }) |input| {
+        const out = try renderCellMode(alloc, input, true);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(input, out);
+    }
+    const ended = try renderCellMode(alloc, "one<br>two", true);
+    defer alloc.free(ended);
+    try std.testing.expectEqualStrings("one\ntwo", ended);
+}
+
 const max_fuzz_bytes = 256;
 
 test "inline open end matches committed text when no open-end rule applies" {
@@ -1588,6 +1723,9 @@ test "inline open end matches committed text when no open-end rule applies" {
             "~~s",
             "snake_case *a* _b_",
             "```sh",
+            "a<br>b",
+            "**a<BR />b",
+            "a<br",
         }) ++ @import("fuzz_corpus").inline_open_end.*),
     });
 }
@@ -1602,28 +1740,31 @@ fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
     try expectOpenEndProperties(std.testing.allocator, input[0..len]);
 }
 
-/// Checks the open-end promises for one line. (i) Rendering in both modes must
-/// not panic. (ii) When the committed matcher leaves no opener open and no
-/// open-end rule fires, both modes render the same bytes. (iii) After open-end
-/// matching, no opener keeps marks that would show as text.
+/// Checks the open-end promises for one line, as text and as a table cell.
+/// (i) Rendering in both modes must not panic. (ii) When the committed matcher
+/// leaves no opener open and no open-end rule fires, both modes render the
+/// same bytes. (iii) After open-end matching, no opener keeps marks that would
+/// show as text.
 fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
-    var committed_tokens: std.ArrayList(Token) = .empty;
-    defer committed_tokens.deinit(alloc);
-    _ = try tokenize(alloc, text, &committed_tokens, null, .committed, null);
-    const committed_left_open = try matchesLeaveOpener(alloc, committed_tokens.items, .committed);
+    for ([_]bool{ false, true }) |table_cell| {
+        var committed_tokens: std.ArrayList(Token) = .empty;
+        defer committed_tokens.deinit(alloc);
+        _ = try tokenize(alloc, text, &committed_tokens, null, .committed, table_cell, null);
+        const committed_left_open = try matchesLeaveOpener(alloc, committed_tokens.items, .committed);
 
-    var open_tokens: std.ArrayList(Token) = .empty;
-    defer open_tokens.deinit(alloc);
-    var fired = false;
-    const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired }, null);
-    if (try matchesLeaveOpener(alloc, open_tokens.items, .{ .open_end = &fired })) return error.OpenerLeftOpen;
+        var open_tokens: std.ArrayList(Token) = .empty;
+        defer open_tokens.deinit(alloc);
+        var fired = false;
+        const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired }, table_cell, null);
+        if (try matchesLeaveOpener(alloc, open_tokens.items, .{ .open_end = &fired })) return error.OpenerLeftOpen;
 
-    const committed_out = try renderMode(alloc, text, false);
-    defer alloc.free(committed_out);
-    const open_out = try renderMode(alloc, text, true);
-    defer alloc.free(open_out);
-    if (committed_left_open or open_scan.rule_fired or finalRunLeftLiteral(open_tokens.items, open_scan.end)) return;
-    try std.testing.expectEqualStrings(committed_out, open_out);
+        const committed_out = if (table_cell) try renderCellMode(alloc, text, false) else try renderMode(alloc, text, false);
+        defer alloc.free(committed_out);
+        const open_out = if (table_cell) try renderCellMode(alloc, text, true) else try renderMode(alloc, text, true);
+        defer alloc.free(open_out);
+        if (committed_left_open or open_scan.rule_fired or finalRunLeftLiteral(open_tokens.items, open_scan.end)) continue;
+        try std.testing.expectEqualStrings(committed_out, open_out);
+    }
 }
 
 test "the decided part of an open line shows as the line does when it ends there" {

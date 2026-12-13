@@ -4588,8 +4588,10 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\rMK 日", .drawn = "\\x0dMK 日" },
         .{ .cell = "MK\r日", .drawn = "MK\\x0d日" },
         .{ .cell = "\r", .drawn = "\\x0d" },
-        .{ .cell = "MK 日\r\n", .drawn = "MK 日\\x0d\\x0a" },
-        .{ .cell = "MK\n日", .drawn = "MK\\x0a日" },
+        // A line break is the cell's own, from a `<br>` (`table_cell_line_break`):
+        // the cell starts a new line there, inside its column.
+        .{ .cell = "MK 日\r\n", .drawn = "│ MK 日\\x0d │" },
+        .{ .cell = "MK\n日", .drawn = "│ MK │ MK │" },
         .{ .cell = "MK\t日", .drawn = "MK 日" },
         .{ .cell = "MK\x00\x07\x08日", .drawn = "MK\\x00\\x07\\x08日" },
         .{ .cell = "MK\x0b\x0c\x7f日", .drawn = "MK\\x0b\\x0c\\x7f日" },
