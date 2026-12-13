@@ -3336,6 +3336,23 @@ class TargetPickBypassTests(unittest.TestCase):
         )
         self.assertEqual({"src/acp/branches.zig": {1, 5, 9}}, self.found({"src/acp/branches.zig": text}))
 
+    def test_a_wrapping_inside_at_as_makes_a_wrapped_alias(self) -> None:
+        text = (
+            "const in_parens = @as(bool, (@intFromBool(host_target.is_wasm) > 0));\n"
+            "const in_comptime = @as(bool, comptime @intFromBool(host_target.is_wasm) > 0);\n"
+            "const a_type = @as(usize, comptime @sizeOf(@TypeOf(host_target.is_wasm)));\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (in_parens) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (in_comptime) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+            "fn size(sink: anytype) !void {\n"
+            "    if (a_type > 0) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/as.zig": {4, 7}}, self.found({"src/acp/as.zig": text}))
+
 
 if __name__ == "__main__":
     unittest.main()

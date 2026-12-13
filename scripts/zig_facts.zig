@@ -1076,11 +1076,7 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
         if (n > 0) try out.writeByte(',');
         const decl = tree.fullVarDecl(entry[1]).?;
         const as_written = decl.ast.init_node.unwrap().?;
-        const value = bindingValue(tree, as_written);
-        const wrapped = switch (tree.nodeTag(as_written)) {
-            .grouped_expression, .@"comptime" => true,
-            else => false,
-        };
+        const value, const wrapped = bindingValue(tree, as_written);
         try out.writeByte('[');
         try writeHex(out, try source.name(decl.ast.mut_token + 1));
         try out.print(",{d},{d},", .{ tree.tokenStart(tree.firstToken(value)), tokenEnd(tree, tree.lastToken(value)) });
@@ -1134,16 +1130,19 @@ fn appendNewName(gpa: Allocator, names: *std.ArrayList([]const u8), name: []cons
 }
 
 /// A binding's value as `bindings` reads it: through parentheses,
-/// `comptime`, and `@as(T, x)`, which gives `x`.
-fn bindingValue(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+/// `comptime`, and `@as(T, x)`, which gives `x`; and whether parentheses
+/// or `comptime` wrap it anywhere on the way, such as inside the `@as`.
+fn bindingValue(tree: *const Ast, node: Ast.Node.Index) struct { Ast.Node.Index, bool } {
     var inner = withoutComptime(tree, node);
+    var wrapped = inner != node;
     while (isBuiltinCall(tree.nodeTag(inner)) and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(inner)), "@as")) {
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, inner) orelse break;
         if (params.len != 2) break;
         inner = withoutComptime(tree, params[1]);
+        if (inner != params[1]) wrapped = true;
     }
-    return inner;
+    return .{ inner, wrapped };
 }
 
 /// The byte after `token`.
