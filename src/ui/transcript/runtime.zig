@@ -20479,3 +20479,76 @@ test "hiding an entry inline hides only the entry with that id" {
     try std.testing.expect(runtime.notebook.entries.items[1].raw_bytes.inline_hidden);
     try std.testing.expect(!runtime.hideEntryInline(second + first + 100));
 }
+
+fn testCommandOutputRuntime() TranscriptRuntime {
+    return .{ .layout = .{ .rows = 24, .cols = 72, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+}
+
+const test_command_output_styles: Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+
+/// Everything a command output write can change in `runtime`'s notebook,
+/// written out so two states compare as text. The caller owns the result.
+fn testCommandOutputState(runtime: *const TranscriptRuntime, alloc: Allocator) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writer.print("next={d} open={?d}\n", .{ runtime.notebook.next_entry_id, runtime.notebook.command_output_display.open_command_block });
+    for (runtime.notebook.entries.items) |entry| {
+        try writer.print("entry {d}", .{entry.id()});
+        if (entry == .raw_bytes) try writer.print(" {t} {s}", .{ entry.raw_bytes.class, entry.raw_bytes.bytes });
+        try writer.writeByte('\n');
+    }
+    for (runtime.notebook.command_output_blocks.items) |block| {
+        try writer.print("block total={d} retained={d} open={any} overflow={any}/{any}/{} at={?d} ids={any}\n", .{ block.total_lines, block.retained_text_bytes, block.open_line_indices, block.overflow_open_records, block.overflow_record_visible, block.retention_overflow, block.overflow_line_index, block.live_entry_ids.items });
+        for (block.decoders) |decoder| try writer.print("decoder {d} {} {t} {d}\n", .{ decoder.utf8_pending_len, decoder.pending_cr, decoder.escape_state, decoder.escape_len });
+        for (block.lines.items) |line| try writer.print("line {s} {} {} {?d}\n", .{ line.text, line.visible, line.terminated, line.entry_id });
+    }
+    return out.toOwnedSlice();
+}
+
+test "a decoded command output write copies nothing of the notebook before it" {
+    const alloc = testing_allocator.no_resize;
+    var counts: [2]usize = undefined;
+    for ([_]usize{ 10, 3_000 }, 0..) |earlier_entries, run| {
+        var runtime = testCommandOutputRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: Metrics = .{};
+        for (0..earlier_entries) |_| _ = try runtime.appendRawBytesEntryClassified(alloc, try alloc.dupe(u8, "earlier row"), .unknown_raw);
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "one\ntw", true);
+
+        var counting = std.testing.FailingAllocator.init(alloc, .{});
+        try runtime.writeCommandOutputChunk(counting.allocator(), &metrics, test_command_output_styles, .stdout, "o\nthree\nfo", true);
+        counts[run] = counting.allocations;
+    }
+    try std.testing.expectEqual(counts[0], counts[1]);
+}
+
+fn decodedWriteKeepsNotebookOnFailure(earlier: []const u8, write: []const u8) !void {
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = testCommandOutputRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: Metrics = .{};
+        if (earlier.len > 0) try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, earlier, true);
+        const before = try testCommandOutputState(&runtime, std.testing.allocator);
+        defer std.testing.allocator.free(before);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        runtime.writeCommandOutputChunk(failing.allocator(), &metrics, test_command_output_styles, .stdout, write, true) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            const after = try testCommandOutputState(&runtime, std.testing.allocator);
+            defer std.testing.allocator.free(after);
+            try std.testing.expectEqualStrings(before, after);
+            continue;
+        };
+        try std.testing.expect(!failing.has_induced_failure);
+        return;
+    }
+}
+
+test "a decoded command output write that fails an allocation leaves the notebook as it was" {
+    try decodedWriteKeepsNotebookOnFailure("", "one\ntw");
+    try decodedWriteKeepsNotebookOnFailure("one\ntw", "o\nthree\rTHREE\nfo");
+    try decodedWriteKeepsNotebookOnFailure("a\rb", "c\x1b[31md\n\xc3");
+}

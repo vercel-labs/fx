@@ -1226,6 +1226,11 @@ pub fn writeRecordedCommandOutputChunkAtomic(
             &mutation,
         );
     }
+    // An appended entry drops a shown assistant tail, which only a shadow's
+    // failed commit gives back.
+    if (self.assistant_tail.items.len == 0) {
+        return command_output_runtime.applyDecodedCommandOutputInPlace(self, alloc, metrics, styles, lifecycle_id, stream, text, null);
+    }
 
     var shadow = try cloneRecordedMutationState(self, alloc);
     defer shadow.deinit(alloc);
