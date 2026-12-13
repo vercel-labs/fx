@@ -56,6 +56,8 @@ pub const Typeahead = struct {
     sent: usize = 0,
     held: [held_capacity]u8 = undefined,
     held_len: usize = 0,
+    /// Escape bytes dropped from the type-ahead so far.
+    escapes_dropped: usize = 0,
 
     /// `queued` is the count of bytes that waited in the tty right after
     /// raw mode turned on.
@@ -139,7 +141,10 @@ pub const Typeahead = struct {
         self.left -= bytes.len;
         var kept: usize = 0;
         for (bytes) |byte| {
-            if (byte == escape) continue;
+            if (byte == escape) {
+                self.escapes_dropped += 1;
+                continue;
+            }
             bytes[kept] = byte;
             kept += 1;
         }
@@ -212,6 +217,20 @@ test "type-ahead longer than the hold reads as one paste" {
     try std.testing.expectEqualStrings("\x1b[200~" ++ line ++ "\x1b[201~", got);
 }
 
+test "bytes after type-ahead longer than the hold stay outside the paste, as they came" {
+    const line = "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij";
+    const queued = line ++ "\nmore\n";
+    const later = "\r\x1b[13uLATER\n";
+    for ([_]usize{ 1, 7, 64 }) |read_size| {
+        var typeahead = Typeahead.start(cooked, queued.len);
+        var out: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            "\x1b[200~" ++ line ++ "\nmore\x1b[201~" ++ later,
+            drain(&typeahead, queued ++ later, read_size, &out),
+        );
+    }
+}
+
 test "type-ahead that leaves no text, such as a lone Enter, makes no paste" {
     inline for (.{ "\n", "\x1b", "\x1b\x1b\n" }) |queued| {
         for ([_]usize{ 1, 64 }) |read_size| {
@@ -246,5 +265,6 @@ test "type-ahead cannot end its paste early: its escape bytes are dropped" {
             "\x1b[200~a[201~[13u\nb\x1b[201~\x1b[13u",
             drain(&typeahead, queued ++ "\x1b[13u", read_size, &out),
         );
+        try std.testing.expectEqual(@as(usize, 2), typeahead.escapes_dropped);
     }
 }
