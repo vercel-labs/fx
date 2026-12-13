@@ -70,8 +70,8 @@ fn closest(name: []const u8, surface: Surface, tools: tool_dispatch.Registry) ?[
 
 /// What a rule warning checks a rule's name against.
 pub const Known = struct {
-    /// fx's tools. With none, only a retired name is warned of: a rule that
-    /// names no tool is found only against them.
+    /// fx's tools. With none, only the warning that needs that list is left
+    /// out: a rule that names none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
     /// The configured MCP servers' names, so the advice for an open rule
     /// written for a server names the other servers its tool rule also covers.
@@ -612,10 +612,12 @@ test "rule warnings say what each rule does now and what to write instead" {
         defer alloc.free(text);
         try std.testing.expect(std.ascii.findIgnoreCase(text, "toolbox") == null);
     }
-    // With no list of fx's tools, only a retired name is found.
+    // With no list of fx's tools, only a name that is none of them is not found.
     try std.testing.expect(try ruleText(alloc, testRule("read_fil", "*", .deny), &.{}, .{}) == null);
     const retired_text = (try ruleText(alloc, testRule("capability_search", "*", .deny), &.{}, .{})).?;
     alloc.free(retired_text);
+    const provider_search_text = (try ruleText(alloc, testRule("exa_search", "*", .deny), &.{}, .{})).?;
+    alloc.free(provider_search_text);
     for (cases) |case| {
         const text = try ruleText(alloc, case.rule, case.earlier, .{ .tools = tools, .mcp_servers = case.servers });
         defer if (text) |value| alloc.free(value);

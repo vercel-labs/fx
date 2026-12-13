@@ -1795,7 +1795,7 @@ const StoryTally = struct {
                         .remote => self.commands_remote += 1,
                         .isolated => self.commands_isolated += 1,
                     }
-                } else if (storyArgString(scratch, record, "session_id")) |id| {
+                } else if (shellArgString(scratch, record, "session_id")) |id| {
                     try addDistinct(&self.followed_sessions, scratch, id);
                 } else {
                     self.unnamed_session_calls += 1;
@@ -6624,6 +6624,11 @@ test "a monitor or shell call names the command its tool runs, read as the tool 
     try std.testing.expect(!isSessionFollowUp(scratch, &stop));
     try std.testing.expect((try storyIdentity(scratch, &stop)).kind != .session);
 
+    // A shell follow-up whose session_id is a null placeholder names no session.
+    const null_session: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"session_id\":\"null\"}") };
+    const identity = try storyIdentity(scratch, &null_session);
+    try std.testing.expect(identity.kind != .session or !std.mem.eql(u8, identity.key, "null"));
+
     // A shell interact whose chars is a null placeholder sends nothing, so it is a check.
     const check: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"null\"}") };
     try std.testing.expect(isSessionCheck(scratch, &check));
@@ -6664,7 +6669,7 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             // the one its result names: a `session_id` the run carries, such
             // as a strict-schema model's "null", is one the tool drops
             // before it runs (src/tools/shell/shell.zig elideKnownNullFields).
-            if (isSessionFollowUp(scratch, record)) if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
+            if (isSessionFollowUp(scratch, record)) if (shellArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
             if (record.command_session_id) |id| if (id.len > 0) return .{ .kind = .session, .key = id };
             if (record.result) |result| if (jsonField(scratch, result, "session_id")) |field| switch (field) {
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },

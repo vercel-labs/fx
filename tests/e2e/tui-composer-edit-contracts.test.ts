@@ -29,7 +29,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
-import { writtenBytes } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
@@ -1628,6 +1628,15 @@ tmuxTest(
   TIMEOUT,
 );
 
+/// fx's writes, once they hold the sent message's row, which shows each
+/// control as text and comes after every draw of the draft. fx records a
+/// write after the terminal takes it, so the tape can lag the screen; the
+/// checks for controls read these bytes, which cover every draw so far.
+async function writtenBytesHoldingSentMessage(tape: string): Promise<Buffer> {
+  return writtenBytesHolding(tape, "the sent message's row", (bytes) =>
+    bytes.includes("pre\\u{0085}post\\u{009b}31m o"), TIMEOUT);
+}
+
 tmuxTest(
   "pasted C1 controls never reach the terminal and still reach the model",
   async () => {
@@ -1643,7 +1652,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(`${pasted}X`);
-    const written = await writtenBytes(tape, TIMEOUT);
+    const written = await writtenBytesHoldingSentMessage(tape);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b", "\u0080"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
@@ -1667,7 +1676,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(typed);
-    const written = await writtenBytes(tape, TIMEOUT);
+    const written = await writtenBytesHoldingSentMessage(tape);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);

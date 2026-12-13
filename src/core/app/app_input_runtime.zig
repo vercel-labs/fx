@@ -24504,6 +24504,26 @@ test "app_input_runtime a pasted space after an image is the person's first spac
     try std.testing.expectEqualStrings("[Image #1]  ", app.input_runtime.edit_state.input.items);
 }
 
+test "app_input_runtime a pasted space after an image ends a completion's pending separator and the column memory, as a typed space does" {
+    const alloc = std.testing.allocator;
+    const draft = "[Image #1] @target.txt ";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.clearPendingImages(app.agent());
+    try stageRoutingImageWithItsSeparator(&app, draft);
+    _ = app.input_runtime.edit_state.setCursor(draft.len);
+    app.input_runtime.entities.markFileCompletionSeparator(app.input_runtime.edit_state.input.items, draft.len, draft.len - 1);
+    _ = app.input_runtime.edit_state.setCursor("[Image #1] ".len);
+    app.input_runtime.vertical_navigation.preferred_column = 20;
+
+    try pasteIntoRouting(&app, " ");
+
+    try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator);
+    try std.testing.expect(app.input_runtime.entities.pending_auto_separator == null);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.vertical_navigation.preferredColumn());
+}
+
 test "app_input_runtime Backspace after a pasted space removes only the space, not the image" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

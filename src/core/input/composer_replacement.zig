@@ -95,7 +95,7 @@ pub const State = struct {
     }
 
     /// `replaceSelectionOrInsertSliceBounded` for a paste, whose text lands
-    /// exactly as it is (`composer_insertion.State.insertLiteralSlice`).
+    /// exactly as it is (`composer_insertion.State.insertLiteralSliceBounded`).
     pub fn replaceSelectionOrInsertPastedSliceBounded(
         self: State,
         alloc: Allocator,

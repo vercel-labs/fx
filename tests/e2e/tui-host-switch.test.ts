@@ -30,7 +30,7 @@ import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 import { showsStatusPanel } from "./info-panel";
-import { writtenBytes } from "./tape-writes";
+import { writtenBytes, writtenBytesHolding } from "./tape-writes";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -1216,7 +1216,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText("attached image: switch-draft.png", 15_000);
         await session.sendLiteralText("SWITCH_MAIN_DRAFT");
         await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_DRAFT") && pane.includes("Image 1"), 15_000);
-        const beforeSwitches = (await writtenBytes(tape, TIMEOUT)).length;
+        // fx records a write after the terminal takes it: count from the
+        // write that drew the draft, so the switches' writes come after it.
+        const beforeSwitches = (await writtenBytesHolding(tape, "main's draft", (bytes) =>
+          bytes.includes("SWITCH_MAIN_DRAFT"), TIMEOUT)).length;
 
         // Ctrl+X opens the list over the draft. The subagent's screen has its
         // own composer, and a draft typed there stays there.
@@ -1239,8 +1242,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(again).not.toContain("SWITCH_MAIN_DRAFT");
 
         // Every switch redrew the screen inline: the recording after the
-        // first one holds both drafts and no alternate-screen switch.
-        const switches = (await writtenBytes(tape, TIMEOUT)).subarray(beforeSwitches);
+        // first one holds both drafts and no alternate-screen switch. The
+        // last switch drew the subagent's draft after main's, so the check
+        // waits for that write before it looks for a switch.
+        const switches = (await writtenBytesHolding(tape, "the last switch's draft", (bytes) => {
+          const after = bytes.subarray(beforeSwitches);
+          const mainDraft = after.lastIndexOf("SWITCH_MAIN_DRAFT");
+          return mainDraft >= 0 && after.lastIndexOf("SWITCH_CHILD_DRAFT") > mainDraft;
+        }, TIMEOUT)).subarray(beforeSwitches);
         expect(switches.includes(Buffer.from("SWITCH_CHILD_DRAFT"))).toBe(true);
         expect(switches.includes(Buffer.from("SWITCH_MAIN_DRAFT"))).toBe(true);
         expect(switches.includes(Buffer.from("\x1b[?1049h"))).toBe(false);

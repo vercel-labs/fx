@@ -8549,6 +8549,112 @@ test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
     try std.testing.expectEqualStrings("docs", no_separator);
 }
 
+/// The most bytes of an input that `fuzzStripAnsi` reads. A saved input past
+/// it reads as empty.
+const acp_strip_ansi_buffer_bytes = 1024;
+
+/// Checks `stripAnsiAlloc` on fuzzed text, and `link_rows.linkAddress` on
+/// each escape sequence in it (FXC-4316). The text keeps every byte that is
+/// no escape, in order, and gains only each link's Markdown: a `[` where the
+/// link opens and `](address)` where it closes or the text ends.
+fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [acp_strip_ansi_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var markdown_bytes: usize = 0;
+    var open_address: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] != 0x1b) {
+            try plain.append(alloc, text[index]);
+            index += 1;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(text, index);
+        try std.testing.expect(end > index and end <= text.len);
+        const sequence = text[index..end];
+        index = end;
+        const address = link_rows.linkAddress(sequence) orelse {
+            // Null only for no OSC 8, or one with no terminator, or with no
+            // `;` before its terminator.
+            if (std.mem.startsWith(u8, sequence, link_rows.osc8_prefix)) {
+                const terminator_len: usize = if (std.mem.endsWith(u8, sequence, "\x07"))
+                    1
+                else if (std.mem.endsWith(u8, sequence, "\x1b\\"))
+                    2
+                else
+                    0;
+                if (terminator_len > 0 and sequence.len >= link_rows.osc8_prefix.len + terminator_len) {
+                    const payload = sequence[link_rows.osc8_prefix.len .. sequence.len - terminator_len];
+                    try std.testing.expect(std.mem.findScalar(u8, payload, ';') == null);
+                }
+            }
+            continue;
+        };
+        const terminator: []const u8 = if (std.mem.endsWith(u8, sequence, "\x07")) "\x07" else "\x1b\\";
+        const params_end = @intFromPtr(address.ptr) - @intFromPtr(sequence.ptr) - 1;
+        try std.testing.expect(params_end >= link_rows.osc8_prefix.len);
+        const params = sequence[link_rows.osc8_prefix.len..params_end];
+        try std.testing.expect(std.mem.findScalar(u8, params, ';') == null);
+        const rebuilt = try std.mem.concat(alloc, u8, &.{ link_rows.osc8_prefix, params, ";", address, terminator });
+        defer alloc.free(rebuilt);
+        try std.testing.expectEqualStrings(sequence, rebuilt);
+        if (address.len > 0) {
+            if (open_address == null) {
+                markdown_bytes += 1;
+                open_address = address;
+            }
+        } else if (open_address) |open| {
+            markdown_bytes += "]()".len + open.len;
+            open_address = null;
+        }
+    }
+    if (open_address) |open| markdown_bytes += "]()".len + open.len;
+
+    const stripped = try stripAnsiAlloc(alloc, text);
+    defer if (stripped.ptr != text.ptr) alloc.free(stripped);
+    if (std.mem.findScalar(u8, text, 0x1b) == null) {
+        try std.testing.expect(stripped.ptr == text.ptr and stripped.len == text.len);
+        return;
+    }
+    try std.testing.expectEqual(plain.items.len + markdown_bytes, stripped.len);
+    // Every byte that is no escape, in order.
+    var at: usize = 0;
+    for (plain.items) |byte| {
+        while (at < stripped.len and stripped[at] != byte) at += 1;
+        try std.testing.expect(at < stripped.len);
+        at += 1;
+    }
+}
+
+test "stripAnsiAlloc keeps the text and links of fuzzed escapes as the terminal reads them" {
+    try std.testing.fuzz({}, fuzzStripAnsi, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "plain **markdown** [text](here)",
+            "\x1b[31mred\x1b[0m and \x1b]8;;https://a.example\x1b\\link\x1b]8;;\x1b\\",
+            "\x1b]8;id=1;https://a.example/b;c\x07docs\x1b]8;;\x07 ready",
+            "\x1b]8;id=1\x07no link",
+            "see \x1b]8;;https://a.example",
+            "\x1b]8;;https://a.example\x1b\\open at the end",
+            "\x1b]8;;https://a.example\x07a\x1b]8;;https://b.example\x07b\x1b]8;;\x07",
+            "\x1b]8;;\x07lone close",
+            "Build failed\x1b(B\x1b[m\n",
+            "\x1b",
+            "\x1b[",
+            "\x1b]8;;a\x1bb\x07c",
+        }) ++ @import("fuzz_corpus").acp_strip_ansi.*),
+    });
+}
+
+test "every saved input of the acp_strip_ansi fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_strip_ansi, acp_strip_ansi_buffer_bytes);
+}
+
 test "ACP pending tool_call updates keep provider ids stable and dedupe" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

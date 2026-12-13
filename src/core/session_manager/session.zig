@@ -919,11 +919,13 @@ pub const Session = struct {
         for (bodies, 0..) |body, i| try session.frameMarked(first_seq + i, ts, body);
         const mark = isCancelMark(bodies);
         session.writeFramed(&live.log, first_seq, cause, if (mark) .may_use_reserve else .keep_reserve) catch |err| {
+            // Refused before it touched the file: the log is whole, and the
+            // open turn's mark still fits in its reserve (D117). Read before
+            // `markFailed`, which moves the phase and so `live` with it.
+            const clean = err == error.NoSpace and live.log.status == .open and !mark;
             const fault = storage.ioFault(err);
             session.markFailed(fault);
-            // Refused before it touched the file: the log is whole, and the
-            // open turn's mark still fits in its reserve (D117).
-            if (err == error.NoSpace and live.log.status == .open and !mark) session.cancel_room = true;
+            if (clean) session.cancel_room = true;
             return fault;
         };
         const fork_seq = session.identity.forkSeq();
@@ -1146,6 +1148,11 @@ pub const Session = struct {
     }
 
     /// Fails a live session with `cause`; the first cause is the one kept.
+    /// It moves `session.phase` from `.live` to `.failed`, so a pointer into
+    /// the live arm, such as a `*Live` or its `*Log`, names the old arm
+    /// after it: a caller reads what it needs first and returns, as
+    /// `writeBodies` and `writeCacheSnapshot` do, or reads `session.phase`
+    /// again, as `closeLocked` does.
     fn markFailed(session: *Session, cause: storage.IoFault) void {
         switch (session.phase) {
             .live => |live| session.phase = .{ .failed = live },

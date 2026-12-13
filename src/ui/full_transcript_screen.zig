@@ -1788,6 +1788,99 @@ test "a pending key stops the rows while they drop the marks after a ?" {
     }
 }
 
+// FXC-4278: a tab at the row's last column moves nowhere, so the Ctrl+O rows
+// stepped through a long run of them one tab at a time, as the paged command
+// record did before #6015.
+test "the Ctrl+O rows step over a run of tabs past the row's end at once" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    const tails = [_][]const u8{ "", "X", "XY", "\r\nxyz", "\u{301}x" };
+    for ([_]u16{ 1, 2, 3, 4, 8, 9, 10, 20, 80 }) |cols| for ([_][]const u8{ "", "abc", "abcdefghij" }) |lead| for (tails) |tail| {
+        errdefer std.debug.print("{d} columns, lead {f}, tail {f}\n", .{ cols, std.zig.fmtString(lead), std.zig.fmtString(tail) });
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 5_000, 50_000 }, 0..) |tab_count, index| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(alloc, lead);
+            try text.appendNTimes(alloc, '\t', tab_count);
+            try text.appendSlice(alloc, tail);
+            var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+            defer walker.deinit();
+            const before = test_walker_steps;
+            _ = try walker.append(text.items);
+            steps[index] = test_walker_steps - before;
+            // The rows write each byte of the text, and fx's terminal engine
+            // draws them on as many rows as the walker counts.
+            const rows = try walker.toOwnedSlice();
+            defer alloc.free(rows);
+            try std.testing.expectEqualStrings(text.items, rows);
+            var grid = try vt_emulator.Grid.init(alloc, cols, @intCast(walker.totalRows() + 2));
+            defer grid.deinit();
+            var stats: vt_emulator.FeedStats = .{};
+            try grid.feedWithStats(rows, &stats);
+            try std.testing.expectEqual(walker.totalRows(), @max(stats.max_row_touched, 1));
+        }
+        errdefer std.debug.print("{d} steps for the shorter run, {d} for the longer\n", .{ steps[0], steps[1] });
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+    // The tabs held after a `?` that fills its one column, which draw once
+    // the next piece shows no mark after them.
+    var steps: [2]usize = undefined;
+    for ([_]usize{ 5_000, 50_000 }, 0..) |tab_count, index| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, "\u{65e5}");
+        try text.appendNTimes(alloc, '\t', tab_count);
+        var walker = ProjectionRowWalker.initWindow(alloc, 1, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        walker.beginText();
+        const before = test_walker_steps;
+        _ = try walker.appendTextPiece(text.items, "");
+        _ = try walker.appendTextPiece("x", "");
+        steps[index] = test_walker_steps - before;
+        const rows = try walker.toOwnedSlice();
+        defer alloc.free(rows);
+        try std.testing.expectEqualStrings("?", rows[0..1]);
+        try std.testing.expectEqual(tab_count, std.mem.countScalar(u8, rows, '\t'));
+        try std.testing.expectEqualStrings("x", rows[rows.len - 1 ..]);
+        try std.testing.expectEqual(@as(u32, 1), walker.totalRows());
+    }
+    try std.testing.expectEqual(steps[0], steps[1]);
+}
+
+// FXC-4278: the rows counted one unit of work for a whole escape sequence, so
+// a key pressed while they wrote a long link stopped nothing (R2.1).
+test "a pending key stops the Ctrl+O rows in a long escape sequence or run of tabs" {
+    const alloc = std.testing.allocator;
+    // More bytes than the checkpoint's work between two polls.
+    const long = try alloc.alloc(u8, 6_000);
+    defer alloc.free(long);
+    @memset(long, 'a');
+    const params = try alloc.alloc(u8, 6_000);
+    defer alloc.free(params);
+    for (0..params.len / 2) |index| @memcpy(params[2 * index ..][0..2], "1;");
+    const Case = struct { name: []const u8, parts: []const []const u8, tabs: usize = 0, cols: u16 = 80 };
+    const cases = [_]Case{
+        .{ .name = "link closed by ST", .parts = &.{ "\x1b]8;;https://example.com/", long, "\x1b\\link\x1b]8;;\x1b\\" } },
+        .{ .name = "link closed by BEL", .parts = &.{ "\x1b]8;;https://example.com/", long, "\x07link\x1b]8;;\x07" } },
+        .{ .name = "style with many parameters", .parts = &.{ "\x1b[", params, "1mx" } },
+        // At one column the `x` fills the row, so each tab moves nowhere.
+        .{ .name = "tabs past the row's end", .parts = &.{"x"}, .tabs = 6_000, .cols = 1 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (case.parts) |part| try text.appendSlice(alloc, part);
+        try text.appendNTimes(alloc, '\t', case.tabs);
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        var walker = ProjectionRowWalker.initWindow(alloc, case.cols, 0, std.math.maxInt(u16), &checkpoint);
+        defer walker.deinit();
+        try std.testing.expectError(error.InputPending, walker.append(text.items));
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
 test "a pending key stops a stored result's rows on its pages of marks after a ?" {
     // FXC-3805: the stored result's pages reach the rows through the same
     // walk, which no other step of the measure counts.
@@ -4306,7 +4399,7 @@ pub fn buildProjection(
     };
 }
 
-pub fn buildProjectionWithResolver(
+fn buildProjectionWithResolver(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
     details: []const ToolDetailRecord,
@@ -4332,7 +4425,10 @@ pub fn buildProjectionWithResolver(
     };
 }
 
-fn buildProjectionWithDiffResolverInterruptible(
+/// Builds the projection and polls `checkpoint` as it goes, so the page
+/// worker's build stops at its next checkpoint once its page is no longer
+/// wanted (R2.1).
+pub fn buildProjectionWithDiffResolverInterruptible(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
     details: []const ToolDetailRecord,
@@ -4638,6 +4734,11 @@ fn walkProjectionSegments(
     return anchor_row;
 }
 
+/// The steps the Ctrl+O rows take: one for each character, escape sequence,
+/// or run of tabs they read, and one for each tab that moves to a stop, for
+/// the test that a run of tabs at the row's end takes one step.
+threadlocal var test_walker_steps: usize = 0;
+
 /// Single row-geometry walk (wrap rules of `visualRowsForLine`) behind both
 /// measurement and window extraction, so scroll bounds cannot disagree with
 /// the rows the window yields. A window captures rows [start_row, end_row).
@@ -4826,14 +4927,19 @@ const ProjectionRowWalker = struct {
     }
 
     fn emit(self: *ProjectionRowWalker, bytes: []const u8) !void {
-        if (self.window) |*window| {
-            if (self.row >= window.start_row) {
-                if (bytes.len > self.max_output_bytes -| window.writer.written().len) {
-                    return error.PreparedWindowTooLarge;
-                }
-                try window.writer.writer.writeAll(bytes);
-            }
+        if (try self.windowWriter(bytes.len)) |writer| try writer.writeAll(bytes);
+    }
+
+    /// The writer of the armed window when the current row is in it and
+    /// `len` more bytes fit there; null in a measure, or when the row is
+    /// above the window.
+    fn windowWriter(self: *ProjectionRowWalker, len: usize) !?*std.Io.Writer {
+        const window = if (self.window) |*armed| armed else return null;
+        if (self.row < window.start_row) return null;
+        if (len > self.max_output_bytes -| window.writer.written().len) {
+            return error.PreparedWindowTooLarge;
         }
+        return &window.writer.writer;
     }
 
     /// Returns false once the armed window is fully captured.
@@ -4858,12 +4964,22 @@ const ProjectionRowWalker = struct {
         self.held_tabs = 0;
     }
 
-    /// Writes a tab, which moves to the next stop. At a full row it stays on
-    /// the row's last column, where the next character draws, as fx's
-    /// terminal engine and xterm draw it.
-    fn appendTab(self: *ProjectionRowWalker) !void {
-        try self.emit("\t");
-        self.col = display_width.nextTabStopColumn(self.col, self.cols);
+    /// Writes `count` tabs, each of which moves to the next stop. At a full
+    /// row a tab stays on the row's last column, where the next character
+    /// draws, as fx's terminal engine and xterm draw it, and so does each tab
+    /// after it, so the walker writes the rest of the run at once.
+    fn appendTabs(self: *ProjectionRowWalker, count: usize) !void {
+        if (count == 0) return;
+        var left = count;
+        while (left > 0 and self.col < self.cols) : (left -= 1) {
+            if (builtin.is_test) test_walker_steps += 1;
+            try self.emit("\t");
+            self.col = display_width.nextTabStopColumn(self.col, self.cols);
+        }
+        if (left > 0) {
+            if (try self.windowWriter(left)) |writer| try writer.splatByteAll('\t', left);
+            self.col = self.cols;
+        }
         self.row_has_bytes = true;
     }
 
@@ -4895,13 +5011,18 @@ const ProjectionRowWalker = struct {
         // What comes now is no mark of the `?`, so the tabs held for one
         // draw as tabs.
         if (self.windowFilled()) return false;
-        while (self.held_tabs > 0) : (self.held_tabs -= 1) try self.appendTab();
+        try self.appendTabs(self.held_tabs);
+        self.held_tabs = 0;
         while (index < bytes.len) {
+            if (builtin.is_test) test_walker_steps += 1;
             try build_checkpoint.tick(self.build_checkpoint);
             if (self.windowFilled()) return false;
             const ch = bytes[index];
             if (ch == 0x1b) {
                 const end = display_width.ansiSequenceEnd(bytes, index);
+                // The tick counted the escape's first byte, and the rest
+                // count too, so a long link still polls for input (R2.1).
+                try build_checkpoint.consume(self.build_checkpoint, end -| (index + 1));
                 try self.emit(bytes[index..end]);
                 self.row_has_bytes = true;
                 index = end;
@@ -4923,8 +5044,12 @@ const ProjectionRowWalker = struct {
                 continue;
             }
             if (ch == '\t') {
-                try self.appendTab();
-                index += 1;
+                // The run goes in one step. The tick counted its first tab,
+                // and the rest count too (R2.1).
+                const run_end = std.mem.findNonePos(u8, bytes, index, "\t") orelse bytes.len;
+                try build_checkpoint.consume(self.build_checkpoint, run_end - index - 1);
+                try self.appendTabs(run_end - index);
+                index = run_end;
                 continue;
             }
             if (ch < 32) {

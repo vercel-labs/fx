@@ -3243,26 +3243,34 @@ class TargetPickScanTests(unittest.TestCase):
         # As for DoorScan's entries (#5889's review, item 4): an entry whose
         # function is gone, renamed, or no longer picks beside store work lets
         # a later function of that name pass. So the rule, with only that
-        # entry left out, must find that function in its file.
+        # entry left out, must find that function in its file, which must be
+        # one the rule reads (#5997's review).
         tree = check_boundaries.Tree(ROOT)
         checked = 0
-        for rule in check_boundaries.RULES["session-store"]:
-            if not isinstance(rule, check_boundaries.TargetPickScan):
-                continue
-            for index, (path, function) in enumerate(rule.picks_allowed_in):
-                with self.subTest(path=path, function=function):
-                    self.assertTrue((ROOT / path).is_file(), path)
-                    spans = tree.facts_of(path, names=True).fn_spans or ()
-                    lines = {span.line for span in spans if span.name == function and not span.in_test}
-                    self.assertTrue(lines, f"{path} has no function {function}")
-                    rest = tuple(entry for at, entry in enumerate(rule.picks_allowed_in) if at != index)
-                    found = check_boundaries.target_pick_scan(tree, dataclasses.replace(rule, sources=(path,), picks_allowed_in=rest))
-                    self.assertTrue(
-                        any(hit.startswith(f"{path}:{line}: ") for hit in found for line in lines),
-                        f"{path}: the rule finds no pick beside store work in {function}",
-                    )
-                    checked += 1
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if not isinstance(rule, check_boundaries.TargetPickScan):
+                    continue
+                checked += self.check_allowed_picks(tree, name, rule)
         self.assertGreater(checked, 0)
+
+    def check_allowed_picks(self, tree: check_boundaries.Tree, name: str, rule: check_boundaries.TargetPickScan) -> int:
+        checked = 0
+        for index, (path, function) in enumerate(rule.picks_allowed_in):
+            with self.subTest(name, path=path, function=function):
+                self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
+                self.assertTrue((ROOT / path).is_file(), path)
+                spans = tree.facts_of(path, names=True).fn_spans or ()
+                lines = {span.line for span in spans if span.name == function and not span.in_test}
+                self.assertTrue(lines, f"{path} has no function {function}")
+                rest = tuple(entry for at, entry in enumerate(rule.picks_allowed_in) if at != index)
+                found = check_boundaries.target_pick_scan(tree, dataclasses.replace(rule, sources=(path,), picks_allowed_in=rest))
+                self.assertTrue(
+                    any(hit.startswith(f"{path}:{line}: ") for hit in found for line in lines),
+                    f"{path}: the rule finds no pick beside store work in {function}",
+                )
+                checked += 1
+        return checked
 
 
 class FieldWalkMemoryTests(unittest.TestCase):
@@ -3596,6 +3604,26 @@ class AllowedPickOrderTests(unittest.TestCase):
         missing = tuple((f"src/acp/missing_{n}.zig", "f") for n in range(8))
         with self.assertRaisesRegex(check_boundaries.CheckError, "^src/acp/missing_0.zig is named in a boundary rule"):
             check_boundaries.target_pick_scan(check_boundaries.Tree(repo.path), self.rule(missing))
+
+
+class ObjectScratchMemoryTests(unittest.TestCase):
+    """objectNames reuses one work list for a file (#6008's review), so
+    fields whose object is a branch hold no more memory than fields whose
+    object is a name, in a file of the same tokens and names."""
+
+    def test_many_branch_objects_hold_no_more_memory_than_name_objects(self) -> None:
+        # `(a orelse a).x` and `(a).x orelse a` parse to the same nodes and
+        # give the same names; only the first walks a branch for x's object.
+        tool = str(zig_facts.tool())
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for name, line in (("names", "    _ = (a).x orelse a;\n"), ("branches", "    _ = (a orelse a).x;\n")):
+                path = pathlib.Path(folder) / f"{name}.zig"
+                path.write_text("fn f(a: anytype) void {\n" + line * 150000 + "}\n")
+                listing = pathlib.Path(folder) / f"{name}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out"), "--names"]))
+        self.assertLess(peaks[1] - peaks[0], 8 * 1024, peaks)
 
 
 if __name__ == "__main__":

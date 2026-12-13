@@ -1525,6 +1525,16 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
 
   try {
     process.env.FX_HOME = join(root, "developer-profile");
+    // TmuxSession starts a server through fxChildEnv, which drops FX_HOME,
+    // so the test starts its server first, from this shell's environment, as
+    // a developer's long-lived server holds it. Then only the pane's own
+    // `-u FX_HOME` keeps it from the pane (FXC-4280).
+    tmux(
+      [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-home-seed", "sleep 60"],
+      { server: socketName, env: { ...process.env }, stdio: "pipe" },
+    );
+    expect(tmux(["show-environment", "-g", "FX_HOME"], { server: socketName, stdio: "pipe" }).toString().trim())
+      .toBe(`FX_HOME=${process.env.FX_HOME}`);
     expect(await paneFxHome("inherited", {})).toBeNull();
 
     const explicit = join(root, "test-profile");
@@ -2793,6 +2803,7 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
       `}));\nawait Bun.sleep(5_000);\n`,
   );
 
+  const socketName = `fx-large-env-${process.pid}-${Date.now().toString(36)}`;
   let session: TmuxSession | undefined;
   let launchScriptPath = "";
   let exitStatusPath = "";
@@ -2802,11 +2813,21 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
     const previousGrepRelease = process.env.FX_TEST_GREP_RELEASE;
     process.env.FX_TEST_GREP_RELEASE = "stale-hold-value";
     try {
+      // TmuxSession starts a server through fxChildEnv, which drops the name,
+      // so the test starts its server first, from this shell's environment,
+      // as a runner's long-lived server holds it. Then only the pane's own
+      // `-u FX_TEST_GREP_RELEASE` keeps it from the pane (FXC-4280).
+      tmux(
+        [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-large-env-seed", "sleep 60"],
+        { server: socketName, env: { ...process.env }, stdio: "pipe" },
+      );
+      expect(tmux(["show-environment", "-g", "FX_TEST_GREP_RELEASE"], { server: socketName, stdio: "pipe" }).toString().trim())
+        .toBe("FX_TEST_GREP_RELEASE=stale-hold-value");
       session = await TmuxSession.create({
         cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
         cwd: root,
         stderrPath,
-        isolated: true,
+        socketName,
         startupWaitMs: 100,
         // The test's own names: TmuxSession refuses fxChildEnv's output.
         env: {
@@ -2840,6 +2861,9 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
     await session?.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
     if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
     if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
     rmSync(root, { recursive: true, force: true });

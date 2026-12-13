@@ -36,3 +36,4 @@ scripts.tests.test_workflow_text
 scripts.tests.test_zig_cache
 scripts.tests.test_zig_cache_prune
 scripts.tests.test_zig_imports
+scripts.tests.test_zig_verbose

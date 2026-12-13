@@ -1090,7 +1090,9 @@ pub fn composeFooterFrame(
         );
     };
     frame.danger_status_visible = danger_status_visible;
-    if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, approval_active or ctx.ctrl_c_pending);
+    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits.
+    const keep_hint_row = approval_active or ctx.ctrl_c_pending;
+    if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, keep_hint_row);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
     if (input.input_visible) {
@@ -1555,54 +1557,6 @@ test "transcript viewer footer shows the status note beside its keys" {
     );
 }
 
-test "a menu's hint row keeps an armed Ctrl+C prompt when a status note does not fit beside it" {
-    const alloc = std.testing.allocator;
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 24,
-            .cols = 40,
-            .content_bottom = 20,
-            .divider_top_row = 21,
-            .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
-        },
-        .owned_top_row = 1,
-        .viewport_top_row = 1,
-        .cursor_row = 10,
-        .cursor_col = 1,
-    };
-    defer shell.deinit(alloc);
-    var ctx = testContext(&input);
-    ctx.status_note = "paste not added while the key field is open; paste again";
-    var planner_input: FooterPlannerInput = .{
-        .active_label = null,
-        .ctx = ctx,
-        .place_mid_line_active = false,
-        .input_extra = 0,
-        .input_visible = true,
-        .picker_rows = 2,
-        .banner_active = false,
-        .show_picker = true,
-        .picker_kind = .help,
-        .picker_items = &.{ "/model", "/usage" },
-    };
-
-    // Unarmed, the note takes the keys' place for its few seconds.
-    const plan = planFooterPaint(&shell, planner_input);
-    var frame = try composeFooterFrame(alloc, &shell, planner_input, plan.paint);
-    defer frame.deinit(alloc);
-    try expectFrameRowContains(&frame, plan.paint.footer.hint, shell.layout.cols, "paste not added");
-
-    planner_input.ctx.ctrl_c_pending = true;
-    const armed_plan = planFooterPaint(&shell, planner_input);
-    var armed_frame = try composeFooterFrame(alloc, &shell, planner_input, armed_plan.paint);
-    defer armed_frame.deinit(alloc);
-    try expectFrameRowTextTrimmed(&armed_frame, armed_plan.paint.footer.hint, shell.layout.cols, "press ctrl+c again to exit");
-}
-
 test "transcript viewer footer says when older history could not load or is damaged" {
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
@@ -2063,6 +2017,54 @@ test "footer generic picker selection reaches bottom before scrolling" {
 test "footer generic picker selection moves up before reverse scrolling" {
     try expectGenericPickerSelectionAtRow(.model_stage, 5, 1, 4);
     try expectGenericPickerSelectionAtRow(.file, 5, 1, 4);
+}
+
+test "a narrow menu keeps its pending ctrl+c cue whole when a status note shows" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 24,
+            .cols = 40,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 10,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+    var ctx = testContext(&input);
+    ctx.ctrl_c_pending = true;
+    ctx.status_note = "No assistant reply to copy right now.";
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .picker_rows = 3,
+        .banner_active = false,
+        .show_picker = true,
+        .picker_kind = .help,
+        .picker_items = &.{ "help item 0", "help item 1", "help item 2" },
+    };
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    try frame_plan.paint.validate();
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+    var hint_text: []const u8 = "";
+    for (frame.rows.items) |row| {
+        if (row.row == frame_plan.paint.footer.hint) hint_text = row.text.items;
+    }
+    // The 40-column row has no room for the note beside the cue, so the note waits; the cue stays.
+    try std.testing.expect(std.mem.find(u8, hint_text, "press ctrl+c again to exit") != null);
+    try std.testing.expect(std.mem.find(u8, hint_text, "No assistant reply") == null);
 }
 
 test "footer picker status frame owns unused reserved picker rows" {
