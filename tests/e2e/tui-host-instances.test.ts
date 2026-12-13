@@ -2822,8 +2822,10 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // Each call is checked with main's approvals when it comes, so the
         // command that began before the reset asks for its call.
         await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
-        await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        expect(readFileSync(join(workspace, "mcp-exit-1.txt"), "utf8").trim()).toBe("exit=0");
+        // The shell creates the file before echo writes to it, so the test
+        // waits for the text, not the file.
+        await waitUntil("the first command's call", () => exitOf(workspace, 1) !== "", 30_000, session);
+        expect(exitOf(workspace, 1)).toBe("exit=0");
         // The next command's call asks too.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");

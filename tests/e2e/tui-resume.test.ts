@@ -428,7 +428,9 @@ test.skipIf(!tmuxAvailable())("suspended sessions retain exclusive writer owners
     expect(readFileSync(events).subarray(0, accepted.length).equals(accepted)).toBe(true);
     expect(await tui.captureFullScrollback()).not.toContain("InvalidTranscriptTransition");
     await tui.sendText("/quit");
-    await tui.waitForPane(() => existsSync(exitPath), TIMEOUT);
+    // The shell creates the file before printf writes the status, so the test
+    // waits for the status, not the file.
+    await tui.waitForPane(() => existsSync(exitPath) && readFileSync(exitPath, "utf8") !== "", TIMEOUT);
     expect(readFileSync(exitPath, "utf8")).toBe("0");
     const cold = await runFx(["ask", "--json", "--resume", id, "Read the saved conversation."], { cwd: workspace, env, timeoutMs: TIMEOUT });
     expect(cold.code).toBe(0);
