@@ -409,8 +409,9 @@ fn sendReview(
     var wiping: secret.Wiping = .init(alloc);
     var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
-    // One byte past the cap tells an answer at the cap from a larger one.
-    const answer_buffer = try wiping.allocator().alloc(u8, jev_answer_max_bytes + 1);
+    // An answer at the cap fills this room and ends; a larger one fails the
+    // write of its first byte past it, which is the one check of the cap.
+    const answer_buffer = try wiping.allocator().alloc(u8, jev_answer_max_bytes);
     defer wiping.allocator().free(answer_buffer);
     var out: std.Io.Writer = .fixed(answer_buffer);
 
@@ -450,7 +451,6 @@ fn sendReview(
     }
 
     const body = out.buffered();
-    if (body.len > jev_answer_max_bytes) return answerTooLarge();
     const jev = parseJevDecision(alloc, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => {
@@ -644,29 +644,32 @@ test "a jev answer one byte past its cap is a failed review, and one at the cap 
     const alloc = std.testing.allocator;
     var cancel = std.atomic.Value(bool).init(false);
     const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
-    // The answer two bytes past the cap is longer than the room the client
-    // reads into, so its read stops there.
-    for ([_]usize{ jev_answer_max_bytes, jev_answer_max_bytes + 1, jev_answer_max_bytes + 2 }) |len| {
-        errdefer std.debug.print("answer bytes: {d}\n", .{len});
+    // With a Content-Length and in chunks, whose reader reads the last chunk
+    // only after the body's last byte: a room one byte larger or smaller than
+    // the cap reads one of these answers the wrong way.
+    for ([_]bool{ false, true }) |chunked| for ([_]usize{ jev_answer_max_bytes - 1, jev_answer_max_bytes, jev_answer_max_bytes + 1, jev_answer_max_bytes + 2 }) |len| {
+        errdefer std.debug.print("answer bytes: {d} chunked: {}\n", .{ len, chunked });
         var server = try FakeJevServer.init(.padded_ok);
         defer server.deinit();
         server.padded_len = len;
+        server.chunked = chunked;
         try server.start();
         var config = Config{ .api_key = "test-key", .endpoint = server.url };
         switch (try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel)) {
             .completion => |owned| {
                 var held = owned;
                 held.deinit(alloc);
-                try std.testing.expectEqual(jev_answer_max_bytes, len);
+                try std.testing.expect(len <= jev_answer_max_bytes);
             },
             .failed => |failure| {
                 try std.testing.expect(len > jev_answer_max_bytes);
                 try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.dropped, failure.kind);
+                // Refused by the cap, not as a failed request.
                 try std.testing.expectEqualStrings("jev_answer_too_large", failure.error_name);
             },
             else => return error.TestUnexpectedResult,
         }
-    }
+    };
 }
 
 test "a request that fails on a proxy's 407 is not sent again; network failures are" {
@@ -734,8 +737,11 @@ test "the fake jev server stops when no client connects" {
 }
 
 const FakeJevServer = struct {
-    /// `padded_ok`: `ok_body` and then spaces, `padded_len` bytes in all.
+    /// `padded_ok`: `ok_body` and then spaces, `padded_len` bytes in all,
+    /// sent in chunks when `chunked` is set.
     const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok };
+    /// The largest chunk of a chunked `padded_ok` answer.
+    const chunk_bytes = 64 * 1024;
     const ok_body =
         \\{"model":"jev-1.13.0","answers":{"decision":{"type":"choice","choice":"clear","probabilities":{"clear":0.99,"caution":0.01},"confidence":0.98}},"usage":{"input_tokens":100,"output_tokens":10}}
     ;
@@ -748,6 +754,7 @@ const FakeJevServer = struct {
     url: []u8,
     mode: Mode,
     padded_len: usize = 0,
+    chunked: bool = false,
     path: []const u8 = "/v1/systemone",
     serving: testing_listener.ServerThread = .{},
     failure: ?anyerror = null,
@@ -844,6 +851,20 @@ const FakeJevServer = struct {
         const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(zio, &write_buffer);
+        if (self.chunked) {
+            try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{x}\r\n{s}\r\n", .{ status, body.len, body });
+            var left = pad;
+            while (left > 0) {
+                const n = @min(left, chunk_bytes);
+                try writer.interface.print("{x}\r\n", .{n});
+                try writer.interface.splatByteAll(' ', n);
+                try writer.interface.writeAll("\r\n");
+                left -= n;
+            }
+            try writer.interface.writeAll("0\r\n\r\n");
+            try writer.interface.flush();
+            return;
+        }
         try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, body.len + pad + body_end.len, body });
         try writer.interface.splatByteAll(if (self.mode == .padded_ok) ' ' else 'x', pad);
         try writer.interface.writeAll(body_end);
