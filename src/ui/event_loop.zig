@@ -26,7 +26,11 @@ pub const EventLoopCallbacks = struct {
 
 /// Waits for input, and for room on the terminal while it is owed bytes.
 fn pollLoop(terminal: anytype, callbacks: EventLoopCallbacks, timeout_ms: i32) !shell_runtime.PollResult {
-    if (comptime @hasDecl(@TypeOf(terminal), "pollInputOrWritable")) {
+    const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(terminal),
+    };
+    if (comptime @hasDecl(Terminal, "pollInputOrWritable")) {
         if (callbacks.owed_output_handle) |handle| {
             if (handle(callbacks.ctx)) |output| return terminal.pollInputOrWritable(timeout_ms, output);
         }

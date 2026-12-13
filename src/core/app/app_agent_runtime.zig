@@ -1693,19 +1693,22 @@ pub fn Runtime(comptime App: type) type {
             return agent.session.cacheWarmer();
         }
 
-        /// Gives the turn's session the worker's flag for the person's
-        /// cancel, so the session writes the cancel's durable mark and tells
-        /// the worker once it is synced, and gives the turn's request the
-        /// same flag, so a close saves no clean record for it (D108). Main's
-        /// agent and each subagent's have a worker and a session of their
-        /// own, so a child's mark goes in the child's own log. The mark names
-        /// turn `turn_id`, so it settles that turn's cancel and no other.
+        /// Gives the turn's session the worker's record of cancels, so the
+        /// session writes a cancel's durable mark into the log turn of the
+        /// turn it names and reports there each turn that can never resume,
+        /// and tells the session that the writes from now on are turn
+        /// `turn_id`'s. The turn's request reads that turn's own cancel, so a
+        /// close saves no clean record for it (D108). Main's agent and each
+        /// subagent's have a worker and a session of their own, so a child's
+        /// mark goes in the child's own log
+        /// (`tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn).
         fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps, turn_id: u64) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
-                !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
+                !@hasField(@TypeOf(agent.worker), "turn_marks")) return;
             const v2 = agent.session_persistence.v2 orelse return;
-            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced, turn_id);
-            deps.cancel_intent = &agent.worker.cancel_intent;
+            v2.watchTurns(&agent.worker.turn_marks);
+            v2.turnBegins(turn_id);
+            deps.turn_cancel = .{ .marks = &agent.worker.turn_marks, .turn = turn_id };
         }
 
         pub fn processContextCompaction(
@@ -2232,6 +2235,12 @@ pub fn Runtime(comptime App: type) type {
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
+                // A subagent's screen draws no image, so its images take no
+                // file of the main transcript's store.
+                .tool_image_display = if (comptime @hasField(App, "tool_image_display"))
+                    if (parent_run != null) null else if (app.tool_image_display) |*display| display else null
+                else
+                    null,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
                 .origin = if (parent_run != null) .subagent else .root,
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
@@ -2990,8 +2999,7 @@ test "a merge of approvals makes one copy of the instance's list: a slice and tw
         try std.testing.expectEqual(@as(usize, 1 + 2 * count), counting.alloc_index);
         try std.testing.expectEqual(own.len + count, merged.len);
         for (merged[own.len..]) |grant| {
-            alloc.free(grant.tool_name);
-            alloc.free(grant.target_path);
+            types.freePermissionGrant(alloc, grant);
         }
         alloc.free(merged);
     }

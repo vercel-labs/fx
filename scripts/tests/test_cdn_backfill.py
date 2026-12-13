@@ -8,6 +8,7 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.sigterm import default_sigterm_in_child
 from scripts.tests.test_ci_modules import ci_runs_module
 
 
@@ -109,6 +110,10 @@ class BackfillLoopTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            # The runner's shell has SIGTERM's default action, so a
+            # cancelled step ends there. Under `trap '' TERM` the step's
+            # shell ignored it and ran on to its summary (FXC-4211).
+            preexec_fn=default_sigterm_in_child,
         )
         return result, log.read_text().split() if log.exists() else []
 

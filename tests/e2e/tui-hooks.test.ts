@@ -3,7 +3,7 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
@@ -23,8 +23,10 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { Profile } from "./shell-sessions";
+import { createHash } from "node:crypto";
 import { waitForCondition } from "./fixtures/shared-helpers";
-import { onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
+import { acceptedLineCounts, onlySessionId, openAcceptedTexts, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
 import { catalogMenuShown } from "./tui-render-assertions";
 
@@ -1148,6 +1150,249 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// FXC-4084: in a saved session, the prompts a ConfigChange check holds have left the composer, so the session log
+// keeps them from Enter on (R3.4). A copy of the profile taken while the check waits resumes with both back in the
+// composer, in order and once, and nothing reaches the model until the person sends them. The original goes on: the
+// check's release sends both once, and each has one accepted line and one delivered line.
+test.skipIf(!tmuxAvailable())(
+  "prompts held by a /fast hook check in a saved session come back in the composer when a copy taken during the wait resumes",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "fast-copy-gate-open");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const { session, gateway } = await launchFastCapable(
+      fixture,
+      [fakeGatewayFinalText("earlier answer"), fakeGatewayFinalText("held answer")],
+      { FX_TRACE_LOG: trace },
+    );
+    await session.waitForText("full access ·", TIMEOUT);
+    await session.sendText("earlier prompt");
+    await session.waitForReplyAndTurnEnd("earlier answer", TIMEOUT);
+    const id = onlySessionId(fixture.home);
+
+    await session.sendText("/fast");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    await session.sendText("first held prompt");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    await session.sendText("second held prompt");
+    await session.waitForText("┋ second held prompt", 3_000);
+    expect(gateway.requestCount()).toBe(1);
+    expect(openAcceptedTexts(fixture.home, id)).toEqual(["first held prompt", "second held prompt"]);
+
+    const copy = makeFixture();
+    cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
+    const copyGateway = startFakeGateway([fakeGatewayFinalText("copy answer")], { models: () => fastCatalog });
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume ${id}`,
+      cwd: fixture.workspace,
+      stderrPath: join(copy.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      env: fxEnv(copy, copyGateway),
+    });
+    try {
+      const restored = await resumed.waitForPane(
+        (pane) => pane.includes("2 prompts you sent before fx stopped were not delivered. They are back in the composer."),
+        TIMEOUT,
+      );
+      const rows = restored.split("\n");
+      const first = rows.findIndex((row) => /^┃ first held prompt\s*$/.test(row));
+      const second = rows.findIndex((row) => /^┃ second held prompt\s*$/.test(row));
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(second).toBeGreaterThan(first);
+      expect(count(await resumed.captureFullScrollback(), "first held prompt")).toBe(1);
+      expect(copyGateway.requestCount()).toBe(0);
+      // Restored once: the resume withdrew them from the copy's log.
+      expect(openAcceptedTexts(copy.home, id)).toEqual([]);
+
+      await resumed.sendKeys("Enter");
+      await resumed.waitForText("copy answer", TIMEOUT);
+      expect(copyGateway.requestCount()).toBe(1);
+      const copyBody = copyGateway.requests[0]!.body;
+      expect(copyBody.indexOf("first held prompt")).toBeGreaterThanOrEqual(0);
+      expect(copyBody.indexOf("first held prompt")).toBeLessThan(copyBody.indexOf("second held prompt"));
+      expect(readFileSync(join(copy.root, "stderr.log"), "utf8")).toBe("");
+    } finally {
+      await resumed.kill();
+      copyGateway.stop();
+    }
+
+    writeFileSync(gate, "");
+    await session.waitForReplyAndTurnEnd("held answer", TIMEOUT);
+    expect(gateway.requestCount()).toBe(2);
+    const body = gateway.requests[1]!.body;
+    expect(body.indexOf("first held prompt")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("first held prompt")).toBeLessThan(body.indexOf("second held prompt"));
+    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
+      "first held prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+      "second held prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+    });
+    expect(openAcceptedTexts(fixture.home, id)).toEqual([]);
+  },
+  TEST_TIMEOUT,
+);
+
+// FXC-4084: a held prompt keeps all of a paste larger than a log line takes, which its record keeps as a blob, and
+// an image attached to a held prompt keeps its snapshot. A copy taken while the check waits gives both back, and
+// sends them only when the person does.
+test.skipIf(!tmuxAvailable())(
+  "a large paste and an image held by a /fast hook check come back whole when a copy taken during the wait resumes",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "fast-large-gate-open");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const visionCatalog = fastCatalog.map((model) => ({ ...model, tags: [...model.tags, "vision"] }));
+    const { session } = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("earlier answer"), fakeGatewayFinalText("held answer")], { models: () => visionCatalog }),
+      { FX_TRACE_LOG: trace },
+    );
+    await session.waitForText("full access ·", TIMEOUT);
+    await session.sendText("earlier prompt");
+    await session.waitForReplyAndTurnEnd("earlier answer", TIMEOUT);
+    const id = onlySessionId(fixture.home);
+
+    // Past the 256 KiB a log line holds inline (`session_adapter.max_inline_piece_bytes`).
+    const paste = `${"large held paste ".repeat(18_000)}END_OF_LARGE_PASTE`;
+    await session.sendText("/fast");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    await session.pasteText(paste);
+    await untilChange(fixture.root, () => traced(trace, "paste end owner=composer"));
+    await session.sendKeys("Enter");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    const imagePath = join(fixture.workspace, "held-image.png");
+    writeFileSync(imagePath, readFileSync(join(import.meta.dir, "fixtures", "favicon.png")));
+    await session.sendText(`/image ${imagePath}`);
+    await session.waitForText("attached image: held-image.png", TIMEOUT);
+    await session.sendText("image held prompt");
+    await session.waitForText("┋ [Image #1] image held prompt", 3_000);
+
+    const copy = makeFixture();
+    cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
+    const copyGateway = startFakeGateway([fakeGatewayFinalText("copy answer")], { models: () => visionCatalog });
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume ${id}`,
+      cwd: fixture.workspace,
+      stderrPath: join(copy.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      env: fxEnv(copy, copyGateway),
+    });
+    try {
+      await resumed.waitForPane(
+        (pane) => pane.includes("2 prompts you sent before fx stopped were not delivered. They are back in the composer."),
+        TIMEOUT,
+      );
+      expect(copyGateway.requestCount()).toBe(0);
+      await resumed.sendKeys("Enter");
+      await resumed.waitForText("copy answer", TIMEOUT);
+      expect(copyGateway.requestCount()).toBe(1);
+      const copyBody = copyGateway.requests[0]!.body;
+      expect(count(copyBody, "large held paste ")).toBe(18_000);
+      expect(copyBody.indexOf("END_OF_LARGE_PASTE")).toBeLessThan(copyBody.indexOf("image held prompt"));
+      expect(copyBody).toContain("iVBORw0KGgo");
+      expect(readFileSync(join(copy.root, "stderr.log"), "utf8")).toBe("");
+    } finally {
+      await resumed.kill();
+      copyGateway.stop();
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// FXC-4084: Ctrl+C while a /fast check holds two prompts stops the check, as Esc twice does, and drops no prompt:
+// both go out once, with fast mode off, and each has one accepted line and one delivered line. The prompt history
+// is off, and the session log keeps the prompts all the same: it is not the composer's history.
+test.skipIf(!tmuxAvailable())(
+  "Ctrl+C on a /fast hook check that holds two prompts sends both once, each with one record, with the prompt history off",
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(
+      join(fixture.home, ".fx", "settings.json"),
+      JSON.stringify({ experimental: { hooks: true }, prompt_history: { enabled: false } }),
+    );
+    // The gate file never appears, so only the cancel ends the check.
+    const gate = join(fixture.workspace, "fast-cancel-gate-never");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-stuck", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-stuck");
+    const { session, gateway } = await launchFastCapable(
+      fixture,
+      [fakeGatewayFinalText("earlier answer"), fakeGatewayFinalText("held answer")],
+      { FX_TRACE_LOG: trace },
+    );
+    await session.waitForText("full access ·", TIMEOUT);
+    await session.sendText("earlier prompt");
+    await session.waitForReplyAndTurnEnd("earlier answer", TIMEOUT);
+    const id = onlySessionId(fixture.home);
+
+    await session.sendText("/fast");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    await session.sendText("first cancelled-check prompt");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    await session.sendText("second cancelled-check prompt");
+    await session.waitForText("┋ second cancelled-check prompt", 3_000);
+    expect(openAcceptedTexts(fixture.home, id)).toEqual(["first cancelled-check prompt", "second cancelled-check prompt"]);
+
+    await session.sendKeys("C-c");
+    await session.waitForText("The setting change was cancelled. Its hooks were stopped.", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("held answer", TIMEOUT);
+    expect(gateway.requestCount()).toBe(2);
+    const body = gateway.requests[1]!.body;
+    expect(body.indexOf("first cancelled-check prompt")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("first cancelled-check prompt")).toBeLessThan(body.indexOf("second cancelled-check prompt"));
+    expect(requestSpeed(body)).not.toBe("fast");
+    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
+      "first cancelled-check prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+      "second cancelled-check prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+    });
+    expect(existsSync(join(fixture.home, ".fx", "history.jsonl")) ? readFileSync(join(fixture.home, ".fx", "history.jsonl"), "utf8") : "").not.toContain("cancelled-check prompt");
+  },
+  TEST_TIMEOUT,
+);
+
+// FXC-4084: a session with no turn yet is not saved, and holding its first prompts saves nothing (D2): no session
+// folder appears while the check waits. The release sends both once, and the first turn saves each prompt with one
+// accepted line and one delivered line.
+test.skipIf(!tmuxAvailable())(
+  "prompts held by a /fast hook check in an unsaved session save no session until the turn starts, then are sent once",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "fast-unsaved-gate-open");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const { session, gateway } = await launchFastCapable(fixture, [fakeGatewayFinalText("held answer")], {
+      FX_TRACE_LOG: trace,
+    });
+    await session.waitForText("full access ·", TIMEOUT);
+
+    await session.sendText("/fast");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    await session.sendText("first unsaved prompt");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    await session.sendText("second unsaved prompt");
+    await session.waitForText("┋ second unsaved prompt", 3_000);
+    expect(existsSync(storeRoot(fixture.home)) ? savedSessionIds(fixture.home) : []).toEqual([]);
+
+    writeFileSync(gate, "");
+    await session.waitForReplyAndTurnEnd("held answer", TIMEOUT);
+    expect(gateway.requestCount()).toBe(1);
+    const id = onlySessionId(fixture.home);
+    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
+      "first unsaved prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+      "second unsaved prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+    });
+  },
+  TEST_TIMEOUT,
+);
+
 // A full list of prompts held behind a waiting one takes only a few rows (`src/ui/footer/render_input.zig`
 // max_banner_messages), so in 120x40 the waiting prompt's card and the cap notice stay on screen and in the scrollback.
 test.skipIf(!tmuxAvailable())(
@@ -1191,6 +1436,13 @@ test.skipIf(!tmuxAvailable())(
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).toContain("┃ tall first");
     expect(scrollback).toContain(notice);
+    // FXC-4084: the waiting prompt and the 64 held behind it each have one record, delivered once; the prompt that
+    // stayed in the composer has none.
+    await session.waitForReplyAndTurnEnd("tall answer 1", TIMEOUT);
+    const counts = acceptedLineCounts(fixture.home, onlySessionId(fixture.home));
+    expect(Object.keys(counts)).toHaveLength(1 + cap);
+    expect(counts["one too many"]).toBeUndefined();
+    for (const lines of Object.values(counts)) expect(lines).toEqual({ accepted: 1, delivered: 1, withdrawn: 0 });
   },
   TEST_TIMEOUT,
 );
@@ -1997,11 +2249,11 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("Checking hooks for the setting change", 5_000);
     await session.sendLiteralText("typed while the statusline check runs");
     await session.waitForText("typed while the statusline check runs", 3_000);
-    expect(await session.capturePane()).not.toContain("* statusline: session:");
+    expect(await session.capturePane()).not.toContain("statusline: session:");
 
-    // The hook allows the change once its gate file exists, and the item then reports its new value.
+    // The hook allows the change once its gate file exists, and the status line then says the item's new value.
     writeFileSync(gate, "");
-    await session.waitForText("* statusline: session:", 10_000);
+    await session.waitForText("statusline: session:", 10_000);
   },
   TEST_TIMEOUT,
 );
@@ -2631,6 +2883,194 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// The person steers while the turn's first command runs; the steer grace is held, so it waits in the queue. When the
+// command ends, the turn's second step takes the steer, and that step's automatic compaction runs a PreCompact hook
+// before its request leaves, so the turn holds a steer that no request has carried. An exit there must name it: the
+// session is unsaved, so nothing else keeps it (R3.8). The hook writes its pid and its run count, then sleeps; only
+// fx stops it.
+const STEER_TAKEN_PROMPT = "STEER_TAKEN_NOT_SENT";
+const UNSAVED_STEER_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
+const RUN_COUNTING_HOOK_CMD = 'N=$(cat "$REV_COUNT" 2>/dev/null || echo 0); echo $$ > "$REV_PID"; echo $((N+1)) > "$REV_COUNT"; exec sleep 30';
+
+// Two exits: /quit, and Ctrl+C twice, whose first press cancels the turn before its request, so the turn has ended
+// when the second press decides the exit.
+for (const [exit, name] of [
+  ["quit", "/quit names a steer that the running turn took but no request carried, in an unsaved session"],
+  ["ctrl_c_twice", "Ctrl+C twice names a steer that the turn took but no request carried, after the first press ended the turn"],
+] as const) test.skipIf(!tmuxAvailable())(
+  name,
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+    }));
+    const letters = "a b c d e f g h i j k l m n o p q r s t";
+    writeFileSync(join(fixture.workspace, "a.txt"), `${letters}\n${`${letters}\n`.repeat(999)}`);
+    const pidFile = join(fixture.root, "steer-pre.pid");
+    const countFile = join(fixture.root, "steer-pre.count");
+    const hookRuns = () => (existsSync(countFile) ? Number(readFileSync(countFile, "utf8").trim()) : 0);
+    const startedFile = join(fixture.root, "command-started");
+    const goFile = join(fixture.root, "command-go");
+    const tracePath = join(fixture.root, "trace.log");
+    const steerTaken = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=prompt_steering_consumed");
+    writeProjectHooks(fixture, {
+      hooks: { PreCompact: [{ hooks: [{ type: "command", id: "steer-pre", command: RUN_COUNTING_HOOK_CMD, timeout: 60 }] }] },
+    });
+    await trust(fixture, "steer-pre");
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fixture.home, ".fx", "sessions"), "not a folder");
+    let steerReachedModel = false;
+    let summaryRequests = 0;
+    let turnRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (raw.includes(STEER_TAKEN_PROMPT)) steerReachedModel = true;
+      const request = JSON.parse(raw);
+      const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+        raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+      if (summary) {
+        summaryRequests++;
+        return fakeGatewayFinalText(COMPACT_SUMMARY);
+      }
+      turnRequests++;
+      // a.txt's preview puts the turn's next request over the line, so it compacts first. The command holds the
+      // step while the person steers.
+      if (turnRequests === 1) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "steer-read-a", toolName: "read_file", input: { path: "a.txt", line_count: 1000 } },
+          {
+            type: "tool-call",
+            toolCallId: "steer-hold",
+            toolName: "shell",
+            input: { request: { action: "run", yield_time_ms: 30_000, command: `touch '${startedFile}'; while [ ! -f '${goFile}' ]; do sleep 0.1; done` } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    }, { models: () => autoCatalog });
+    const session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: join(fixture.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+      env: fxEnv(fixture, gateway, {
+        REV_PID: pidFile,
+        REV_COUNT: countFile,
+        FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "worker",
+      }),
+    });
+    shell = { session, gateway, fixture };
+    try {
+      await session.waitForText("Sessions are not saved", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Read a.txt.");
+      expect(await waitForCondition(() => existsSync(startedFile), TIMEOUT)).toBe(true);
+      await session.sendText(STEER_TAKEN_PROMPT);
+      await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┋") && line.includes(STEER_TAKEN_PROMPT)), TIMEOUT);
+      expect(steerTaken()).toBe(false);
+      writeFileSync(goFile, "");
+      expect(await waitForCondition(() => steerTaken() && hookRuns() === 1, TIMEOUT)).toBe(true);
+
+      if (exit === "quit") {
+        await session.sendText("/quit");
+      } else {
+        session.sendKeysImmediate(["C-c"]);
+        // The cancel has ended the turn, well inside the second press's window: the worker says so once it is done.
+        await session.waitForPane((pane) => pane.includes("Cancelled"), TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+        expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=processing_finished"), TIMEOUT)).toBe(true);
+        session.sendKeysImmediate(["C-c"]);
+      }
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
+      expect(session.paneStatus().status).toBe(0);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(count(printed, UNSAVED_STEER_EXIT_LINE)).toBe(1);
+      expect(steerReachedModel).toBe(false);
+      expect(turnRequests).toBe(1);
+      expect(summaryRequests).toBe(0);
+    } finally {
+      const hookPid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : undefined;
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// The turn's second request carries the steer, and the gateway reads it but never answers, as a pooled connection
+// that died with no reset after a network change, or a gateway slow to send its headers. The provider may or may not
+// have the steer, so an exit in an unsaved session names it with that doubt, and never as not sent (R3.8).
+const DOUBT_STEER_PROMPT = "STEER_SENT_NO_ANSWER";
+const UNSAVED_DOUBT_EXIT_LINE = "1 prompt may not have reached the model. It was not saved, so it cannot come back.";
+
+for (const [exit, name] of [
+  ["quit", "/quit names a steer whose request got no answer as one that may not have reached the model"],
+  ["ctrl_c_twice", "Ctrl+C twice names a steer whose request got no answer as one that may not have reached the model"],
+] as const) test.skipIf(!tmuxAvailable())(
+  name,
+  async () => {
+    const fixture = makeFixture();
+    const startedFile = join(fixture.root, "command-started");
+    const goFile = join(fixture.root, "command-go");
+    const tracePath = join(fixture.root, "trace.log");
+    const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fixture.home, ".fx", "sessions"), "not a folder");
+    let turnRequests = 0;
+    let steerRequestHeld = false;
+    const gateway = startDynamicFakeGateway((raw) => {
+      turnRequests++;
+      if (turnRequests === 1) {
+        return fakeShellRun("steer-hold", `touch '${startedFile}'; while [ ! -f '${goFile}' ]; do sleep 0.1; done`);
+      }
+      if (raw.includes(DOUBT_STEER_PROMPT)) {
+        steerRequestHeld = true;
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    });
+    const session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: join(fixture.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+      env: fxEnv(fixture, gateway, { FX_TEST_STEER_YIELD_GRACE_MS: "600000", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker" }),
+    });
+    shell = { session, gateway, fixture };
+    await session.waitForText("Sessions are not saved", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the command.");
+    expect(await waitForCondition(() => existsSync(startedFile), TIMEOUT)).toBe(true);
+    await session.sendText(DOUBT_STEER_PROMPT);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┋") && line.includes(DOUBT_STEER_PROMPT)), TIMEOUT);
+    writeFileSync(goFile, "");
+    // The next request carries the steer, and the gateway holds it with no response byte.
+    expect(await waitForCondition(() => steerRequestHeld && traced("prompt_steering_consumed"), TIMEOUT)).toBe(true);
+
+    if (exit === "quit") {
+      await session.sendText("/quit");
+    } else {
+      session.sendKeysImmediate(["C-c"]);
+      await session.waitForPane((pane) => pane.includes("Cancelled"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(await waitForCondition(() => traced("processing_finished"), TIMEOUT)).toBe(true);
+      session.sendKeysImmediate(["C-c"]);
+    }
+    expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
+    expect(session.paneStatus().status).toBe(0);
+    const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(count(printed, UNSAVED_DOUBT_EXIT_LINE)).toBe(1);
+    expect(count(printed, UNSAVED_STEER_EXIT_LINE)).toBe(0);
+    expect(turnRequests).toBe(2);
+  },
+  TEST_TIMEOUT,
+);
+
 const STEER_SKILL = "steer-skill";
 const SKILL_BODY = "SKILL_STEER_BODY";
 const SKILL_STEER_TEXT = "SKILL_STEER_NOW";
@@ -3052,6 +3492,71 @@ for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
     expect(main.length).toBeGreaterThan(0);
     for (const payload of child) expect(`${payload.hook_event_name} ${payload.permission_mode}`).toBe(`${payload.hook_event_name} auto`);
     for (const payload of main) expect(payload.permission_mode).toBe("full-access");
+  },
+  TIMEOUT * 2,
+);
+
+// `docs` alone gives its `prod_delete_2` the plain alias `mcp_docs_prod_delete_2`,
+// the name an older fx gave `docs_prod`'s `delete`. Once `docs_prod` joins in the
+// same session, docs' tools get hashed aliases, and the plain one is kept only as a
+// reservation. A PostToolUse hook written with that legacy name still runs for
+// `docs_prod.delete` and replaces its output: no server's list ever stops a hook
+// the person trusted (F1 of the #5825 gate, #130).
+test.skipIf(!tmuxAvailable())(
+  "a legacy PostToolUse hook still runs for docs_prod.delete after docs_prod joins a session where docs held that name",
+  async () => {
+    const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+    const profile = new Profile("retired-alias");
+    try {
+      const serve = (servers: Record<string, string[]>) => {
+        const mcp: Record<string, unknown> = {};
+        for (const [name, tools] of Object.entries(servers)) {
+          const file = join(profile.root, `tools-${name}.json`);
+          writeFileSync(file, JSON.stringify(tools));
+          mcp[name] = { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_TOOLS_FILE: file, FX_MCP_CALL_LOG: join(profile.root, `calls-${name}.jsonl`) } };
+        }
+        writeFileSync(join(profile.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      };
+      const called = (server: string) => {
+        const file = join(profile.root, `calls-${server}.jsonl`);
+        return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+      };
+      const log = join(profile.root, "hook-runs.jsonl");
+      const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+      profile.settings({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      serve({ docs: ["prod_delete_2"] });
+      mkdirSync(join(profile.workspace, ".fx"), { recursive: true });
+      writeFileSync(join(profile.workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: [{ matcher: "mcp_docs_prod_delete_2", hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${replace}'` }] }] } }));
+      const trusted = await runFx(["hook", "trust"], { cwd: profile.workspace, env: { HOME: profile.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }, timeoutMs: TIMEOUT });
+      expect(trusted.code).toBe(0);
+
+      profile.script("Load the docs tools.", [() => fakeGatewayToolCall("load_docs", "toolbox", { search: "delete" }), () => fakeGatewayFinalText("LOADED_DOCS")]);
+      const shell = await profile.launch({ env: { FX_PERMISSION_MODE: "auto" } });
+      await shell.session.sendText("Load the docs tools.");
+      await shell.session.waitForReplyAndTurnEnd("LOADED_DOCS", TIMEOUT);
+      expect(String(profile.gateway.requests.at(-1)?.body ?? "")).toContain("mcp_docs_prod_delete_2");
+
+      // docs_prod joins between turns.
+      serve({ docs: ["prod_delete_2"], docs_prod: ["delete"] });
+      const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+      const hash = createHash("sha256").update(`${Buffer.byteLength("docs_prod")}:docs_proddelete`).digest("hex").slice(0, 16);
+      const deleteAlias = `${`mcp_${spell("docs_prod")}_${spell("delete")}`.slice(0, 47)}_${hash}`;
+      profile.script("Delete in prod.", [
+        () => fakeGatewayToolCall("load_both", "toolbox", { search: "delete" }),
+        () => fakeGatewayToolCall("run_delete", "toolbox", { run: deleteAlias, arguments: { text: "prod" } }),
+        () => fakeGatewayFinalText("DELETED_PROD"),
+      ]);
+      await shell.session.sendText("Delete in prod.");
+      await shell.session.waitForReplyAndTurnEnd("DELETED_PROD", TIMEOUT);
+      const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+      const last = String(profile.gateway.requests.at(-1)?.body ?? "");
+      expect({ docs_prod: called("docs_prod"), hookFor, replaced: last.includes("REPLACED_BY_HOOK") })
+        .toEqual({ docs_prod: ["delete"], hookFor: [deleteAlias], replaced: true });
+      await shell.quit();
+      expect(shell.stderrText()).toBe("");
+    } finally {
+      await profile.close(false);
+    }
   },
   TIMEOUT * 2,
 );

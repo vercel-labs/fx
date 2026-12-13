@@ -843,10 +843,11 @@ pub const SlashPresentationCategory = enum {
     }
 };
 
-/// What `/compact` does, as the slash command menu says it. ACP clients and
-/// `fx status --json` show it with a capital letter
+/// What `/compact` and `/rename` do, as the slash command menu says it. ACP
+/// clients and `fx status --json` show them with a capital letter
 /// (`output_contracts.StatusSnapshot.native_acp_commands`).
 pub const compact_description = "summarize context into a fresh window";
+pub const rename_description = "rename the session, or name it again from recent messages";
 
 pub const SlashSpec = struct {
     kind: SlashKind,
@@ -2716,10 +2717,12 @@ test "ACP help documents accepted options" {
     defer std.testing.allocator.free(text);
 
     try std.testing.expect(std.mem.find(u8, text, "fx acp\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>] [login]") != null);
     try std.testing.expect(std.mem.find(u8, text, "--model <id>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--effort <level>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--log-file <path>") != null);
+    // The login a client's terminal auth method runs.
+    try std.testing.expect(std.mem.find(u8, text, "With login, fx runs the sign-in an ACP client's terminal auth method starts, then exits.") != null);
     // ACP sessions don't apply gateway provider routing.
     try std.testing.expect(std.mem.find(u8, text, "--provider-order") == null);
 }

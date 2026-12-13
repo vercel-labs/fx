@@ -767,48 +767,77 @@ test "records from many threads keep both network rings bounded and in order" {
     defer resetForTest();
 
     const thread_count = 8;
+    // 33,336 failed calls fill the failure ring over 1,000 times, and
+    // 100,000 calls fill the window 3,125 times.
     const per_thread = 12_500;
     const Worker = struct {
-        fn run(thread_index: usize) void {
+        fn run(thread_index: usize, recorded: *std.atomic.Value(u32)) void {
             var seq: u64 = 0;
             while (seq < per_thread) : (seq += 1) {
-                // A third fail; `subagent_id` names the thread and `step_id` its order.
-                recordTestCall(if (seq % 3 == 0) 500 else 200, "", thread_index + 1, seq);
+                record(stressCall(thread_index + 1, seq));
+                _ = recorded.fetchAdd(1, .release);
             }
         }
     };
+    // One reader for each ring. A reader takes its next snapshot once a call
+    // lands after its last one, so its snapshots overlap writes, and one
+    // taken without the lock overlaps them unguarded. A reader that took the
+    // lock again at once would starve the writers under ThreadSanitizer,
+    // where its copy of a ring is slow: the test took minutes.
     const Reader = struct {
-        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32)) void {
-            var window: [ring_capacity]NetworkCall = undefined;
-            var kept: [failure_ring_capacity]NetworkCall = undefined;
+        fn run(
+            takeSnapshot: *const fn ([]NetworkCall) usize,
+            capacity: usize,
+            failures_only: bool,
+            done: *std.atomic.Value(bool),
+            recorded: *std.atomic.Value(u32),
+            errors: *std.atomic.Value(u32),
+        ) void {
+            // One slot past the ring, so a ring that held more than its
+            // capacity shows it.
+            var buf: [@max(ring_capacity, failure_ring_capacity) + 1]NetworkCall = undefined;
+            var seen: u32 = 0;
             while (!done.load(.acquire)) {
-                const window_n = snapshot(&window);
-                if (!stepsAscendPerThread(window[0..window_n])) _ = errors.fetchAdd(1, .monotonic);
-                const kept_n = snapshotFailures(&kept);
-                if (!stepsAscendPerThread(kept[0..kept_n])) _ = errors.fetchAdd(1, .monotonic);
-                for (kept[0..kept_n]) |call| {
-                    if (!call.isError()) _ = errors.fetchAdd(1, .monotonic);
+                const now = recorded.load(.acquire);
+                if (now == seen) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                seen = now;
+                const n = takeSnapshot(&buf);
+                if (n > capacity) _ = errors.fetchAdd(1, .monotonic);
+                const calls = buf[0..@min(n, capacity)];
+                if (!stepsAscendPerThread(calls)) _ = errors.fetchAdd(1, .monotonic);
+                for (calls) |*call| {
+                    if (!isWholeStressCall(call)) _ = errors.fetchAdd(1, .monotonic);
+                    if (failures_only and !call.isError()) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
     var done = std.atomic.Value(bool).init(false);
+    var recorded = std.atomic.Value(u32).init(0);
     var errors = std.atomic.Value(u32).init(0);
     var threads: [thread_count]std.Thread = undefined;
     // Every thread joins once when this block ends, so a failing assertion
-    // below cannot join one twice. The reader's defer runs after the workers'
-    // because it is registered first, and it sets `done` before it joins.
+    // below cannot join one twice. The readers' defers run after the workers'
+    // because they are registered first, and each sets `done` before it joins.
     {
-        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
+        const window_reader = try std.Thread.spawn(.{}, Reader.run, .{ &snapshot, ring_capacity, false, &done, &recorded, &errors });
         defer {
             done.store(true, .release);
-            reader.join();
+            window_reader.join();
+        }
+        const failure_reader = try std.Thread.spawn(.{}, Reader.run, .{ &snapshotFailures, failure_ring_capacity, true, &done, &recorded, &errors });
+        defer {
+            done.store(true, .release);
+            failure_reader.join();
         }
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
         for (&threads, 0..) |*thread, index| {
-            thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, &recorded });
             started += 1;
         }
     }
@@ -817,8 +846,14 @@ test "records from many threads keep both network rings bounded and in order" {
     const stats = lifetimeStats();
     try std.testing.expectEqual(@as(u64, thread_count * per_thread), stats.total_calls);
     try std.testing.expectEqual(@as(u64, thread_count * ((per_thread + 2) / 3)), stats.error_calls);
+    var window: [ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(ring_capacity, snapshot(&window));
+    try std.testing.expect(stepsAscendPerThread(&window));
+    for (&window) |*call| try std.testing.expect(isWholeStressCall(call));
     var kept: [failure_ring_capacity]NetworkCall = undefined;
     try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
+    try std.testing.expect(stepsAscendPerThread(&kept));
+    for (&kept) |*call| try std.testing.expect(call.isError() and isWholeStressCall(call));
 }
 
 /// Whether each thread's calls appear in the order it made them.
@@ -830,6 +865,90 @@ fn stepsAscendPerThread(calls: []const NetworkCall) bool {
         last[call.subagent_id] = call.step_id;
     }
     return true;
+}
+
+/// The length of the word that each call of the many-threads test repeats.
+const stress_word_len = 15;
+
+/// The most bytes that a text field keeps.
+const stress_text_len = most: {
+    var most: usize = 0;
+    for (text_fields) |field| most = @max(most, field.limit);
+    break :most most;
+};
+
+/// One call of the many-threads test: `subagent_id` names its thread, from
+/// 1 to 8, and `step_id` its order. A third fail, and every text field but
+/// the error name holds the call's own words (`stressText`).
+fn stressCall(subagent_id: u64, step_id: u64) NetworkCall {
+    var call: NetworkCall = .{
+        .status = if (step_id % 3 == 0) 500 else 200,
+        .subagent_id = subagent_id,
+        .step_id = step_id,
+        .duration_ms = 1,
+    };
+    var text: [stress_text_len]u8 = undefined;
+    if (!stressText(subagent_id, step_id, &text)) unreachable;
+    for (text_fields) |field| {
+        if (field.set != &NetworkCall.setError) field.set(&call, &text);
+    }
+    return call;
+}
+
+/// Fills `text` with the word of the many-threads test's call from thread
+/// `subagent_id` with `step_id`, each copy followed by a space: the thread's
+/// letter, the step in five digits, and the letter again to 15 bytes, such
+/// as `c00017ccccccccc` for thread 3's step 17. Letters, digits, and spaces
+/// only, so every cut keeps it whole. False for a thread outside 1 to 8 or a
+/// step past 99,999.
+fn stressText(subagent_id: u64, step_id: u64, text: []u8) bool {
+    if (subagent_id < 1 or subagent_id > 8 or step_id > 99_999) return false;
+    var word: [stress_word_len]u8 = undefined;
+    @memset(&word, 'a' + @as(u8, @intCast(subagent_id - 1)));
+    _ = std.mem.print(word[1..6], "{d:0>5}", .{step_id}) catch unreachable;
+    for (text, 0..) |*byte, index| {
+        const at = index % (word.len + 1);
+        byte.* = if (at == word.len) ' ' else word[at];
+    }
+    return true;
+}
+
+/// Whether every field of `call` belongs to the many-threads test's call that
+/// its `subagent_id` and `step_id` name: its status, no error name, and each
+/// text field whole. So no slot mixes two calls, also two calls of one
+/// thread, and none keeps a call's ids without its text.
+fn isWholeStressCall(call: *const NetworkCall) bool {
+    var text: [stress_text_len]u8 = undefined;
+    if (!stressText(call.subagent_id, call.step_id, &text)) return false;
+    const status: u16 = if (call.step_id % 3 == 0) 500 else 200;
+    if (call.status != status or call.duration_ms != 1 or call.errorName().len != 0) return false;
+    for (text_fields) |field| {
+        if (field.set == &NetworkCall.setError) continue;
+        if (!std.mem.eql(u8, field.get(call), text[0..@min(text.len, field.limit)])) return false;
+    }
+    return true;
+}
+
+test "a many-threads slot must hold its own call's text, not another call's of the same thread" {
+    const call = stressCall(3, 17);
+    try std.testing.expect(isWholeStressCall(&call));
+    try std.testing.expectEqualStrings("c00017ccccccccc c00017ccccccccc c00017ccccccccc c00017ccccccccc ", call.model());
+    // Thread 3's step 16 under step 17's ids: the same letter, another call.
+    var other = stressCall(3, 16);
+    other.step_id = 17;
+    other.status = call.status;
+    try std.testing.expect(!isWholeStressCall(&other));
+    // The ids land before the text.
+    var bare: NetworkCall = .{ .status = call.status, .subagent_id = 3, .step_id = 17, .duration_ms = 1 };
+    try std.testing.expect(!isWholeStressCall(&bare));
+    // Ids that name no thread of the test.
+    var torn = call;
+    torn.subagent_id = 0;
+    try std.testing.expect(!isWholeStressCall(&torn));
+    // One field of another call.
+    var mixed = call;
+    mixed.setProvider(stressCall(3, 18).providerName());
+    try std.testing.expect(!isWholeStressCall(&mixed));
 }
 
 test "a gateway error message keeps its words on one line and cuts at a character" {

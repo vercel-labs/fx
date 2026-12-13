@@ -15,6 +15,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const flags = @import("flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
+const no_follow = @import("no_follow.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 
@@ -448,7 +450,7 @@ test "N18 has its two forms, and nothing when the size did not change (V3)" {
 
 /// N25: a pending record that could not be written (V9). The run's exit code does not change.
 fn notePendingFailure(arena: Allocator, stderr: *std.Io.Writer, context: *const vercel.SandboxContext, err: anyerror) void {
-    const detail = if (err == error.Refused) context.failure.detail else @errorName(err);
+    const detail = if (err == error.Refused) context.failure.detail else error_words.text(arena, err) catch return;
     const line = arena.print("fx: could not record the files this run left in the sandbox: {f}; the next run may not bring them back\n", .{text_utils.terminalSafe(detail)}) catch return;
     writeNote(stderr, line);
 }
@@ -535,7 +537,7 @@ fn writeBringBackNotes(arena: Allocator, stderr: *std.Io.Writer, command: Comman
 }
 
 fn failedRun(arena: Allocator, stderr: *std.Io.Writer, err: anyerror) u8 {
-    const line = arena.print("fx: did not run: {s}\n", .{@errorName(err)}) catch return exit_did_not_run;
+    const line = arena.print("fx: did not run: {f}\n", .{error_words.of(err)}) catch return exit_did_not_run;
     writeNote(stderr, line);
     return exit_did_not_run;
 }
@@ -595,9 +597,9 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
     };
     const repo_key = std.Io.Dir.path.basename(command.state);
     const parent_path = std.Io.Dir.path.dirname(command.state) orelse return exit_did_not_run;
-    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, err);
+    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, command.state, parent_path, err);
     defer parent.close(io);
-    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, err);
+    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, command.state, command.state, err);
     defer state_dir.close();
     if (stop_requested.load(.seq_cst)) return stoppedBeforeSend(stderr);
 
@@ -658,7 +660,7 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
 /// I3: the bring-back of an isolated run into `{S}/runs/{run_id}/`. It runs after any exit code of the
 /// command, and never after a stop or an unknown result (`.exited` only).
 fn bringBackIsolated(arena: Allocator, context: *vercel.SandboxContext, state_dir: *io_mod.VerifiedDir, session_id: []const u8, run_id: []const u8, command: Command, stderr: *std.Io.Writer) void {
-    var destination = vercel.isolated.openRunFolder(arena, state_dir, run_id) catch |err| return writeBringBackFailed(arena, stderr, @errorName(err));
+    var destination = vercel.isolated.openRunFolder(arena, state_dir, run_id) catch |err| return bringBackFolderFailed(arena, stderr, err);
     defer destination.close(io_mod.getIo());
     const input: vercel.BringBackInput = .{ .run_id = run_id, .roots = command.bring_back, .own_baseline = &.{} };
     switch (vercel.bringBackIsolated(arena, context, session_id, input, destination)) {
@@ -668,6 +670,11 @@ fn bringBackIsolated(arena: Allocator, context: *vercel.SandboxContext, state_di
             writeBringBackNotes(arena, stderr, command, report.counts, .{ .isolated = runs_dir });
         },
     }
+}
+
+/// The note for a run folder that could not be opened, with its error in words.
+fn bringBackFolderFailed(arena: Allocator, stderr: *std.Io.Writer, err: anyerror) void {
+    writeBringBackFailed(arena, stderr, error_words.text(arena, err) catch return);
 }
 
 fn writeBringBackFailed(arena: Allocator, stderr: *std.Io.Writer, detail: []const u8) void {
@@ -682,7 +689,7 @@ fn sandboxFailedUnlessStopped(arena: Allocator, stderr: *std.Io.Writer, context:
     return sandboxFailed(arena, stderr, context, err);
 }
 
-/// A sandbox step that failed: N1 for a refusal, or the error's name for anything else.
+/// A sandbox step that failed: N1 for a refusal, or the error in words (`failedRun`) for anything else.
 fn sandboxFailed(arena: Allocator, stderr: *std.Io.Writer, context: *const vercel.SandboxContext, err: anyerror) u8 {
     if (err == error.Refused) return pushRefusal(arena, stderr, context.failure) catch exit_did_not_run;
     return failedRun(arena, stderr, err);
@@ -758,9 +765,9 @@ fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io
     const io = io_mod.getIo();
     const repo_key = std.Io.Dir.path.basename(command.state);
     const parent_path = std.Io.Dir.path.dirname(command.state) orelse return exit_did_not_run;
-    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, err);
+    var parent = io_mod.openDirAbsoluteNoFollow(parent_path, .{ .iterate = true }) catch |err| return stateRefusal(arena, stderr, command.state, parent_path, err);
     defer parent.close(io);
-    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, err);
+    var state_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, repo_key) catch |err| return stateRefusal(arena, stderr, command.state, command.state, err);
     defer state_dir.close();
     if (stop_requested.load(.seq_cst)) return stoppedBeforeSend(stderr);
 
@@ -819,11 +826,16 @@ fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io
 /// V12: a session with less than 30 minutes left is extended before the exec. A failed extend adds
 /// the one `fx:` line, and the run goes on. A 404 or 410 that the run's one resume cannot cover
 /// refuses the run before the start request: N1, exit 125, and the command is not sent (V3).
+/// N23 for an extend that failed before any answer, with its error in words.
+fn extendFailedNote(alloc: Allocator, stderr: *std.Io.Writer, err: anyerror) void {
+    vercel.writeExtendNote(stderr, error_words.text(alloc, err) catch "fx ran out of memory");
+}
+
 fn extendBeforeExec(context: *vercel.SandboxContext, session: *vercel.SandboxSession, stderr: *std.Io.Writer) ?u8 {
     if (session.state.expires_at_ms - io_mod.milliTimestamp() >= vercel.extend_below_ms) return null;
     const status = vercel.extendBeforeExec(context, session) catch |err| {
         if (err == error.Refused) return pushRefusal(context.alloc, stderr, context.failure) catch exit_did_not_run;
-        vercel.writeExtendNote(stderr, @errorName(err));
+        extendFailedNote(context.alloc, stderr, err);
         return null;
     };
     if (status >= 200 and status <= 299) return null;
@@ -892,8 +904,10 @@ fn environmentPairs(arena: Allocator, names: []const []const u8) Allocator.Error
 }
 
 /// N22: the runner state folder could not be opened.
-fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, err: anyerror) u8 {
-    const line = arena.print("fx: did not run: the runner state folder could not be opened: {s}\n", .{@errorName(err)}) catch return exit_did_not_run;
+fn stateRefusal(arena: Allocator, stderr: *std.Io.Writer, state: []const u8, opened: []const u8, err: anyerror) u8 {
+    // The words can name a part of the path, which is outside text (R4.6).
+    const words = arena.print("{f}", .{no_follow.words(state, opened, err)}) catch return exit_did_not_run;
+    const line = arena.print("fx: did not run: the runner state folder could not be opened: {f}\n", .{text_utils.terminalSafe(words)}) catch return exit_did_not_run;
     writeNote(stderr, line);
     return exit_did_not_run;
 }
@@ -1336,8 +1350,81 @@ test "N22: an unopened state folder names its error (L1)" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, error.AccessDenied));
-    try std.testing.expectEqualStrings("fx: did not run: the runner state folder could not be opened: AccessDenied\n", out.written());
+    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, "/Users/example/.fx/sandbox/state/key", "/Users/example/.fx/sandbox/state", error.AccessDenied));
+    try std.testing.expectEqualStrings("fx: did not run: the runner state folder could not be opened: access was denied\n", out.written());
+}
+
+test "N22: a link in the state folder's path is named, not read as a part that is not a folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(std.testing.io, "sandbox-real/state");
+    try tmp.dir.symLink(std.testing.io, "sandbox-real", "sandbox", .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const link = try std.Io.Dir.path.join(arena, &.{ root, "sandbox" });
+    const parent = try std.Io.Dir.path.join(arena, &.{ link, "state" });
+    const state = try std.Io.Dir.path.join(arena, &.{ parent, "key" });
+    const err = if (io_mod.openDirAbsoluteNoFollow(parent, .{ .iterate = true })) |opened| {
+        var dir = opened;
+        dir.close(std.testing.io);
+        return error.TestUnexpectedResult;
+    } else |err| err;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, state, parent, err));
+    const expected = try arena.print("fx: did not run: the runner state folder could not be opened: {s} is a link, which fx does not follow\n", .{link});
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
+test "N22: a link whose name holds control bytes is named terminal-safe" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name = "sand\x1b[31m\x07box";
+    try tmp.dir.createDirPath(std.testing.io, "sandbox-real/state");
+    try tmp.dir.symLink(std.testing.io, "sandbox-real", name, .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const link = try std.Io.Dir.path.join(arena, &.{ root, name });
+    const parent = try std.Io.Dir.path.join(arena, &.{ link, "state" });
+    const state = try std.Io.Dir.path.join(arena, &.{ parent, "key" });
+    const err = if (io_mod.openDirAbsoluteNoFollow(parent, .{ .iterate = true })) |opened| {
+        var dir = opened;
+        dir.close(std.testing.io);
+        return error.TestUnexpectedResult;
+    } else |err| err;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit_did_not_run, stateRefusal(arena, &out.writer, state, parent, err));
+    try std.testing.expect(std.mem.findScalar(u8, out.written(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, out.written(), 0x07) == null);
+    const expected = try arena.print("fx: did not run: the runner state folder could not be opened: {f} is a link, which fx does not follow\n", .{text_utils.terminalSafe(link)});
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
+test "the runner's own failure notes say each error in words, not by its name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var failed: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit_did_not_run, failedRun(arena, &failed.writer, error.FileNotFound));
+    try std.testing.expectEqualStrings("fx: did not run: the file was not found\n", failed.written());
+
+    // The context is read only for a refusal from the sandbox.
+    var context: vercel.SandboxContext = undefined;
+    var pending: std.Io.Writer.Allocating = .init(arena);
+    notePendingFailure(arena, &pending.writer, &context, error.AccessDenied);
+    try std.testing.expectEqualStrings("fx: could not record the files this run left in the sandbox: access was denied; the next run may not bring them back\n", pending.written());
+
+    var folder: std.Io.Writer.Allocating = .init(arena);
+    bringBackFolderFailed(arena, &folder.writer, error.AccessDenied);
+    try std.testing.expectEqualStrings("fx: did not bring back the files: access was denied\n", folder.written());
+
+    var extend: std.Io.Writer.Allocating = .init(arena);
+    extendFailedNote(arena, &extend.writer, error.ConnectionTimedOut);
+    try std.testing.expectEqualStrings("fx: could not extend the sandbox time limit: the connection timed out; the run continued\n", extend.written());
 }
 
 const ExitNote = struct {
@@ -1388,9 +1475,9 @@ test "the exit codes and notes of an exec outcome (V6 to V10, N3, N4, N5, N13, N
     try std.testing.expectEqual(exit_did_not_run, refused.code);
     try std.testing.expectEqualStrings("fx: did not run: the Vercel sandbox could not start: 410 the session ended before the command started; run it again\n", refused.note);
 
-    const not_sent = try exitNoteOf(arena, .{ .not_sent = "ConnectionRefused" });
+    const not_sent = try exitNoteOf(arena, .{ .not_sent = "the connection was refused" });
     try std.testing.expectEqual(exit_did_not_run, not_sent.code);
-    try std.testing.expectEqualStrings("fx: did not run: sending the command failed: ConnectionRefused\n", not_sent.note);
+    try std.testing.expectEqualStrings("fx: did not run: sending the command failed: the connection was refused\n", not_sent.note);
 }
 
 // --- Stop signals (V10, R2.4) ---------------------------------------------------
