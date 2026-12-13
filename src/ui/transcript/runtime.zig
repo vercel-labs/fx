@@ -6038,7 +6038,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "test_plant_kept",
     "test_tty",
     "test_replays_ending_on_area_bottom",
-    "test_appends_from_owed_line_end",
+    "test_append_bases_at_owed_line_end",
     "test_first_commits_owing_rows",
     "sync_updates_enabled",
     "history_reset_uses_ris",
@@ -6179,10 +6179,10 @@ pub const TranscriptRuntime = struct {
     /// last row, with a line feed of its own after it, where the cursor stays
     /// on that row (FXC-3766): tests check that their chains reach the case.
     test_replays_ending_on_area_bottom: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
-    /// The frames whose append starts at a line end that the stable anchor's
-    /// cursor still owes (FXC-4077): tests check that their chains reach the
-    /// case.
-    test_appends_from_owed_line_end: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    /// The frames that find their append base at a line end the stable
+    /// anchor's cursor still owes (FXC-4077), whether or not they then
+    /// append: tests check that their chains reach the case.
+    test_append_bases_at_owed_line_end: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// The first stable commits after the flow was unwritten that leave rows
     /// above the view still owed (FXC-4058): tests check that their chains
     /// reach the case.
@@ -13712,7 +13712,7 @@ pub const TranscriptRuntime = struct {
             false;
         if (comptime @import("builtin").is_test) if (append_base) |base| switch (self.transcript_commit_state) {
             .stable => |anchor| if (base.history_replay == null and anchor.cursor_line_end_owed and base.flow_len + 1 == anchor.flow.len) {
-                self.test_appends_from_owed_line_end += 1;
+                self.test_append_bases_at_owed_line_end += 1;
             },
             .invalid, .recovering => {},
         };

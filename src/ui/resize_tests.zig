@@ -16567,10 +16567,10 @@ test "the small-screen chains that wrote a row twice keep every row once" {
     for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed);
 }
 
-/// What a short-screen chain reached: its appends from a line end the
-/// cursor still owed (FXC-4077), and its first stable commits that owed the
-/// rows above their view (FXC-4058).
-const ShortScreenReach = struct { owed_line_end_appends: usize, first_commits_owing_rows: usize };
+/// What a short-screen chain reached: its frames that found their append
+/// base at a line end the cursor still owed (FXC-4077), and its first stable
+/// commits that owed the rows above their view (FXC-4058).
+const ShortScreenReach = struct { owed_line_end_append_bases: usize, first_commits_owing_rows: usize };
 
 /// The chain `seed` names, started on the short screen its seed picks from
 /// `small_chain_resize_sizes`, with those sizes in its resize list: its
@@ -16596,7 +16596,7 @@ fn expectShortStartChainKeepsEveryRowOnce(seed: u64, with_output: bool) !ShortSc
     try chain.step(rnd, .resize);
     try chain.settleAndCheck();
     return .{
-        .owed_line_end_appends = h.shell.test_appends_from_owed_line_end,
+        .owed_line_end_append_bases = h.shell.test_append_bases_at_owed_line_end,
         .first_commits_owing_rows = h.shell.test_first_commits_owing_rows,
     };
 }
@@ -16605,7 +16605,7 @@ test "random chains that start on short screens keep every row once" {
     // 5- to 12-row screens leave the transcript area 1 to 8 rows, where a
     // first frame starts below rows it cannot hold and an append often
     // starts from a line end the cursor still owes. The floors keep both
-    // cases from silently going away: the 240 chains reach an append from
+    // cases from silently going away: the 240 chains reach an append base at
     // an owed line end in 120 (every chain with command output) and a first
     // commit that owes rows in 188.
     var chains_with_owed_append: usize = 0;
@@ -16613,10 +16613,10 @@ test "random chains that start on short screens keep every row once" {
     for ([_]bool{ false, true }) |with_output| for (0..120) |index| {
         const base: u64 = if (with_output) 20_000 else 30_000;
         const reach = try expectShortStartChainKeepsEveryRowOnce(base + index, with_output);
-        if (reach.owed_line_end_appends > 0) chains_with_owed_append += 1;
+        if (reach.owed_line_end_append_bases > 0) chains_with_owed_append += 1;
         if (reach.first_commits_owing_rows > 0) chains_with_first_commit_owing += 1;
     };
-    errdefer std.debug.print("chains with an owed line end append: {d}, with a first commit owing rows: {d}\n", .{ chains_with_owed_append, chains_with_first_commit_owing });
+    errdefer std.debug.print("chains with an append base at an owed line end: {d}, with a first commit owing rows: {d}\n", .{ chains_with_owed_append, chains_with_first_commit_owing });
     try std.testing.expect(chains_with_owed_append >= 60);
     try std.testing.expect(chains_with_first_commit_owing >= 90);
 }
