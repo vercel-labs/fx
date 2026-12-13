@@ -53,9 +53,11 @@ test "doubleUntilStarted doubles the timeout until a run gets far enough, within
 // timeout above half of the largest `usize`.
 test "doubleUntilStarted stops at a limit near the largest usize without overflow" {
     const NeverStarts = struct {
+        timeouts: [4]usize = undefined,
         runs: usize = 0,
 
-        fn attempt(self: *@This(), _: usize) !bool {
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            self.timeouts[self.runs] = timeout_ms;
             self.runs += 1;
             return false;
         }
@@ -63,5 +65,10 @@ test "doubleUntilStarted stops at a limit near the largest usize without overflo
     const max = std.math.maxInt(usize);
     var never: NeverStarts = .{};
     try std.testing.expectError(error.TestUnexpectedResult, doubleUntilStarted(max / 2 + 1, max, &never, NeverStarts.attempt));
-    try std.testing.expectEqual(@as(usize, 1), never.runs);
+    try std.testing.expectEqualSlices(usize, &.{max / 2 + 1}, never.timeouts[0..never.runs]);
+
+    // Half the limit doubles once, to one below it, and then stops.
+    var half: NeverStarts = .{};
+    try std.testing.expectError(error.TestUnexpectedResult, doubleUntilStarted(max / 2, max, &half, NeverStarts.attempt));
+    try std.testing.expectEqualSlices(usize, &.{ max / 2, max - 1 }, half.timeouts[0..half.runs]);
 }
