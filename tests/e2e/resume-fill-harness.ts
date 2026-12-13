@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
+import { NONBLOCKING_TTY, owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { bunSpawnFx } from "./fx-spawn";
 import { replayGrids } from "./info-panel";
 import { readTapeFrames, type TapeFrame } from "./render-lab/tape";
@@ -338,9 +338,6 @@ function cpuSeconds(pid: number): number {
     return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
   }
 }
-
-/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx.
-const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
 
 /// Frames a busy terminal could not take in one write, from fx's trace.
 export function partialFrames(trace: string) {
@@ -984,9 +981,11 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // again; the gateway answers a second request with its final text only.
       language_retries: (trace().match(/response_language_mismatch/g) ?? []).length,
       second_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${SECOND}`).length,
-      // Each rewrite of an entry that kept the rows the fill still owed, such
-      // as Esc's "Cancelled" replacing "Cancelling…" during the fill.
-      kept_owed_rewrites: trace().split("transcript_anchor_live_rewrite_keeps_owed_rows").length - 1,
+      // Each rewrite of an entry during the fill that kept the anchor and the
+      // rows the fill still owed: a forced rewrite keeps them, and Esc's
+      // "Cancelled", which settles its own pinned line in the live view,
+      // preserves the anchor.
+      anchor_kept_rewrites: (trace().match(/transcript_anchor_(live_rewrite_keeps_owed_rows|structured_rewrite_preserve) /g) ?? []).length,
       frames,
       partial_frames: partialFrames(trace()),
       reset_frames: resetFrames(trace()),

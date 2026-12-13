@@ -329,10 +329,9 @@ fn openCall(
         .authorization = authorization,
         .call = call,
     };
-    const connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
-        .raw = .fromMilliseconds(call.limits.connect_ms),
-    });
+    // One total deadline, taken at the call's start, bounds the connect and the stream after it (V11).
+    const total_deadline = totalDeadline(call.limits.total_ms);
+    const connect_deadline = connectDeadline(call.limits.connect_ms, total_deadline);
     var connected = gateway_client.runBoundedHttpOperation(Connected, alloc, cancel, connect_deadline, &connect) catch |err| {
         return mapConnect(err);
     };
@@ -369,7 +368,7 @@ fn openCall(
     stream.* = .{
         .alloc = alloc,
         .cancel = cancel,
-        .total_deadline = totalDeadline(call.limits.total_ms),
+        .total_deadline = total_deadline,
         .opened = connected.opened,
         .watch = watch,
         .line_buffer = line_buffer,
@@ -415,6 +414,13 @@ fn totalDeadline(total_ms: i64) ?std.Io.Clock.Timestamp {
     return std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(total_ms) });
 }
 
+/// The connect's own limit from now, or the call's total deadline when that comes first (V11).
+fn connectDeadline(connect_ms: i64, total_deadline: ?std.Io.Clock.Timestamp) std.Io.Clock.Timestamp {
+    const own = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(connect_ms) });
+    const total = total_deadline orelse return own;
+    return if (std.Io.Clock.Timestamp.compare(total, .lt, own)) total else own;
+}
+
 const Connected = struct {
     opened: gateway_client.OpenedRequest,
 
@@ -428,6 +434,19 @@ const Connected = struct {
 /// (V11). Product builds have no such field, so the product runs the real opener and nothing else.
 const ConnectHook = if (builtin.is_test) struct {
     var opener: ?*const fn (*Connect) anyerror!Connected = null;
+} else struct {};
+
+/// Tests only: from `begin` to `end`, every connect waits until its connect limit ends it, as a peer
+/// that never answers does, so a test in another file can bound a call by its connect limit (V11).
+/// Product builds have neither.
+pub const connect_hold = if (builtin.is_test) struct {
+    pub fn begin() void {
+        ConnectHook.opener = &holdUntilLimit;
+    }
+
+    pub fn end() void {
+        ConnectHook.opener = null;
+    }
 } else struct {};
 
 /// Connects under the connect limit. The connection opens on an open job
@@ -445,6 +464,10 @@ const Connect = struct {
         if (comptime builtin.is_test) {
             if (ConnectHook.opener) |opener| return opener(self);
         }
+        return self.openRequest();
+    }
+
+    fn openRequest(self: *Connect) anyerror!Connected {
         const opened = try gateway_client.openRequestOnJob(self.method, self.uri, .{
             .headers = .{
                 .accept_encoding = .omit,
@@ -1233,6 +1256,70 @@ test "a buffered call past its total limit ends as Timeout, and its trace names 
     }));
     try std.testing.expect(std.mem.find(u8, capture.captured(), "step get, failed Timeout") != null);
     try std.testing.expect(std.mem.find(u8, capture.captured(), token_text) == null);
+}
+
+/// How long `connectLate` holds a connect before it connects for real (V11).
+const late_connect_ms: i64 = 800;
+/// How far past its total limit a call in the two tests below may end (V11). Less than `late_connect_ms`, so
+/// a total limit that starts only after the connect fails the bound, and less than the time from the total
+/// limit to a held connect's own limit, so a connect that the total limit does not end fails it too.
+const total_limit_slack_ms: i64 = 500;
+
+/// Fails unless a call that took `elapsed` ms ended at its `total_ms` limit, within the slack (V11).
+fn expectEndedAtTotal(elapsed: i64, total_ms: i64) !void {
+    if (elapsed >= total_ms and elapsed < total_ms + total_limit_slack_ms) return;
+    std.debug.print("the call ended after {d} ms, not within {d} ms of its {d} ms total limit\n", .{ elapsed, total_limit_slack_ms, total_ms });
+    return error.TestUnexpectedResult;
+}
+
+/// Connects for real `late_connect_ms` after the call began, as a slow network does (V11). The delay is the
+/// fault under test, so this fake sleeps on purpose: no event comes from a network that is only slow.
+fn connectLate(connect: *Connect) anyerror!Connected {
+    io_mod.sleep(@intCast(late_connect_ms * std.time.ns_per_ms));
+    return connect.openRequest();
+}
+
+test "a call's total limit counts its connect: a late connect and a held head end at total_ms (V11)" {
+    ConnectHook.opener = &connectLate;
+    defer ConnectHook.opener = null;
+    var server: test_server.Server = .{ .replies = &.{.{ .mode = .hold }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const total_ms: i64 = 1_200;
+    const started = io_mod.milliTimestamp();
+    try std.testing.expectError(error.Timeout, open(std.testing.allocator, &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "late",
+        .method = .GET,
+        .path = "/v2/user",
+        .limits = .{ .connect_ms = 2 * total_ms, .total_ms = total_ms },
+    }));
+    try expectEndedAtTotal(io_mod.milliTimestamp() - started, total_ms);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "step late, failed Timeout") != null);
+}
+
+test "a call's total limit ends a connect that would outlast it, before the connect's own limit (V11)" {
+    ConnectHook.opener = &holdUntilLimit;
+    defer ConnectHook.opener = null;
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, 9);
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const total_ms: i64 = 1_200;
+    const started = io_mod.milliTimestamp();
+    // Only a deadline ends this connect, and its own limit comes at twice the total limit.
+    try std.testing.expectError(error.ConnectTimeout, open(std.testing.allocator, &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "slow",
+        .method = .GET,
+        .path = "/v2/user",
+        .limits = .{ .connect_ms = 2 * total_ms, .total_ms = total_ms },
+    }));
+    try expectEndedAtTotal(io_mod.milliTimestamp() - started, total_ms);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "step slow, failed ConnectTimeout") != null);
 }
 
 test "a buffered call returns its status and body, and the wire carries the test token, never the real one (AC-30)" {

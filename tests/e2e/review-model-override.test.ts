@@ -12,6 +12,14 @@ import {
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
 const EXECUTED_MARKER = "JEV_OVERRIDE_EXECUTED";
+
+/** `fx ask --json` stdout without each tool call's `arguments`, which name the
+ * marker whether or not the command ran, so the marker shows only from its run. */
+function withoutToolArguments(stdout: string): string {
+  const json = JSON.parse(stdout);
+  for (const call of json.tool_calls ?? []) delete call.arguments;
+  return JSON.stringify(json);
+}
 const JEV_MODEL_ID = "typesafeai/jev";
 
 type IsolatedRoot = {
@@ -158,7 +166,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(jev.requests).toHaveLength(1);
       expect(gateway.classifierRequests).toHaveLength(0);
       const review = JSON.parse(jev.requests[0].body);
@@ -202,7 +210,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       expect(result.stdout).toContain("Understood, leaving it unexecuted.");
       expect(jev.requests).toHaveLength(1);
     },
@@ -234,7 +242,7 @@ describe("review model override", () => {
       );
       expect(result.stderr).not.toContain("panic");
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       // A cut-off answer is sent again until the retry budget ends.
       expect(jev.requests()).toBeGreaterThan(1);
     },
@@ -284,7 +292,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       expect(connects).toEqual(["CONNECT jev.invalid:443 HTTP/1.1"]);
     },
     TIMEOUT,
@@ -313,7 +321,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(jev.requests).toHaveLength(1);
       expect(gateway.classifierRequests).toHaveLength(0);
     },
@@ -343,7 +351,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
@@ -376,7 +384,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
@@ -408,7 +416,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(gateway.evaluationRequests).toHaveLength(1);
       expect(gateway.classifierRequests).toHaveLength(0);
       const review = JSON.parse(gateway.evaluationRequests[0].body);
@@ -454,7 +462,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       // A 500 is sent again until the retry budget ends.
       expect(gateway.evaluationRequests.length).toBeGreaterThan(1);
       expect(gateway.classifierRequests).toHaveLength(0);
@@ -486,7 +494,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       expect(gateway.evaluationRequests).toHaveLength(0);
       expect(gateway.classifierRequests).toHaveLength(0);
       expect(gateway.requests).toHaveLength(2);
@@ -521,7 +529,7 @@ describe("review model override", () => {
         },
       );
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
       expect(jev.requests).toHaveLength(1);
       expect(gateway.evaluationRequests).toHaveLength(0);
       expect(gateway.classifierRequests).toHaveLength(0);

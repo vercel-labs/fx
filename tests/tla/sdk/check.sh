@@ -313,8 +313,10 @@ VERDICTS
 # that continues a marked turn, ResumeThenCancel durable.js resuming and only
 # then cancelling, SnapshotDropsMark a snapshot taken while the mark stands,
 # ResultSkipsSettle a result that says cancelled before the mark is stored,
-# and SayAtYield a result that says cancelled for a turn the core kept open
-# at its yield. A run ends in a state with nothing left to do, so deadlock is
+# SayAtYield a result that says cancelled for a turn the core kept open at
+# its yield, and AbortFirst a host that aborts the native core's open request
+# before the core has the cancel, so the turn ends as a finished one while fx
+# says it is cancelled. A run ends in a state with nothing left to do, so deadlock is
 # not checked.
 echo "== CancelMark"
 # Every CancelMark check runs: this script's arguments are not config names.
@@ -328,5 +330,6 @@ CancelMark CancelMark-ResumeThenCancel CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-SnapshotDropsMark CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-ResultSkipsSettle SaidAfterMark -deadlock
 CancelMark CancelMark-SayAtYield CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-AbortFirst SaidCancelledEndsCancelled -deadlock
 VERDICTS
 exit "$status"

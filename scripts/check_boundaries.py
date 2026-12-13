@@ -5,9 +5,11 @@ scripts/check-<name>-boundary.sh runs this check for it:
 
     python3 -B -m scripts.check_boundaries NAME...
 
-Every rule reads Zig source the way Zig does: each fact about a file, its
-imports, tests, container-level variables, std.mem.eql calls, its calls, and
-which of its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
+Every rule reads Zig source the way Zig does: each fact about a file, such
+as its imports, tests, container-level variables, std.mem.eql calls, process
+starts, @field names, switches, calls, which of its text is code and which
+is strings, and, with --names, every name, function, and binding, comes from
+Zig's own parser (scripts/zig_facts.py, which lists every fact). Every
 rule reads a path as its exact bytes and applies to the file Zig reads: each
 import path is resolved by its rule, from the folder of the importing file
 as written (`import_path`), and as the file it really is when it is a link
@@ -27,13 +29,17 @@ import path holds a NUL byte.
 
 from __future__ import annotations
 
+import bisect
+import enum
 import os
 import json
+import posixpath
 import re
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -195,10 +201,47 @@ class FieldSwitchScan:
     allowed: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class TargetPickScan:
+    """No function in the files of `sources`, outside a test, that picks the
+    build target beside store work: the sink picks the store by the build
+    target once. Each function `picks_allowed_in` names in its file may, as it
+    picks far more than the store by the target. A pick is a name in
+    `picks`, or the name of a `const` or `var` outside a test whose value
+    holds a pick and, read through parentheses, `comptime`, and `@as`, is one
+    of `alias_kinds`, or, written in parentheses or `comptime`, also inside
+    `@as`, is any kind but `wrapped_not_alias_kinds`, as the old check took
+    such a value; until no new name comes. A value of `field_name_kinds`, an
+    @field call, holds a pick only in the names it gives itself, not in its
+    object. Store work is a name in `store_calls`, or a field and its object in
+    `store_fields`, such as `open` of `Store`, with the object read through
+    each side of an `if`, `orelse`, or `catch`. Zig's own parser reads every
+    name (zig_facts' `names`): a quoted name is decoded, an @field call's
+    name is read through a constant, a branch, `++`, or a multiline string,
+    and a comment or another string is no name. Not read, as before: an
+    @field name that only a run gives, such as a call's result, a `switch`,
+    a labeled block, `@as`, a parameter, or a constant of another file
+    (FXC-3876); store work named through a constant bound to `Store` or to
+    `Store.open`; and a pick beside store work outside any function. A
+    `switch` or a labeled block that holds a pick, and a value in
+    parentheses or `comptime` that holds one, is an alias even when it only
+    uses the pick to choose a type: a false alarm, which a code change
+    answers, where a miss would let a store pick through."""
+
+    sources: str | tuple[str, ...]
+    message: str
+    picks: tuple[str, ...]
+    alias_kinds: tuple[str, ...]
+    store_calls: tuple[str, ...]
+    store_fields: tuple[tuple[str, str], ...] = ()
+    wrapped_not_alias_kinds: tuple[str, ...] = ()
+    field_name_kinds: tuple[str, ...] = ()
+    picks_allowed_in: tuple[tuple[str, str], ...] = ()
+
+
 TMUX_DOOR_MESSAGE = (
-    "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
-    "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
-    "so a test never touches the developer's tmux. Run tmux there:"
+    "fx runs no tmux command, in code or in tests: a unit test that ran tmux itself cleared a live pane's "
+    "history on the developer's server (FXC-3256). Remove the tmux call:"
 )
 
 # A literal HTTP method, as std.http.Client.request's first argument.
@@ -418,7 +461,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
     ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
     ("src/core/app/app_session_runtime.zig", "installDetached"),
-    ("src/core/app/model_cache_runtime.zig", "startWarmupWithSharedSignIn"),
     ("src/core/auth/auth_runtime.zig", "leaveForExit"),
     ("src/core/auth/auth_runtime.zig", "leavePreparationForExit"),
     ("src/core/auth/auth_runtime.zig", "start"),
@@ -437,7 +479,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/indexer/scan.zig", "runMain"),
     ("src/core/mcp_host/host.zig", "stop"),
     ("src/core/mcp_host/runtime.zig", "startOwner"),
-    ("src/core/mods/mod_pins.zig", "collectDetached"),
     ("src/core/notifications/sound.zig", "startDetachedWaiter"),
     ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
     ("src/core/runner/vercel/test_server.zig", "start"),
@@ -537,8 +578,9 @@ SESSION_LOG_NAMES = (
     r"\bextern\b",
     r"@extern\s*\(",
     # The build target's store pick, which the sink's case types make once
-    # (`v2` is `noreturn` where a host keeps no session logs). The sink's own
-    # test finds an `is_wasm` pick beside store work in src/acp.
+    # (`v2` is `noreturn` where a host keeps no session logs). The rule's
+    # TargetPickScan finds a pick of the build target beside store work in
+    # src/acp, by `is_wasm`, a name given one, or a wasm architecture check.
     r"\bhas_v2_session_store\b",
     r"\bdurable_sessions\b",
 )
@@ -579,7 +621,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | FieldSwitchScan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | FieldSwitchScan | TargetPickScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -853,7 +895,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             outside_tests=False,
             # The command's name is a string; a comment runs nothing.
             view="code_and_strings",
-            allowed=("src/ui/tmux_command.zig",),
         ),
         Scan(
             "src",
@@ -873,7 +914,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # Only a string holds a shell command's text, so text after a
             # string, such as a comment, is not one (#4482 deep review F4).
             view="strings",
-            allowed=("src/ui/tmux_command.zig",),
         ),
     ),
     "tool-bridge": (
@@ -931,6 +971,49 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # The store picks the Scan above finds as names, named by a string.
             fields=("v2", "durable_sessions", "has_v2_session_store"),
             switch_on=("sink",),
+        ),
+        TargetPickScan(
+            "src/acp",
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no function "
+            "picks the build target beside store work, which the sink's case types pick once (RULES.md R6.6). Call "
+            "the sink:",
+            # host_target.is_wasm, a wasm architecture check such as
+            # builtin.target.cpu.arch.isWasm() or .wasm32, and the session
+            # log's host capability.
+            picks=("is_wasm", "isWasm", "wasm32", "wasm64", "durable_sessions"),
+            # A value that only an `if` chooses by the pick, such as an import,
+            # is no alias, nor is a builtin call but @field, the pick itself. A
+            # switch or a labeled block can give the pick itself, such as a
+            # switch on the CPU arch to true or false, so each is one: a miss
+            # lets a store pick through, and a false alarm only asks for a
+            # code change.
+            alias_kinds=(
+                "identifier", "field_access", "bool_not", "bool_and", "bool_or", "equal_equal", "bang_equal",
+                "call_one", "call_one_comma", "call", "call_comma", "try", "unwrap_optional", "orelse", "catch", "@field",
+                "switch", "switch_comma", "block", "block_semicolon", "block_two", "block_two_semicolon",
+            ),
+            # The old check took any value in parentheses or `comptime` that
+            # holds a pick, such as `comptime @intFromBool(pick) > 0`; so does
+            # this one, but for an `if` that chooses by the pick and a builtin
+            # that takes only its type (#5814).
+            wrapped_not_alias_kinds=("if", "if_simple", "@TypeOf", "@typeInfo", "@typeName", "@sizeOf", "@bitSizeOf", "@alignOf"),
+            # @field(if (host_target.is_wasm) A else B, "name") picks by
+            # the target but gives the name `name`, which picks nothing.
+            field_name_kinds=("@field",),
+            # The sink's calls, the stores' constructors and doors, and the
+            # session/* handlers whose store depends on the build target.
+            store_calls=(
+                "wholeSessionChanged", "wholeSessionCompacted", "commitWasmSessionLocked", "createSnapshot",
+                "loadSnapshot", "listSnapshots", "removeSnapshot", "createLog", "openLog", "openLogStore",
+                "openFromEnv", "preferenceChosen", "snapshot_door", "journal_flush", "js_host_journal",
+                "handleNewWasmSession", "handleLoadWasmSession", "handleListWasmSessions", "handleRemoveWasmSession",
+            ),
+            # The session log store's constructor.
+            store_fields=(("Store", "open"),),
+            # The session/* dispatch picks fx-core.wasm's handler set, which
+            # differs from the native one in far more than the store (hooks,
+            # MCP, the client's system prompt, catalogs): host kind.
+            picks_allowed_in=(("src/acp/server.zig", "dispatch"),),
         ),
     ),
     "team-readiness": (
@@ -1049,6 +1132,10 @@ def inside(path: str, place: str) -> bool:
     return path == place or path.startswith(place + "/")
 
 
+# The facts a read gives only when asked (zig_facts.read's flags).
+VIEWS = ("code", "calls", "functions", "strings", "names", "fn_spans", "bindings")
+
+
 class Tree:
     """The repository the check reads, each file read once."""
 
@@ -1103,7 +1190,13 @@ class Tree:
 
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
-        a rule about a module that moved would check nothing."""
+        a rule about a module that moved would check nothing. Every path a
+        rule names is needed here, so each must be written plainly, as
+        `inside` and the rules' lists compare it: `src/core/recovery/` or
+        `./src/core/recovery` names a folder that is there, but no file is
+        inside it by that spelling, so the rule would guard nothing."""
+        if posixpath.normpath(path) != path:
+            raise CheckError(f"{path} is named in a boundary rule but no path matches it as written: write {posixpath.normpath(path)}")
         there = (self.root / path).is_dir() if folder else self.is_file(path)
         if not there:
             raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
@@ -1122,13 +1215,17 @@ class Tree:
             files = self.files(sources)
             self.need(sources, folder=True)
             return files
+        # git is asked for every folder before any name is needed, so a file
+        # listed before a folder does not hide git's error.
+        listed = {name: self.files(name) for name in sources if not name.endswith(".zig")}
         found = []
         for name in sources:
             if name.endswith(".zig"):
                 self.need(name)
                 found.append(name)
             else:
-                found += self.sources(name)
+                self.need(name, folder=True)
+                found += listed[name]
         return found
 
     def text(self, path: str) -> str:
@@ -1140,34 +1237,47 @@ class Tree:
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 
-    def load(self, paths: Iterable[str], code: bool = False, calls: bool = False, strings: bool = False) -> None:
+    def load(self, paths: Iterable[str], code: bool = False, calls: bool = False, strings: bool = False, names: bool = False) -> None:
         """Reads the facts of each file of `paths` not read yet, all in one run
         of Zig's parser; with `code`, each file's code view too, with `calls`,
-        its calls, and with `strings`, its strings view. A file read again
-        keeps the facts it had."""
+        its calls, with `strings`, its strings view, and with `names`, its
+        names, functions, and bindings. A file read again keeps the views it
+        had, and only the views it lacks are read: a view is read only when
+        a file of the run lacks it."""
+        wanted = [view for view, asked in (("code", code), ("calls", calls), ("strings", strings), ("names", names)) if asked]
 
-        def lacks(path: str) -> bool:
+        def lacking(path: str) -> list[str]:
             facts = self.facts.get(path)
             if facts is None:
-                return True
+                # Not read yet: the default facts and every view asked for.
+                return [*wanted, ""]
             if facts.error is not None:
-                return False
-            return (code and facts.code is None) or (calls and facts.calls is None) or (strings and facts.strings is None)
+                return []
+            return [view for view in wanted if getattr(facts, view) is None]
 
-        missing = [path for path in dict.fromkeys(paths) if lacks(path)]
+        lacked = {path: lacking(path) for path in dict.fromkeys(paths)}
+        missing = [path for path, views in lacked.items() if views]
         if not missing:
             return
-        had_code = any(path in self.facts and self.facts[path].code is not None for path in missing)
-        had_calls = any(path in self.facts and self.facts[path].calls is not None for path in missing)
-        had_strings = any(path in self.facts and self.facts[path].strings is not None for path in missing)
+        views = {view for path in missing for view in lacked[path]}
         try:
-            self.facts.update(zig_facts.read(self.root, missing, code or had_code, calls or had_calls, strings or had_strings))
+            read = zig_facts.read(self.root, missing, "code" in views, "calls" in views, "strings" in views, "names" in views)
         except zig_facts.FactsError as error:
             raise CheckError(str(error)) from None
+        for path, facts in read.items():
+            old = self.facts.get(path)
+            if old is not None and old.error is None and facts.error is None:
+                # The default facts are the same in every read; a view read
+                # before stays when this read did not ask for it.
+                facts = dataclasses.replace(
+                    facts,
+                    **{view: getattr(old, view) for view in VIEWS if getattr(facts, view) is None},
+                )
+            self.facts[path] = facts
 
-    def facts_of(self, path: str, code: bool = False, calls: bool = False, strings: bool = False) -> zig_facts.Facts:
+    def facts_of(self, path: str, code: bool = False, calls: bool = False, strings: bool = False, names: bool = False) -> zig_facts.Facts:
         """What Zig reads in the file `path`; a file Zig cannot read fails the check."""
-        self.load([path], code, calls, strings)
+        self.load([path], code, calls, strings, names)
         facts = self.facts[path]
         if facts.error is not None:
             raise CheckError(f"{path}: {facts.error}")
@@ -1227,11 +1337,48 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
     return found
 
 
+class PathKind(enum.Enum):
+    """What a list of paths in a rule may hold."""
+
+    # A file only.
+    FILE = enum.auto()
+    # A folder, or a file when the path ends in `.zig`.
+    PLACE = enum.auto()
+
+
+# Each list of paths of each kind of rule, in the order its scan needs
+# them, and what the list may hold. An entry of a list is a path, or a
+# tuple whose first item is the path.
+RULE_PATHS: dict[type, tuple[tuple[str, PathKind], ...]] = {
+    NoReach: (("banned", PathKind.PLACE), ("step_banned", PathKind.PLACE)),
+    Scan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE)),
+    DoorScan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE), ("allowed_decls", PathKind.FILE)),
+    FieldSwitchScan: (("allowed", PathKind.PLACE),),
+    TargetPickScan: (("picks_allowed_in", PathKind.FILE),),
+    StartDoor: (("allowed", PathKind.FILE), ("exceptions", PathKind.FILE)),
+}
+
+
+def need_paths(tree: Tree, rule: object) -> None:
+    """Fails the check unless each path of the rule's lists is in the tree as
+    its list may hold it (`RULE_PATHS`), asking for each path and kind once,
+    in the rule's order, so a missing one is named the same way on every
+    run. A folder in a list of files fails, even when another list of the
+    rule names it as a place."""
+    wanted: dict[tuple[str, bool], None] = {}
+    for field, kind in RULE_PATHS[type(rule)]:
+        for entry in getattr(rule, field):
+            path = entry if isinstance(entry, str) else entry[0]
+            wanted[(path, kind is PathKind.PLACE and not path.endswith(".zig"))] = None
+    for path, folder in wanted:
+        tree.need(path, folder=folder)
+
+
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
-    # A banned file or folder that moved would leave the rule nothing to guard.
-    for place in (*rule.banned, *rule.step_banned):
-        tree.need(place, folder=not place.endswith(".zig"))
+    # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.folder)
+    # A banned file or folder that moved would leave the rule nothing to guard.
+    need_paths(tree, rule)
     own = set(sources)
     tree.load(sources)
     direct, steps = [], []
@@ -1270,10 +1417,7 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
     sources = tree.sources(rule.sources)
-    for place in rule.allowed:
-        tree.need(place, folder=not place.endswith(".zig"))
-    for path, _name in rule.allowed_in:
-        tree.need(path)
+    need_paths(tree, rule)
     sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
     code = rule.view in ("code", "code_and_strings")
     strings = rule.view in ("strings", "code_and_strings")
@@ -1364,11 +1508,10 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     # scan of all of src/ in time and memory (#5335's review).
     code = bool(patterns) or rule.alias is not None
     found = []
-    for place in rule.allowed:
-        tree.need(place, folder=not place.endswith(".zig"))
-    for path, _ in (*rule.allowed_in, *rule.allowed_decls):
-        tree.need(path)
-    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    # git is asked first, so outside a repository its error is the one shown.
+    every = tree.sources(rule.sources)
+    need_paths(tree, rule)
+    sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources, code=code, calls=True)
     for source in sources:
         facts = tree.facts_of(source, code=code, calls=True)
@@ -1401,9 +1544,10 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
 
 def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     found = []
-    for place in rule.allowed:
-        tree.need(place, folder=not place.endswith(".zig"))
-    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    # git is asked first, so outside a repository its error is the one shown.
+    every = tree.sources(rule.sources)
+    need_paths(tree, rule)
+    sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources)
     for source in sources:
         facts = tree.facts_of(source)
@@ -1411,6 +1555,61 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
         # same line as a test, before or after it, still counts.
         hits = {line for line, in_test, names in facts.fields if not in_test and any(name in rule.fields for name in names)}
         hits |= {line for line, in_test, names in facts.switches if not in_test and any(name in rule.switch_on for name in names)}
+        if hits:
+            lines = zig_text.lines(tree.text(source))
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
+    return found
+
+
+def names_between(names: tuple[zig_facts.NameAt, ...], starts: list[int], start: int, end: int) -> tuple[zig_facts.NameAt, ...]:
+    """The names of `names`, which zig_facts gives by start, with `starts`
+    their starts, that start in the bytes from `start` to `end`."""
+    return names[bisect.bisect_left(starts, start) : bisect.bisect_left(starts, end)]
+
+
+def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
+    found = []
+    # git is asked first, so outside a repository its error is the one shown.
+    sources = tree.sources(rule.sources)
+    allowed = set(rule.picks_allowed_in)
+    need_paths(tree, rule)
+    tree.load(sources, names=True)
+    for source in sources:
+        facts = tree.facts_of(source, names=True)
+        assert facts.names is not None and facts.fn_spans is not None and facts.bindings is not None
+        starts = [name.start for name in facts.names]
+        picks = set(rule.picks)
+        aliases = [
+            binding
+            for binding in facts.bindings
+            if not binding.in_test
+            and (binding.kind in rule.alias_kinds or (binding.wrapped and binding.kind not in rule.wrapped_not_alias_kinds))
+        ]
+        added = True
+        while added:
+            added = False
+            for binding in aliases:
+                if binding.name in picks:
+                    continue
+                held = names_between(facts.names, starts, binding.start, binding.end)
+                if binding.kind in rule.field_name_kinds:
+                    # The call's own names are at its first token; its
+                    # arguments' names come after it.
+                    held = tuple(name for name in held if name.start == binding.start)
+                if any(name.name in picks for name in held):
+                    picks.add(binding.name)
+                    added = True
+        hits = set()
+        for span in facts.fn_spans:
+            if span.in_test or (source, span.name) in allowed:
+                continue
+            inside = names_between(facts.names, starts, span.start, span.end)
+            picked = any(name.name in picks for name in inside)
+            stores = any(
+                name.name in rule.store_calls or any((obj, name.name) in rule.store_fields for obj in name.objects) for name in inside
+            )
+            if picked and stores:
+                hits.add(span.line)
         if hits:
             lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
@@ -1435,9 +1634,15 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     sources = tree.files(".", f":(exclude){rule.module}")
     tree.need(rule.module)
     tree.load([*sources, rule.module])
-    # A constant that the module renamed would leave the rule nothing to match.
-    if not any(not is_test and public and name == rule.constant for _first, _last, is_test, public, name in tree.facts_of(rule.module).decls):
-        raise CheckError(f"{rule.module} does not declare the pub constant {rule.constant} that a boundary rule names")
+    # A constant that the module renamed, made a function, or gave another
+    # text would leave the rule matching the wrong name. The value is the one
+    # Zig's parser gives the constant, not text on its lines, which a comment
+    # or a type can hold.
+    if not any(
+        public and name == rule.constant and value == rule.value
+        for _line, public, name, value in tree.facts_of(rule.module).const_strings
+    ):
+        raise CheckError(f'{rule.module} does not declare pub const {rule.constant} = "{rule.value}" that a boundary rule names')
     found = []
     for source in sources:
         # An import path that names no file fails the check here too.
@@ -1451,13 +1656,13 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
 
 
 def start_door(tree: Tree, rule: StartDoor) -> list[str]:
-    for place in rule.allowed:
-        tree.need(place)
+    # git is asked first, so outside a repository its error is the one shown.
+    every = tree.sources(rule.sources)
+    need_paths(tree, rule)
     excepted: dict[str, set[str]] = {}
     for path, function, _reason in rule.exceptions:
-        tree.need(path)
         excepted.setdefault(path, set()).add(function)
-    sources = [source for source in tree.sources(rule.sources) if source not in rule.allowed]
+    sources = [source for source in every if source not in rule.allowed]
     tree.load(sources)
     found = []
     for source in sources:
@@ -1490,6 +1695,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken.append((rule.message, start_door(tree, rule)))
         elif isinstance(rule, FieldSwitchScan):
             broken.append((rule.message, field_switch_scan(tree, rule)))
+        elif isinstance(rule, TargetPickScan):
+            broken.append((rule.message, target_pick_scan(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]

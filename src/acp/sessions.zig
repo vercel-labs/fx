@@ -509,9 +509,24 @@ fn startV2Session(
     // prompt stops, so a refused request leaves it running (R2.4, R3.8).
     var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
     defer plan.deinit(alloc);
+    // A session whose first prompt could not send anything is refused here
+    // too, and the client hears which sign-in to run. A launch read still
+    // running is this session's sign-in, as with `session/load`.
+    var staged_credential: ?credentials.Credential = if (server.startupCredentialCovers(state, plan.provider))
+        null
+    else
+        server.prepareCredentialForProvider(state, plan.provider) catch |err|
+            return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, plan.provider) orelse return err);
+    defer if (staged_credential) |*credential| credential.deinit(alloc);
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
+    // A first sign-in starts the team's checks before the start model waits
+    // on them, as the launch credential does.
+    if (staged_credential) |*credential| if (server.adoptFirstSignIn(state, plan.provider, credential)) {
+        credential.deinit(alloc);
+        staged_credential = null;
+    };
     try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
@@ -523,7 +538,7 @@ fn startV2Session(
         .provider = state.seed_provider,
         .model = pair.seed_model.?,
         .effort = state.turn_settings.effort,
-        .fast_mode = pair.speeds.fast_mode,
+        .fast_mode = pair.saved_fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
         .provider = .{ .value = pair.provider, .source = run_sources.provider },
@@ -563,6 +578,7 @@ fn startV2Session(
         .run_sources = run_sources,
         .model = model_copy,
         .provider = pair.provider,
+        .credential = if (staged_credential) |*credential| credential else null,
         .fast_mode = pair.speeds.fast_mode,
         .ultrafast_mode = pair.speeds.ultrafast_mode,
         .effort = state.turn_settings.effort,
@@ -983,25 +999,8 @@ fn handleRestoreSession(
     const effective_model = run_pair.model;
     // The launch credential read, while it runs, is this session's sign-in:
     // the session opens now, and its first prompt waits for the read.
-    var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err| {
-        if (err == error.GoogleSignInRequired) {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_request,
-                .message = credentials.google_sign_in_required_message,
-            });
-        }
-        if (err == error.GoogleSessionDamaged) {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_request,
-                .message = credentials.google_session_damaged_message,
-            });
-        }
-        if (err != error.ProviderCredentialUnavailable) return err;
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = server.missingCredentialMessage(effective_provider),
-        });
-    };
+    var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err|
+        return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, effective_provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
     const model_copy = try alloc.dupe(u8, effective_model);
     var model_owned = true;
@@ -1029,7 +1028,14 @@ fn handleRestoreSession(
     defer if (client_system_prompt) |text| state.alloc.free(text);
     // The session's downloads are its blobs (D44).
     session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
+    // A load keeps its saved fast mode over `--fast`, and never runs fast and
+    // ultrafast together (`restoredSpeeds`).
+    const speeds = durable.preferences.restoredSpeeds(null, state.process_ultrafast_override);
     server.cancelAndReapActivePrompt(state);
+    if (staged_credential) |*credential| if (server.adoptFirstSignIn(state, effective_provider, credential)) {
+        credential.deinit(alloc);
+        staged_credential = null;
+    };
     activateSession(state, .{
         .session_id = sid_copy,
         .sink = sink,
@@ -1037,8 +1043,8 @@ fn handleRestoreSession(
         .model = model_copy,
         .provider = effective_provider,
         .credential = if (staged_credential) |*credential| credential else null,
-        .fast_mode = durable.preferences.fast_mode,
-        .ultrafast_mode = restoredUltrafastMode(state, durable.preferences.ultrafast_mode),
+        .fast_mode = speeds.fast_mode,
+        .ultrafast_mode = speeds.ultrafast_mode,
         .effort = durable.preferences.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
@@ -1451,25 +1457,41 @@ fn freshAcpState(
     };
 }
 
-fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
-    return state.process_ultrafast_override orelse preference;
-}
-
-/// A loaded wasm session's effort, Fast, and Ultrafast: the environment's
-/// where the process has one, else what the session saved. Fast and
-/// Ultrafast exclude each other, so the one the environment set wins over a
-/// saved one.
+/// A loaded wasm session's effort, Fast, and Ultrafast: the process's own,
+/// from a flag or the environment, where it has one, else what the session
+/// saved. Fast and Ultrafast never run together (`restoredSpeeds`).
 fn restoredRunSettings(state: *const server.ServerState, saved: session_codec.DurableSessionPreferences) SavedTurnSettings {
-    var fast = state.process_fast_override orelse saved.fast_mode;
-    var ultrafast = restoredUltrafastMode(state, saved.ultrafast_mode);
-    if (fast and ultrafast) {
-        if (state.process_fast_override == null) fast = false else if (state.process_ultrafast_override == null) ultrafast = false;
-    }
+    const speeds = saved.restoredSpeeds(state.process_fast_override, state.process_ultrafast_override);
     return .{
-        .fast_mode = fast,
-        .ultrafast_mode = ultrafast,
+        .fast_mode = speeds.fast_mode,
+        .ultrafast_mode = speeds.ultrafast_mode,
         .effort = state.process_effort_override orelse saved.effort,
     };
+}
+
+test "a loaded wasm session never runs Fast and Ultrafast together" {
+    var model = "saved/model".*;
+    const both: session_codec.DurableSessionPreferences = .{ .model = &model, .effort = .auto, .fast_mode = true, .ultrafast_mode = true };
+    const Case = struct { name: []const u8, fast: ?bool, ultrafast: ?bool, want_fast: bool, want_ultrafast: bool };
+    const cases = [_]Case{
+        .{ .name = "no override: ultrafast wins", .fast = null, .ultrafast = null, .want_fast = false, .want_ultrafast = true },
+        .{ .name = "the process's fast wins", .fast = true, .ultrafast = null, .want_fast = true, .want_ultrafast = false },
+        .{ .name = "both overrides on: ultrafast wins", .fast = true, .ultrafast = true, .want_fast = false, .want_ultrafast = true },
+    };
+    for (cases) |case| {
+        var state = server.ServerState{
+            .alloc = std.testing.allocator,
+            .cfg = undefined,
+            .writer = jsonrpc.Writer.init(),
+            .process_fast_override = case.fast,
+            .process_ultrafast_override = case.ultrafast,
+        };
+        _ = &state;
+        const restored = restoredRunSettings(&state, both);
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqual(case.want_fast, restored.fast_mode);
+        try std.testing.expectEqual(case.want_ultrafast, restored.ultrafast_mode);
+    }
 }
 
 /// What a saved session keeps of its own turn settings.
@@ -1574,7 +1596,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     };
     // The session lives in `state.active_session` until the next switch,
     // which closes its store first (`releaseActiveSession`).
-    state.active_session.?.sink.watchCancel(&state.active_session.?.cancel_intent);
+    state.active_session.?.sink.watchTurns(&state.active_session.?.turn_marks);
     server.enableSubagentHostResuming(state, activation.owed_reports);
 }
 
@@ -1784,11 +1806,11 @@ fn writeSessionPage(
     summaries: []const session_store.SessionSummary,
     has_more: bool,
 ) !void {
-    var next_cursor_buf: [320]u8 = undefined;
+    var next_cursor_buf: [session_store.list_cursor_max_bytes]u8 = undefined;
     const next_cursor = if (has_more and summaries.len > 0)
-        try std.mem.print(&next_cursor_buf, "v1:{d}:{s}", .{
-            summaries[summaries.len - 1].updated_at_ms,
-            summaries[summaries.len - 1].id,
+        try session_store.formatListCursor(&next_cursor_buf, .{
+            .updated_at_ms = summaries[summaries.len - 1].updated_at_ms,
+            .id = summaries[summaries.len - 1].id,
         })
     else
         null;
@@ -1867,28 +1889,11 @@ fn parseListSessionsParams(
     if (parsed.value.object.get("cursor")) |cursor| {
         if (cursor != .null) {
             if (cursor != .string) return error.InvalidParams;
-            result.continuation = parseListCursor(cursor.string) catch
+            result.continuation = session_store.parseListCursor(cursor.string) catch
                 return error.InvalidParams;
         }
     }
     return result;
-}
-
-fn parseListCursor(raw: []const u8) !session_store.ResumableSessionContinuation {
-    if (raw.len == 0 or raw.len > 320) return error.InvalidParams;
-    var fields = std.mem.splitScalar(u8, raw, ':');
-    if (!std.mem.eql(u8, fields.next() orelse return error.InvalidParams, "v1")) {
-        return error.InvalidParams;
-    }
-    const updated_at_ms = std.fmt.parseInt(
-        i64,
-        fields.next() orelse return error.InvalidParams,
-        10,
-    ) catch return error.InvalidParams;
-    const id = fields.next() orelse return error.InvalidParams;
-    if (updated_at_ms < 0 or fields.next() != null) return error.InvalidParams;
-    session_store.validateSessionId(id) catch return error.InvalidParams;
-    return .{ .updated_at_ms = updated_at_ms, .id = id };
 }
 
 /// Sends the active session's whole history as updates. Returns whether a
@@ -2234,15 +2239,15 @@ pub fn planToolCallFrame(
         .status = replayStatus(result),
         .raw_input = if (parsed) |p| p.value else null,
         // Result content follows the same unmasked tool-update content
-        // contract as the live path; only arguments are masked for display
-        // (redactToolArgumentsJson).
+        // contract as the live path, escapes stripped as there
+        // (`prompt.AcpContext.sendToolCallFinal`); only arguments are masked
+        // for display (redactToolArgumentsJson).
         .content_text = if (result) |r| blk: {
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
-            break :blk if (content.len > 0)
-                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
-                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
-            else
-                null;
+            if (content.len == 0) break :blk null;
+            const text = try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
+                tool_call_presentation.toolUpdateContentText(r.status == .failure, content);
+            break :blk try prompt_handler.stripAnsiAlloc(arena, text);
         } else null,
         .read_miss = read_miss,
     };
@@ -2879,6 +2884,22 @@ test "writeEffortConfigOption shows the level an unadvertised current effort fit
     for (options.items) |option| try std.testing.expect(!std.mem.eql(u8, "max", option.object.get("value").?.string));
 }
 
+test "session/list reads back the cursor it writes for a session at any time, either end of i64 included" {
+    const times = [_]i64{ std.math.minInt(i64), std.math.minInt(i64) + 1, -1, 0, 1, 1_792_257_545_742, std.math.maxInt(i64) };
+    const ids = [_][]const u8{ "a", "cb1PK0RGxCmY", "v1-tie_b.c", text_utils.repeat("b", 255) };
+    for (times) |time| for (ids) |id| {
+        var cursor_buf: [session_store.list_cursor_max_bytes]u8 = undefined;
+        const cursor = try session_store.formatListCursor(&cursor_buf, .{ .updated_at_ms = time, .id = id });
+        var params_buf: [400]u8 = undefined;
+        var msg: jsonrpc.Message = .{ .params_raw = try std.mem.print(&params_buf, "{{\"cursor\":\"{s}\"}}", .{cursor}) };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const position = (try parseListSessionsParams(arena.allocator(), &msg)).continuation.?;
+        try std.testing.expectEqual(time, position.updated_at_ms);
+        try std.testing.expectEqualStrings(id, position.id);
+    };
+}
+
 test "formatIso8601 produces valid format" {
     const alloc = std.testing.allocator;
     const result = (try formatIso8601(alloc, 1700000000000)) orelse return error.TestUnexpectedResult;
@@ -3131,6 +3152,33 @@ test "ACP load of the active session keeps its subagent host and the session it 
     try std.testing.expect(state.active_session.?.sink.v2 == parent);
     // It is wired to the live server: a report a child posts reaches this session's queue.
     try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
+}
+
+test "the ACP server's end awaits a cancel marker that a session's end only asked to stop (RULES R3.9)" {
+    // The end of the last session that watches a cancel only asks the marker to stop, so a libfx host that
+    // destroys its engine relies on this end to keep no marker task.
+    const cancel_marker = @import("../core/session/cancel_marker.zig");
+    const alloc = std.testing.allocator;
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "end.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena_state.allocator(), workspace, capture);
+
+    // A stopped marker whose scan still waits, until the server's end awaits it.
+    const awaits_seen = cancel_marker.leaveStoppedMarkerForTest();
+    try std.testing.expectEqual(@as(u32, 1), cancel_marker.markersRunningForTest());
+    const io = io_mod.getIo();
+    var letter = try io.concurrent(cancel_marker.letGoOnceAwaitedForTest, .{awaits_seen});
+    state.deinit();
+    try std.testing.expect(letter.await(io));
+    try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
 }
 
 test "ACP history excludes typed summaries without filtering original user text" {
@@ -5424,7 +5472,7 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
     defer native_out.deinit();
     try writeAvailableCommandsArray(&native_out.writer, &state);
     try std.testing.expectEqualStrings(
-        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]",
+        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}]",
         native_out.writer.buffered(),
     );
 
@@ -5446,7 +5494,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -5520,7 +5568,7 @@ test "FXC-2586: session replay uses the live MCP identity over the recorded one,
     var mcp: mcp_host.Host = undefined;
     try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
     defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
 
     var recorded_server = "recorded_server".*;
     var recorded_tool = "recorded_tool".*;

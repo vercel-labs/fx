@@ -4,6 +4,7 @@ const testing_fifo = @import("testing_fifo.zig");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
 const os_errors = @import("os_errors.zig");
+const input_loop_guard = @import("input_loop_guard.zig");
 const profile_paths = @import("profile_paths.zig");
 
 pub const RawEnviron = [*:null]const ?[*:0]const u8;
@@ -43,11 +44,12 @@ pub fn setIo(zio: std.Io) void {
     real_io = processIo(zio);
 }
 
-/// `zio` with fx's process spawn on Darwin and fx's TCP connect, and with the
+/// `zio` with fx's process spawn on Darwin and fx's TCP connect, with the
 /// errno kept for `/trace` when a network read, write, receive, send, or DNS
-/// lookup returns `error.Unexpected`.
+/// lookup returns `error.Unexpected`, and with each task and group wait
+/// reported to the input loop guard.
 fn processIo(zio: std.Io) std.Io {
-    return os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio)));
+    return input_loop_guard.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio))));
 }
 
 /// Tests only: `getIo` returns `zio`, as given, until `restoreIoForTest`
@@ -242,7 +244,8 @@ test "every thread on the first fallback getIo call gets the same complete vtabl
     }
 }
 
-test "process I/O connects TCP through net_connect, checks network errors, and keeps every other entry" {
+test "process I/O connects TCP through net_connect, checks network errors, reports task waits, and keeps every other entry" {
+    @setEvalBranchQuota(10_000);
     const original = std.testing.io;
     const selected = processIo(original);
     const spawn_selected = process_io_for(builtin.target.os.tag, original);
@@ -256,6 +259,12 @@ test "process I/O connects TCP through net_connect, checks network errors, and k
             std.mem.eql(u8, field_name, "netLookup"))
         {
             try std.testing.expectEqual(replaced, @field(selected.vtable, field_name) != @field(original.vtable, field_name));
+        } else if (comptime std.mem.eql(u8, field_name, "await") or
+            std.mem.eql(u8, field_name, "cancel") or
+            std.mem.eql(u8, field_name, "groupAwait") or
+            std.mem.eql(u8, field_name, "groupCancel"))
+        {
+            try std.testing.expect(@field(selected.vtable, field_name) != @field(original.vtable, field_name));
         } else {
             try std.testing.expectEqual(@field(spawn_selected.vtable, field_name), @field(selected.vtable, field_name));
         }
@@ -415,12 +424,17 @@ pub fn statFileWithIo(
     return base.statFile(io, path, options);
 }
 
+/// Test only: answers `posixStatFile`'s cancel check for `path` first, so a test that plans a cancel or a failure at
+/// a stat reaches it where the stat skips the Io's own `dirStatFile`, as on macOS.
+pub var stat_check_for_test: if (builtin.is_test) ?*const fn (path: []const u8) std.Io.Dir.StatFileError!void else void = if (builtin.is_test) null else {};
+
 fn posixStatFile(
     io: std.Io,
     dir_fd: std.posix.fd_t,
     path: []const u8,
     follow_symlinks: bool,
 ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    if (comptime builtin.is_test) if (stat_check_for_test) |check| try check(path);
     try io.checkCancel();
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     const path_z = try std.Io.Threaded.pathToPosix(path, &buf);
@@ -1416,6 +1430,15 @@ pub fn readFileToEnd(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: us
     return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err);
 }
 
+/// `readFileToEnd`, except that a read a cancel ended fails with `error.Canceled`, not `error.ReadFailed`.
+pub fn readFileToEndPassingCancel(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![]u8 {
+    var reader_err: ?anyerror = null;
+    return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err) catch |err| {
+        if (err == error.ReadFailed) if (reader_err) |read_err| if (read_err == error.Canceled) return error.Canceled;
+        return err;
+    };
+}
+
 /// `readFileToEnd`, and on `error.ReadFailed` it stores the file reader's own
 /// error in `reader_err`. A failed read reports only `ReadFailed`, so a caller
 /// that tells a revoked terminal from a read error needs the stored one.
@@ -2033,7 +2056,37 @@ fn acquireTimedAdvisoryLockFile(
         };
         if (locked) return .{ .file = file };
         if (ops.now_ms(ops.ctx) >= deadline) return error.LockBusy;
+        if (builtin.is_test) noteLockSleep();
         ops.sleep_ms(ops.ctx, @min(@as(u64, 10), deadline_ms));
+    }
+}
+
+/// Test only: how many times a timed lock wait went to sleep because another holder had the lock.
+var lock_sleeps: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteLockSleep() void {
+    _ = lock_sleeps.fetchAdd(1, .acq_rel);
+    getIo().futexWake(u32, &lock_sleeps.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many times a timed lock wait went to sleep, for `lockSleptSince`.
+pub fn lockSleeps() u32 {
+    if (!builtin.is_test) @compileError("lockSleeps is for tests");
+    return lock_sleeps.load(.acquire);
+}
+
+/// Test only: waits until a timed lock wait went to sleep after `lockSleeps` was `count`, at most `limit_ms`; whether
+/// one did.
+pub fn lockSleptSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("lockSleptSince is for tests");
+    const deadline = milliTimestamp() + limit_ms;
+    while (true) {
+        const now = lock_sleeps.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        getIo().futexWaitTimeout(u32, &lock_sleeps.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
     }
 }
 
@@ -2230,6 +2283,12 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
 /// The queue selector of `tcflush(3)` that drops received input not read yet.
 const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
 extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
+
+/// Drops the input terminal `fd` received and nothing read yet, a line
+/// still being edited included. A descriptor that is no terminal keeps it.
+pub fn dropUnreadInput(fd: std.posix.fd_t) void {
+    while (dropUnreadInputErrno(fd) == .INTR) {}
+}
 
 fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));

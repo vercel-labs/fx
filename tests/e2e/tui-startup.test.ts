@@ -1443,11 +1443,11 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
       // started in `theme`: once two reads 300 ms apart agree, or, given
       // `want`, once it matches or 5 s passed, since the terminal's replies
       // may redraw it.
-      const afterSwitch = async (theme: string, terminal: Terminal, heading: boolean, want?: string) => {
+      const afterSwitch = async (theme: string, terminal: Terminal, heading: boolean, task: boolean, want?: string) => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-unpin-")));
         roots.push(root);
         const tape = join(root, "unpin.fxtape");
-        reply = `${heading ? "## Head one two\n\n" : ""}text \`code a b\` and [link c d](https://example.com/x) words\n\nUNPIN_REPLY_DONE\n`;
+        reply = `${heading ? "## Head one two\n\n" : ""}text \`code a b\` and [link c d](https://example.com/x) words\n\n${task ? "- [x] done item\n\n" : ""}UNPIN_REPLY_DONE\n`;
         const { stderrPath } = await startThemedSession(root, {}, { settingsTheme: theme, ...terminal, gateway, tape });
         await session!.sendText("Show the styled reply.");
         await session!.waitForReplyAndTurnEnd("UNPIN_REPLY_DONE", TIMEOUT);
@@ -1498,11 +1498,17 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           // light, as a tmux or ssh session started from a light terminal
           // keeps it. The terminal's own reply wins.
           { name: "off, dark pane, light COLORFGBG", start: "off", terminal: { colorFgBg: "0;15", paneBackground: "#000000" }, heading: true },
+          // From #5573's deep review: on a dark 256-color terminal, a switch
+          // out of fx's own dark theme drew inline code in the hint color
+          // (38;5;254) and the check mark in the warning color (38;5;214),
+          // because those builtin slots shared one escape.
+          { name: "dark, dark terminal", start: "dark", terminal: { colorFgBg: "15;0" }, heading: false, task: true },
         ]) {
-          const key = JSON.stringify([scenario.terminal, scenario.heading]);
-          if (!references.has(key)) references.set(key, (await afterSwitch("geist", scenario.terminal, scenario.heading)).escapes);
+          const task = "task" in scenario && scenario.task === true;
+          const key = JSON.stringify([scenario.terminal, scenario.heading, task]);
+          if (!references.has(key)) references.set(key, (await afterSwitch("geist", scenario.terminal, scenario.heading, task)).escapes);
           const want = references.get(key)!;
-          const got = await afterSwitch(scenario.start, scenario.terminal, scenario.heading, want);
+          const got = await afterSwitch(scenario.start, scenario.terminal, scenario.heading, task, want);
           expectSameCells(got.escapes, want, scenario.name);
           // A pinned start asks the terminal nothing; the switch reads its
           // background.
