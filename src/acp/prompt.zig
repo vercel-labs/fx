@@ -1972,7 +1972,17 @@ pub fn handlePrompt(
 
 /// A prompt that runs one of fx's own commands instead of a turn. ACP
 /// clients list them from `output_contracts.StatusSnapshot.native_acp_commands`.
-pub const PromptCommand = enum { compact, rename };
+/// `/rename <title>` asks no model; `/rename` alone asks the title model for
+/// a title from the newest messages, so only it needs the sign-in.
+pub const PromptCommand = enum {
+    compact,
+    rename,
+    rename_from_messages,
+
+    pub fn renames(self: PromptCommand) bool {
+        return self == .rename or self == .rename_from_messages;
+    }
+};
 
 /// What the server found a prompt to be before its worker started.
 pub const Preclassified = union(enum) {
@@ -2028,7 +2038,7 @@ pub fn promptCommand(
     const found = command orelse return null;
     return switch (found) {
         .compact => if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) null else found,
-        .rename => if (session.sink.keeps(.title)) found else null,
+        .rename, .rename_from_messages => if (session.sink.keeps(.title)) found else null,
     };
 }
 
@@ -2047,8 +2057,9 @@ pub fn commandOfText(trimmed: []const u8) ?PromptCommand {
     if (std.mem.eql(u8, trimmed, "/compact")) return .compact;
     if (!std.mem.startsWith(u8, trimmed, rename_command)) return null;
     const after = trimmed[rename_command.len..];
-    if (after.len == 0 or after[0] == ' ' or after[0] == '\t') return .rename;
-    return null;
+    if (after.len == 0) return .rename_from_messages;
+    if (after[0] != ' ' and after[0] != '\t') return null;
+    return if (std.mem.trim(u8, after, " \t\r\n").len == 0) .rename_from_messages else .rename;
 }
 
 /// Whether the prompt carries `_meta.fx.rerun`. It is a list of call ids on
@@ -2428,9 +2439,13 @@ fn titleFromRecentMessages(
     const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
         return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
     defer alloc.free(excerpt);
-    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| signed_in: {
-        if (server.signInRequiredError(err, session.provider) == null) return err;
-        break :signed_in false;
+    // A provider with no title model needs no sign-in to say so.
+    if (!providerNamesTitles(state, session)) return .{ .kept = .{ .why = session_title_generation.no_title_model_text } };
+    // A turn fails on a sign-in it cannot read; a bare `/rename` keeps the
+    // title and names the error.
+    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| switch (err) {
+        error.OutOfMemory, error.Cancelled => return err,
+        else => return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text, .detail = @errorName(err) } },
     };
     if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
     const call = switch (acpTitleCall(state, session)) {
@@ -2548,7 +2563,7 @@ pub fn handlePromptWithInputId(
     // `/rename` sends no turn, so the turn's sign-in and Ultrafast checks do
     // not hold it up: a typed title needs no model, and a bare one checks
     // the sign-in for its own title request (`titleFromRecentMessages`).
-    const renames = classified == .command and classified.command == .rename;
+    const renames = classified == .command and classified.command.renames();
     if (!renames) {
         const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
             return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
@@ -2644,7 +2659,7 @@ pub fn handlePromptWithInputId(
             scope.unused_v2_input_id = null;
             return switch (command) {
                 .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
-                .rename => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
+                .rename, .rename_from_messages => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
             };
         },
     }
@@ -3078,6 +3093,13 @@ const AcpTitleCall = union(enum) {
     },
     unavailable: []const u8,
 };
+
+/// Whether the session's provider has a model that writes titles, and a
+/// route to send it on.
+fn providerNamesTitles(state: *server.ServerState, session: *const server.ActiveSessionState) bool {
+    const bundle = state.cfg.provider_set.select(session.provider);
+    return bundle.title_model != null and bundle.agent_stream != null;
+}
 
 fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
     const no_model: AcpTitleCall = .{ .unavailable = session_title_generation.no_title_model_text };

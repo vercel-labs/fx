@@ -2231,7 +2231,9 @@ pub fn Runtime(comptime App: type) type {
                             if (try bindSelectedSlashSkill(app, idx)) {
                                 app.shell.render_requests.request(.footer);
                             } else if (command_specs.nthSlashCompletion(app.slashRegistry(), prefix, idx)) |completion| {
-                                if (command_specs.slashCompletionHasArgs(app.slashRegistry(), completion)) {
+                                if (command_specs.keepsTypedArguments(app.slashRegistry(), prefix, completion)) {
+                                    // `/rename name` keeps its title, as on Enter.
+                                } else if (command_specs.slashCompletionHasArgs(app.slashRegistry(), completion)) {
                                     try typeCommandAwaitingArgument(app, completion);
                                 } else {
                                     try app.input_runtime.textReplacementState().replace(app.alloc, completion);
