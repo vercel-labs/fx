@@ -1721,6 +1721,25 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a second image path pasted with a leading space after an image keeps both images",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, ` ${fixtureImagePath!}`);
+    await active.waitForPane((pane) => composerContains(pane, "[Image 1] [Image 2]"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] [Image #2] ");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "Alt+D keeps the space and the registered image after the word",
   async () => {
     const active = await startFx(true);

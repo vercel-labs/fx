@@ -5,8 +5,11 @@
 (* `initialize` leaves the launch credential to its Keychain read, the     *)
 (* load starts once that read ends (src/acp/server.zig                     *)
 (* adoptStartupCredential), and the read counts as part of the load: a    *)
-(* reply waits for neither, and a prompt waits for both. The client        *)
-(* sends a setup request (`session/new`, `session/load` or               *)
+(* reply waits for neither, and a prompt waits for both. When              *)
+(* `initialize` found no sign-in, the load starts with the first one, in   *)
+(* `authenticate` or in the setup request before its reply                 *)
+(* (src/acp/server.zig adoptFirstSignIn), so it runs at setup, as here.    *)
+(* The client sends a setup request (`session/new`, `session/load` or    *)
 (* `session/resume`), may send a prompt, may cancel it with              *)
 (* `session/cancel`, and may close its input. The load may end with the    *)
 (* catalog, fail, or never end. While the prompt runs, the client may also *)
@@ -91,7 +94,6 @@ VARIABLES pipe,      \* lines the client sent that fx has not read
           turnAdopting   \* the turn's thread replaces the catalog
 
 vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
-lockVars == <<adoptLock, readingReply, turnAdopting>>
 
 Kinds == {"setup", "prompt", "cancel", "eof", "mode"}
 Options == {"none", "current", "full"}

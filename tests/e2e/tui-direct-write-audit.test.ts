@@ -17,6 +17,17 @@ import { allowlist, type AllowRule, ruleNames, unusedRuleFindings } from "./rend
 const repoRoot = join(import.meta.dir, "..", "..");
 const auditScript = join(import.meta.dir, "render-lab", "audit-direct-writes.ts");
 
+// The audit reads every Zig file under src/, about 1.4 million lines in
+// December 2026, and grows with the tree. It took 2 to 3.5 s idle and up to
+// 8 s with twice as many busy processes as CPUs, as a loaded CI runner has,
+// past Bun's 5 s default. 30 s leaves room for a busier runner, a larger
+// tree, and the stale-name test's two runs.
+const REPOSITORY_AUDIT_TIMEOUT_MS = 30_000;
+// Each fixture is an audit of its own, a Bun process. Thirty of them took
+// 2.5 s idle and up to 4.4 s with four times as many busy processes as CPUs,
+// near Bun's 5 s default.
+const FIXTURE_AUDITS_TIMEOUT_MS = 30_000;
+
 type Fixture = {
   name: string;
   path: string;
@@ -24,6 +35,8 @@ type Fixture = {
   accepted: boolean;
   /** For a rejected fixture: the function the audit must name for the write. */
   functionName?: string;
+  /** For a rejected fixture with `functionName`: each primitive the audit must report in that function. */
+  primitives?: string[];
 };
 
 function writeSource(root: string, path: string, source: string): void {
@@ -32,13 +45,12 @@ function writeSource(root: string, path: string, source: string): void {
   writeFileSync(fullPath, `${source.trim()}\n`);
 }
 
-function writeFrameCommit(root: string, writes = 1): void {
-  writeSource(
-    root,
-    "src/ui/transcript/io.zig",
-    `fn writeFrameBytes(shell: anytype, bytes: []const u8) void {
-${"    _ = shell.stdout_file.writeStreaming(io, &.{}, &.{bytes}, 1);\n".repeat(writes)}}`,
-  );
+function writeFrameCommit(root: string, writes = 1, layout: "a line each" | "one line" = "a line each"): void {
+  const write = "_ = shell.stdout_file.writeStreaming(io, &.{}, &.{bytes}, 1);";
+  const body = layout === "a line each"
+    ? `    ${write}\n`.repeat(writes)
+    : `    ${Array(writes).fill(write).join(" ")}\n`;
+  writeSource(root, "src/ui/transcript/io.zig", `fn writeFrameBytes(shell: anytype, bytes: []const u8) void {\n${body}}`);
 }
 
 function runFixture(fixture: Fixture): ReturnType<typeof spawnSync> {
@@ -55,15 +67,22 @@ function runFixture(fixture: Fixture): ReturnType<typeof spawnSync> {
   }
 }
 
+/** Whether the audit's diagnostics name the function, with each primitive, or with any primitive when none is given. */
+function namesFunction(stderr: string, functionName: string, primitives: string[] | undefined): boolean {
+  if (primitives === undefined) return stderr.includes(` function=${functionName} primitive=`);
+  return primitives.every((primitive) => stderr.includes(` function=${functionName} primitive=${primitive}: `));
+}
+
 /** The names of the fixtures that the audit does not accept or reject as each expects. */
 function failedFixtures(fixtures: Fixture[]): string[] {
   const failed: string[] = [];
   for (const fixture of fixtures) {
     const result = runFixture(fixture);
+    const stderr = String(result.stderr);
     const held = fixture.accepted
       ? result.status === 0 && String(result.stdout).includes("frame_commit=1")
-      : result.status !== 0 && String(result.stderr).includes(`unclassified_direct_write ${fixture.path}`) &&
-        (fixture.functionName === undefined || String(result.stderr).includes(` function=${fixture.functionName} primitive=`));
+      : result.status !== 0 && stderr.includes(`unclassified_direct_write ${fixture.path}`) &&
+        (fixture.functionName === undefined || namesFunction(stderr, fixture.functionName, fixture.primitives));
     if (!held) failed.push(fixture.name);
   }
   return failed;
@@ -108,12 +127,7 @@ describe("tui: direct-write audit", () => {
     );
     expect(output).toContain("path=src/core/app/app_entry_runtime.zig");
     expect(output).toContain("function=writeRealStdout");
-    // The audit reads every Zig file under src/, about 1.4 million lines in
-    // December 2026, and grows with the tree. It took 2 to 3.5 s idle and up to
-    // 8 s with twice as many busy processes as CPUs, as a loaded CI runner has,
-    // past Bun's 5 s default. 30 s, as the stale-name test below has for two
-    // runs of it, leaves room for a busier runner and a larger tree.
-  }, 30_000);
+  }, REPOSITORY_AUDIT_TIMEOUT_MS);
 
   test("accepts owned forms and rejects unowned acquisition or writes", () => {
     const fixtures: Fixture[] = [
@@ -445,7 +459,7 @@ describe("tui: direct-write audit", () => {
     ];
 
     expect(failedFixtures(fixtures)).toEqual([]);
-  });
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("reads a signature whose inline types declare methods, nest parentheses, or break lines", () => {
     const fixtures: Fixture[] = [
@@ -565,7 +579,7 @@ describe("tui: direct-write audit", () => {
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
-  });
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("reads a method of an inline struct as a function of its own, then the function around it", () => {
     const fixtures: Fixture[] = [
@@ -663,7 +677,7 @@ describe("tui: direct-write audit", () => {
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
-  });
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("names every line of a prototype after the prototype, its last line included, and no line after it", () => {
     const fixtures: Fixture[] = [
@@ -738,7 +752,7 @@ describe("tui: direct-write audit", () => {
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
-  });
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("reads the stdio names of every function around a line, as a local struct's method can use them", () => {
     const fixtures: Fixture[] = [
@@ -747,6 +761,7 @@ describe("tui: direct-write audit", () => {
         path: "src/ui/ask_presentation.zig",
         accepted: false,
         functionName: "helper",
+        primitives: ["stdio_acquisition", "stdio_write"],
         source: [
           `const std = @import("std");`,
           `pub fn init(io: std.Io) void {`,
@@ -763,7 +778,84 @@ describe("tui: direct-write audit", () => {
       },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
-  });
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  // Zig reads a container's declarations in any order, so a method above a
+  // declaration can use it; a function's own names it can use only below them.
+  test("reads a container's stdio names in all of the container, above their declaration too", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through a top-level alias declared below the function that uses it",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition", "stdio_write"],
+        source: [
+          `const std = @import("std");`,
+          `fn rogue(io: std.Io) void {`,
+          `    const h = out();`,
+          `    h.writeStreamingAll(io, "leak") catch {};`,
+          `}`,
+          `const out = std.Io.File.stdout;`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout through a local struct's alias declared below the method that uses it, in the ask presenter's init",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        primitives: ["stdio_acquisition", "stdio_write"],
+        source: [
+          `const std = @import("std");`,
+          `pub fn init(io: std.Io) void {`,
+          `    const Local = struct {`,
+          `        fn helper(io2: std.Io) void {`,
+          `            const h = out();`,
+          `            h.writeStreamingAll(io2, "leak") catch {};`,
+          `        }`,
+          `        const out = std.Io.File.stdout;`,
+          `    };`,
+          `    Local.helper(io);`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout through a chain of container aliases, each declared below its use",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition", "stdio_write"],
+        source: [
+          `const std = @import("std");`,
+          `fn rogue(io: std.Io) void {`,
+          `    const h = second();`,
+          `    h.writeStreamingAll(io, "leak") catch {};`,
+          `}`,
+          `const second = first;`,
+          `const first = std.Io.File.stdout;`,
+        ].join("\n"),
+      },
+      {
+        // A block's name ends with the block, so a write above the function's
+        // own stdout handle of the same name is not to stdout.
+        name: "a file write in a block above the ask presenter init's stdout handle of the same name",
+        path: "src/ui/ask_presentation.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `pub fn init(file: std.Io.File, io: std.Io) void {`,
+          `    {`,
+          `        const h = file;`,
+          `        h.writeStreamingAll(io, "saved") catch {};`,
+          `    }`,
+          `    const h = std.Io.File.stdout();`,
+          `    _ = h;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   // zig fmt refuses these one-line layouts, but the audit does not rely on zig fmt.
   test("reads every fn on a line, and names each part of the line after the function open over it", () => {
@@ -814,13 +906,238 @@ describe("tui: direct-write audit", () => {
         "src/ui/transcript/runtime.zig:3 function=rogue",
       ],
     });
-  });
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("names each part of a line across a prototype's end, a function right after a body, and a struct parameter's method", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a function after a one-line extern prototype on its line",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn write(fd: c_int) isize; fn rogue() void { const s = std.Io.File.stdout(); _ = s; }`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout at the top level after a one-line extern prototype on its line",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "<top-level>",
+        source: [
+          `const std = @import("std");`,
+          `extern "c" fn write(fd: c_int) isize; const s = std.Io.File.stdout();`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a function that starts right at the brace closing another",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `fn quiet() void {}fn rogue() void { const s = std.Io.File.stdout(); _ = s; }`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a function after its one-line struct parameter's method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue(x: struct { fn helper() void {} }) void { _ = x; const s = std.Io.File.stdout(); _ = s; }`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a one-line struct parameter's method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue(x: struct { fn helper() void { const s = std.Io.File.stdout(); _ = s; } }) void { _ = x; }`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("skips a test block wherever on a line it starts and ends, and no code beside it", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a function after a one-line test on its line",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `test "t" {} fn rogue() void { const s = std.Io.File.stdout(); _ = s; }`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a function that starts on the line closing a test",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `test "t" {`,
+          `    _ = 1;`,
+          `} fn rogue() void {`,
+          `    const s = std.Io.File.stdout();`,
+          `    _ = s;`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "debug print in a test that starts after a function on its line",
+        path: "src/core/shared/one_line_test.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `fn quiet() void {} test "t" { std.debug.print("in a test\\n", .{}); }`,
+        ].join("\n"),
+      },
+      {
+        name: "debug print in a local struct's method in a test",
+        path: "src/core/shared/method_test.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `test "t" {`,
+          `    const Local = struct {`,
+          `        fn helper() void {`,
+          `            std.debug.print("in a test\\n", .{});`,
+          `        }`,
+          `    };`,
+          `    Local.helper();`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("reads every assignment and reports every primitive in a part of a line", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through the second assignment on a line of the ask presenter's init, in a local struct's method",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "helper",
+        primitives: ["stdio_write"],
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {`,
+          `    const x = 1; const out = std.Io.File.stdout(); const Local = struct { fn helper(io2: std.Io) void { out.writeStreamingAll(io2, "leak") catch {}; } };`,
+          `    _ = .{ x, Local };`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "debug print beside the stdout that the ask presenter's init keeps",
+        path: "src/ui/ask_presentation.zig",
+        accepted: false,
+        functionName: "init",
+        primitives: ["debug_print"],
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void { const s = std.Io.File.stdout(); std.debug.print("leak\\n", .{}); _ = s; }`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("reads only code, not a comment or a string", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a comment after a one-line function of the ask presenter",
+        path: "src/ui/ask_presentation.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `pub fn init() void {} // std.Io.File.stdout()`,
+        ].join("\n"),
+      },
+      {
+        name: "debug print in a string at the top level",
+        path: "src/core/unexpected/help_text.zig",
+        accepted: true,
+        source: `const help = "call std.debug.print(...) to debug";`,
+      },
+      {
+        name: "stdout in a string in a one-line function",
+        path: "src/core/unexpected/function_text.zig",
+        accepted: true,
+        source: `fn quiet() void { _ = "std.Io.File.stdout()"; }`,
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("names a function whose return type is a labeled block or whose name is in quotes", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a one-line function whose return type is a labeled block",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() blk: { break :blk void; } { const s = std.Io.File.stdout(); _ = s; }`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a function whose labeled block return type spans lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "rogue",
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() blk: {`,
+          `    break :blk void;`,
+          `} {`,
+          `    const s = std.Io.File.stdout();`,
+          `    _ = s;`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a one-line struct's method whose name is in quotes",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        source: [
+          `const std = @import("std");`,
+          `const Holder = struct { pub fn @"helper"() void { const s = std.Io.File.stdout(); _ = s; } };`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in a function whose name in quotes holds a brace",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "odd{name",
+        source: [
+          `const std = @import("std");`,
+          `fn @"odd{name"() void {`,
+          `    const s = std.Io.File.stdout();`,
+          `    _ = s;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("requires exactly one normal interactive frame commit", () => {
-    for (const writes of [0, 2]) {
+    // Two writes on one line are two frame commits.
+    for (const [writes, layout] of [[0, "a line each"], [2, "a line each"], [2, "one line"]] as const) {
       const root = mkdtempSync(join(tmpdir(), "fx-direct-write-audit-"));
       try {
-        if (writes > 0) writeFrameCommit(root, writes);
+        if (writes > 0) writeFrameCommit(root, writes, layout);
         const result = spawnSync("bun", [auditScript, "--repo-root", root], {
           cwd: repoRoot,
           encoding: "utf8",
@@ -944,5 +1261,5 @@ describe("tui: direct-write audit", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, REPOSITORY_AUDIT_TIMEOUT_MS);
 });

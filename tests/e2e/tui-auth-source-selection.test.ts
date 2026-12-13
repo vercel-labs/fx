@@ -7709,6 +7709,125 @@ tmuxTest(
   60_000,
 );
 
+// A sign-out that leaves the credential fx uses as it was is still the
+// person's choice: the save only stores its key (R4.7).
+for (const signedOut of ["on a local provider", "on the gateway's environment key"] as const) {
+  tmuxTest(
+    `an inline key save that lands after /logout ${signedOut} keeps the provider and credential in use`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-logout-kept-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      oauth = startFakeOAuth("unused-token");
+      writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_fixture");
+      const local = signedOut === "on a local provider";
+      const fixture = await startStaleKeySave(home, local ? "local" : "gateway", {
+        settings: local ? {} : { credential_source: "ai_gateway_api_key" },
+        issuerUrl: oauth.issuerUrl,
+        // A turn first, so the credential in use is chosen before the save.
+        beforeSave: async () => {
+          await session!.sendText("first turn");
+          await session!.waitForReplyAndTurnEnd(local ? "LOCAL_PROVIDER_REPLY" : "GATEWAY_REPLY", TIMEOUT);
+        },
+      });
+      try {
+        const asked = local ? fixture.localModels.length : gateway!.requests.length;
+        await session!.sendText("/logout");
+        await session!.waitForText("Signed out", TIMEOUT);
+
+        fixture.saveCheck.release();
+        await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+        await session!.sendText("which provider answers");
+        if (local) {
+          await session!.waitForPane(() => fixture.localModels.length > asked || gateway!.requests.length > 0, TIMEOUT);
+          expect(fixture.localModels).toEqual(["local-model", "local-model"]);
+          expect(gateway!.requests).toHaveLength(0);
+        } else {
+          await session!.waitForPane(() => gateway!.requests.length > asked, TIMEOUT);
+          expect(gateway!.requests.at(-1)!.headers.get("authorization")).toBe(`Bearer ${ENV_TOKEN}`);
+        }
+        await expectStaleSaveLeftNoTrace(home);
+      } finally {
+        fixture.stop();
+      }
+    },
+    60_000,
+  );
+}
+
+// The resume picker opens a session on its worker and may first ask where
+// to work; the choice counts from the pick, not from when the session opens.
+tmuxTest(
+  "an inline key save that lands while a picked session from another folder waits on the folder question only stores the key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-folder-resume-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const otherFolder = mkdtempSync(join(home, "other-folder-"));
+    const fixture = await startStaleKeySave(home, "local", {
+      beforeStart: async (env) => {
+        const seeded = await runFx(["ask", "--provider", "local", "seed folder session"], { env, cwd: otherFolder, timeoutMs: 20_000 });
+        if (seeded.code !== 0) throw new Error(seeded.stdout + seeded.stderr);
+      },
+      beforeSave: async () => {
+        await session!.sendText("first local turn");
+        await session!.waitForReplyAndTurnEnd("LOCAL_PROVIDER_REPLY", TIMEOUT);
+      },
+    });
+    try {
+      await session!.sendText("/resume");
+      await session!.waitForPane((pane) => pane.includes("enter resume"), TIMEOUT);
+      await session!.sendKeys("Tab");
+      await session!.waitForPane((pane) => pane.includes("seed folder session"), TIMEOUT);
+      await session!.sendKeys("Enter");
+      await session!.waitForPane((pane) => pane.includes("n open here"), TIMEOUT);
+
+      fixture.saveCheck.release();
+      // The resume clears the screen, so read the notice while it shows.
+      const saved = await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      expect(saved).toContain(STALE_SAVED_ONLY);
+      await session!.sendLiteralText("n");
+      await session!.waitForPane((pane) => pane.includes("it now works in"), TIMEOUT);
+      await session!.sendText("which provider answers");
+      await session!.waitForPane(() => fixture.localModels.length > 2 || gateway!.requests.length > 0, TIMEOUT);
+      expect(gateway!.requests).toHaveLength(0);
+      expect(savedCredentialSource(home)).not.toBe("stored_key");
+      expect(readFileSync(stderrPath!, "utf8")).toBe("");
+    } finally {
+      fixture.stop();
+    }
+  },
+  60_000,
+);
+
+// fx picks a local connection's credential at its first turn, and the
+// gateway's at startup on its own; neither is the person's choice, so a key
+// saved meanwhile still becomes the key in use.
+tmuxTest(
+  "an inline key save that lands after the first turn on a local provider still makes the key active",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-fresh-key-first-turn-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fixture = await startStaleKeySave(home, "local");
+    try {
+      await session!.sendText("first local turn");
+      await session!.waitForReplyAndTurnEnd("LOCAL_PROVIDER_REPLY", TIMEOUT);
+
+      fixture.saveCheck.release();
+      await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      const output = await session!.captureFullScrollback();
+      expect(output).toContain("made it active");
+      expect(output).not.toContain(STALE_SAVED_ONLY);
+      expect(savedCredentialSource(home)).toBe("stored_key");
+      expect(readFileSync(stderrPath!, "utf8")).toBe("");
+    } finally {
+      fixture.stop();
+    }
+  },
+  60_000,
+);
+
 /** The last row of the composer, without the padding after its text. */
 function lastComposerRow(pane: string): string | undefined {
   return pane.split("\n").filter((line) => line.startsWith("┃")).at(-1)?.trimEnd();
