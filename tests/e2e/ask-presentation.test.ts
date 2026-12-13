@@ -3891,7 +3891,8 @@ describe("fx ask shell startup files", () => {
       // The person's own screen shows the target as the model wrote it.
       expect(screen).toContain("user:tok_test_TR1@example.com/p");
       const report = readTraceReport(latestTraceReportPath(root.root));
-      expect(report.text).toContain("[redacted URL]");
+      // Each copy of a hidden target shows as a secret does, where the row named it.
+      expect(report.text).toMatch(/fetch \[redacted\]/i);
       expect(report.text).not.toContain("tok_test_TR");
     },
     TIMEOUT,

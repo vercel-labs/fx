@@ -3,7 +3,7 @@
 // repeat one task, a reason line under a failed call, and a recap on the turn
 // summary.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
@@ -31,6 +31,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { latestTraceReportPath, readTraceReport } from "./trace-report";
 
 const TIMEOUT = 90_000;
 
@@ -3638,6 +3639,49 @@ test.skipIf(!tmuxAvailable())(
     if (full.includes("[redacted")) throw new Error(`Ctrl+O masks a fetch URL:\n${full}`);
     expect(full).toContain("user:tok_test_SL1@example.com/p");
     expect(full).toContain("user:tok_test_SL2@example.com/p");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trace keeps no password of a refused fetch URL with no scheme, also one with space around it or a control byte in it",
+  async () => {
+    // The rows draw such a target trimmed, with a control byte written as \xNN, and /trace strips an escape
+    // sequence from an entry, so /trace finds each target in the form the row or entry holds (finding #137).
+    const root = createStoryRoot();
+    roots.push(root);
+    const clipboardBin = join(root.root, "clipboard-bin");
+    mkdirSync(clipboardBin);
+    writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(clipboardBin, "osascript"), 0o755);
+    const finalText = "SCHEMELESS_TRACE_FORMS_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "tf_spaced", toolName: "web_fetch", input: { url: "  user:tok_test_TF1@example.com/p  ", extra: 1 } },
+        { type: "tool-call", toolCallId: "tf_bell", toolName: "web_fetch", input: { url: "user:tok_test_TF2\u0007tok_test_TF2B@example.com/p" } },
+        { type: "tool-call", toolCallId: "tf_escape", toolName: "web_fetch", input: { url: "user:tok_test_TF3\u001b[31mtok_test_TF3B@example.com/p" } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const env = { ...storyEnv(root, gateway), PATH: `${clipboardBin}:${process.env.PATH}`, TMPDIR: root.root };
+    const session = await TmuxSession.create({ cwd: root.workspace, env, width: 160, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // The person's own screen shows the targets as the model wrote them.
+    expect(await session.captureFullScrollback()).toContain("user:tok_test_TF1@example.com/p");
+    await session.sendText("/trace");
+    await session.waitForText("Trace saved at", TIMEOUT);
+    const report = readTraceReport(latestTraceReportPath(root.root));
+    expect(report.records.at(-1)?.type).toBe("end");
+    if (report.text.includes("tok_test_TF")) {
+      const leaks = report.text.split("\n").filter((line) => line.includes("tok_test_TF"));
+      throw new Error(`the trace keeps a fetch password:\n${leaks.join("\n")}`);
+    }
   },
   TIMEOUT * 2,
 );

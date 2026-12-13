@@ -3708,7 +3708,7 @@ fn codepointEscapeAt(text: []const u8, at: usize, target: []const u8, target_at:
     const shown = std.fmt.parseInt(u21, text[at + 3 .. close], 16) catch return null;
     const target_len = std.unicode.utf8ByteSequenceLength(target[target_at]) catch return null;
     if (target_at + target_len > target.len) return null;
-    const written = std.unicode.utf8Decode(target[target_at .. target_at + target_len]) catch return null;
+    const written = display_width.decodeUtf8Sequence(target[target_at .. target_at + target_len]) catch return null;
     if (written != shown) return null;
     return .{ .text_len = close + 1 - at, .target_len = target_len };
 }
