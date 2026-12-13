@@ -3526,7 +3526,7 @@ noinline fn writeRendererState(
             var row_text: std.ArrayList(u8) = .empty;
             defer row_text.deinit(grid.alloc);
             try grid.rowTextTrimmed(row, &row_text);
-            const trimmed = try hideFetchTargets(r.arena, std.mem.trimEnd(u8, row_text.items, " \t\r"), masking.fetch_targets);
+            const trimmed = std.mem.trimEnd(u8, row_text.items, " \t\r");
             if (trimmed.len == 0) continue;
             try r.beginItem();
             try r.number("row", row);
@@ -3556,9 +3556,10 @@ fn maskVisibleRow(
     masking: *PieceMasking,
     row: u16,
 ) !?[]const u8 {
-    // The row's secrets and its pieces of `values` are both found in the row
-    // itself (`maskSecretsAndPieces`).
-    const masked = text_utils.maskSecretsAndPieces(arena, text, values, &masking.budget, null) catch |err| {
+    // The row's secrets, its pieces of `values`, and its fetch targets are all
+    // found in the row itself (`maskSecretsAndPieces`).
+    const hidden = try fetchTargetSpans(arena, text, masking.fetch_targets);
+    const masked = text_utils.maskSecretsAndPieces(arena, text, values, hidden, &masking.budget, null) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at visible row {d}: it and the rows after it read [redacted]", .{row});
         return null;
@@ -3597,7 +3598,7 @@ const PieceMasking = struct {
     /// The bytes that `maskSecretPieces` may still compare across this trace.
     budget: usize = text_utils.max_piece_compare_bytes,
     logged: std.EnumSet(Drop) = .empty,
-    /// The fetch targets that rows and entries hide (`hideFetchTargets`).
+    /// The fetch targets that rows and entries hide (`fetchTargetSpans`).
     fetch_targets: []const []const u8 = &.{},
 
     const Drop = enum { no_line, own_values_overflow, own_values_inexact, budget_spent, visible_rows_overflow, visible_rows_inexact };
@@ -3614,7 +3615,7 @@ const PieceMasking = struct {
 /// not show as written, such as a user, a password, an `@` and a host with no
 /// scheme, which the free-text mask does not read as a URL. The person's
 /// screen shows them as written, in rows and status entries that the trace
-/// copies, so the trace hides them there itself (`hideFetchTargets`). Each
+/// copies, so the trace hides them there itself (`fetchTargetSpans`). Each
 /// lives in `arena` or in `details`.
 fn hiddenFetchTargets(arena: std.mem.Allocator, details: anytype) ![]const []const u8 {
     var targets: std.ArrayList([]const u8) = .empty;
@@ -3639,25 +3640,25 @@ fn hiddenFetchTargets(arena: std.mem.Allocator, details: anytype) ![]const []con
 }
 
 /// The fewest bytes of a fetch target that a cut copy must keep for
-/// `hideFetchTargets` to hide it.
+/// `fetchTargetSpans` to find it.
 const min_cut_fetch_target_bytes = 8;
 
-/// `text` with each of `targets` hidden. A whole copy shows as the URL rule
-/// shows it. A copy that a label or a row cut short, one that ends at the end
-/// of `text`, an ellipsis, white space or an escape, reads `[redacted URL]`:
-/// the cut can drop the part that makes the rest a password, and a mask of
-/// the cut copy would then show it. Returns `text` itself when no target is
-/// in it; otherwise the result lives in `arena`.
-fn hideFetchTargets(arena: std.mem.Allocator, text: []const u8, targets: []const []const u8) ![]const u8 {
-    var current = text;
+/// Where each copy of `targets` is in `text`: a whole copy, or one that a label
+/// or a row cut short, which ends at the end of `text`, an ellipsis, white
+/// space or an escape. The cut can drop the part that makes the rest a
+/// password, so a mask of the cut copy alone would show it. The ranges are
+/// masked with the secrets found in the same text (`maskSecretsAndPieces`),
+/// never by rewriting it first: a target is any string the model chose, such
+/// as `password`, and a rewrite would take a key's name away from the secret
+/// mask (`trace masks a password after its key when a rejected fetch target
+/// is that key's name`). The ranges live in `arena`.
+fn fetchTargetSpans(arena: std.mem.Allocator, text: []const u8, targets: []const []const u8) ![]const text_utils.ByteRange {
+    var spans: std.ArrayList(text_utils.ByteRange) = .empty;
     for (targets) |target| {
         const lead = target[0..@min(target.len, min_cut_fetch_target_bytes)];
-        if (std.mem.find(u8, current, lead) == null) continue;
-        var out: std.ArrayList(u8) = .empty;
         var at: usize = 0;
-        var from: usize = 0;
-        while (std.mem.findPos(u8, current, at, lead)) |start| {
-            const rest = current[start..];
+        while (std.mem.findPos(u8, text, at, lead)) |start| {
+            const rest = text[start..];
             var kept: usize = 0;
             while (kept < rest.len and kept < target.len and rest[kept] == target[kept]) kept += 1;
             const after = rest[kept..];
@@ -3668,20 +3669,11 @@ fn hideFetchTargets(arena: std.mem.Allocator, text: []const u8, targets: []const
                 at = start + 1;
                 continue;
             }
-            try out.appendSlice(arena, current[from..start]);
-            if (cut) {
-                try out.appendSlice(arena, url_reader.unreadable_text);
-            } else {
-                try out.appendSlice(arena, try url_reader.displayAlloc(arena, target));
-            }
-            from = start + kept;
-            at = from;
+            try spans.append(arena, .{ .start = start, .end = start + kept });
+            at = start + kept;
         }
-        if (from == 0) continue;
-        try out.appendSlice(arena, current[from..]);
-        current = out.items;
     }
-    return current;
+    return spans.items;
 }
 
 /// The command output lines of each entry id, in the order fx shows them. See
@@ -3759,7 +3751,7 @@ fn writeTranscriptEntry(
         .question_answers => "question_answers",
         .semantic_notice => "semantic_notice",
     };
-    const text = try hideFetchTargets(arena, try entryText(arena, entry), masking.fetch_targets);
+    const text = try entryText(arena, entry);
     if (text.len == 0) return;
 
     const body = switch (entry) {
@@ -3876,7 +3868,7 @@ fn commandOutputBody(
         masking.log(.own_values_inexact, "command output entry {d} written as [redacted]: the edges of a secret value in its line are not known", .{id});
         return "[redacted]";
     }
-    const body = timelineText(arena, rows, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+    const body = timelineText(arena, rows, secrets, .{ .values = own.values.items, .masking = masking }, masking.fetch_targets) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at command output entry {d}: it and the entries after it read [redacted] where their pieces need comparing", .{id});
         return "[redacted]";
@@ -3900,10 +3892,10 @@ fn entryBody(
 ) ![]const u8 {
     const stripped = if (std.mem.findScalar(u8, text, 0x1b) == null) text else try stripAnsiEscapes(arena, text);
     const joined = try text_utils.joinLinesInsideSecrets(arena, stripped);
-    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null);
+    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null, masking.fetch_targets);
     var own: text_utils.SecretValues = .{};
     try own.collect(arena, joined);
-    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null);
+    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null, masking.fetch_targets);
     try secrets.collect(arena, joined);
     if (own.overflow) {
         masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
@@ -3913,7 +3905,7 @@ fn entryBody(
         masking.log(.own_values_inexact, "transcript entry {d} written as [redacted]: the edges of a secret value in it are not known", .{id});
         return "[redacted]";
     }
-    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }, masking.fetch_targets) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
         return "[redacted]";
@@ -3940,6 +3932,7 @@ fn timelineText(
     text: []const u8,
     secrets: *text_utils.SecretValues,
     pieces: ?RowPieces,
+    fetch_targets: []const []const u8,
 ) ![]const u8 {
     const stripped = try stripAnsiEscapes(arena, text);
     var kept: std.ArrayList(u8) = .empty;
@@ -3957,10 +3950,12 @@ fn timelineText(
     // own, as a JSON line after a line of prose is read, and with the pieces,
     // all found in the kept text itself (`maskSecretsAndPieces`). Each line's
     // own values are collected too, since a password across lines can hold
-    // a key's value, which a wrapped visible row can show a piece of.
-    if (pieces) |p| return text_utils.maskSecretsAndPieces(arena, kept.items, p.values, &p.masking.budget, secrets);
+    // a key's value, which a wrapped visible row can show a piece of. The
+    // copies of `fetch_targets` are found in the kept text too.
+    const hidden = try fetchTargetSpans(arena, kept.items, fetch_targets);
+    if (pieces) |p| return text_utils.maskSecretsAndPieces(arena, kept.items, p.values, hidden, &p.masking.budget, secrets);
     var no_compares: usize = 0;
-    return text_utils.maskSecretsAndPieces(arena, kept.items, &.{}, &no_compares, secrets);
+    return text_utils.maskSecretsAndPieces(arena, kept.items, &.{}, hidden, &no_compares, secrets);
 }
 
 fn thematicRuleText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -8568,13 +8563,59 @@ test "trace hides a fetch target that no free-text mask reads as a URL, in statu
     try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
     const written = w.out.written();
     try expectNotIn(written, "tok_test_");
-    try std.testing.expect(std.mem.find(u8, written, "Failed: Fetching [redacted URL] (field extra") != null);
-    try std.testing.expect(std.mem.find(u8, written, "Fetched [redacted URL] 12 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, written, "Failed: Fetching ") != null);
+    try std.testing.expect(std.mem.find(u8, written, " (field extra is not allowed)") != null);
+    try std.testing.expect(std.mem.find(u8, written, " 12 bytes") != null);
     try std.testing.expect(std.mem.find(u8, written, "Fetched https://example.com/docs 12 bytes") != null);
 
-    // A screen row that a wrap cuts at its right edge.
-    const row = try hideFetchTargets(arena, "Fetching user:tok_test_pw@exa", targets);
-    try std.testing.expectEqualStrings("Fetching [redacted URL]", row);
+    // A screen row with the whole target, and one that a wrap cuts at its
+    // right edge, with the values the visible rows get.
+    for ([_][]const u8{ "Fetching user:tok_test_pw@example.com/p done", "Fetching user:tok_test_pw@exa" }) |text| {
+        const row = (try maskVisibleRow(arena, text, targets, &masking, 1)).?;
+        try expectNotIn(row, "tok_test_");
+        try std.testing.expect(std.mem.startsWith(u8, row, "Fetching "));
+    }
+}
+
+test "trace masks a password after its key when a rejected fetch target is that key's name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The model chooses a fetch's URL, and one the URL rule rejects can be
+    // any word, such as the name of a password field.
+    const Detail = struct { tool_name: []const u8, arguments_json: ?[]const u8 };
+    const details = [_]Detail{.{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"password\"}" }};
+    const targets = try hiddenFetchTargets(arena, &details);
+    try std.testing.expectEqual(@as(usize, 1), targets.len);
+
+    var typed = "Here is the db login\npassword: Opaque9HunterA\nthanks".*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
+        .{ .raw_bytes = .{ .id = 2, .created_at_ms = 1_700_000_000_000, .bytes = "Saved {\"password\":\"Opaque9HunterB\"} to the config" } },
+        .{ .raw_bytes = .{ .id = 3, .created_at_ms = 1_700_000_000_000, .bytes = "Failed: Fetching password (invalid URL)", .class = .tool_status } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    for (targets) |target| try secrets.keep(arena, target);
+    var masking: PieceMasking = .{ .fetch_targets = targets };
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    const written = w.out.written();
+    try expectNotIn(written, "Opaque9Hunter");
+    try std.testing.expect(std.mem.find(u8, written, "Here is the db login") != null);
+}
+
+test "trace masks a password after its key in a screen row when a rejected fetch target is that key's name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const targets = [_][]const u8{"password"};
+    var masking: PieceMasking = .{ .fetch_targets = &targets };
+    for ([_][]const u8{ "password: Opaque9HunterC", "  {\"password\":\"Opaque9HunterD\"}" }) |text| {
+        const row = (try maskVisibleRow(arena, text, &targets, &masking, 1)).?;
+        try expectNotIn(row, "Opaque9Hunter");
+    }
 }
 
 test "a report does not say an MCP server is signed out before fx has read the saved logins" {

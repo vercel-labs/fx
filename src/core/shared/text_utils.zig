@@ -1615,7 +1615,7 @@ test "masking reads a long run of nested readable URLs in one pass" {
     for (0..units) |index| @memcpy(text[index * unit.len ..][0..unit.len], unit);
     var budget: usize = max_piece_compare_bytes;
     // The URL reads, so none of it hides.
-    try std.testing.expectEqualStrings(text, try maskSecretsAndPieces(arena, text, &.{}, &budget, null));
+    try std.testing.expectEqualStrings(text, try maskSecretsAndPieces(arena, text, &.{}, &.{}, &budget, null));
     try std.testing.expectEqualStrings(text, try maskToolSecrets(arena, text));
     try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
 }
@@ -1829,13 +1829,16 @@ pub fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []con
 /// prose is read as. All of them and the pieces are found in `text` itself,
 /// so a piece's mask never takes away the start a secret's rule reads, as a
 /// value `mysql` would take away the client that makes a line's `-p` a
-/// password. Each secret value it masks is put in `collect` when one is
-/// given. Comparisons are charged to `budget`, as in
-/// `maskSecretPieces`, and `error.SecretPieceBudgetSpent` masks nothing.
-/// Returns `text` itself when nothing is masked; otherwise the result is
-/// allocated in `arena`.
-pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: []const []const u8, budget: *usize, collect: ?*SecretValues) ![]const u8 {
+/// password. Each range of `hidden`, which the caller found in `text` itself,
+/// is masked too, for the same reason: a range that covers a key's name never
+/// takes away the key that makes its value a secret. Each secret value it
+/// masks is put in `collect` when one is given. Comparisons are charged to
+/// `budget`, as in `maskSecretPieces`, and `error.SecretPieceBudgetSpent`
+/// masks nothing. Returns `text` itself when nothing is masked; otherwise the
+/// result is allocated in `arena`.
+pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: []const []const u8, hidden: []const ByteRange, budget: *usize, collect: ?*SecretValues) ![]const u8 {
     var marks: ?[]bool = null;
+    for (hidden) |range| try markRange(arena, text.len, &marks, range.start, range.end);
     if (values.len > 0) {
         var line_start: usize = 0;
         while (line_start <= text.len) {
@@ -1897,7 +1900,7 @@ fn isSegmentBreak(byte: u8) bool {
 pub const column_gap_spaces = 2;
 
 /// A half-open byte range of a row.
-const ByteRange = struct {
+pub const ByteRange = struct {
     start: usize,
     end: usize,
 };
