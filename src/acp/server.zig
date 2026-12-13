@@ -1052,7 +1052,7 @@ fn publishRefreshedCredential(
         const state_team = state.gateway_team orelse return error.CredentialAuthorityChanged;
         if (!std.mem.eql(u8, state_team, refreshed_team)) return error.CredentialAuthorityChanged;
     }
-    if (state.active_session) |active| {
+    if (state.active_session) |*active| {
         if (active.credential_source != refreshed.source) {
             debug_trace.logf("auth", "ACP credential publication rejected stage=active_source", .{});
             return error.CredentialAuthorityChanged;
@@ -2484,6 +2484,49 @@ fn isModeConfigChange(alloc: Allocator, params: ?[]const u8) bool {
     if (parsed.value != .object) return false;
     const config_id = parsed.value.object.get("configId") orelse return false;
     return config_id == .string and std.mem.eql(u8, config_id.string, "mode");
+}
+
+/// The places in `source` that copy the active session: a capture of the
+/// optional by value, or an `orelse` on it.
+/// The prompt's thread, the reader, and subagent threads each write some of
+/// its fields, so code borrows it (`|*session|`) and reads the fields it needs.
+fn activeSessionCopies(source: []const u8) usize {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (std.mem.findPos(u8, source, at, by_value_capture)) |found| {
+        const after = found + by_value_capture.len;
+        if (after < source.len and source[after] != '*') count += 1;
+        at = after;
+    }
+    at = 0;
+    while (std.mem.findPos(u8, source, at, by_value_orelse)) |found| {
+        count += 1;
+        at = found + by_value_orelse.len;
+    }
+    return count;
+}
+
+// Split, so this file's own text does not match.
+const by_value_capture = "active_" ++ "session) |";
+const by_value_orelse = "active_" ++ "session orelse";
+
+test "ACP code borrows the active session and never copies it" {
+    const files = [_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "catalog_update.zig", .source = @embedFile("catalog_update.zig") },
+        .{ .name = "history_pages.zig", .source = @embedFile("history_pages.zig") },
+        .{ .name = "prompt.zig", .source = @embedFile("prompt.zig") },
+        .{ .name = "server.zig", .source = @embedFile("server.zig") },
+        .{ .name = "sessions.zig", .source = @embedFile("sessions.zig") },
+        .{ .name = "workspace_binding.zig", .source = @embedFile("workspace_binding.zig") },
+    };
+    for (files) |file| {
+        std.testing.expectEqual(@as(usize, 0), activeSessionCopies(file.source)) catch |err| {
+            std.debug.print("{s} copies the active session\n", .{file.name});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 2), activeSessionCopies("if (s." ++ by_value_capture ++ "a| {} const b = s." ++ by_value_orelse ++ " c;"));
+    try std.testing.expectEqual(@as(usize, 0), activeSessionCopies("if (s." ++ by_value_capture ++ "*a| {} const b = &s.active_session.?;"));
 }
 
 test "isModeConfigChange finds only the mode option" {
