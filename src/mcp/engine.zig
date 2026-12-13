@@ -231,11 +231,14 @@ pub const Engine = struct {
                 kept.appendAssumeCapacity(slot);
             }
         }
-        for (e.slots.items) |slot| {
+        // Each dropped slot leaves `slots` as it joins `retired`, so a drop
+        // that fails leaves it, and the ones after it, in `slots` alone.
+        while (e.slots.items.len > 0) {
+            const slot = e.slots.items[0];
             try e.step(slot, .{ .drop = .{ .keep = false } });
+            e.retired.appendAssumeCapacity(e.slots.orderedRemove(0));
             if (slot.server) |s| s.close() catch {};
             slot.retired_at = e.now();
-            e.retired.appendAssumeCapacity(slot);
         }
         e.slots.deinit(e.gpa);
         e.slots = kept;
@@ -1100,6 +1103,39 @@ test "a reload that runs out of memory at any allocation keeps the servers it ha
         }
     }
     try std.testing.expect(fail_index > 0);
+}
+
+test "a reload whose drop fails at any slot leaves each slot in one list, and deinit frees each once" {
+    const argv = [_][]const u8{"x"};
+    const servers = [_]Config{
+        .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "c", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "d", .transport = .{ .stdio = .{ .argv = &argv } } },
+    };
+    // The reload keeps "b" and drops the other three. Each drop writes its
+    // trace line, so a trace with `room` bytes left fails the drop step at
+    // the slot whose line does not fit; the sweep grows `room` until the
+    // reload succeeds.
+    var room: usize = 0;
+    while (true) : (room += 1) {
+        var buffer: [8192]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        var tracer: trace.Writer = .init(&out);
+        var options = oom_test_options;
+        options.trace = &tracer;
+        var e: Engine = undefined;
+        try e.init(std.testing.io, std.testing.allocator, oom_test_host, options, &servers);
+        out.buffer = buffer[0 .. out.end + room];
+        const reloaded = e.reload(servers[1..2]);
+        for (e.slots.items) |slot| {
+            try std.testing.expect(std.mem.findScalar(*Slot, e.retired.items, slot) == null);
+        }
+        try std.testing.expectEqual(@as(usize, 4), e.slots.items.len + e.retired.items.len);
+        e.deinit();
+        if (reloaded) |_| break else |err| try std.testing.expectEqual(error.WriteFailed, err);
+    }
+    try std.testing.expect(room > 0);
 }
 
 test "the resource is part of a server's config, so a new one restarts it" {
