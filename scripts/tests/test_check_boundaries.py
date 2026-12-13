@@ -3502,7 +3502,8 @@ class TreeViewTests(unittest.TestCase):
             [
                 (["src/a.zig"], (True, False, False, False)),
                 (["src/a.zig", "src/b.zig"], (False, False, False, True)),
-                (["src/b.zig"], (True, False, False, True)),
+                # b has names, so only its code is read (#5997's review).
+                (["src/b.zig"], (True, False, False, False)),
             ],
             asked,
         )
@@ -3624,6 +3625,27 @@ class ObjectScratchMemoryTests(unittest.TestCase):
                 listing.write_bytes(path.name.encode() + b"\0")
                 peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out"), "--names"]))
         self.assertLess(peaks[1] - peaks[0], 8 * 1024, peaks)
+
+
+class TreeViewKeepTests(unittest.TestCase):
+    """Tree.load keeps every view it read before when a later load asks for
+    another (#5997's review): names, fn_spans, bindings, calls, functions,
+    and strings, as well as code."""
+
+    def test_each_view_read_before_stays(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a.zig": 'const a = "s";\nfn f() void {\n    g(a);\n}\nfn g(_: anytype) void {}\n'})
+        tree = check_boundaries.Tree(repo.path)
+        for views in ({"names": True}, {"calls": True}, {"strings": True}, {"code": True}):
+            tree.load(["src/a.zig"], **views)
+        facts = tree.facts["src/a.zig"]
+        self.assertIn("a", [name.name for name in facts.names or ()])
+        self.assertEqual(["f", "g"], [span.name for span in facts.fn_spans or ()])
+        self.assertEqual(["a"], [binding.name for binding in facts.bindings or ()])
+        self.assertEqual(["g"], [call.callee for call in facts.calls or ()])
+        self.assertTrue(facts.functions)
+        self.assertIsNotNone(facts.strings)
+        self.assertIsNotNone(facts.code)
 
 
 if __name__ == "__main__":
