@@ -3613,7 +3613,7 @@ pub fn Runtime(comptime App: type) type {
             // partly run (D28), and a continuation that extends it would keep
             // that answer. An empty base writes the turn in full instead, the
             // copy format, which replaces the stopped turn on replay. So does
-            // one whose open question the turn asks again (D116).
+            // one whose open question the turn asks again (D118).
             const no_base: types.ExecutionMemory = .{};
             const base = if (resumed_answer != null) &no_base else stopped_base;
             if (v2) |v2_session| v2_session.setContinuesYielded(base, resumed.crashes);
