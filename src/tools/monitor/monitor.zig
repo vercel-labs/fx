@@ -772,19 +772,19 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
     defer registry.deinit();
     const id = try registry.add(alloc, "shell-7", "ci", "gh pr checks 1 --watch", "merged");
     defer alloc.free(id);
-    try std.testing.expectEqualStrings("ci", id);
+    try std.testing.expectEqualStrings("mon-1", id);
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .monitors = &registry };
     const list = try testDecode("{\"action\":\"list\"}");
     defer list.deinit(alloc);
     const listed = try call(ctx, list);
     defer listed.deinit(alloc);
-    try std.testing.expectEqualStrings("ci\tci\tgh pr checks 1 --watch\tuntil: merged (0/100 events)\n", listed.success);
-    const stop = try testDecode("{\"action\":\"stop\",\"id\":\"unknown-id\"}");
+    try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 1 --watch\tuntil: merged (0/100 events)\n", listed.success);
+    const stop = try testDecode("{\"action\":\"stop\",\"id\":\"mon-9\"}");
     defer stop.deinit(alloc);
     const refused = try call(ctx, stop);
     defer refused.deinit(alloc);
     try std.testing.expect(refused == .failure);
-    try std.testing.expect(registry.contains("ci"));
+    try std.testing.expect(registry.contains("mon-1"));
 }
 
 test "the session id comes from a running shell result" {
